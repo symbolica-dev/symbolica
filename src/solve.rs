@@ -438,7 +438,7 @@ impl AtomView<'_> {
             .system
             .iter()
             .filter(|polynomial| !polynomial.is_zero())
-            .map(|polynomial| polynomial.max_exp().to_vec())
+            .map(|polynomial| polynomial.last_exponents().to_vec())
             .collect::<Vec<_>>();
         let dimension =
             Self::leading_ideal_dimension(&leading_monomials, polynomial_variables.len());
