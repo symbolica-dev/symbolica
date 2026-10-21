@@ -38,12 +38,12 @@ pub use interval::{ComplexBall, RealBall};
 pub use magnitude::Magnitude;
 pub use multiprecision::Float;
 pub use native::F64;
-pub use tracked::{ErrorQuality, TrackedComplex, TrackedComponentPrecision, TrackedPrecision};
 #[cfg(feature = "python")]
 pub use python::{
     PythonComplexFloat, PythonFloat, PythonMultiPrecisionComplex, PythonMultiPrecisionFloat,
     register_python_floats,
 };
+pub use tracked::{ErrorQuality, TrackedComplex, TrackedComponentPrecision, TrackedPrecision};
 
 #[deprecated(note = "Use Numeric instead")]
 pub use Numeric as FloatLike;
