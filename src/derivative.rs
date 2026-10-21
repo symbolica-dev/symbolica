@@ -19,7 +19,7 @@ use crate::{
     id::Pattern,
     poly::{
         PolyVariable,
-        series::{Series, SeriesDepth, SeriesError},
+        series::{Series, SeriesContext, SeriesDepth, SeriesError, SeriesSettings},
     },
     state::Workspace,
 };
@@ -516,6 +516,293 @@ impl AtomView<'_> {
         }
     }
 
+    pub(crate) fn series_with_settings(
+        &self,
+        x: &Indeterminate,
+        expansion_point: AtomView,
+        depth: SeriesDepth,
+        settings: &SeriesSettings,
+    ) -> Result<Series<AtomField>, SeriesError> {
+        let mut context = SeriesContext::new(settings);
+        let order = depth.order();
+        if !depth.is_absolute() && (order.is_negative() || order.is_zero()) {
+            return Err(SeriesError::NonPositiveRelativeDepth { depth });
+        }
+
+        // heuristic current depth
+        let mut current_depth = if order.is_negative() || order.is_zero() {
+            Rational::one()
+        } else {
+            order.clone()
+        };
+
+        // Preserve unresolved symbolic coefficients during expansion. Negative
+        // exponents below retry only when the trailing coefficient is proven zero.
+        let field = AtomField {
+            statistical_zero_test: false,
+            ..Default::default()
+        };
+
+        loop {
+            let info = Series::try_new(
+                &field,
+                None,
+                Arc::new(x.clone().into()),
+                expansion_point.to_owned(),
+                &current_depth + &(1.into(), current_depth.denominator()).into(),
+                context.settings(),
+            )?;
+
+            let mut series = self.series_impl_checked(x, expansion_point, &info, &mut context)?;
+            if !depth.is_absolute() && series.relative_order() >= *order {
+                series.try_truncate_relative_order(order.clone(), context.settings())?;
+                break Ok(series);
+            } else if depth.is_absolute() && series.absolute_order() > *order {
+                series.try_truncate_absolute_order(
+                    order + &(1.into(), order.denominator()).into(),
+                    context.settings(),
+                )?;
+                break Ok(series);
+            } else {
+                // increase the expansion depth
+                // TODO: find better heuristic
+                context.retry()?;
+                current_depth = &current_depth * &2.into();
+            }
+        }
+    }
+
+    /// Series expand in `x` around `expansion_point` to depth `depth`.
+    pub(crate) fn series_impl_checked(
+        &self,
+        x: &Indeterminate,
+        expansion_point: AtomView,
+        info: &Series<AtomField>,
+        context: &mut SeriesContext<'_>,
+    ) -> Result<Series<AtomField>, SeriesError> {
+        if !self.contains_indeterminate(x) {
+            return info.try_constant(self.to_owned(), context.settings());
+        }
+
+        if *x == *self {
+            return info.try_shifted_variable(expansion_point.to_owned(), context.settings());
+        }
+
+        // TODO: optimize, appending a monomial using addition is slow
+        match self {
+            AtomView::Num(_) | AtomView::Var(_) => {
+                info.try_constant(self.to_owned(), context.settings())
+            }
+            AtomView::Fun(f) => {
+                let mut args_series = Vec::with_capacity(f.get_nargs());
+                for arg in f {
+                    args_series.push(arg.series_impl_checked(x, expansion_point, info, context)?);
+                }
+
+                if args_series.is_empty() {
+                    return info.try_constant(f.to_owned().into(), context.settings());
+                }
+
+                let symbol = f.get_symbol();
+
+                if symbol == Symbol::IF && f.iter().skip(1).any(|arg| arg.contains_indeterminate(x))
+                {
+                    return Err(SeriesError::NonConstantIf {
+                        expression: self.to_owned(),
+                    });
+                }
+
+                if !f.get_symbol().is_fixed_builtin()
+                    && args_series
+                        .iter()
+                        .any(|x| x.get_trailing_exponent().is_negative())
+                {
+                    // fill in the expanded arguments, perhaps the leading negative exponent will be popped out,
+                    // in which case we can proceed
+                    let mut f_eval = FunctionBuilder::new(f.get_symbol());
+                    for c in &args_series {
+                        f_eval = f_eval.add_arg(c.to_atom());
+                    }
+                    let a = f_eval.finish();
+
+                    if !matches!(a, Atom::Fun(_)) {
+                        return a
+                            .as_view()
+                            .series_impl_checked(x, expansion_point, info, context);
+                    }
+                }
+
+                match f.get_symbol_id() {
+                    Symbol::COS_ID => args_series[0].cos_with_settings(context.settings()),
+                    Symbol::SIN_ID => args_series[0].sin_with_settings(context.settings()),
+                    Symbol::LOG_ID => args_series[0].log_with_settings(context.settings()),
+                    _ => {
+                        if let Some(custom_series) = &f.get_symbol().get_series_function()
+                            && let Some((singular, regularized)) = custom_series(&args_series)
+                        {
+                            let singular_series = singular.as_view().series_impl_checked(
+                                x,
+                                expansion_point,
+                                info,
+                                context,
+                            )?;
+                            // TODO: expand deeper?
+                            let regularized_series = regularized.as_view().series_impl_checked(
+                                x,
+                                expansion_point,
+                                info,
+                                context,
+                            )?;
+                            return singular_series
+                                .try_mul(&regularized_series, context.settings());
+                        }
+
+                        // TODO: also check for log(x)
+                        if args_series
+                            .iter()
+                            .any(|x| x.get_trailing_exponent().is_negative())
+                        {
+                            return Err(SeriesError::FunctionArgumentPole {
+                                expression: self.to_owned(),
+                            });
+                        }
+
+                        let mut f_eval = FunctionBuilder::new(f.get_symbol());
+                        for c in &args_series {
+                            f_eval = f_eval.add_arg(c.to_atom());
+                        }
+                        let a = f_eval.finish();
+
+                        let constant = a
+                            .replace(Pattern::Literal(Atom::from(x.clone())))
+                            .with(Pattern::Literal(expansion_point.to_owned()));
+
+                        // TODO: depth is an overestimate
+                        let order = info.absolute_order();
+                        let depth = (order.numerator() * order.denominator())
+                            .to_i64()
+                            .and_then(|value| u32::try_from(value).ok())
+                            .ok_or(SeriesError::IndexOverflow {
+                                operation: "generic-function Taylor derivative count",
+                            })?;
+
+                        let mut result = info.try_constant(constant.clone(), context.settings())?;
+
+                        // TODO: do not allow series expansion in IF if it is not a constant!
+
+                        let mut d = a.clone();
+                        for i in 1..=depth {
+                            // Collect repeated calls before differentiating again, to prevent exponential growth.
+                            d = d.as_view().derivative(x).collect_symbol::<i32>(symbol);
+
+                            if d.is_zero() {
+                                break;
+                            }
+
+                            let rep = d
+                                .replace(Pattern::Literal(Atom::from(x.clone())))
+                                .with(Pattern::Literal(expansion_point.to_owned()));
+
+                            let term = info
+                                .try_monomial(info.get_field().one(), i.into(), context.settings())?
+                                .mul_coeff(&rep)
+                                .div_coeff(&Atom::num(Integer::factorial(i)));
+                            result = result.try_add(&term, context.settings())?;
+                        }
+
+                        Ok(result)
+                    }
+                }
+            }
+            AtomView::Pow(p) => {
+                let (base, exp) = p.get_base_exp();
+
+                let mut base_series =
+                    base.series_impl_checked(x, expansion_point, info, context)?;
+
+                if let AtomView::Num(n) = exp {
+                    if let CoefficientView::Natural(n, d, ni, _) = n.get_coeff_view() {
+                        if ni != 0 {
+                            return Err(SeriesError::UnsupportedComplexExponent {
+                                expression: self.to_owned(),
+                            });
+                        }
+
+                        if n < 0 {
+                            // in case of 1/0, grow the expansion depth of the base series
+                            // it could be that the base series is exactly zero,
+                            // to prevent an infinite loop, we stop the loop at ep^-1000
+                            let mut current_depth = info.relative_order();
+
+                            // Remove exact cancellations before choosing the leading power.
+                            // Unresolved function coefficients must survive.
+                            base_series.normalize_trailing_coefficient();
+                            while base_series.is_zero() && current_depth < 1000 {
+                                context.retry()?;
+                                current_depth = &current_depth * &2.into();
+                                let info = Series::try_new(
+                                    info.get_field(),
+                                    None,
+                                    info.get_variable().clone(),
+                                    info.get_expansion_point().clone(),
+                                    &current_depth
+                                        + &(1.into(), current_depth.denominator()).into(),
+                                    context.settings(),
+                                )?;
+
+                                base_series =
+                                    base.series_impl_checked(x, expansion_point, &info, context)?;
+                                base_series.normalize_trailing_coefficient();
+                            }
+                            if base_series.is_zero() {
+                                return Err(SeriesError::UnresolvedInverseLeadingCoefficient {
+                                    expression: base.to_owned(),
+                                    relative_depth: current_depth,
+                                    heuristic_limit: 1000,
+                                });
+                            }
+                        }
+
+                        base_series.rpow_with_settings((n, d).into(), context.settings())
+                    } else {
+                        Err(SeriesError::UnsupportedLargeExponent {
+                            expression: self.to_owned(),
+                        })
+                    }
+                } else {
+                    let e = exp.series_impl_checked(x, expansion_point, info, context)?;
+                    base_series.pow_with_settings(&e, context.settings())
+                }
+            }
+            AtomView::Mul(args) => {
+                let mut iter = args.iter();
+                let mut series =
+                    iter.next()
+                        .unwrap()
+                        .series_impl_checked(x, expansion_point, info, context)?;
+                for arg in iter {
+                    let next = arg.series_impl_checked(x, expansion_point, info, context)?;
+                    series = series.try_mul(&next, context.settings())?;
+                }
+
+                Ok(series)
+            }
+            AtomView::Add(args) => {
+                let mut iter = args.iter();
+                let mut series =
+                    iter.next()
+                        .unwrap()
+                        .series_impl_checked(x, expansion_point, info, context)?;
+                for arg in iter {
+                    let next = arg.series_impl_checked(x, expansion_point, info, context)?;
+                    series = series.try_add(&next, context.settings())?;
+                }
+
+                Ok(series)
+            }
+        }
+    }
+
     /// Series expand in `x` around `expansion_point` to depth `depth`.
     ///
     /// Every subexpression is expanded to the same relative order, which the
@@ -535,6 +822,14 @@ impl AtomView<'_> {
         let order = depth.order();
         if !depth.is_absolute() && (order.is_negative() || order.is_zero()) {
             return Err(SeriesError::NonPositiveRelativeDepth { depth });
+        }
+
+        // Check the initial grid before the valuation shortcut can shrink it.
+        let units = order.numerator() + Integer::one();
+        if units >= i64::MAX || order.denominator() > i64::MAX {
+            return Err(SeriesError::IndexOverflow {
+                operation: "finite prototype order",
+            });
         }
 
         let _cache = SeriesCacheScope::new(*self, x, expansion_point);
@@ -1585,6 +1880,12 @@ impl AtomView<'_> {
                     });
                 }
 
+                let order = info.absolute_order();
+                if order.numerator() * order.denominator() > u32::MAX {
+                    return Err(SeriesError::IndexOverflow {
+                        operation: "generic-function Taylor derivative count",
+                    });
+                }
                 if let Some(series) = Self::function_taylor_series(*f, &args_series, x) {
                     return Ok(series);
                 }
