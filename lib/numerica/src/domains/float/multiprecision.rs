@@ -1060,6 +1060,44 @@ impl RealScalar for Float {
         Float::new(prec)
     }
 
+    #[cfg(feature = "float-mpfr")]
+    #[inline]
+    fn mul_integer_coefficient(&self, rhs: &Self, coefficient: &Integer) -> Self {
+        // Match Mul<&Float>: units preserve the precision of the other operand.
+        // A rounded coefficient may no longer equal the supplied integer hint.
+        if let Integer::Single(value) = coefficient
+            && *value != 0
+            && self.0 == *value
+            && self.unit_sign().is_none()
+            && rhs.unit_sign().is_none()
+        {
+            let precision = self.prec().min(rhs.prec());
+            return MultiPrecisionFloat::with_val(precision, &rhs.0 * *value).into();
+        }
+
+        self.clone() * rhs
+    }
+
+    #[cfg(feature = "float-mpfr")]
+    fn div_round_to_nearest_integer(&self, rhs: &Self) -> Integer {
+        // MPFR can round a quotient directly to a short significand without
+        // rounding either operand first. Away from half-integers, that is enough
+        // to determine the integer even when the operands have thousands of bits.
+        if self.prec().min(rhs.prec()) > f64::MANTISSA_DIGITS {
+            let quotient =
+                MultiPrecisionFloat::with_val(f64::MANTISSA_DIGITS, &self.0 / &rhs.0).to_f64();
+            // Below 2^52 every half-integer is exactly representable. Any
+            // rounding ambiguity therefore lands on a half-integer and falls
+            // back to the original full-precision division. Larger quotients
+            // may lose integer bits and must also use the fallback.
+            if quotient.abs() < (1u64 << 52) as f64 && quotient.fract().abs() != 0.5 {
+                return Integer::from_f64(quotient.round());
+            }
+        }
+
+        (self.clone() / rhs).round_to_nearest_integer()
+    }
+
     fn to_usize_clamped(&self) -> usize {
         // Truncate toward zero like `f64 as usize` and `DoubleFloat`: NaN and
         // negative values give 0, values beyond the range `usize::MAX`.
