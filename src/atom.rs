@@ -2331,7 +2331,6 @@ impl Symbol {
 #[cfg_attr(
     feature = "bincode",
     derive(bincode_trait_derive::Encode),
-    derive(bincode_trait_derive::Decode),
     derive(bincode_trait_derive::BorrowDecodeFromDecode),
     trait_decode(trait = crate::state::HasStateMap)
 )]
@@ -2340,6 +2339,30 @@ pub enum Indeterminate {
     Symbol(Symbol, InlineVar),
     /// A function, for example f(x), sin(x), etc.
     Function(Symbol, Atom),
+}
+
+#[cfg(feature = "bincode")]
+impl<C: crate::state::HasStateMap> bincode::Decode<C> for Indeterminate {
+    fn decode<D: bincode::de::Decoder<Context = C>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        match <u32 as bincode::Decode<C>>::decode(decoder)? {
+            0 => {
+                let symbol = Symbol::decode(decoder)?;
+                // Preserve the wire format, but discard this process-local cache:
+                // importing the symbol may have assigned it a different identity.
+                let _: InlineVar = bincode::Decode::decode(decoder)?;
+                Ok(symbol.into())
+            }
+            1 => Ok(Self::Function(
+                bincode::Decode::decode(decoder)?,
+                bincode::Decode::decode(decoder)?,
+            )),
+            variant => Err(bincode::error::DecodeError::OtherString(format!(
+                "Unknown Indeterminate variant {variant}"
+            ))),
+        }
+    }
 }
 
 impl std::fmt::Display for Indeterminate {
