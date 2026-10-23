@@ -610,6 +610,10 @@ where
     ) -> Self {
         prepare_denominators(&mut num, &mut dens, do_factor);
 
+        if num.is_zero() {
+            return Self::new(num.ring(), num.variables().clone());
+        }
+
         let mut constant = num.ring().one();
 
         if dens.is_empty() {
@@ -666,6 +670,10 @@ where
         do_factor: bool,
     ) -> FactorizedRationalPolynomial<AlgebraicExtension<F>, E> {
         prepare_denominators(&mut num, &mut dens, do_factor);
+
+        if num.is_zero() {
+            return Self::new(num.ring(), num.variables().clone());
+        }
 
         let mut constant = num.ring().one();
 
