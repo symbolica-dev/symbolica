@@ -38,6 +38,53 @@ SETTLE = """async () => {
 
 
 class VisibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mount_and_update_inside_hidden_panel(self):
+        fixture = product_page()
+        fixture["html"] = '<math><mtext>initial</mtext><mspace width="500px"/></math>'
+        fixture["layouts"] = [dict(layout=1, html="<math><mi>compact</mi></math>")]
+        async with async_playwright() as playwright:
+            for engine in os.environ.get(
+                "SYMBOLICA_TEST_ENGINES", "chromium,firefox,webkit"
+            ).split(","):
+                with self.subTest(engine=engine):
+                    browser = await getattr(playwright, engine).launch(
+                        executable_path=os.environ.get(f"{engine.upper()}_EXECUTABLE")
+                    )
+                    try:
+                        page = await browser.new_page()
+                        await page.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
+                        await page.set_content('<section hidden style="width:200px"><div id="host"></div></section>')
+                        await page.evaluate("""async ({source, fixture}) => {
+                          const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+                          const {mount} = await import(url);
+                          URL.revokeObjectURL(url);
+                          window.viewer = mount({el:host, page:fixture, send:()=>null});
+                        }""", {"source": SOURCE, "fixture": fixture})
+                        await page.evaluate(SETTLE)
+                        panel = page.locator("section")
+                        math = page.locator(".math-content")
+                        await panel.evaluate("el => el.hidden = false")
+                        await page.evaluate(SETTLE)
+                        self.assertEqual(await math.text_content(), "compact")
+
+                        # An update can arrive between hiding and reopening the panel,
+                        # even before ResizeObserver has delivered the hidden size.
+                        await panel.evaluate("""(el, fixture) => {
+                          el.hidden = true;
+                          viewer.update(['page', {...fixture, layouts:[{
+                            layout:1, html:'<math><mi>updated</mi></math>'
+                          }]}]);
+                          el.hidden = false;
+                        }""", fixture)
+                        await page.evaluate(SETTLE)
+                        self.assertEqual(await math.text_content(), "updated")
+                        await panel.evaluate("el => el.style.width = '800px'")
+                        await page.evaluate(SETTLE)
+                        self.assertEqual(await math.text_content(), "initial")
+                        await page.evaluate("() => viewer.close()")
+                    finally:
+                        await browser.close()
+
     async def test_deferred_refits_and_catchup(self):
         async with async_playwright() as playwright:
             for engine in os.environ.get(
