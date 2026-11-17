@@ -172,6 +172,10 @@ impl Default for LicenseManager {
 ///
 /// Regular users should call [LicenseManager::set_license_key] instead.
 ///
+/// A perpetual application key (`SPO-...-v3.1-...`) works offline forever for its
+/// Symbolica release line (here 3.1 and all its patch releases) and every earlier
+/// release. Newer Symbolica releases need the key's subscription to be confirmed online.
+///
 /// # Examples
 ///
 /// ```no_run
@@ -199,6 +203,11 @@ macro_rules! set_application_key {
 /// be confirmed, registration warns and succeeds with a disabled unlock; the
 /// library can still run on one core, or use the user's separate valid license.
 /// Explicit revocation also warns and falls back. Renew the key to keep using it offline.
+///
+/// A perpetual library key (`SPU-...-v3.1-...`) works offline forever for its Symbolica
+/// release line (here 3.1 and all its patch releases) and every earlier release. Pin
+/// your Symbolica dependency to that line (for example `symbolica = "~3.1"`): newer
+/// releases need the key's subscription to be confirmed online.
 ///
 /// # Examples
 ///
@@ -397,6 +406,12 @@ impl LicenseManager {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn check_registration(key: String) -> Result<(), String> {
+        Self::request_registration(key).map_err(|rejection| rejection.message)
+    }
+
+    /// Check a key online, keeping a signed revocation for perpetual keys.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn request_registration(key: String) -> Result<(), Rejection> {
         let mut stream = Self::connect()?;
 
         let mut m: HashMap<String, JsonValue> = HashMap::default();
@@ -425,7 +440,8 @@ impl LicenseManager {
             Err("┌──────────────────────────────────────────┐
 │ Could not activate the Symbolica license │
 └──────────────────────────────────────────┘"
-                .to_owned())
+                .to_owned()
+                .into())
         } else {
             let message: JsonValue = read_str[..read_str.len() - 1]
                 .parse()
@@ -435,15 +451,21 @@ impl LicenseManager {
                 .ok_or_else(|| format!("{NETWORK_ERROR}\nError: Empty response"))?;
             let status: &String = message_parsed
                 .get("status")
-                .unwrap()
-                .get()
+                .and_then(JsonValue::get)
                 .ok_or_else(|| format!("{NETWORK_ERROR}\nError: missing status"))?;
-            Err(format!(
-                "┌──────────────────────────────────────────┐
+            let revocation = message_parsed
+                .get("revocation")
+                .and_then(JsonValue::get::<String>)
+                .cloned();
+            Err(Rejection {
+                message: format!(
+                    "┌──────────────────────────────────────────┐
 │ Could not activate the Symbolica license │
 └──────────────────────────────────────────┘
 Error: {status}",
-            ))
+                ),
+                revocation,
+            })
         }
     }
 
@@ -568,6 +590,63 @@ Error: {status}",
         }))
     }
 
+    /// Perpetual package keys cover a Symbolica release line forever. Covered releases
+    /// activate offline and check the server in the background, where only a signed
+    /// revocation disables them: network failures, unsigned rejections and an
+    /// impersonated server cannot. Newer releases require the key's subscription,
+    /// confirmed online like an expired dated key.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn validate_perpetual_registration_at(
+        key: String,
+        perpetual: PerpetualClaims,
+        release: signed::Version,
+        public_key: &'static str,
+        kind: &'static str,
+        enabled: Arc<AtomicBool>,
+        check_registration: impl FnOnce(String) -> Result<(), Rejection> + Send + 'static,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let line = perpetual.line;
+        if !line.covers(release) {
+            enabled.store(false, Relaxed);
+            match check_registration(key) {
+                Ok(()) => {
+                    enabled.store(true, Relaxed);
+                    eprintln!(
+                        "Warning: the perpetual Symbolica {kind} key covers Symbolica {line} and earlier. Symbolica {release} is enabled by its active subscription."
+                    );
+                }
+                Err(rejection) => {
+                    eprintln!(
+                        "Warning: the perpetual Symbolica {kind} key covers Symbolica {line} and earlier, and no active subscription for Symbolica {release} could be confirmed: {}. Using single-core mode unless another valid license is available. Use Symbolica {line} to keep using the perpetual license.",
+                        rejection.message
+                    );
+                }
+            }
+            return None;
+        }
+        enabled.store(true, Relaxed);
+        Some(std::thread::spawn(move || {
+            if let Err(rejection) = check_registration(key)
+                && Self::offline_license_is_rejected(&rejection.message)
+                && rejection.revocation.as_deref().is_some_and(|revocation| {
+                    signed::verify_revocation_with_key(
+                        perpetual.user_id,
+                        &perpetual.package,
+                        revocation,
+                        public_key,
+                    )
+                })
+            {
+                enabled.store(false, Relaxed);
+                eprintln!(
+                    "Warning: the perpetual Symbolica {kind} key was revoked: {}. Using single-core mode unless another valid license is available.",
+                    rejection.message
+                );
+            }
+        }))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn activate_application_at(
         key: String,
@@ -647,9 +726,28 @@ Error: {status}",
     /// Without confirmation, warn and continue restricted; a separate personal
     /// license remains usable. Valid keys check in the background; rejection
     /// disables only the application's multicore permission and warns.
+    ///
+    /// Perpetual `SPO-` keys activate offline for every Symbolica release up to their
+    /// release line; newer releases require the key's subscription to be confirmed online.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn set_application_key(key: &str, crate_name: &str) -> Result<(), String> {
         let claims = verify(key, Purpose::Application(crate_name))?;
+        if let Some(line) = claims.perpetual {
+            Self::validate_perpetual_registration_at(
+                key.to_owned(),
+                PerpetualClaims {
+                    user_id: claims.user_id,
+                    package: crate_name.to_owned(),
+                    line,
+                },
+                signed::Version::current(),
+                SYMBOLICA_PUBLIC_KEY,
+                "application",
+                APPLICATION_LICENSED.clone(),
+                Self::request_registration,
+            );
+            return Ok(());
+        }
         Self::activate_application_at(
             key.to_owned(),
             claims.expires_at,
@@ -975,6 +1073,7 @@ mod offline_license_tests {
                 license: "authenticated-key".into(),
                 token_id: "cached-result".into(),
                 expires_at,
+                perpetual: None,
             };
             CHECKED_UNLOCK_LICENSES.lock().unwrap().insert(
                 (std::process::id(), claims.token_id.clone()),
@@ -1142,12 +1241,39 @@ pub(crate) const TEST_UNLOCK_TOKEN: &str = concat!(
     "VKUj1gBSnqHBETCWB7UV2ySynCfmPlTZ8RvEx4HR0Nr4w1n-SDHkneMOKFAuKfDmvY14YmW9WwDx7JDCHKKOBQ"
 );
 
+/// A failed online check. `revocation` is the server's signed ban of a perpetual key.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(crate) struct Rejection {
+    message: String,
+    revocation: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<String> for Rejection {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            revocation: None,
+        }
+    }
+}
+
+/// The authenticated binding of a perpetual package key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PerpetualClaims {
+    user_id: u64,
+    package: String,
+    line: signed::Version,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UnlockClaims {
     pub package: String,
     license: String,
     token_id: String,
     expires_at: u32,
+    perpetual: Option<PerpetualClaims>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1193,7 +1319,7 @@ fn get_usize_claim(claims: &HashMap<String, JsonValue>, name: &str) -> Result<us
 }
 
 pub(crate) fn verify_token(token: &str) -> Result<UnlockClaims, String> {
-    if token.starts_with("SU-") {
+    if token.starts_with("SU-") || token.starts_with("SPU-") {
         return verify_readable_unlock(token, SYMBOLICA_PUBLIC_KEY);
     }
     // Legacy no-expiry keys must be reissued. Keep only development fixtures available
@@ -1205,21 +1331,31 @@ pub(crate) fn verify_token(token: &str) -> Result<UnlockClaims, String> {
 }
 
 fn verify_readable_unlock(token: &str, public_key: &str) -> Result<UnlockClaims, String> {
+    let prefix = if token.starts_with("SPU-") {
+        "SPU-"
+    } else {
+        "SU-"
+    };
     let mut fields = token
-        .strip_prefix("SU-")
+        .strip_prefix(prefix)
         .ok_or("Invalid library unlock format")?
         .splitn(4, '-');
     let user = fields.next().unwrap();
     let package = fields.next().ok_or("Missing library unlock package")?;
-    let date = fields.next().ok_or("Missing library unlock expiration")?;
+    let term = fields.next().ok_or("Missing library unlock expiration")?;
     let signature_text = fields.next().ok_or("Missing library unlock signature")?;
     let claims = signed::verify_with_key(token, signed::Purpose::Library(package), public_key)?;
     let token_id = signature_text.replace('-', "");
     Ok(UnlockClaims {
         package: package.to_owned(),
-        license: format!("SU-{user}-{package}-{date}-{token_id}"),
+        license: format!("{prefix}{user}-{package}-{term}-{token_id}"),
         token_id,
         expires_at: claims.expires_at,
+        perpetual: claims.perpetual.map(|line| PerpetualClaims {
+            user_id: claims.user_id,
+            package: package.to_owned(),
+            line,
+        }),
     })
 }
 
@@ -1286,6 +1422,7 @@ fn verify_legacy_test_unlock(token: &str) -> Result<UnlockClaims, String> {
         license,
         token_id: signature_text.to_owned(),
         expires_at: u32::MAX,
+        perpetual: None,
     })
 }
 
@@ -1303,14 +1440,26 @@ pub(crate) fn start_license_check(claims: &UnlockClaims) -> Result<Arc<AtomicBoo
             return Ok(enabled.clone());
         }
         let enabled = Arc::new(AtomicBool::new(false));
-        LicenseManager::validate_package_registration_at(
-            claims.license.clone(),
-            claims.expires_at,
-            signed::now()?,
-            "library",
-            enabled.clone(),
-            LicenseManager::check_registration,
-        );
+        if let Some(perpetual) = &claims.perpetual {
+            LicenseManager::validate_perpetual_registration_at(
+                claims.license.clone(),
+                perpetual.clone(),
+                signed::Version::current(),
+                SYMBOLICA_PUBLIC_KEY,
+                "library",
+                enabled.clone(),
+                LicenseManager::request_registration,
+            );
+        } else {
+            LicenseManager::validate_package_registration_at(
+                claims.license.clone(),
+                claims.expires_at,
+                signed::now()?,
+                "library",
+                enabled.clone(),
+                LicenseManager::check_registration,
+            );
+        }
         // Cache both outcomes: an expired registration must not perform a
         // network lookup on every Python frame or silently gain an unlock.
         CHECKED_UNLOCK_LICENSES
@@ -1625,6 +1774,175 @@ mod unlock_tests {
         assert!(verify_token(token).is_err()); // a development issuer isn't trusted in production
     }
 
+    // Shared with the license server's issuer and operator script tests (seed [42; 32]).
+    const TEST_PUBLIC_KEY: &str = "GX9rI-FshTLGq8g4-s1ep4m-DHaykgM0A5v6iz02jWE";
+    const PERPETUAL_LIBRARY_TOKEN: &str = "SPU-123-demo.package-v3.1-57ZONBA7FNDK6FDSUI6U6DSL53DV5G3OI7LOEMUBJZUCEBE4QGKHMPPBHE2O5GO6TNAEDLQY4QVB7UNBO4J7HM32G7NABGBNGJJBUDI";
+    const PERPETUAL_APPLICATION_TOKEN: &str = "SPO-123-my_crate-v3.1-J246XN5MVO22J6VE6YCOIDG45E2XEJW42XK56TLLH7FIFJT5GGBLFXAE3WAUNP7HPWS2WWLKZHUTXJWHH7VRNYSHBVA223UZU5ONEBY";
+    const REVOCATION_123_DEMO_PACKAGE: &str = "BUXEYBG2DA4WPKUEUKIX5AGKJC6RI7HYJS55PKIR5KHJREXNZWVYZXECEJT7QOA4NMJUDPGHPWEG2WB2PXW64WHX73A7HMREG7Y6QCY";
+
+    #[test]
+    fn perpetual_unlock_matches_server_issuer_and_has_a_canonical_identity() {
+        let claims = verify_readable_unlock(PERPETUAL_LIBRARY_TOKEN, TEST_PUBLIC_KEY).unwrap();
+        assert_eq!(claims.package, "demo.package");
+        assert_eq!(claims.license, PERPETUAL_LIBRARY_TOKEN);
+        assert_eq!(claims.expires_at, 0);
+        assert_eq!(
+            claims.perpetual,
+            Some(PerpetualClaims {
+                user_id: 123,
+                package: "demo.package".into(),
+                line: signed::Version { major: 3, minor: 1 },
+            })
+        );
+        let (header, signature) = PERPETUAL_LIBRARY_TOKEN.rsplit_once('-').unwrap();
+        let grouped = signature
+            .as_bytes()
+            .chunks(8)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("-");
+        assert_eq!(
+            verify_readable_unlock(&format!("{header}-{grouped}"), TEST_PUBLIC_KEY).unwrap(),
+            claims
+        );
+        for invalid in [
+            PERPETUAL_LIBRARY_TOKEN.replace("v3.1", "v3.2"),
+            PERPETUAL_LIBRARY_TOKEN.replace("v3.1", "3.1"),
+            PERPETUAL_LIBRARY_TOKEN.replace("v3.1", "v03.1"),
+            PERPETUAL_LIBRARY_TOKEN.replace("v3.1", "2030.01.01"),
+            PERPETUAL_LIBRARY_TOKEN.replace("demo.package", "other.package"),
+            PERPETUAL_LIBRARY_TOKEN.replace("SPU-", "SU-"),
+            PERPETUAL_LIBRARY_TOKEN.replace("SPU-", "SPO-"),
+        ] {
+            assert!(
+                verify_readable_unlock(&invalid, TEST_PUBLIC_KEY).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(verify_token(PERPETUAL_LIBRARY_TOKEN).is_err()); // development issuer
+        assert!(
+            signed::verify_with_key(
+                PERPETUAL_APPLICATION_TOKEN,
+                signed::Purpose::Library("my_crate"),
+                TEST_PUBLIC_KEY
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn perpetual_keys_work_offline_for_covered_releases_and_need_a_signed_ban() {
+        let perpetual = || PerpetualClaims {
+            user_id: 123,
+            package: "demo.package".into(),
+            line: signed::Version { major: 3, minor: 1 },
+        };
+        let rejection = |message: &str, revocation: Option<&str>| Rejection {
+            message: format!("Could not activate\nError: {message}"),
+            revocation: revocation.map(str::to_owned),
+        };
+        for (release, status, revocation, expected) in [
+            // Covered releases: enabled immediately; only a valid signed ban disables.
+            ("3.1", "ok", None, true),
+            ("3.0", "ok", None, true),
+            ("3.1", "network", None, true),
+            ("3.1", "License revoked: account is inactive", None, true),
+            ("3.1", "Unknown license", None, true),
+            ("3.1", "License has expired", None, true),
+            (
+                "3.1",
+                "License revoked: account is inactive",
+                Some("FORGED"),
+                true,
+            ),
+            (
+                "3.1",
+                "Too many requests; retry in 5 minutes",
+                Some(REVOCATION_123_DEMO_PACKAGE),
+                true,
+            ),
+            (
+                "3.1",
+                "License revoked: account is inactive",
+                Some(REVOCATION_123_DEMO_PACKAGE),
+                false,
+            ),
+            // Newer releases: the subscription is checked synchronously.
+            ("3.2", "ok", None, true),
+            ("4.0", "ok", None, true),
+            (
+                "3.2",
+                "License expired: the perpetual license covers Symbolica 3.1",
+                None,
+                false,
+            ),
+            ("3.2", "network", None, false),
+        ] {
+            let covered = release.starts_with("3.1") || release.starts_with("3.0");
+            let enabled = Arc::new(AtomicBool::new(false));
+            let caller = std::thread::current().id();
+            let called = Arc::new(AtomicBool::new(false));
+            let called_check = called.clone();
+            let status = status.to_owned();
+            let revocation = revocation.map(str::to_owned);
+            let worker = LicenseManager::validate_perpetual_registration_at(
+                "authenticated-key".into(),
+                perpetual(),
+                signed::Version::parse(release).unwrap(),
+                TEST_PUBLIC_KEY,
+                "library",
+                enabled.clone(),
+                move |key| {
+                    assert_eq!(key, "authenticated-key");
+                    assert_eq!(
+                        std::thread::current().id() == caller,
+                        !covered,
+                        "covered releases check in the background, newer ones synchronously"
+                    );
+                    called_check.store(true, Relaxed);
+                    match status.as_str() {
+                        "ok" => Ok(()),
+                        "network" => Err(NETWORK_ERROR.to_owned().into()),
+                        status => Err(rejection(status, revocation.as_deref())),
+                    }
+                },
+            );
+            assert_eq!(worker.is_some(), covered);
+            if let Some(worker) = worker {
+                worker.join().unwrap();
+            }
+            assert!(called.load(Relaxed));
+            assert_eq!(enabled.load(Relaxed), expected, "{release}");
+        }
+        // A revocation for another account or package does not apply.
+        for (user_id, package) in [(124, "demo.package"), (123, "demo")] {
+            let enabled = Arc::new(AtomicBool::new(false));
+            LicenseManager::validate_perpetual_registration_at(
+                "authenticated-key".into(),
+                PerpetualClaims {
+                    user_id,
+                    package: package.into(),
+                    line: signed::Version { major: 3, minor: 1 },
+                },
+                signed::Version { major: 3, minor: 1 },
+                TEST_PUBLIC_KEY,
+                "library",
+                enabled.clone(),
+                move |_| {
+                    Err(rejection(
+                        "License revoked: inactive",
+                        Some(REVOCATION_123_DEMO_PACKAGE),
+                    ))
+                },
+            )
+            .unwrap()
+            .join()
+            .unwrap();
+            assert!(enabled.load(Relaxed));
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn test_lock_directory(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("symbolica-lock-test-{}-{name}", std::process::id()))
@@ -1639,6 +1957,7 @@ mod unlock_tests {
                 license: TEST_UNLOCK_LICENSE.to_owned(),
                 token_id: TEST_UNLOCK_TOKEN.split_once('.').unwrap().1.to_owned(),
                 expires_at: u32::MAX,
+                perpetual: None,
             }
         );
     }
@@ -1986,6 +2305,86 @@ mod signed {
     // Allow an optional separator between each pair of Base32 characters.
     const MAX_SIGNATURE_TEXT_LEN: usize = ENCODED_SIGNATURE_LEN * 2 - 1;
     const MAX_CRATE_LEN: usize = 255;
+    // A dated `YYYY.MM.DD` or a perpetual `v65535.65535` field.
+    const MAX_TERM_LEN: usize = 12;
+    const APPLICATION: u8 = 2;
+    const LIBRARY: u8 = 3;
+    const PERPETUAL_APPLICATION: u8 = 4;
+    const PERPETUAL_LIBRARY: u8 = 5;
+    const REVOCATION: u8 = 6;
+
+    /// A Symbolica `MAJOR.MINOR` release line. A perpetual key covers its line,
+    /// including all patch releases, and every earlier release.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub(crate) struct Version {
+        pub major: u16,
+        pub minor: u16,
+    }
+
+    impl Version {
+        /// Canonical `MAJOR.MINOR` without leading zeros; the major version is at least 1.
+        pub(crate) fn parse(text: &str) -> Option<Self> {
+            let number = |s: &str| {
+                (!s.is_empty()
+                    && s.len() <= 5
+                    && s.bytes().all(|b| b.is_ascii_digit())
+                    && (s == "0" || !s.starts_with('0')))
+                .then(|| s.parse::<u16>().ok())
+                .flatten()
+            };
+            let (major, minor) = text.split_once('.')?;
+            let version = Self {
+                major: number(major)?,
+                minor: number(minor)?,
+            };
+            (version.major > 0).then_some(version)
+        }
+
+        /// The release line of a package version such as `3.1.2` or `3.2.0-rc.1`.
+        /// Pre-release and build suffixes are ignored.
+        pub(crate) fn release(version: &str) -> Option<Self> {
+            let release = version.split(['-', '+']).next()?;
+            let parts: Vec<_> = release.split('.').collect();
+            if !(2..=3).contains(&parts.len())
+                || parts
+                    .iter()
+                    .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            Some(Self {
+                major: parts[0].parse().ok()?,
+                minor: parts[1].parse().ok()?,
+            })
+        }
+
+        /// The release line of this Symbolica build.
+        pub(crate) fn current() -> Self {
+            Self::release(env!("CARGO_PKG_VERSION")).expect("Symbolica has a MAJOR.MINOR version")
+        }
+
+        pub(crate) fn covers(self, release: Self) -> bool {
+            release <= self
+        }
+
+        fn encode(self) -> u32 {
+            u32::from(self.major) << 16 | u32::from(self.minor)
+        }
+
+        fn decode(field: u32) -> Option<Self> {
+            let version = Self {
+                major: (field >> 16) as u16,
+                minor: field as u16,
+            };
+            (version.major > 0).then_some(version)
+        }
+    }
+
+    impl std::fmt::Display for Version {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "{}.{}", self.major, self.minor)
+        }
+    }
 
     #[derive(Clone, Copy)]
     pub(crate) enum Purpose<'a> {
@@ -1997,7 +2396,11 @@ mod signed {
     #[derive(Debug, PartialEq, Eq)]
     pub(crate) struct Claims {
         pub user_id: u64,
+        /// Exclusive offline expiry. Zero (always expired) for perpetual keys, so
+        /// code unaware of `perpetual` falls back to an online subscription check.
         pub expires_at: u32,
+        /// The release line covered forever by an `SPO-`/`SPU-` key.
+        pub perpetual: Option<Version>,
     }
 
     pub(crate) fn verify(token: &str, purpose: Purpose<'_>) -> Result<Claims, String> {
@@ -2117,7 +2520,9 @@ mod signed {
     }
 
     fn decode_package(token: &str, prefix: &str, purpose: u8) -> Result<Vec<u8>, String> {
-        if token.len() > 3 + 20 + 1 + MAX_CRATE_LEN + 1 + 10 + 1 + MAX_SIGNATURE_TEXT_LEN {
+        if token.len()
+            > prefix.len() + 20 + 1 + MAX_CRATE_LEN + 1 + MAX_TERM_LEN + 1 + MAX_SIGNATURE_TEXT_LEN
+        {
             return Err("Signed Symbolica license is too long".to_owned());
         }
         let mut fields = token
@@ -2126,13 +2531,51 @@ mod signed {
             .splitn(4, '-');
         let user = fields.next().unwrap();
         let package = fields.next().ok_or("Missing license package")?;
-        let date = fields.next().ok_or("Missing license expiration date")?;
+        let term = fields.next().ok_or("Missing license expiration date")?;
         let signature = fields.next().ok_or("Missing license signature")?;
+        let perpetual = matches!(purpose, PERPETUAL_APPLICATION | PERPETUAL_LIBRARY);
         // Reuse the offline parser for canonical IDs, dates and signature grouping.
+        // A perpetual key stores its release line in the same 32-bit field.
+        let date = if perpetual { "1970.01.02" } else { term };
         let mut bytes = decode_offline(&format!("S-{user}-{date}-{signature}"))?;
+        if perpetual {
+            let version = term
+                .strip_prefix('v')
+                .and_then(Version::parse)
+                .ok_or("Invalid perpetual license version: expected vMAJOR.MINOR")?;
+            bytes[1..5].copy_from_slice(&version.encode().to_be_bytes());
+        }
         bytes[0] = purpose;
         bytes.splice(HEADER_LEN..HEADER_LEN, package.bytes());
         Ok(bytes)
+    }
+
+    /// Whether `revocation` is Symbolica's signed ban of every perpetual key of
+    /// this account and package. Unsigned server rejections never disable one.
+    pub(super) fn verify_revocation_with_key(
+        user_id: u64,
+        package: &str,
+        revocation: &str,
+        public_key: &str,
+    ) -> bool {
+        let Ok(signature) = BASE32_NOPAD.decode(revocation.as_bytes()) else {
+            return false;
+        };
+        let (Ok(signature), Ok(key)) = (
+            Signature::from_slice(&signature),
+            BASE64URL_NOPAD.decode(public_key.as_bytes()),
+        ) else {
+            return false;
+        };
+        let Ok(key) = <[u8; 32]>::try_from(key) else {
+            return false;
+        };
+        let mut message = DOMAIN.to_vec();
+        message.push(REVOCATION);
+        message.extend_from_slice(&user_id.to_be_bytes());
+        message.extend_from_slice(package.as_bytes());
+        revocation.len() == ENCODED_SIGNATURE_LEN
+            && PublicKey::new(key).verify(&message, &signature).is_ok()
     }
 
     pub(super) fn verify_with_key(
@@ -2142,8 +2585,16 @@ mod signed {
     ) -> Result<Claims, String> {
         let bytes = match purpose {
             Purpose::Offline => decode_offline(token)?,
-            Purpose::Application(_) if token.starts_with("SO-") => decode_package(token, "SO-", 2)?,
-            Purpose::Library(_) => decode_package(token, "SU-", 3)?,
+            Purpose::Application(_) if token.starts_with("SO-") => {
+                decode_package(token, "SO-", APPLICATION)?
+            }
+            Purpose::Application(_) if token.starts_with("SPO-") => {
+                decode_package(token, "SPO-", PERPETUAL_APPLICATION)?
+            }
+            Purpose::Library(_) if token.starts_with("SPU-") => {
+                decode_package(token, "SPU-", PERPETUAL_LIBRARY)?
+            }
+            Purpose::Library(_) => decode_package(token, "SU-", LIBRARY)?,
             Purpose::Application(_) => {
                 let encoded = token
                     .strip_prefix(PREFIX)
@@ -2177,12 +2628,11 @@ mod signed {
         match purpose {
             Purpose::Offline if payload[0] == 1 && payload.len() == HEADER_LEN => {}
             Purpose::Application(crate_name) | Purpose::Library(crate_name)
-                if payload[0]
-                    == if matches!(purpose, Purpose::Application(_)) {
-                        2
-                    } else {
-                        3
-                    } =>
+                if if matches!(purpose, Purpose::Application(_)) {
+                    matches!(payload[0], APPLICATION | PERPETUAL_APPLICATION)
+                } else {
+                    matches!(payload[0], LIBRARY | PERPETUAL_LIBRARY)
+                } =>
             {
                 let package = &payload[HEADER_LEN..];
                 if package.is_empty()
@@ -2206,14 +2656,24 @@ mod signed {
             }
         }
         // Fixed-width fields are read only after checking the minimum length and signature.
-        let expires_at = u32::from_be_bytes(payload[1..5].try_into().unwrap());
+        let field = u32::from_be_bytes(payload[1..5].try_into().unwrap());
         let user_id = u64::from_be_bytes(payload[5..13].try_into().unwrap());
-        if user_id == 0 || expires_at == 0 {
+        if user_id == 0 || field == 0 {
             return Err("Signed Symbolica license has an invalid user ID or expiration".to_owned());
+        }
+        if matches!(payload[0], PERPETUAL_APPLICATION | PERPETUAL_LIBRARY) {
+            let version = Version::decode(field)
+                .ok_or("Signed Symbolica license has an invalid perpetual version")?;
+            return Ok(Claims {
+                user_id,
+                expires_at: 0,
+                perpetual: Some(version),
+            });
         }
         Ok(Claims {
             user_id,
-            expires_at,
+            expires_at: field,
+            perpetual: None,
         })
     }
 
@@ -2235,7 +2695,8 @@ mod signed {
                 claims,
                 Claims {
                     user_id: 123,
-                    expires_at: 1_893_456_000
+                    expires_at: 1_893_456_000,
+                    perpetual: None,
                 }
             );
             assert!(verify_with_key(token, Purpose::Offline, &key).is_err());
@@ -2321,6 +2782,161 @@ mod signed {
             }
         }
 
+        #[test]
+        fn release_lines_are_canonical_and_compare_numerically() {
+            let v = |s| Version::parse(s);
+            assert_eq!(v("3.1"), Some(Version { major: 3, minor: 1 }));
+            for bad in [
+                "", "3", "3.", ".1", "03.1", "3.01", "0.1", "3.1.0", "v3.1", "65536.0",
+            ] {
+                assert_eq!(v(bad), None, "{bad}");
+            }
+            let r = |s| Version::release(s);
+            assert_eq!(r("3.1.7"), v("3.1"));
+            assert_eq!(r("3.2.0-rc.1"), v("3.2"));
+            assert_eq!(r("3.1.0+build"), v("3.1"));
+            for bad in ["", "3", "3.1.0.1", "x3.1.0", "3..0"] {
+                assert_eq!(r(bad), None, "{bad}");
+            }
+            assert_eq!(Version::current(), r(env!("CARGO_PKG_VERSION")).unwrap());
+            let line = v("3.1").unwrap();
+            assert!(line.covers(v("3.1").unwrap()) && line.covers(v("3.0").unwrap()));
+            assert!(line.covers(v("2.9").unwrap()));
+            assert!(!line.covers(v("3.2").unwrap()) && !line.covers(v("4.0").unwrap()));
+            assert!(v("3.10").unwrap().covers(v("3.9").unwrap()));
+            assert!(!v("3.9").unwrap().covers(v("3.10").unwrap()));
+            assert_eq!(v("3.10").unwrap().to_string(), "3.10");
+        }
+
+        #[test]
+        fn perpetual_keys_never_verify_as_dated_keys_or_another_purpose() {
+            let key = BASE64URL_NOPAD.encode(issuer().pk.as_ref());
+            let line = Version { major: 3, minor: 1 };
+            for (kind, prefix, purpose, other) in [
+                (
+                    4,
+                    "SPO",
+                    Purpose::Application("demo"),
+                    Purpose::Library("demo"),
+                ),
+                (
+                    5,
+                    "SPU",
+                    Purpose::Library("demo"),
+                    Purpose::Application("demo"),
+                ),
+            ] {
+                let p = payload(kind, line.encode(), 123, "demo");
+                let token = format!("{prefix}-123-demo-v3.1-{}", group_signature(&sign_raw(&p)));
+                assert_eq!(
+                    verify_with_key(&token, purpose, &key).unwrap(),
+                    Claims {
+                        user_id: 123,
+                        expires_at: 0,
+                        perpetual: Some(line),
+                    }
+                );
+                assert!(verify_with_key(&token, other, &key).is_err());
+                assert!(verify_with_key(&token, Purpose::Offline, &key).is_err());
+                // The dated prefix with the same signature reinterprets the field as a date.
+                let dated = token.replacen(prefix, &prefix.replace('P', ""), 1);
+                assert!(verify_with_key(&dated, purpose, &key).is_err());
+                // A dated signature cannot be presented as perpetual.
+                let dated_signature = sign_raw(&payload(kind - 2, line.encode(), 123, "demo"));
+                let forged = format!(
+                    "{prefix}-123-demo-v3.1-{}",
+                    group_signature(&dated_signature)
+                );
+                assert!(verify_with_key(&forged, purpose, &key).is_err());
+                for version in ["v0.1", "v3.1.0", "v", "3.1", "v3.01"] {
+                    let changed = token.replacen("v3.1", version, 1);
+                    assert!(
+                        verify_with_key(&changed, purpose, &key).is_err(),
+                        "{version}"
+                    );
+                }
+            }
+            // The longest perpetual key fits the token bound.
+            let package = "x".repeat(MAX_CRATE_LEN);
+            let max = Version {
+                major: 65535,
+                minor: 65535,
+            };
+            let p = payload(PERPETUAL_LIBRARY, max.encode(), u64::MAX, &package);
+            let signature = BASE32_NOPAD
+                .encode(&sign_raw(&p))
+                .chars()
+                .map(String::from)
+                .collect::<Vec<_>>()
+                .join("-");
+            let token = format!("SPU-{}-{package}-v65535.65535-{signature}", u64::MAX);
+            assert_eq!(token.len(), 499);
+            assert_eq!(
+                verify_with_key(&token, Purpose::Library(&package), &key)
+                    .unwrap()
+                    .perpetual,
+                Some(max)
+            );
+        }
+
+        #[test]
+        fn revocations_are_bound_to_account_and_package() {
+            let key = BASE64URL_NOPAD.encode(issuer().pk.as_ref());
+            let revocation = "BUXEYBG2DA4WPKUEUKIX5AGKJC6RI7HYJS55PKIR5KHJREXNZWVYZXECEJT7QOA4NMJUDPGHPWEG2WB2PXW64WHX73A7HMREG7Y6QCY";
+            assert!(verify_revocation_with_key(
+                123,
+                "demo.package",
+                revocation,
+                &key
+            ));
+            assert!(!verify_revocation_with_key(
+                124,
+                "demo.package",
+                revocation,
+                &key
+            ));
+            assert!(!verify_revocation_with_key(123, "demo", revocation, &key));
+            assert!(!verify_revocation_with_key(
+                123,
+                "demo.package",
+                revocation,
+                super::super::SYMBOLICA_PUBLIC_KEY
+            ));
+            for invalid in [
+                "",
+                "AAAA",
+                &revocation.to_lowercase(),
+                &format!("{revocation}A"),
+            ] {
+                assert!(!verify_revocation_with_key(
+                    123,
+                    "demo.package",
+                    invalid,
+                    &key
+                ));
+            }
+            // A key signature (purpose 5) is not a revocation.
+            let p = payload(
+                PERPETUAL_LIBRARY,
+                Version { major: 3, minor: 1 }.encode(),
+                123,
+                "demo.package",
+            );
+            let signature = BASE32_NOPAD.encode(&sign_raw(&p));
+            assert!(!verify_revocation_with_key(
+                123,
+                "demo.package",
+                &signature,
+                &key
+            ));
+        }
+
+        fn sign_raw(payload: &[u8]) -> Vec<u8> {
+            let mut message = DOMAIN.to_vec();
+            message.extend_from_slice(payload);
+            issuer().sk.sign(message, None).as_ref().to_vec()
+        }
+
         fn payload(kind: u8, expires: u32, user: u64, package: &str) -> Vec<u8> {
             let mut payload = vec![kind];
             payload.extend_from_slice(&expires.to_be_bytes());
@@ -2384,7 +3000,8 @@ mod signed {
                     check(&token, Purpose::Offline, 1_893_455_999).unwrap(),
                     Claims {
                         user_id: user,
-                        expires_at: 1_893_456_000
+                        expires_at: 1_893_456_000,
+                        perpetual: None,
                     }
                 );
             }
