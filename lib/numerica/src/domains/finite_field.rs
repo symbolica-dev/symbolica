@@ -3254,7 +3254,7 @@ where
                 Integer::Double(DoubleInteger::new(16641139526367750375)),
             ];
             witnesses_3.as_slice()
-        } else if n < u64::MAX {
+        } else {
             // shortest SPRP basis from Jim Sinclair for testing primality of u64
             witnesses_4 = [
                 Integer::Single(2),
@@ -3266,8 +3266,6 @@ where
                 Integer::Single(1795265022),
             ];
             witnesses_4.as_slice()
-        } else {
-            unreachable!()
         };
 
         self.is_prime_field_with_witnesses(&n, d, s, w)
