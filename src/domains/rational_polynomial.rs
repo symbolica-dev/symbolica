@@ -25,6 +25,7 @@ use crate::{
         univariate::UnivariatePolynomial,
     },
     printer::{PrintOptions, PrintState},
+    utils::{group_by_hash, thread_local_hash_state},
 };
 
 use super::{
@@ -952,6 +953,14 @@ where
         }
     }
 
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    fn sum<I>(&self, elements: I) -> Self::Element
+    where
+        I: IntoIterator<Item = Self::Element>,
+    {
+        RationalPolynomial::sum(elements).unwrap_or_else(|| self.zero())
+    }
+
     fn one(&self) -> Self::Element {
         let num = MultivariatePolynomial::new_zero(&self.ring).one();
         RationalPolynomial {
@@ -1212,29 +1221,25 @@ where
 
         Self::unify_variables_list(&mut terms);
 
-        // Denominators are normalized, so equal denominators compare equal.
-        let mut groups: Vec<(
-            MultivariatePolynomial<R, E>,
-            Vec<MultivariatePolynomial<R, E>>,
-        )> = vec![];
-        for term in terms {
-            if let Some((_, numerators)) = groups.iter_mut().find(|(d, _)| *d == term.denominator) {
-                numerators.push(term.numerator);
-            } else {
-                groups.push((term.denominator, vec![term.numerator]));
-            }
-        }
+        // Denominators are normalized, so equal denominators compare equal. They also
+        // share one variable map now, so equal denominators have equal hashes.
+        let state = thread_local_hash_state();
+        let groups = group_by_hash(
+            terms,
+            |t| state.hash_one(&t.denominator),
+            |a, b| a.denominator == b.denominator,
+        );
 
         let mut sums = groups
             .into_iter()
-            .map(|(denominator, numerators)| {
-                if numerators.len() == 1 {
-                    let numerator = numerators.into_iter().next().unwrap();
-                    return RationalPolynomial {
-                        numerator,
-                        denominator,
-                    };
+            .map(|group| {
+                let mut group = group.into_iter();
+                let first = group.next().unwrap();
+                if group.len() == 0 {
+                    return first;
                 }
+                let denominator = first.denominator;
+                let numerators = std::iter::once(first.numerator).chain(group.map(|t| t.numerator));
                 let ring = denominator.ring().clone();
                 let numerator = MultivariatePolynomial::sum(numerators).unwrap();
                 RationalPolynomial::from_num_den(numerator, denominator, &ring, true)
@@ -1253,6 +1258,38 @@ where
             sums = next;
         }
         sums.pop()
+    }
+}
+
+impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> std::iter::Sum
+    for RationalPolynomial<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+{
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the rational polynomial field to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        RationalPolynomial::sum(iter).expect("cannot add an empty iterator of rational polynomials")
+    }
+}
+
+impl<'a, R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> std::iter::Sum<&'a Self>
+    for RationalPolynomial<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+{
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the rational polynomial field to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+        iter.cloned().sum()
     }
 }
 
@@ -2294,5 +2331,38 @@ mod test {
             assert!(exponent <= *multiplicity);
             assert!(denominator.denominator.is_one());
         }
+    }
+
+    #[test]
+    fn sum_groups_repeated_denominators_like_addition() {
+        let term = |s: String| -> RationalPolynomial<_, u16> {
+            parse!(s.as_str()).to_rational_polynomial(&Q, &Z, None)
+        };
+
+        // 50 distinct denominators, each at six non-consecutive positions
+        let mut terms = (0..300)
+            .map(|i| term(format!("{}/(x+{})", i % 7 + 1, i % 50)))
+            .collect::<Vec<_>>();
+        // a group that sums to zero, a group whose numerators add up to its denominator,
+        // and constant denominators
+        terms.extend(
+            [
+                "x/(x+60)",
+                "1/(x+60)",
+                "-x/(x+60)",
+                "-1/(x+60)",
+                "x/(x+61)",
+                "61/(x+61)",
+                "x/3",
+                "x/6",
+                "1/3",
+            ]
+            .map(|s| term(s.to_string())),
+        );
+
+        let folded = terms[1..]
+            .iter()
+            .fold(terms[0].clone(), |sum, term| &sum + term);
+        assert_eq!(RationalPolynomial::sum(terms).unwrap(), folded);
     }
 }

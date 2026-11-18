@@ -619,6 +619,14 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
         MultivariatePolynomial::new(&self.ring, None, Arc::new(vec![]))
     }
 
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    fn sum<I>(&self, elements: I) -> Self::Element
+    where
+        I: IntoIterator<Item = Self::Element>,
+    {
+        MultivariatePolynomial::sum(elements).unwrap_or_else(|| self.zero())
+    }
+
     #[inline]
     fn one(&self) -> Self::Element {
         self.zero().one()
@@ -2311,6 +2319,32 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> Add<&MultivariatePolynomial<F, E, O
     }
 }
 
+impl<F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum for MultivariatePolynomial<F, E, O> {
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the polynomial ring to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        MultivariatePolynomial::sum(iter).expect("cannot add an empty iterator of polynomials")
+    }
+}
+
+impl<'a, F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum<&'a Self>
+    for MultivariatePolynomial<F, E, O>
+{
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the polynomial ring to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+        iter.cloned().sum()
+    }
+}
+
 impl<F: Ring, E: Exponent, O: MonomialOrder> Sub for MultivariatePolynomial<F, E, O> {
     type Output = Self;
 
@@ -2789,6 +2823,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
                 Some(first) => first + last,
                 None => last,
             });
+        }
+
+        for p in &polys[1..] {
+            assert_eq!(polys[0].ring(), p.ring());
         }
 
         Self::unify_variables_list(&mut polys);
@@ -10298,5 +10336,14 @@ mod test {
             assert_valid(&p);
             assert_eq!(p, expected, "n = {n}");
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sum_rejects_different_coefficient_rings() {
+        // Like `+`, the sum of more than two summands checks that the rings agree.
+        let a = parse!("x").to_polynomial::<_, u16>(&Zp::new(5), None);
+        let b = parse!("x").to_polynomial::<_, u16>(&Zp::new(7), None);
+        MultivariatePolynomial::sum([a.clone(), a, b]);
     }
 }
