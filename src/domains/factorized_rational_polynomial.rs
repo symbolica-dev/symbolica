@@ -21,6 +21,7 @@ use crate::{
         polynomial::MultivariatePolynomial,
     },
     printer::{PrintOptions, PrintState},
+    utils::{group_by_hash, thread_local_hash_state},
 };
 
 use super::{
@@ -815,10 +816,9 @@ where
     }
 
     /// Add all rational functions at once, instead of adding every summand to a
-    /// growing sum. The numerators of summands with the same denominator are added
-    /// in one pass. Each such sum is brought to the common factorized denominator
-    /// once, all of them are added in one pass, and the denominator factors are
-    /// cancelled once.
+    /// growing sum. The numerators of summands with the same denominator factors are
+    /// added in one pass and cancelled against those factors once, and the sums for
+    /// distinct denominator factors are added pairwise in a balanced tree.
     /// The variable maps are unified as in [`Self::unify_variables_list`].
     /// Returns `None` if there are no summands.
     pub fn sum(terms: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -837,72 +837,69 @@ where
         }
 
         Self::unify_variables_list(&mut terms);
-        let ring = terms[0].numerator.ring().clone();
 
-        type Factors<R, E> = Vec<(MultivariatePolynomial<R, E>, usize)>;
-        struct Group<R: Ring, E: PositiveExponent> {
-            denominators: Factors<R, E>,
-            denom_coeff: R::Element,
-            numerators: Vec<MultivariatePolynomial<R, E>>,
-        }
+        // The variable maps are unified now, so equal denominators have equal hashes.
+        let state = thread_local_hash_state();
+        let groups = group_by_hash(
+            terms,
+            |t| state.hash_one(&t.denominators),
+            |a, b| a.denominators == b.denominators,
+        );
 
-        let mut groups: Vec<Group<R, E>> = vec![];
-        for term in terms {
-            let numerator = term.numerator.mul_coeff(term.numer_coeff);
-            if let Some(group) = groups
-                .iter_mut()
-                .find(|g| g.denom_coeff == term.denom_coeff && g.denominators == term.denominators)
-            {
-                group.numerators.push(numerator);
-            } else {
-                groups.push(Group {
-                    denominators: term.denominators,
-                    denom_coeff: term.denom_coeff,
-                    numerators: vec![numerator],
+        // Adding the group sums in a balanced tree cancels common factors early,
+        // instead of expanding every numerator over the denominators of all groups.
+        let mut sums = groups
+            .into_iter()
+            .map(Self::sum_with_equal_denominators)
+            .collect::<Vec<_>>();
+        while sums.len() > 1 {
+            let mut next = Vec::with_capacity(sums.len().div_ceil(2));
+            let mut sums_iter = sums.into_iter();
+            while let Some(a) = sums_iter.next() {
+                next.push(match sums_iter.next() {
+                    Some(b) => &a + &b,
+                    None => a,
                 });
             }
+            sums = next;
+        }
+        sums.pop()
+    }
+
+    /// Add rational functions that have the same denominator factors; `terms` must be
+    /// non-empty. The scalar denominator becomes the least common multiple of the scalar
+    /// denominators, the numerators are added in one pass, and the result is normalized
+    /// like a sum with `+`.
+    fn sum_with_equal_denominators(mut terms: Vec<Self>) -> Self {
+        if terms.len() == 1 {
+            return terms.pop().unwrap();
         }
 
-        // the common denominator: every factor with its highest multiplicity,
-        // and the lcm of the scalar denominators
-        let mut denominators: Factors<R, E> = vec![];
-        let mut denom_coeff = ring.one();
-        for group in &groups {
-            for (d, p) in &group.denominators {
-                if let Some((_, q)) = denominators.iter_mut().find(|(d2, _)| d2 == d) {
-                    *q = (*q).max(*p);
-                } else {
-                    denominators.push((d.clone(), *p));
-                }
+        let ring = terms[0].numerator.ring().clone();
+        let mut denominators = std::mem::take(&mut terms[0].denominators);
+        let mut denom_coeff = terms[0].denom_coeff.clone();
+        for t in &terms[1..] {
+            if t.denom_coeff != denom_coeff {
+                let g = ring.gcd(&denom_coeff, &t.denom_coeff);
+                ring.mul_assign(&mut denom_coeff, &ring.quot_rem(&t.denom_coeff, &g).0);
             }
-            let g = ring.gcd(&denom_coeff, &group.denom_coeff);
-            ring.mul_assign(&mut denom_coeff, &ring.quot_rem(&group.denom_coeff, &g).0);
         }
-
-        let numerators = groups.into_iter().map(|group| {
-            let mut numerator = MultivariatePolynomial::sum(group.numerators).unwrap();
-            numerator = numerator.mul_coeff(ring.quot_rem(&denom_coeff, &group.denom_coeff).0);
-            for (d, p) in &denominators {
-                let q = group
-                    .denominators
-                    .iter()
-                    .find(|(d2, _)| d2 == d)
-                    .map_or(0, |(_, q)| *q);
-                if *p > q {
-                    numerator = numerator * &d.pow(*p - q);
-                }
+        let numerators = terms.into_iter().map(|t| {
+            let mut c = t.numer_coeff;
+            if t.denom_coeff != denom_coeff {
+                ring.mul_assign(&mut c, &ring.quot_rem(&denom_coeff, &t.denom_coeff).0);
             }
-            numerator
+            t.numerator.mul_coeff(c)
         });
         let mut numerator = MultivariatePolynomial::sum(numerators).unwrap();
 
         if numerator.is_zero() {
-            return Some(FactorizedRationalPolynomial {
+            return FactorizedRationalPolynomial {
                 numerator,
                 numer_coeff: ring.zero(),
                 denom_coeff: ring.one(),
                 denominators: vec![],
-            });
+            };
         }
 
         for (d, p) in &mut denominators {
@@ -926,7 +923,7 @@ where
         }
         r.denom_coeff = denom_coeff;
         r.denominators = denominators;
-        Some(r)
+        r
     }
 
     /// Check if rewriting a polynomial in the variables `old` into the variables `new`,
@@ -1973,5 +1970,67 @@ mod test {
         let f = Zp::new(17);
         let res = a.evaluate_with_coeff_map(|c| c.to_finite_field(&f), &[f.nth(3.into())], &f);
         assert_eq!(res, f.nth(5.into()));
+    }
+
+    fn sum_term(s: &str) -> FactorizedRationalPolynomial<IntegerRing, u16> {
+        parse!(s).to_factorized_rational_polynomial(&Q, &Z, None)
+    }
+
+    #[test]
+    fn sum_cancels_telescoping_denominators() {
+        // the sum of 1/((x+i)(x+i+1)) is 100/(x(x+100)). All denominators differ, so the
+        // summands are added pairwise in a tree, which cancels the shared factors early
+        // instead of expanding the numerators over a common denominator of all summands.
+        let terms = (0..100)
+            .map(|i| sum_term(&format!("1/((x+{i})*(x+{}))", i + 1)))
+            .collect::<Vec<_>>();
+        let folded = terms[1..]
+            .iter()
+            .fold(terms[0].clone(), |sum, term| &sum + term);
+
+        let sum = FactorizedRationalPolynomial::sum(terms).unwrap();
+        assert_eq!(sum.denominators.len(), 2);
+        let expected = parse!("100/(x*(x+100))").to_rational_polynomial(&Q, &Z, None);
+        assert_eq!(materialize(sum), expected);
+        assert_eq!(materialize(folded), expected);
+    }
+
+    #[test]
+    fn sum_adds_groups_of_equal_denominators_like_addition() {
+        let terms = [
+            // a group that sums to zero, next to a group of 5/(x+2)
+            "1/(x+1)",
+            "2/(x+2)",
+            "-1/(x+1)",
+            "3/(x+2)",
+            // the numerators add up to the denominator factor
+            "x/(x+4)",
+            "4/(x+4)",
+            // the numerator and the scalar denominator share a factor
+            "1/(6*(x+5))",
+            "1/(6*(x+5))",
+            "1/(6*(x+5))",
+            // the same factors with different scalar denominators
+            "x/(3*(x+3))",
+            "1/((x+2)*(x+3))",
+            "x/(6*(x+3))",
+            "5/3",
+        ]
+        .map(sum_term);
+        let folded = terms[1..]
+            .iter()
+            .fold(terms[0].clone(), |sum, term| &sum + term);
+        let sum = FactorizedRationalPolynomial::sum(terms).unwrap();
+
+        let sorted_denominators = |r: &FactorizedRationalPolynomial<IntegerRing, u16>| {
+            let mut d = r.denominators.clone();
+            d.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
+            d
+        };
+        assert_eq!(sum.numerator, folded.numerator);
+        assert_eq!(sum.numer_coeff, folded.numer_coeff);
+        assert_eq!(sum.denom_coeff, folded.denom_coeff);
+        assert_eq!(sorted_denominators(&sum), sorted_denominators(&folded));
+        assert_eq!(materialize(sum), materialize(folded));
     }
 }
