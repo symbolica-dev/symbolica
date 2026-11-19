@@ -590,8 +590,9 @@ impl Add for Coefficient {
                 Coefficient::Float(Complex::new(f.re + r.re, f.im + r.im))
             }
             (Coefficient::Float(f1), Coefficient::Float(f2)) => Coefficient::Float(f1 + f2),
-            (Coefficient::Float(_), _) | (_, Coefficient::Float(_)) => {
-                error!("Cannot add float to finite-field number or rational polynomial");
+            (Coefficient::Float(_), Coefficient::RationalPolynomial(_))
+            | (Coefficient::RationalPolynomial(_), Coefficient::Float(_)) => {
+                error!("Cannot add float to rational polynomial");
                 Coefficient::Indeterminate
             }
             (Coefficient::Indeterminate, _) => Coefficient::Indeterminate,
