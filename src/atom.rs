@@ -4708,7 +4708,7 @@ macro_rules! try_parse_lit {
 }
 
 impl Atom {
-    /// Add the atoms in `args`, using a fast n-way merge sort.
+    /// Add the atoms in `args` by sorting all of their terms at once.
     ///
     /// This method should be preferred over repeated addition when adding many atoms.
     pub fn sum<'a, I, T>(args: I) -> Atom
@@ -4745,7 +4745,7 @@ impl Atom {
         out
     }
 
-    /// Add the atoms in `args`, using a fast n-way merge sort.
+    /// Add the atoms in `args` by sorting all of their terms at once.
     #[deprecated(note = "Use `Atom::sum` instead.")]
     pub fn add_many<'a, I, T>(args: I) -> Atom
     where

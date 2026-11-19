@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, collections::BinaryHeap, ops::DerefMut};
+use std::{cmp::Ordering, ops::DerefMut};
 
 use smallvec::SmallVec;
 
@@ -6,7 +6,7 @@ use crate::{
     atom::{
         Add, AddView, Atom, AtomCore, AtomView, CompactAtomView, Fun, InlineVar, MulView, PowView,
         Symbol,
-        representation::{FunView, InlineNum, ListIterator},
+        representation::{FunView, InlineNum},
     },
     coefficient::{Coefficient, CoefficientView},
     domains::{
@@ -1145,8 +1145,18 @@ impl AtomView<'_> {
         }
 
         atom_sort_buf.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        Self::add_sorted_terms(&atom_sort_buf, workspace, out);
+    }
 
-        if atom_sort_buf.is_empty() {
+    /// Add normalized terms that are sorted by their [`AtomView::get_term_cmp_slice`] and
+    /// write the normalized sum to `out`. Each run of equal terms is merged by adding all
+    /// of its coefficients at once.
+    fn add_sorted_terms(
+        terms: &[(CompactAtomView<'_>, &[u8])],
+        workspace: &Workspace,
+        out: &mut Atom,
+    ) {
+        if terms.is_empty() {
             out.to_num(Coefficient::zero());
             return;
         }
@@ -1156,7 +1166,7 @@ impl AtomView<'_> {
         let mut helper2 = workspace.new_atom();
         let mut second_pass = false;
 
-        for b in atom_sort_buf.chunk_by(|x, y| x.1 == y.1) {
+        for b in terms.chunk_by(|x, y| x.1 == y.1) {
             if b.len() == 1 {
                 let first = b[0].0.unpack();
                 if let AtomView::Num(n) = first
@@ -1243,20 +1253,35 @@ impl AtomView<'_> {
                 }
             }
 
-            let m = helper.to_mul();
-            if has_coeff {
-                m.extend(helper2.to_num(coeff).as_view());
-            }
-            if let AtomView::Mul(mm) = first {
-                for x in mm.iter().skip(usize::from(mm.has_coefficient())) {
-                    m.extend(x);
+            // Copy the factors in bulk instead of one at a time.
+            match first {
+                AtomView::Mul(mm) if mm.has_coefficient() && has_coeff => {
+                    helper.set_from_view(&first);
+                    let Atom::Mul(m) = &mut *helper else {
+                        unreachable!()
+                    };
+                    m.replace_first(helper2.to_num(coeff).as_view());
                 }
-            } else {
-                m.extend(first);
+                AtomView::Mul(mm) if mm.has_coefficient() => {
+                    let m = helper.to_mul();
+                    for x in mm.iter().skip(1) {
+                        m.extend(x);
+                    }
+                    m.set_has_coefficient(false);
+                    m.set_normalized(true);
+                }
+                _ => {
+                    let m = helper.to_mul();
+                    if has_coeff {
+                        m.extend(helper2.to_num(coeff).as_view());
+                    }
+                    // A product without a coefficient is appended with all its factors at once.
+                    m.extend(first);
+                    m.set_has_coefficient(has_coeff);
+                    m.set_normalized(true);
+                }
             }
-            m.set_has_coefficient(has_coeff);
-            m.set_normalized(true);
-            out_add.extend(m.as_view());
+            out_add.extend(helper.as_view());
         }
 
         if second_pass {
@@ -2059,169 +2084,37 @@ impl AtomView<'_> {
         sum.as_view().normalize(ws, out);
     }
 
-    /// Add normalized atoms and normalize the result using an n-way merge over their terms.
-    pub(crate) fn add_normalized_slice<'a, T: AtomCore>(
-        args: &[T],
-        ws: &Workspace,
-        out: &mut Atom,
-    ) {
-        struct MergeCursor<'a> {
-            atom: AtomView<'a>,
-            term: &'a [u8],
-            rest: Option<ListIterator<'a>>,
-            index: usize,
-        }
-
-        impl Eq for MergeCursor<'_> {}
-
-        impl PartialEq for MergeCursor<'_> {
-            fn eq(&self, other: &Self) -> bool {
-                self.index == other.index && self.term == other.term
-            }
-        }
-
-        impl Ord for MergeCursor<'_> {
-            fn cmp(&self, other: &Self) -> Ordering {
-                other
-                    .term
-                    .cmp(self.term)
-                    .then_with(|| other.index.cmp(&self.index))
-            }
-        }
-
-        impl PartialOrd for MergeCursor<'_> {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        let mut heap = BinaryHeap::with_capacity(args.len());
+    /// Add normalized atoms and normalize the result by sorting all their terms at once.
+    pub(crate) fn add_normalized_slice<T: AtomCore>(args: &[T], ws: &Workspace, out: &mut Atom) {
+        let mut nterms = 0;
         let mut byte_size = 0;
-
-        for (index, arg) in args.iter().enumerate() {
+        for arg in args {
             let view = arg.as_atom_view();
             byte_size += view.get_byte_size();
+            nterms += match view {
+                AtomView::Add(a) => a.get_nargs(),
+                _ => 1,
+            };
+        }
 
-            match view {
+        let mut terms: Vec<(CompactAtomView<'_>, &[u8])> = Vec::with_capacity(nterms);
+        for arg in args {
+            match arg.as_atom_view() {
                 AtomView::Add(a) => {
-                    let mut iter = a.iter();
-                    if let Some(term) = iter.next() {
-                        heap.push(MergeCursor {
-                            atom: term,
-                            term: term.get_term_cmp_slice(),
-                            rest: Some(iter),
-                            index,
-                        });
-                    }
+                    terms.extend(a.iter().map(|t| (t.into(), t.get_term_cmp_slice())))
                 }
                 AtomView::Num(n) if n.is_zero() => {}
-                term => {
-                    heap.push(MergeCursor {
-                        atom: term,
-                        term: term.get_term_cmp_slice(),
-                        rest: None,
-                        index,
-                    });
-                }
+                term => terms.push((term.into(), term.get_term_cmp_slice())),
             }
         }
 
-        let Some(mut cursor) = heap.pop() else {
-            out.to_num(Coefficient::zero());
-            return;
-        };
+        // The sort is stable, so that the coefficients of equal terms are added in argument order.
+        terms.sort_by(|a, b| a.1.cmp(b.1));
 
-        let out_add = out.to_add();
-        out_add.grow_capacity(byte_size);
-
-        let mut last_buf = ws.new_atom();
-        last_buf.set_from_view(&cursor.atom);
-
-        if let Some(rest) = cursor.rest.as_mut()
-            && let Some(term) = rest.next()
-        {
-            cursor.atom = term;
-            cursor.term = term.get_term_cmp_slice();
-            heap.push(cursor);
+        if !terms.is_empty() {
+            out.to_add().grow_capacity(byte_size);
         }
-
-        let mut helper = ws.new_atom();
-        let mut cur_len = 0;
-        let mut second_pass = false;
-
-        while let Some(mut cursor) = heap.pop() {
-            let cur = cursor.atom;
-
-            if !last_buf.merge_terms(cur, &mut helper) {
-                let v = last_buf.as_view();
-                if let AtomView::Num(n) = v {
-                    let coeff = n.get_coeff_view();
-                    if matches!(
-                        coeff,
-                        CoefficientView::Indeterminate | CoefficientView::Infinity(_)
-                    ) {
-                        out.set_from_view(&v);
-                        return;
-                    }
-
-                    if !n.is_zero() {
-                        out_add.extend(v);
-                        cur_len += 1;
-                    }
-                } else {
-                    out_add.extend(v);
-                    cur_len += 1;
-                }
-
-                last_buf.set_from_view(&cur);
-            } else if let AtomView::Add(_) = last_buf.as_view() {
-                second_pass = true;
-            }
-
-            if let Some(rest) = cursor.rest.as_mut()
-                && let Some(term) = rest.next()
-            {
-                cursor.atom = term;
-                cursor.term = term.get_term_cmp_slice();
-                heap.push(cursor);
-            }
-        }
-
-        if cur_len == 0 {
-            std::mem::swap(out, &mut last_buf);
-        } else {
-            if second_pass {
-                out_add.extend(last_buf.as_view());
-                out.as_view().normalize(ws, &mut helper);
-                std::mem::swap(out, &mut helper);
-                return;
-            }
-
-            let v = last_buf.as_view();
-            if let AtomView::Num(n) = v {
-                let coeff = n.get_coeff_view();
-                if matches!(
-                    coeff,
-                    CoefficientView::Indeterminate | CoefficientView::Infinity(_)
-                ) {
-                    out.set_from_view(&v);
-                    return;
-                }
-
-                if !n.is_zero() {
-                    out_add.extend(v);
-                    out_add.set_normalized(true);
-                } else if cur_len == 1 {
-                    last_buf.set_from_view(&out_add.to_add_view().to_slice().get(0));
-                    std::mem::swap(out, &mut last_buf);
-                } else {
-                    out_add.set_normalized(true);
-                }
-            } else {
-                out_add.extend(v);
-                out_add.set_normalized(true);
-            }
-        }
+        Self::add_sorted_terms(&terms, ws, out);
     }
 }
 
@@ -2821,5 +2714,179 @@ mod test {
         Workspace::get_local().with(|ws| AtomView::add_normalized_slice(&views, ws, &mut out));
 
         assert_eq!(out, parse!("2*v1 + v2"));
+    }
+
+    #[test]
+    fn add_normalized_slice_after_cancellation() {
+        // Equal terms that cancel completely or partly, also across arguments.
+        let cases = [
+            (
+                vec![parse!("v1"), parse!("-v1"), parse!("v1")],
+                parse!("v1"),
+            ),
+            (
+                vec![parse!("v1 + v2"), parse!("-v1"), parse!("v1 - v2")],
+                parse!("v1"),
+            ),
+            (
+                vec![
+                    parse!("2*v1"),
+                    parse!("-2*v1"),
+                    parse!("3*v1"),
+                    parse!("-3*v1"),
+                ],
+                parse!("0"),
+            ),
+            (
+                vec![parse!("v1 + 1"), parse!("-1"), parse!("v2")],
+                parse!("v1 + v2"),
+            ),
+            (vec![parse!("v2 + 1"), parse!("-v2")], parse!("1")),
+            (vec![parse!("v2"), parse!("v1 - v2")], parse!("v1")),
+        ];
+
+        for (args, expected) in cases {
+            let mut out = Atom::new();
+            Workspace::get_local().with(|ws| AtomView::add_normalized_slice(&args, ws, &mut out));
+            assert_eq!(out, expected, "adding {args:?}");
+            assert!(!out.as_view().needs_normalization());
+        }
+    }
+
+    /// Compare `add_normalized_slice` with normalizing one unnormalized sum of all
+    /// arguments, for random sums of terms.
+    fn check_add_normalized_slice_against_normalize(seed: u64, iterations: usize) {
+        let terms = [
+            parse!("1"),
+            parse!("v1"),
+            parse!("v2"),
+            parse!("v1*v2"),
+            parse!("v1^2"),
+            parse!("f1(v1)"),
+            parse!("f1(v1+v2)"),
+            parse!("(v1+v2)^2"),
+            parse!("v1+v2"),
+            parse!("v2*(v1+v2)"),
+        ];
+        let coefficients = [
+            parse!("1"),
+            parse!("-1"),
+            parse!("2"),
+            parse!("-2"),
+            parse!("1/2"),
+            parse!("-1/2"),
+        ];
+
+        let mut seed = seed;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+
+        Workspace::get_local().with(|ws| {
+            for _ in 0..iterations {
+                let args: Vec<Atom> = (0..1 + next(6))
+                    .map(|_| {
+                        (0..1 + next(4))
+                            .map(|_| {
+                                &coefficients[next(coefficients.len())] * &terms[next(terms.len())]
+                            })
+                            .fold(Atom::new(), |acc, t| &acc + &t)
+                    })
+                    .collect();
+
+                let mut sum = ws.new_atom();
+                let add = sum.to_add();
+                for a in &args {
+                    add.extend(a.as_view());
+                }
+                let mut expected = Atom::new();
+                sum.as_view().normalize(ws, &mut expected);
+
+                let mut out = Atom::new();
+                AtomView::add_normalized_slice(&args, ws, &mut out);
+                assert_eq!(out, expected, "adding {args:?}");
+                assert!(!out.as_view().needs_normalization(), "adding {args:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn add_normalized_slice_matches_normalize() {
+        check_add_normalized_slice_against_normalize(0x2545_f491_4f6c_dd1d, 5000);
+    }
+
+    #[test]
+    fn add_normalized_slice_special_cases() {
+        use crate::coefficient::{Coefficient, CoefficientView};
+
+        let infinity = Atom::num(Coefficient::positive_infinity());
+        let negative_infinity = Atom::num(-Coefficient::positive_infinity());
+        let indeterminate = Atom::num(Coefficient::Indeterminate);
+        let cases = [
+            (vec![], parse!("0")),
+            (vec![parse!("0"), parse!("0")], parse!("0")),
+            (vec![parse!("v1"), infinity.clone()], infinity.clone()),
+            (
+                vec![parse!("1"), infinity.clone(), parse!("v1")],
+                infinity.clone(),
+            ),
+            (
+                vec![infinity.clone(), negative_infinity.clone(), parse!("v1")],
+                indeterminate.clone(),
+            ),
+            (
+                vec![infinity.clone(), negative_infinity.clone()],
+                indeterminate.clone(),
+            ),
+            // The coefficients of equal terms are added at once, as in `normalize`.
+            (
+                vec![
+                    &parse!("v1") * &infinity,
+                    &parse!("v1") * &negative_infinity,
+                ],
+                indeterminate.clone(),
+            ),
+            (
+                vec![
+                    &parse!("v1") * &infinity,
+                    &parse!("v1") * &Atom::num(1).to_float(30),
+                ],
+                &parse!("v1") * &infinity,
+            ),
+            // Merging gives a sum, which needs a second normalization pass.
+            (
+                vec![parse!("(v1+v2)/2"), parse!("(v1+v2)/2")],
+                parse!("v1+v2"),
+            ),
+            (
+                vec![parse!("-v1"), parse!("(v1+v2)/2"), parse!("(v1+v2)/2")],
+                parse!("v2"),
+            ),
+        ];
+
+        for (args, expected) in cases {
+            let mut out = Atom::new();
+            Workspace::get_local().with(|ws| AtomView::add_normalized_slice(&args, ws, &mut out));
+            assert_eq!(out, expected, "adding {args:?}");
+        }
+
+        // A float coefficient stays a float, even if it cancels partway through.
+        let args = [
+            &parse!("v1") * &Atom::num(-1).to_float(30),
+            parse!("v1"),
+            parse!("-v1"),
+        ];
+        let mut out = Atom::new();
+        Workspace::get_local().with(|ws| AtomView::add_normalized_slice(&args, ws, &mut out));
+        let AtomView::Mul(m) = out.as_view() else {
+            panic!("expected a product, got {out}");
+        };
+        assert!(
+            matches!(m.get_coefficient(), Some(AtomView::Num(n)) if matches!(n.get_coeff_view(), CoefficientView::Float(..))),
+            "expected a float coefficient, got {out}"
+        );
     }
 }
