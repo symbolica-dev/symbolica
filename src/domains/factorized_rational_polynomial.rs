@@ -823,11 +823,9 @@ where
     /// Returns `None` if there are no summands.
     pub fn sum(terms: impl IntoIterator<Item = Self>) -> Option<Self> {
         let mut terms = terms.into_iter().collect::<Vec<_>>();
-        let first_zero = terms.iter().position(|t| t.is_zero());
-        if let Some(zero) = first_zero
-            && terms.iter().all(|t| t.is_zero())
-        {
-            return Some(terms.swap_remove(zero));
+        // keep one zero if all terms are zero, so that only an empty sum gives `None`
+        if terms.iter().all(|t| t.is_zero()) {
+            return terms.pop();
         }
         terms.retain(|t| !t.is_zero());
         if terms.len() <= 2 {
