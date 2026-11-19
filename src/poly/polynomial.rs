@@ -2825,6 +2825,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
             });
         }
 
+        for p in &polys[1..] {
+            assert_eq!(polys[0].ring(), p.ring());
+        }
+
         Self::unify_variables_list(&mut polys);
         let nterms = polys.iter().map(|p| p.nterms()).sum::<usize>();
         let mut polys = polys.into_iter();
@@ -10332,5 +10336,14 @@ mod test {
             assert_valid(&p);
             assert_eq!(p, expected, "n = {n}");
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sum_rejects_different_coefficient_rings() {
+        // Like `+`, the sum of more than two summands checks that the rings agree.
+        let a = parse!("x").to_polynomial::<_, u16>(&Zp::new(5), None);
+        let b = parse!("x").to_polynomial::<_, u16>(&Zp::new(7), None);
+        MultivariatePolynomial::sum([a.clone(), a, b]);
     }
 }
