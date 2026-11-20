@@ -9,7 +9,6 @@
 use std::{borrow::Cow, fmt::Write, str::Chars, string::String, sync::Arc};
 
 use ahash::HashMap;
-use bytes::Buf;
 
 use smallvec::SmallVec;
 use smartstring::{LazyCompact, SmartString};
@@ -91,56 +90,6 @@ pub(crate) fn symbolica_to_mathematica_name(name: &str) -> Option<&'static str> 
         .iter()
         .find_map(|(mathematica, symbolica)| (*symbolica == name).then_some(*mathematica))
 }
-
-const HEX_DIGIT_MASK: [bool; 255] = [
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, true, true, true, true, true,
-    true, true, true, true, true, false, false, false, false, false, false, false, true, true,
-    true, true, true, true, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false,
-];
-
-const DIGIT_MASK: [bool; 255] = [
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, true, true, true, true, true,
-    true, true, true, true, true, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false,
-];
-
-const HEX_TO_DIGIT: [u8; 24] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0, 0, 0, 0, 0, 10, 11, 12, 13, 14, 15, 0,
-];
 
 /// The current parsing state.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -1490,7 +1439,9 @@ impl Token {
                         Err(error_context!("empty rational polynomial brackets"))?;
                     }
 
-                    s.push_str(&start.as_str()[..pos - 1]);
+                    // `pos` counts characters, so slice by the number of bytes read, without the `]`
+                    let len = start.as_str().len() - char_iter.as_str().len() - 1;
+                    s.push_str(&start.as_str()[..len]);
                     stack.push(Token::RationalPolynomial(s));
 
                     state = ParseState::Any;
@@ -1904,207 +1855,295 @@ impl Token {
         }
     }
 
-    /// A special routine that can parse a polynomial written in expanded form,
-    /// where the coefficient comes first.
+    /// Parse a polynomial written in expanded form, such as `3*v1^2*v2-v1+#1F`, in
+    /// the variables `var_name_map`, which are mapped to the variables `var_map`.
+    ///
+    /// A term is a sequence of signs followed by factors separated by `*`. The first
+    /// term does not need a sign. A factor is a decimal integer, a hexadecimal
+    /// integer prefixed by `#`, or a variable with an optional non-negative integer
+    /// power `^n`. A decimal integer may be followed by a variable without a `*`, as in `3v1`.
+    /// Repeated factors are multiplied, so `2*v1*v1*3` is read as `6*v1^2`. Whitespace
+    /// between tokens is ignored.
+    ///
+    /// Parsing stops before the first factor or term that cannot be read, for example because
+    /// of a variable that is not in `var_name_map`, an exponent that does not fit in `E`,
+    /// or an unexpected character such as `(` or `/`. The polynomial of the parsed part is returned
+    /// together with the unparsed remainder of the input. The remainder is empty if the complete
+    /// input is parsed and otherwise starts with a non-whitespace byte.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use symbolica::{atom::AtomCore, domains::integer::Z, parse, parser::Token, symbol};
+    ///
+    /// let names = ["x".into(), "y".into()];
+    /// let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+    ///
+    /// let (rest, p) = Token::parse_polynomial::<_, u8>(b"3*x^2*y - x*x + 5", &vars, &names, &Z);
+    /// assert!(rest.is_empty());
+    /// assert_eq!(p, parse!("3*x^2*y-x^2+5").to_polynomial(&Z, vars.clone()));
+    ///
+    /// let (rest, p) = Token::parse_polynomial::<_, u8>(b"x + y*(x+1)", &vars, &names, &Z);
+    /// assert_eq!(rest, b"*(x+1)");
+    /// assert_eq!(p, parse!("x+y").to_polynomial(&Z, vars.clone()));
+    /// ```
     pub fn parse_polynomial<'a, R: Ring + ConvertToRing, E: PositiveExponent>(
-        mut input: &'a [u8],
+        input: &'a [u8],
         var_map: &Arc<Vec<PolyVariable>>,
         var_name_map: &[SmartString<LazyCompact>],
         field: &R,
     ) -> (&'a [u8], MultivariatePolynomial<R, E>) {
-        let mut exponents = vec![E::zero(); var_name_map.len()];
+        assert_eq!(
+            var_map.len(),
+            var_name_map.len(),
+            "Every polynomial variable needs exactly one name"
+        );
+
+        // unpack the names once instead of at every comparison
+        let names: SmallVec<[&[u8]; 16]> = var_name_map.iter().map(|x| x.as_bytes()).collect();
+
         let mut poly = MultivariatePolynomial::new(field, None, var_map.clone());
-
-        let mut last_pos = input;
-        let mut c = input.get_u8();
-
+        let mut exponents = vec![E::zero(); names.len()];
         let mut digit_buffer = vec![];
-        loop {
-            if c == b'(' || c == b')' || c == b'/' {
+
+        // `pos` is always the end of the parsed input, including trailing whitespace
+        let mut pos = skip_ascii_whitespace(input, 0);
+        let mut first_term = true;
+        while pos < input.len() {
+            let mut p = pos;
+            let mut negative = false;
+            while let Some(&s @ (b'+' | b'-')) = input.get(p) {
+                negative ^= s == b'-';
+                p = skip_ascii_whitespace(input, p + 1);
+            }
+
+            // terms are separated by a sign
+            if p == pos && !first_term {
                 break;
             }
 
-            // read a term
-            let mut coeff = field.one();
-            for e in &mut exponents {
-                *e = E::zero();
-            }
-
-            if c == b'+' {
-                last_pos = input;
-                c = input.get_u8();
-            }
-
-            // read number
-            let num_start = last_pos;
-            if c == b'-' {
-                last_pos = input;
-                c = input.get_u8();
-            }
-
-            let mut is_hex = false;
-            let mask = if c == b'#' {
-                is_hex = true;
-                last_pos = input;
-                c = input.get_u8();
-                &HEX_DIGIT_MASK
-            } else {
-                &DIGIT_MASK
+            exponents.fill(E::zero());
+            let mut coeff = None;
+            let Some((mut end, mut is_decimal)) = Self::parse_polynomial_factor(
+                input,
+                p,
+                &names,
+                field,
+                &mut coeff,
+                &mut negative,
+                &mut exponents,
+                &mut digit_buffer,
+            ) else {
+                break;
             };
 
-            while mask[c as usize] && !input.is_empty() {
-                last_pos = input;
-                c = input.get_u8();
-            }
-
-            // construct number
-            let mut len = unsafe { input.as_ptr().offset_from(num_start.as_ptr()) } as usize;
-            let mut last_read_is_non_digit = false;
-            if !mask[c as usize] && (len > 1 || c != b'-') {
-                last_read_is_non_digit = true;
-                len -= 1;
-            }
-
-            if len > 0 {
-                coeff = 'read_coeff: {
-                    if len == 1 && num_start[0] == b'-' {
-                        break 'read_coeff field.neg(&field.one());
-                    }
-
-                    if !is_hex && len <= 40 {
-                        let n = unsafe { std::str::from_utf8_unchecked(&num_start[..len]) };
-
-                        if len <= 20
-                            && let Ok(n) = n.parse::<i64>()
-                        {
-                            break 'read_coeff field.element_from_coefficient(n.into());
-                        }
-
-                        if let Ok(n) = n.parse::<i128>() {
-                            break 'read_coeff field
-                                .element_from_coefficient(Integer::Double(n.into()).into());
-                        }
-                    }
-
-                    let (is_negative, digits) = if num_start[0] == b'-' {
-                        (true, &num_start[1..len])
-                    } else {
-                        (false, &num_start[..len])
-                    };
-
-                    digit_buffer.clear();
-
-                    if is_hex {
-                        digit_buffer.extend(
-                            digits[1..]
-                                .iter()
-                                .map(|&x| HEX_TO_DIGIT[(x - b'0') as usize]),
-                        );
-                    } else {
-                        digit_buffer.extend(digits.iter().map(|&x| x - b'0'));
-                    }
-
-                    let p =
-                        from_digits_radix(&digit_buffer, if is_hex { 16 } else { 10 }, is_negative);
-
-                    field.element_from_coefficient(Integer::from(p).into())
-                }
-            }
-
-            if input.is_empty() && !last_read_is_non_digit {
-                poly.append_monomial(coeff, &exponents);
-                break;
-            }
-
-            if c == b'-' {
-                // done with the term
-                poly.append_monomial(coeff, &exponents);
-                continue;
-            }
-
-            // read var^pow
             loop {
-                let before_star = last_pos;
-                if c == b'*' {
-                    if input.is_empty() {
-                        break;
-                    }
-
-                    last_pos = input;
-                    c = input.get_u8();
-                }
-                if !c.is_ascii_alphabetic() {
-                    if before_star[0] == b'*' {
-                        last_pos = before_star; // bring back the *
-                    }
-                    break;
-                }
-
-                let var_start = last_pos;
-
-                // read var
-                while c.is_ascii_alphanumeric() {
-                    if input.is_empty() {
-                        break;
-                    }
-
-                    last_pos = input;
-                    c = input.get_u8();
-                }
-
-                let mut len = unsafe { input.as_ptr().offset_from(var_start.as_ptr()) } as usize;
-                if !c.is_ascii_alphanumeric() {
-                    len -= 1;
-                }
-
-                let name = unsafe { std::str::from_utf8_unchecked(&var_start[..len]) };
-                let index = var_name_map
-                    .iter()
-                    .position(|x| x == name)
-                    .expect("Undefined variable");
-
-                // read pow
-                if c == b'^' {
-                    let pow_start = input;
-
-                    // read pow
-                    loop {
-                        last_pos = input;
-                        c = input.get_u8();
-
-                        if !c.is_ascii_digit() || input.is_empty() {
-                            break;
-                        }
-                    }
-
-                    let mut len =
-                        unsafe { input.as_ptr().offset_from(pow_start.as_ptr()) } as usize;
-                    if !c.is_ascii_digit() {
-                        len -= 1;
-                    }
-                    let n = unsafe { std::str::from_utf8_unchecked(&pow_start[..len]) };
-                    exponents[index] = E::from_u32(n.parse::<u32>().unwrap());
+                let next = skip_ascii_whitespace(input, end);
+                let factor_start = if input.get(next) == Some(&b'*') {
+                    skip_ascii_whitespace(input, next + 1)
+                } else if is_decimal && input.get(end).is_some_and(|&c| is_variable_start(c)) {
+                    end // implicit multiplication, as in `3v1`
                 } else {
-                    exponents[index] = E::one();
-                }
-
-                if input.is_empty() {
                     break;
-                }
+                };
+
+                let Some(f) = Self::parse_polynomial_factor(
+                    input,
+                    factor_start,
+                    &names,
+                    field,
+                    &mut coeff,
+                    &mut negative,
+                    &mut exponents,
+                    &mut digit_buffer,
+                ) else {
+                    break;
+                };
+                (end, is_decimal) = f;
             }
 
-            // construct a new term
+            let coeff = match coeff {
+                Some(c) if negative => field.neg(&c),
+                Some(c) => c,
+                None if negative => field.neg(&field.one()),
+                None => field.one(),
+            };
             poly.append_monomial(coeff, &exponents);
 
-            if input.is_empty() {
-                break;
+            pos = skip_ascii_whitespace(input, end);
+            first_term = false;
+        }
+
+        (&input[pos..], poly)
+    }
+
+    /// Parse a factor of a polynomial term starting at `pos`, which is either an integer
+    /// that is multiplied into `coeff` (`None` means one) or a variable with an optional
+    /// power that is added to `exponents`. If `negate` is set, the sign may be absorbed into
+    /// the first integer, in which case `negate` is cleared.
+    ///
+    /// Returns the position after the factor and whether it is a decimal integer, or `None`
+    /// without changing `coeff`, `negate` and `exponents` if there is no valid factor at `pos`.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn parse_polynomial_factor<R: Ring + ConvertToRing, E: PositiveExponent>(
+        input: &[u8],
+        pos: usize,
+        names: &[&[u8]],
+        field: &R,
+        coeff: &mut Option<R::Element>,
+        negate: &mut bool,
+        exponents: &mut [E],
+        digit_buffer: &mut Vec<u8>,
+    ) -> Option<(usize, bool)> {
+        let c = *input.get(pos)?;
+
+        if c.is_ascii_digit() || c == b'#' {
+            let is_decimal = c != b'#';
+            let start = if is_decimal { pos } else { pos + 1 };
+            let end = if is_decimal {
+                scan(input, start, |c| c.is_ascii_digit())
+            } else {
+                scan(input, start, |c| c.is_ascii_hexdigit())
+            };
+            if end == start {
+                return None;
             }
+
+            // absorb the sign of the term into its first number
+            let negative = coeff.is_none() && *negate;
+            *negate &= !negative;
+
+            let digits = &input[start..end];
+            let n = if is_decimal && digits.len() <= 18 {
+                // fast path: the number fits in an i64
+                let n = digits.iter().fold(0i64, |n, &d| n * 10 + (d - b'0') as i64);
+                field.element_from_coefficient(if negative { -n } else { n }.into())
+            } else {
+                let radix = if is_decimal { 10 } else { 16 };
+                let n = integer_from_ascii_digits(digits, radix, negative, digit_buffer);
+                field.element_from_coefficient(n.into())
+            };
+
+            match coeff {
+                Some(c) => field.mul_assign(c, &n),
+                None => *coeff = Some(n),
+            }
+
+            return Some((end, is_decimal));
         }
-        if input.is_empty() {
-            (input, poly)
-        } else {
-            (last_pos, poly)
+
+        if !is_variable_start(c) {
+            return None;
         }
+
+        let name_end = scan(input, pos, is_variable_byte);
+        let name = &input[pos..name_end];
+        // compare inline, as names are usually short
+        let index = names
+            .iter()
+            .position(|x| x.len() == name.len() && x.iter().zip(name).all(|(a, b)| a == b))?;
+
+        let mut end = name_end;
+        let mut pow = E::one();
+        let caret = skip_ascii_whitespace(input, name_end);
+        if input.get(caret) == Some(&b'^') {
+            let pow_start = skip_ascii_whitespace(input, caret + 1);
+            end = scan(input, pow_start, |c| c.is_ascii_digit());
+            if end == pow_start {
+                return None;
+            }
+
+            // exponents of all types fit in an i32
+            let mut n = 0i32;
+            for &d in &input[pow_start..end] {
+                n = n.checked_mul(10)?.checked_add((d - b'0') as i32)?;
+            }
+            pow = E::try_from(n).ok()?;
+        }
+
+        // a variable may occur more than once in a term, as in `v1*v1`
+        exponents[index] = exponents[index].checked_add(&pow)?;
+        Some((end, false))
+    }
+}
+
+/// Return the position of the first byte at or after `pos` that is not ASCII whitespace.
+#[inline(always)]
+fn skip_ascii_whitespace(input: &[u8], pos: usize) -> usize {
+    scan(input, pos, |c| c.is_ascii_whitespace())
+}
+
+/// Return the position of the first byte at or after `pos` that does not satisfy `accept`.
+#[inline(always)]
+fn scan(input: &[u8], mut pos: usize, accept: impl Fn(u8) -> bool) -> usize {
+    while pos < input.len() && accept(input[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+/// The bytes that can occur in the name of a variable in [Token::parse_polynomial].
+/// Like in the general parser, a name ends at an operator or at whitespace.
+const VARIABLE_BYTES: [bool; 256] = {
+    let mut table = [true; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        table[i] = !c.is_ascii_whitespace()
+            && !matches!(
+                c,
+                b'\0' | b'^' | b'+' | b'*' | b'-' | b'(' | b')' | b'/' | b',' | b'[' | b']'
+            );
+        i += 1;
+    }
+    table
+};
+
+/// Return whether `c` can occur in the name of a variable in [Token::parse_polynomial].
+#[inline(always)]
+fn is_variable_byte(c: u8) -> bool {
+    VARIABLE_BYTES[c as usize]
+}
+
+/// Return whether `c` can start the name of a variable in [Token::parse_polynomial].
+#[inline(always)]
+fn is_variable_start(c: u8) -> bool {
+    is_variable_byte(c) && !c.is_ascii_digit() && c != b'#'
+}
+
+/// Convert a non-empty string of ASCII digits in base `radix` (10 or 16) to an integer,
+/// which is negated if `negative` is set.
+fn integer_from_ascii_digits(
+    digits: &[u8],
+    radix: u32,
+    negative: bool,
+    digit_buffer: &mut Vec<u8>,
+) -> Integer {
+    // the digits are already validated
+    let value = |d: u8| match d {
+        b'0'..=b'9' => d - b'0',
+        b'a'..=b'f' => d - b'a' + 10,
+        _ => d - b'A' + 10,
+    };
+
+    // the largest number of digits for which every value fits in an i64 or i128
+    let (max_i64, max_i128) = if radix == 16 { (15, 31) } else { (18, 38) };
+    if digits.len() <= max_i64 {
+        let n = digits
+            .iter()
+            .fold(0i64, |n, &d| n * radix as i64 + value(d) as i64);
+        Integer::from(if negative { -n } else { n })
+    } else if digits.len() <= max_i128 {
+        let n = digits
+            .iter()
+            .fold(0i128, |n, &d| n * radix as i128 + value(d) as i128);
+        Integer::from(if negative { -n } else { n })
+    } else {
+        digit_buffer.clear();
+        digit_buffer.extend(digits.iter().map(|&d| value(d)));
+        Integer::from(from_digits_radix(digit_buffer, radix, negative))
     }
 }
 
@@ -2114,9 +2153,9 @@ mod test {
 
     use crate::{
         atom::{AtomCore, SymbolAttribute},
-        domains::{SelfRing, integer::Z},
+        domains::{SelfRing, finite_field::Zp, integer::Z},
         parse,
-        parser::Token,
+        parser::{ParseSettings, Token},
         printer::{PrintOptions, PrintState},
         symbol,
     };
@@ -2416,6 +2455,286 @@ mod test {
             input,
             parse!("5+2748*v1^2*v2").to_polynomial(&Z, var_map.clone())
         );
+    }
+
+    fn parse_v1_v2(input: &str) -> (String, String) {
+        let var_names = ["v1".into(), "v2".into()];
+        let var_map = Arc::new(vec![symbol!("v1").into(), symbol!("v2").into()]);
+        let (rest, p) =
+            Token::parse_polynomial::<_, u8>(input.as_bytes(), &var_map, &var_names, &Z);
+        (
+            String::from_utf8(rest.to_vec()).unwrap(),
+            p.to_expression().to_canonical_string(),
+        )
+    }
+
+    #[test]
+    fn poly_whitespace_and_signs() {
+        for (input, expected) in [
+            ("v1 + v2", "v1+v2"),
+            ("v1+ v2", "v1+v2"),
+            ("2*v1 -v2", "2*v1-v2"),
+            (" v1", "v1"),
+            ("v1+v2\n", "v1+v2"),
+            ("\t3 * v1 ^ 2 * v2 - 5\r\n", "3*v1^2*v2-5"),
+            ("- v1 - -v2", "-v1+v2"),
+            ("+3v1+-2", "3*v1-2"),
+            ("-v1", "-v1"),
+            ("--v1", "v1"),
+            ("-v1*3", "-3*v1"),
+            ("-2*3", "-6"),
+            ("", "0"),
+            ("   ", "0"),
+            ("0*v1+0", "0"),
+            ("v1-v1", "0"),
+        ] {
+            let (rest, p) = parse_v1_v2(input);
+            assert_eq!(rest, "", "{input:?}");
+            assert_eq!(p, parse!(expected).to_canonical_string(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn poly_stops_at_unexpected_input() {
+        for (input, parsed, rest) in [
+            ("v1+v2)", "v1+v2", ")"),
+            ("v1 + v2 )", "v1+v2", ")"),
+            ("v1*(v2+1)", "v1", "*(v2+1)"),
+            ("v1+(v2)", "v1", "+(v2)"),
+            ("v1/v2", "v1", "/v2"),
+            ("v1 v2", "v1", "v2"),
+            ("v1, v2", "v1", ", v2"),
+            ("v1*", "v1", "*"),
+            ("v1 * ", "v1", "* "),
+            ("v1+", "v1", "+"),
+            ("v1 - ", "v1", "- "),
+            ("v1^", "0", "v1^"),
+            ("v1^-2", "0", "v1^-2"),
+            ("v1^2.5", "v1^2", ".5"),
+            ("v1*-2", "v1", "*-2"),
+            ("-", "0", "-"),
+            ("#", "0", "#"),
+            ("v1+#G", "v1", "+#G"),
+            ("2.5", "2", ".5"),
+            ("(v1)", "0", "(v1)"),
+            // unknown variables
+            ("v1+v3", "v1", "+v3"),
+            ("v1+2*v3", "v1+2", "*v3"),
+            ("v1*v3", "v1", "*v3"),
+            ("v1x", "0", "v1x"),
+            ("v1;", "0", "v1;"),
+            ("v1+é", "v1", "+é"),
+            ("2v3", "2", "v3"),
+            // exponents that do not fit in u8
+            ("v1^256", "0", "v1^256"),
+            (
+                "v2+v1^99999999999999999999",
+                "v2",
+                "+v1^99999999999999999999",
+            ),
+            ("v1^200*v1^56*v2", "v1^200", "*v1^56*v2"),
+        ] {
+            let (r, p) = parse_v1_v2(input);
+            assert_eq!(r, rest, "{input:?}");
+            assert_eq!(p, parse!(parsed).to_canonical_string(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn poly_repeated_factors() {
+        for (input, expected, rest) in [
+            ("v1*v1", "v1^2", ""),
+            ("3*v1^2*v2*v1", "3*v1^3*v2", ""),
+            ("v2*v1^2*v2^3+v1*v1", "v1^2*v2^4+v1^2", ""),
+            ("2*v1*3*v1^0", "6*v1", ""),
+            ("v1*2*v2*-1", "2*v1*v2", "*-1"),
+            ("v1^200*v1^55", "v1^255", ""),
+        ] {
+            let (r, p) = parse_v1_v2(input);
+            assert_eq!(r, rest, "{input:?}");
+            assert_eq!(p, parse!(expected).to_canonical_string(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn poly_numbers() {
+        for (input, expected) in [
+            ("#ABC*v1", "2748*v1"),
+            ("#abc*v1", "2748*v1"),
+            ("-#ff", "-255"),
+            ("#FFFFFFFFFFFFFFFF", "18446744073709551615"),
+            (
+                "#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+                "340282366920938463463374607431768211455",
+            ),
+            (
+                "#10000000000000000000000000000000000000000",
+                "1461501637330902918203684832716283019655932542976",
+            ),
+            ("999999999999999999", "999999999999999999"),
+            ("-999999999999999999*v1", "-999999999999999999*v1"),
+            ("9999999999999999999", "9999999999999999999"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            (
+                "-99999999999999999999999999999999999999",
+                "-99999999999999999999999999999999999999",
+            ),
+            (
+                "-123456789012345678901234567890123456789012345678901234567890*v2",
+                "-123456789012345678901234567890123456789012345678901234567890*v2",
+            ),
+            ("007*v1", "7*v1"),
+        ] {
+            let (rest, p) = parse_v1_v2(input);
+            assert_eq!(rest, "", "{input:?}");
+            assert_eq!(p, parse!(expected).to_canonical_string(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn poly_variable_names() {
+        let var_names = ["x_1".into(), "y'".into(), "α".into()];
+        let var_map = Arc::new(vec![
+            symbol!("x_1").into(),
+            symbol!("y'").into(),
+            symbol!("α").into(),
+        ]);
+
+        let (rest, p) = Token::parse_polynomial::<_, u16>(
+            "x_1^2*y'-3α*x_1+y'^300".as_bytes(),
+            &var_map,
+            &var_names,
+            &Z,
+        );
+        assert!(rest.is_empty());
+        assert_eq!(
+            p,
+            parse!("x_1^2*y'-3*α*x_1+y'^300").to_polynomial(&Z, var_map.clone())
+        );
+
+        // non-ASCII names in the fast format
+        let token = Token::parse("[α*α+x_1, α+2]", ParseSettings::default()).unwrap();
+        let r = token
+            .to_rational_polynomial::<_, _, u16>(&Z, &Z, &var_map, &var_names)
+            .unwrap();
+        assert_eq!(
+            r,
+            parse!("(α^2+x_1)/(α+2)").to_rational_polynomial(&Z, &Z, Some(var_map.clone()))
+        );
+    }
+
+    #[test]
+    fn poly_finite_field() {
+        let var_names = ["v1".into()];
+        let var_map = Arc::new(vec![symbol!("v1").into()]);
+        let field = Zp::new(5);
+
+        let (rest, p) =
+            Token::parse_polynomial::<_, u8>(b"7*v1^2 - 3*v1 + 10", &var_map, &var_names, &field);
+        assert!(rest.is_empty());
+        assert_eq!(
+            p,
+            parse!("2*v1^2+2*v1").to_polynomial(&field, var_map.clone())
+        );
+    }
+
+    #[test]
+    fn rational_polynomial_fast_format() {
+        let var_names = ["v1".into(), "v2".into()];
+        let var_map = Arc::new(vec![symbol!("v1").into(), symbol!("v2").into()]);
+
+        for (input, expected) in [
+            ("[v1 + v2]", "v1+v2"),
+            ("[v1+v2, v2]", "(v1+v2)/v2"),
+            ("[ v1 , 1 ]", "v1"),
+            ("[1, v1+1, 2, v2, 1]", "1/((v1+1)^2*v2)"),
+            ("[v2, v1, 0]", "v2"),
+            ("[0, v1]", "0"),
+        ] {
+            let token = Token::parse(input, ParseSettings::default()).unwrap();
+            let r = token
+                .to_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                .unwrap();
+            assert_eq!(
+                r,
+                parse!(expected).to_rational_polynomial(&Z, &Z, Some(var_map.clone())),
+                "{input:?}"
+            );
+
+            let f = token
+                .to_factorized_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                .unwrap();
+            assert_eq!(
+                f,
+                parse!(expected).to_factorized_rational_polynomial(&Z, &Z, Some(var_map.clone())),
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rational_polynomial_fast_format_rejects_invalid_input() {
+        let var_names = ["v1".into(), "v2".into()];
+        let var_map = Arc::new(vec![symbol!("v1").into(), symbol!("v2").into()]);
+
+        for input in [
+            "[v1 v2]",
+            "[v1+v3]",
+            "[v1*(v2+1)]",
+            "[v1^256]",
+            "[v1,]",
+            "[,v1]",
+            "[v1,0]",
+            "[v1,v2,x]",
+            "[v1,v2,-1]",
+            "[v1,v2,1,v1]",
+        ] {
+            let token = Token::parse(input, ParseSettings::default()).unwrap();
+            assert!(
+                token
+                    .to_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                    .is_err(),
+                "{input:?}"
+            );
+            assert!(
+                token
+                    .to_factorized_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                    .is_err(),
+                "{input:?}"
+            );
+        }
+
+        // the expanded denominator fits in u8 exactly
+        let token = Token::parse("[1, v1^100, 2, v1, 55]", ParseSettings::default()).unwrap();
+        assert_eq!(
+            token
+                .to_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                .unwrap(),
+            parse!("v1^-255").to_rational_polynomial(&Z, &Z, Some(var_map.clone()))
+        );
+
+        // the expanded denominator does not fit in u8, but the factorized one does
+        for input in [
+            "[1,v1^200,2]",
+            "[1,v1,256]",
+            "[1,v1^200,1,v1^100,1]",
+            "[1,v1*v2^100,3]",
+            "[v1,v2,18446744073709551615]",
+        ] {
+            let token = Token::parse(input, ParseSettings::default()).unwrap();
+            assert!(
+                token
+                    .to_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                    .is_err(),
+                "{input:?}"
+            );
+            assert!(
+                token
+                    .to_factorized_rational_polynomial::<_, _, u8>(&Z, &Z, &var_map, &var_names)
+                    .is_ok(),
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

@@ -2798,6 +2798,85 @@ impl Token {
         }
     }
 
+    /// Parse the contents of Symbolica's fast rational polynomial format
+    /// `[n]`, `[n,d]` or `[n,d1,p1,d2,p2,...]`, which stands for `n/(d1^p1*d2^p2*...)`,
+    /// with [Token::parse_polynomial]. Whitespace around the parts is ignored.
+    ///
+    /// Returns the numerator and the denominators with their powers, leaving out
+    /// denominators that are one or have power zero, and all denominators if the
+    /// numerator is zero.
+    fn parse_fast_rational_polynomial<R: Ring + ConvertToRing, E: PositiveExponent>(
+        input: &str,
+        var_map: &Arc<Vec<PolyVariable>>,
+        var_name_map: &[SmartString<LazyCompact>],
+        field: &R,
+    ) -> Result<
+        (
+            MultivariatePolynomial<R, E>,
+            Vec<(MultivariatePolynomial<R, E>, usize)>,
+        ),
+        Cow<'static, str>,
+    > {
+        let parse_poly = |part: &str| -> Result<MultivariatePolynomial<R, E>, Cow<'static, str>> {
+            let part = part.trim();
+            if part.is_empty() {
+                Err(format!("Empty polynomial in [{input}]"))?;
+            }
+
+            let (rest, poly) =
+                Token::parse_polynomial(part.as_bytes(), var_map, var_name_map, field);
+            if !rest.is_empty() {
+                let rest = String::from_utf8_lossy(rest);
+                let rest = if rest.chars().count() > 40 {
+                    format!("{}...", rest.chars().take(40).collect::<String>())
+                } else {
+                    rest.into_owned()
+                };
+                Err(format!(
+                    "Could not parse polynomial in []: unexpected input '{rest}'"
+                ))?;
+            }
+
+            Ok(poly)
+        };
+
+        let parse_power = |part: &str| -> Result<usize, Cow<'static, str>> {
+            part.trim()
+                .parse::<usize>()
+                .map_err(|e| format!("Could not parse power '{}' in []: {e}", part.trim()).into())
+        };
+
+        let mut iter = input.split(',');
+        let num = parse_poly(iter.next().unwrap_or_default())?;
+
+        let mut dens = vec![];
+        if let Some(den) = iter.next() {
+            let den = parse_poly(den)?;
+            let pow = match iter.next() {
+                Some(p) => parse_power(p)?,
+                None => 1,
+            };
+            dens.push((den, pow));
+
+            while let Some(den) = iter.next() {
+                let den = parse_poly(den)?;
+                let pow = parse_power(iter.next().ok_or("Missing power in []")?)?;
+                dens.push((den, pow));
+            }
+        }
+
+        if dens.iter().any(|(d, _)| d.is_zero()) {
+            Err("Zero denominator in []")?;
+        }
+
+        if num.is_zero() {
+            dens.clear();
+        }
+
+        dens.retain(|(d, p)| *p > 0 && !d.is_one());
+        Ok((num, dens))
+    }
+
     /// Convert a parsed expression to a rational polynomial if possible,
     /// skipping the conversion to a Symbolica expression. This method
     /// is faster if the parsed expression is already in the same format
@@ -2819,17 +2898,37 @@ impl Token {
     {
         // use a faster routine to parse the rational polynomial
         if let Token::RationalPolynomial(r) = self {
-            let mut iter = r.split(',');
-            let Some(num) = iter.next() else {
-                Err("Empty [] in input")?
-            };
+            let (num, dens) =
+                Self::parse_fast_rational_polynomial::<R, E>(r, var_map, var_name_map, field)?;
 
-            let num = Token::parse_polynomial(num.as_bytes(), var_map, var_name_map, field).1;
-            let den = if let Some(den) = iter.next() {
-                Token::parse_polynomial(den.as_bytes(), var_map, var_name_map, field).1
-            } else {
-                num.one()
-            };
+            // the exponents of the expanded denominator must fit in E
+            for var in 0..num.nvars() {
+                let mut degree = 0u64;
+                for (d, p) in &dens {
+                    degree = (d.degree(var).to_u32() as u64)
+                        .checked_mul(*p as u64)
+                        .and_then(|x| x.checked_add(degree))
+                        .ok_or("Denominator power in [] is too large")?;
+                }
+                if i32::try_from(degree)
+                    .ok()
+                    .and_then(|x| E::try_from(x).ok())
+                    .is_none()
+                {
+                    Err("Denominator power in [] does not fit in the exponent type")?;
+                }
+            }
+
+            let mut den: Option<MultivariatePolynomial<R, E>> = None;
+            for (d, p) in dens {
+                let p = u32::try_from(p).map_err(|_| "Denominator power in [] is too large")?;
+                let d = if p == 1 { d } else { d.pow(p as usize) };
+                den = Some(match den {
+                    Some(den) => &den * &d,
+                    None => d,
+                });
+            }
+            let den = den.unwrap_or_else(|| num.one());
 
             // in the fast format [a,b], the gcd of a and b should always be 1
             return Ok(RationalPolynomial::from_num_den(num, den, out_field, false));
@@ -2928,43 +3027,8 @@ impl Token {
     {
         // use a faster routine to parse the rational polynomial
         if let Token::RationalPolynomial(r) = self {
-            let mut iter = r.split(',');
-            let Some(num) = iter.next() else {
-                Err("Empty [] in input")?
-            };
-
-            let num = Token::parse_polynomial(num.as_bytes(), var_map, var_name_map, field).1;
-
-            let mut dens = vec![];
-
-            let den = if let Some(den) = iter.next() {
-                Token::parse_polynomial(den.as_bytes(), var_map, var_name_map, field).1
-            } else {
-                num.one()
-            };
-
-            if let Some(p1) = iter.next() {
-                if !den.is_one() {
-                    dens.push((
-                        den,
-                        p1.parse::<usize>()
-                            .map_err(|e| format!("Could not parse power: {e}"))?,
-                    ));
-                }
-
-                while let Some(p) = iter.next() {
-                    let den = Token::parse_polynomial(p.as_bytes(), var_map, var_name_map, field).1;
-
-                    let p = iter.next().ok_or("Missing power")?;
-                    let p = p
-                        .parse::<usize>()
-                        .map_err(|e| format!("Could not parse power: {e}"))?;
-
-                    dens.push((den, p));
-                }
-            } else if !den.is_one() {
-                dens.push((den, 1));
-            }
+            let (num, dens) =
+                Self::parse_fast_rational_polynomial(r, var_map, var_name_map, field)?;
 
             // in the fast format [n,d1,p1,d2,p2,...] every denominator is irreducible and unique
             // TODO: set do_factor to true for [n,d] as this may have just the gcd being 1
