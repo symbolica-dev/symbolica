@@ -733,7 +733,6 @@ where
 
         let v = Arc::new(variables.to_vec());
         let field = RationalPolynomialField::new(self.numerator.ring().clone());
-        let mut poly = MultivariatePolynomial::new(&field, Some(hm.len()), v);
 
         if !ignore_denominator {
             let denom = RationalPolynomial::from_num_den(
@@ -749,11 +748,20 @@ where
             }
         }
 
+        // the terms come from a hash map, so sort them once
+        let mut coefficients = Vec::with_capacity(hm.len());
+        let mut exponents = Vec::with_capacity(hm.len() * variables.len());
         for (exp, coeff) in hm {
-            poly.append_monomial(coeff, &exp);
+            coefficients.push(coeff);
+            exponents.extend(exp);
         }
 
-        Ok(poly)
+        Ok(MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            exponents,
+            v,
+            &field,
+        ))
     }
 
     // Convert from a univariate polynomial with rational polynomial coefficients to a rational polynomial.

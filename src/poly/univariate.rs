@@ -2438,20 +2438,25 @@ impl<R: Ring, E: PositiveExponent> UnivariatePolynomial<PolynomialRing<R, E>> {
             panic!("Variable not found in the field");
         };
 
-        let n_vars = self.coefficients[0].get_vars().len();
-        let mut res = MultivariatePolynomial::new(
-            &self.ring.ring,
-            self.degree().into(),
-            self.coefficients[0].get_vars().clone(),
-        );
-
+        // the terms are out of order when the variable is not the first one, so sort them once
+        let res = self.coefficients[0].zero();
+        let n_vars = res.nvars();
+        let capacity = self.coefficients.iter().map(|c| c.nterms()).sum();
+        let mut coefficients = Vec::with_capacity(capacity);
+        let mut exponents = Vec::with_capacity(capacity * n_vars);
         for (p, mut c) in self.coefficients.into_iter().enumerate() {
-            for (e, nc) in c.exponents.chunks_mut(n_vars).zip(c.coefficients) {
-                e[pos] = E::from_u32(p as u32);
-                res.append_monomial(nc, e);
+            // zero coefficients may have an empty variable map
+            if c.is_zero() {
+                continue;
             }
+
+            for e in c.exponents.chunks_mut(n_vars) {
+                e[pos] = E::from_u32(p as u32);
+            }
+            coefficients.append(&mut c.coefficients);
+            exponents.append(&mut c.exponents);
         }
 
-        res
+        MultivariatePolynomial::fill_coefficient_list(res, coefficients, exponents)
     }
 }

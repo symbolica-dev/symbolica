@@ -2281,21 +2281,23 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         row_sample_values: Vec<Vec<F::Element>>,
         samples: Vec<Vec<F::Element>>,
     ) -> MultivariatePolynomial<F, E> {
-        let mut gp = self.zero();
-
+        // the terms are out of order unless `main_var` is the first variable, so sort them once
+        let mut coefficients = vec![];
+        let mut exponents = vec![];
         for (((shape_part, ex), sample_powers), rhs) in
             shape.iter().zip(&row_sample_values).zip(&samples)
         {
             let coeffs = self.solve_shifted_transposed_vandermonde(sample_powers, rhs);
 
             for (coeff, term) in coeffs.into_iter().zip(shape_part) {
-                let mut ee: SmallVec<[E; INLINED_EXPONENTS]> = term.exponents.into();
-                ee[main_var] = *ex;
-                gp.append_monomial(coeff, &ee);
+                let start = exponents.len();
+                exponents.extend_from_slice(term.exponents);
+                exponents[start + main_var] = *ex;
+                coefficients.push(coeff);
             }
         }
 
-        gp
+        MultivariatePolynomial::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Build the master polynomial and shifted Vandermonde denominators for

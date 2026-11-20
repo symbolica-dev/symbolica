@@ -2727,10 +2727,11 @@ impl Token {
         fn parse_term<R: Ring + ConvertToRing, E: Exponent>(
             term: &Token,
             var_name_map: &[SmartString<LazyCompact>],
-            poly: &mut MultivariatePolynomial<R, E>,
+            coefficients: &mut Vec<R::Element>,
+            all_exponents: &mut Vec<E>,
             field: &R,
         ) -> Result<(), Cow<'static, str>> {
-            let mut coefficient = poly.ring().one();
+            let mut coefficient = field.one();
             let mut exponents = smallvec![E::zero(); var_name_map.len()];
 
             match term {
@@ -2776,26 +2777,33 @@ impl Token {
                 _ => parse_factor(term, var_name_map, &mut coefficient, &mut exponents, field)?,
             }
 
-            poly.append_monomial(coefficient, &exponents);
+            coefficients.push(coefficient);
+            all_exponents.extend_from_slice(&exponents);
             Ok(())
         }
 
-        match self {
-            Token::Op(_, _, Operator::Add, args) => {
-                let mut poly =
-                    MultivariatePolynomial::<R, E>::new(field, Some(args.len()), var_map.clone());
-
-                for term in args {
-                    parse_term(term, var_name_map, &mut poly, field)?;
-                }
-                Ok(poly)
-            }
-            _ => {
-                let mut poly = MultivariatePolynomial::<R, E>::new(field, Some(1), var_map.clone());
-                parse_term(self, var_name_map, &mut poly, field)?;
-                Ok(poly)
-            }
+        if var_name_map.len() != var_map.len() {
+            Err("The variable map and the variable name map have different lengths")?;
         }
+
+        let terms = match self {
+            Token::Op(_, _, Operator::Add, args) => args.as_slice(),
+            _ => std::slice::from_ref(self),
+        };
+
+        // the terms can be in any order, so sort them once
+        let mut coefficients = Vec::with_capacity(terms.len());
+        let mut exponents = Vec::with_capacity(terms.len() * var_name_map.len());
+        for term in terms {
+            parse_term(term, var_name_map, &mut coefficients, &mut exponents, field)?;
+        }
+
+        Ok(MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            exponents,
+            var_map.clone(),
+            field,
+        ))
     }
 
     /// Parse the contents of Symbolica's fast rational polynomial format
