@@ -6972,17 +6972,20 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
 
     /// Assemble a polynomial from coefficients in increasing powers of `y`.
     fn from_dense_y_coefficients(&self, coefficients: &[Self], y: usize) -> Self {
+        // the terms are out of order when `y` is not the first variable, so sort them once
         let capacity = coefficients.iter().map(Self::nterms).sum();
-        let mut polynomial = self.zero_with_capacity(capacity);
+        let mut new_coefficients = Vec::with_capacity(capacity);
+        let mut exponents = Vec::with_capacity(capacity * self.nvars());
         for (y_degree, coefficient) in coefficients.iter().enumerate() {
             for term in coefficient {
-                let mut exponent = term.exponents.to_vec();
-                debug_assert_eq!(exponent[y], E::zero());
-                exponent[y] = E::from_u32(y_degree as u32);
-                polynomial.append_monomial(term.coefficient.clone(), &exponent);
+                let start = exponents.len();
+                exponents.extend_from_slice(term.exponents);
+                debug_assert_eq!(exponents[start + y], E::zero());
+                exponents[start + y] = E::from_u32(y_degree as u32);
+                new_coefficients.push(term.coefficient.clone());
             }
         }
-        polynomial
+        Self::fill_coefficient_list(self.zero(), new_coefficients, exponents)
     }
 
     /// Compute one coefficient row of `target - left * right` in the retained

@@ -1903,7 +1903,9 @@ impl Token {
         // unpack the names once instead of at every comparison
         let names: SmallVec<[&[u8]; 16]> = var_name_map.iter().map(|x| x.as_bytes()).collect();
 
-        let mut poly = MultivariatePolynomial::new(field, None, var_map.clone());
+        // the terms can be in any order, so collect them and sort them once
+        let mut coefficients = vec![];
+        let mut all_exponents = vec![];
         let mut exponents = vec![E::zero(); names.len()];
         let mut digit_buffer = vec![];
 
@@ -1969,12 +1971,19 @@ impl Token {
                 None if negative => field.neg(&field.one()),
                 None => field.one(),
             };
-            poly.append_monomial(coeff, &exponents);
+            coefficients.push(coeff);
+            all_exponents.extend_from_slice(&exponents);
 
             pos = skip_ascii_whitespace(input, end);
             first_term = false;
         }
 
+        let poly = MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            all_exponents,
+            var_map.clone(),
+            field,
+        );
         (&input[pos..], poly)
     }
 
