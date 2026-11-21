@@ -3176,14 +3176,13 @@ impl Token {
                 Ok(r)
             }
             Token::Op(_, _, Operator::Add, args) => {
-                let mut r = RationalPolynomial::new(out_field, var_map.clone());
-                for arg in args {
-                    let mut arg_r =
-                        arg.to_rational_polynomial(field, out_field, var_map, var_name_map)?;
-                    r.unify_variables(&mut arg_r);
-                    r = &r + &arg_r;
-                }
-                Ok(r)
+                // Add all terms at once instead of accumulating a growing sum.
+                let terms = args
+                    .iter()
+                    .map(|arg| arg.to_rational_polynomial(field, out_field, var_map, var_name_map))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(RationalPolynomial::sum(terms)
+                    .unwrap_or_else(|| RationalPolynomial::new(out_field, var_map.clone())))
             }
             Token::Op(_, _, Operator::Neg, args) => {
                 let r = args[0].to_rational_polynomial(field, out_field, var_map, var_name_map)?;
@@ -3310,10 +3309,8 @@ impl Token {
                 Ok(r)
             }
             Token::Op(_, _, Operator::Add, args) => {
-                let mut r = FactorizedRationalPolynomial::new(out_field, var_map.clone());
-
-                // sort based on length, as this may improve performance
-                let mut polys: Vec<FactorizedRationalPolynomial<_, _>> = args
+                // Add all terms at once instead of accumulating a growing sum.
+                let terms = args
                     .iter()
                     .map(|arg| {
                         arg.to_factorized_rational_polynomial(
@@ -3323,21 +3320,10 @@ impl Token {
                             var_name_map,
                         )
                     })
-                    .collect::<Result<_, _>>()?;
-
-                polys.sort_by_key(|p| {
-                    p.numerator.nterms()
-                        + p.denominators
-                            .iter()
-                            .map(|(x, _)| x.nterms())
-                            .sum::<usize>()
-                });
-
-                for mut p in polys {
-                    r.unify_variables(&mut p);
-                    r = &r + &p;
-                }
-                Ok(r)
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(FactorizedRationalPolynomial::sum(terms).unwrap_or_else(|| {
+                    FactorizedRationalPolynomial::new(out_field, var_map.clone())
+                }))
             }
             Token::Op(_, _, Operator::Neg, args) => {
                 let r = args[0].to_factorized_rational_polynomial(
@@ -3815,6 +3801,90 @@ mod bulk_sum_tests {
             assert_eq!(
                 sorted_denominators(&bulk),
                 sorted_denominators(&reference),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn token_conversions_add_terms_like_a_growing_sum() {
+        use crate::parser::{Operator, ParseSettings, Token};
+        use smartstring::{LazyCompact, SmartString};
+
+        let names = ["x", "y", "z", "w"];
+        let var_map = Arc::new(
+            names
+                .iter()
+                .map(|n| PolyVariable::from(parse(n).get_symbol().unwrap()))
+                .collect::<Vec<_>>(),
+        );
+        let names = names
+            .iter()
+            .map(|n| SmartString::<LazyCompact>::from(*n))
+            .collect::<Vec<_>>();
+
+        // the sums without opaque functions, which the token route cannot parse
+        for source in sums().into_iter().filter(|s| !s.contains('f')) {
+            let token = Token::parse(&source, ParseSettings::polynomial()).unwrap();
+            let Token::Op(_, _, Operator::Add, args) = &token else {
+                panic!("not a sum: {source}");
+            };
+            let expression = parse(&source);
+
+            let mut reference = RationalPolynomial::new(&Z, var_map.clone());
+            for arg in args {
+                let mut t = arg
+                    .to_rational_polynomial::<_, _, u16>(&Q, &Z, &var_map, &names)
+                    .unwrap();
+                reference.unify_variables(&mut t);
+                reference = &reference + &t;
+            }
+            let bulk = token
+                .to_rational_polynomial::<_, _, u16>(&Q, &Z, &var_map, &names)
+                .unwrap();
+            assert_eq!(
+                bulk.numerator.variables(),
+                reference.numerator.variables(),
+                "{source}"
+            );
+            assert_eq!(bulk, reference, "{source}");
+            let from_expression = expression
+                .as_view()
+                .to_rational_polynomial_impl::<_, _, u16>(&Q, &Z, &var_map)
+                .unwrap();
+            assert_eq!(bulk, from_expression, "{source}");
+
+            let mut reference = FactorizedRationalPolynomial::new(&Z, var_map.clone());
+            for arg in args {
+                let mut t = arg
+                    .to_factorized_rational_polynomial::<_, _, u16>(&Q, &Z, &var_map, &names)
+                    .unwrap();
+                reference.unify_variables(&mut t);
+                reference = &reference + &t;
+            }
+            let bulk = token
+                .to_factorized_rational_polynomial::<_, _, u16>(&Q, &Z, &var_map, &names)
+                .unwrap();
+            assert_eq!(
+                bulk.numerator.variables(),
+                reference.numerator.variables(),
+                "{source}"
+            );
+            assert_eq!(bulk.numerator, reference.numerator, "{source}");
+            assert_eq!(bulk.numer_coeff, reference.numer_coeff, "{source}");
+            assert_eq!(bulk.denom_coeff, reference.denom_coeff, "{source}");
+            assert_eq!(
+                sorted_denominators(&bulk),
+                sorted_denominators(&reference),
+                "{source}"
+            );
+            let from_expression = expression
+                .as_view()
+                .to_factorized_rational_polynomial_impl::<_, _, u16>(&Q, &Z, &var_map)
+                .unwrap();
+            assert_eq!(
+                bulk.to_expression(),
+                from_expression.to_expression(),
                 "{source}"
             );
         }
