@@ -202,6 +202,61 @@ fn algebraic_context_conversion() {
 }
 
 #[test]
+fn algebraic_context_conversion_adds_sums_like_a_growing_sum() {
+    let many = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<Vec<_>>().join("+");
+    let polynomial_source = many(40, &|k| {
+        format!("{}*sqrt(2)^{}*x^{}*y^{}", k + 1, k % 3, k % 5, k % 3)
+    }) + "+sqrt(3)*z+(x+sqrt(2))^2-x^2";
+    let rational_source = many(30, &|k| {
+        format!(
+            "{}*sqrt(2)^{}*x^{}/(x+sqrt(2))^{}",
+            k + 1,
+            k % 2,
+            k % 4,
+            k % 2 + 1
+        )
+    }) + "+sqrt(3)/(y-1)+z";
+
+    let x_map = symbol!("x").into_var_map().unwrap().unwrap();
+    let terms_of = |expression: &Atom| {
+        let AtomView::Add(sum) = expression.as_view() else {
+            panic!("not a sum: {expression}");
+        };
+        sum.iter().map(|t| t.to_owned()).collect::<Vec<_>>()
+    };
+
+    let expression = crate::parse!(polynomial_source.as_str());
+    let (context, bulk) = expression
+        .to_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &[])
+        .unwrap();
+    let mut reference = MultivariatePolynomial::new(context.field(), None, x_map.clone());
+    for term in terms_of(&expression) {
+        let mut term = context
+            .polynomial_from_images::<u16>(term.as_view(), reference.variables())
+            .unwrap();
+        reference.unify_variables(&mut term);
+        reference = &reference + &term;
+    }
+    assert_eq!(bulk.variables(), reference.variables());
+    assert_eq!(bulk, reference);
+
+    let expression = crate::parse!(rational_source.as_str());
+    let (context, bulk) = expression
+        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"))
+        .unwrap();
+    let mut reference = RationalPolynomial::new(context.field(), x_map.clone());
+    for term in terms_of(&expression) {
+        let mut term = context
+            .rational_polynomial_from_images::<u16>(term.as_view(), reference.numerator.variables())
+            .unwrap();
+        reference.unify_variables(&mut term);
+        reference = &reference + &term;
+    }
+    assert_eq!(bulk.numerator.variables(), reference.numerator.variables());
+    assert_eq!(bulk, reference);
+}
+
+#[test]
 fn algebraic_context_adjoins_high_degree_rational_root() {
     let generators = [crate::parse!("sqrt(2)"), crate::parse!("root(x^7-4,0)")];
     let (context, polynomial) = crate::parse!("x^2-2")
