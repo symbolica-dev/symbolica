@@ -1121,13 +1121,18 @@ impl AlgebraicContext {
 
         match atom {
             AtomView::Add(sum) => {
-                let mut result = MultivariatePolynomial::new(&self.field, None, var_map.clone());
+                // Convert each term in the variables found so far, and add all
+                // of them at once instead of accumulating a growing sum.
+                let mut vars = var_map.clone();
+                let mut terms = Vec::with_capacity(sum.get_nargs());
                 for term in sum {
-                    let mut term = self.polynomial_from_images(term, &result.variables())?;
-                    result.unify_variables(&mut term);
-                    result = &result + &term;
+                    let term = self.polynomial_from_images(term, &vars)?;
+                    vars = term.variables().clone();
+                    terms.push(term);
                 }
-                Ok(result)
+                Ok(MultivariatePolynomial::sum(terms).unwrap_or_else(|| {
+                    MultivariatePolynomial::new(&self.field, None, var_map.clone())
+                }))
             }
             AtomView::Mul(product) => {
                 let mut result =
@@ -1168,14 +1173,17 @@ impl AlgebraicContext {
 
         match atom {
             AtomView::Add(sum) => {
-                let mut result = RationalPolynomial::new(&self.field, var_map.clone());
+                // Convert each term in the variables found so far, and add all
+                // of them at once instead of accumulating a growing sum.
+                let mut vars = var_map.clone();
+                let mut terms = Vec::with_capacity(sum.get_nargs());
                 for term in sum {
-                    let mut term =
-                        self.rational_polynomial_from_images(term, &result.numerator.variables())?;
-                    result.unify_variables(&mut term);
-                    result = &result + &term;
+                    let term = self.rational_polynomial_from_images(term, &vars)?;
+                    vars = term.numerator.variables().clone();
+                    terms.push(term);
                 }
-                Ok(result)
+                Ok(RationalPolynomial::sum(terms)
+                    .unwrap_or_else(|| RationalPolynomial::new(&self.field, var_map.clone())))
             }
             AtomView::Mul(product) => {
                 let mut result = RationalPolynomial::new(&self.field, var_map.clone());
