@@ -1,7 +1,6 @@
 //! Rational polynomial field.
 
 use std::{
-    borrow::Cow,
     cmp::Ordering,
     fmt::{Display, Error},
     marker::PhantomData,
@@ -399,12 +398,7 @@ where
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have positive leading coefficient
@@ -492,12 +486,7 @@ impl<E: PositiveExponent> FromNumeratorAndDenominator<IntegerRing, IntegerRing, 
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have positive leading coefficient
@@ -536,12 +525,7 @@ where
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have leading coefficient of one
@@ -1173,35 +1157,31 @@ where
             );
         }
 
-        let denom_gcd = self.denominator.gcd(&other.denominator);
-
-        let mut a_denom_red = Cow::Borrowed(&self.denominator);
-        let mut b_denom_red = Cow::Borrowed(&other.denominator);
-
-        if !denom_gcd.is_one() {
-            a_denom_red = Cow::Owned(&self.denominator / &denom_gcd);
-            b_denom_red = Cow::Owned(&other.denominator / &denom_gcd);
-        }
+        let (denom_gcd, a_denom_red, b_denom_red) =
+            self.denominator.gcd_with_cofactors_cow(&other.denominator);
 
         let num1 = &self.numerator * &b_denom_red;
         let num2 = &other.numerator * &a_denom_red;
-        let mut num = num1 + num2;
+        let num = num1 + num2;
 
-        // prefer small * large over medium * medium sized polynomials
-        let mut den = if self.denominator.nterms() > other.denominator.nterms()
-            && self.denominator.nterms() > a_denom_red.nterms()
-        {
-            b_denom_red.as_ref() * &self.denominator
+        // a common factor of the numerator and the denominator divides `denom_gcd`
+        let (g, num, denom_gcd_red) = num.into_gcd_with_cofactors(denom_gcd);
+
+        let den = if g.is_one() {
+            // prefer small * large over medium * medium sized polynomials
+            if self.denominator.nterms() > other.denominator.nterms()
+                && self.denominator.nterms() > a_denom_red.nterms()
+            {
+                b_denom_red.as_ref() * &self.denominator
+            } else {
+                a_denom_red.as_ref() * &other.denominator
+            }
         } else {
-            a_denom_red.as_ref() * &other.denominator
+            // den / g = a_denom_red * b_denom_red * (denom_gcd / g); multiply the smallest first
+            let mut factors = [a_denom_red.as_ref(), b_denom_red.as_ref(), &denom_gcd_red];
+            factors.sort_by_key(|f| f.nterms());
+            &(factors[0] * factors[1]) * factors[2]
         };
-
-        let g = num.gcd(&denom_gcd);
-
-        if !g.is_one() {
-            num = num / &g;
-            den = den / &g;
-        }
 
         RationalPolynomial {
             numerator: num,
@@ -1258,31 +1238,13 @@ where
             return &a * &b;
         }
 
-        let gcd1 = self.numerator.gcd(&other.denominator);
-        let gcd2 = self.denominator.gcd(&other.numerator);
+        // the cofactors borrow the inputs when the gcds are one
+        let (_, num1, den2) = self.numerator.gcd_with_cofactors_cow(&other.denominator);
+        let (_, den1, num2) = self.denominator.gcd_with_cofactors_cow(&other.numerator);
 
-        if gcd1.is_one() {
-            if gcd2.is_one() {
-                RationalPolynomial {
-                    numerator: &self.numerator * &other.numerator,
-                    denominator: &self.denominator * &other.denominator,
-                }
-            } else {
-                RationalPolynomial {
-                    numerator: &self.numerator * &(&other.numerator / &gcd2),
-                    denominator: (&self.denominator / &gcd2) * &other.denominator,
-                }
-            }
-        } else if gcd2.is_one() {
-            RationalPolynomial {
-                numerator: (&self.numerator / &gcd1) * &other.numerator,
-                denominator: &self.denominator * &(&other.denominator / &gcd1),
-            }
-        } else {
-            RationalPolynomial {
-                numerator: (&self.numerator / &gcd1) * &(&other.numerator / &gcd2),
-                denominator: (&self.denominator / &gcd2) * &(&other.denominator / &gcd1),
-            }
+        RationalPolynomial {
+            numerator: num1.as_ref() * num2.as_ref(),
+            denominator: den1.as_ref() * den2.as_ref(),
         }
     }
 }
