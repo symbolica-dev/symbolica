@@ -17,7 +17,7 @@
 //! - zero tests and equality are exact and structural;
 //! - multiplication by a polynomial and division by a basis factor are
 //!   linear-time updates of the coefficient vector, using inverses between
-//!   the factors that are computed once, when a factor joins the basis (with
+//!   the factors that are computed once, when they are first needed (with
 //!   closed recurrences when both factors are linear).
 //!
 //! This makes the type a good fit for long sequences of sums of products
@@ -32,8 +32,8 @@
 //! so existing elements remain valid when new denominators enter.
 //!
 //! - [PartialFractionRing::new] uses [Factorize] to split new denominators.
-//!   Known factors are trial-divided first; only the remaining cofactor is
-//!   factored. Denominator decompositions are cached.
+//!   Known factors are divided out first; only the remaining cofactor is
+//!   factored. Recent denominator decompositions are cached.
 //! - [PartialFractionRing::with_basis] preserves supplied pairwise-coprime
 //!   blocks, which need not be irreducible. It supports any coefficient field:
 //!   uncovered denominators add coprime, possibly composite blocks without
@@ -105,7 +105,7 @@ use std::{
     fmt::{Display, Error, Write},
     hash::{Hash, Hasher},
     ops::RangeInclusive,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 use ahash::HashMap;
@@ -475,6 +475,10 @@ type Factorizer<F> = fn(&F, &[<F as Set>::Element]) -> Vec<(Vec<<F as Set>::Elem
 /// The `(factor, exponent)` lists of monic denominators.
 type DenominatorCache<F> = HashMap<Vec<<F as Set>::Element>, Vec<(usize, usize)>>;
 
+/// The number of denominator decompositions a basis keeps; the cache is
+/// cleared when it is full.
+const DENOMINATOR_CACHE_CAPACITY: usize = 1 << 16;
+
 /// The inverse `(r_g - r_h)^-1` of the difference of the roots of two linear
 /// factors. Units are recorded as such, so that no product with them is
 /// formed.
@@ -494,28 +498,46 @@ enum Pair<E> {
     General(Vec<E>, Vec<E>),
 }
 
-/// A basis factor with the data relating it to every earlier factor.
+/// The number of pairs in a chunk of [Factor::pairs].
+const PAIR_CHUNK: usize = 32;
+
+/// A chunk of lazily computed pairs.
+type PairChunk<E> = Box<[OnceLock<Pair<E>>; PAIR_CHUNK]>;
+
+/// A basis factor with the data relating it to the earlier factors.
 #[derive(Debug)]
 struct Factor<F: Field> {
     /// Ascending coefficients, the last one is one.
     monic: Vec<F::Element>,
     /// `r` if the factor is `x - r`.
     root: Option<F::Element>,
-    /// One entry per earlier factor.
-    pairs: Vec<Pair<F::Element>>,
+    /// The pair with earlier factor `j` is entry `j % PAIR_CHUNK` of chunk
+    /// `j / PAIR_CHUNK`. Chunks are allocated, and pairs computed, on first
+    /// use.
+    pairs: Box<[OnceLock<PairChunk<F::Element>>]>,
+}
+
+/// The positions of the factors of a [FactorBasis].
+struct FactorIndex<E> {
+    positions: HashMap<Vec<E>, usize>,
+    /// The ascending indices of the nonlinear factors.
+    nonlinear: Vec<u32>,
 }
 
 /// The append-only factor basis of a [PartialFractionRing].
 ///
 /// Like Symbolica's symbol table, the factors live in an [AppendOnlyVec]:
 /// reading them is lock-free, and appending (rare) is serialized by the
-/// `index` lock. A factor's index never changes.
+/// `index` lock. A factor's index never changes. The inverses relating two
+/// factors are computed when an operation first needs them, and are shared by
+/// all clones of the ring.
 struct FactorBasis<F: Field> {
     factors: AppendOnlyVec<Factor<F>>,
     /// The index of every factor; held while appending.
-    index: Mutex<HashMap<Vec<F::Element>, usize>>,
-    /// The factor exponents of every monic denominator seen so far.
-    denominators: Mutex<DenominatorCache<F>>,
+    index: Mutex<FactorIndex<F::Element>>,
+    /// The factor exponents of recently seen monic denominators. A hit only
+    /// takes the read lock; a miss computes the exponents unlocked.
+    denominators: RwLock<DenominatorCache<F>>,
     /// Optional adapter to Factorize, installed by PartialFractionRing::new.
     /// When present, every stored block is irreducible. When absent, preserve
     /// composite blocks and extend by coprime remainders without factoring.
@@ -538,8 +560,11 @@ impl<F: Field> FactorBasis<F> {
     fn new(factorizer: Option<Factorizer<F>>) -> Self {
         Self {
             factors: AppendOnlyVec::new(),
-            index: Mutex::new(HashMap::default()),
-            denominators: Mutex::new(HashMap::default()),
+            index: Mutex::new(FactorIndex {
+                positions: HashMap::default(),
+                nonlinear: vec![],
+            }),
+            denominators: RwLock::new(HashMap::default()),
             factorizer,
         }
     }
@@ -564,13 +589,45 @@ impl<F: Field> FactorBasis<F> {
         self.factors[factor as usize].root.as_ref()
     }
 
+    /// The data relating factor `high` to the earlier factor `low`, computed
+    /// on first use.
+    #[inline(always)]
+    fn pair(&self, field: &F, high: u32, low: u32) -> &Pair<F::Element> {
+        let low = low as usize;
+        self.factors[high as usize].pairs[low / PAIR_CHUNK]
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[low % PAIR_CHUNK]
+            .get_or_init(|| self.new_pair(field, high, low))
+    }
+
+    /// Compute the data relating factor `high` to the earlier factor `low`.
+    #[cold]
+    fn new_pair(&self, field: &F, high: u32, low: usize) -> Pair<F::Element> {
+        let (factor, earlier) = (&self.factors[high as usize], &self.factors[low]);
+        match (&factor.root, &earlier.root) {
+            (Some(r), Some(s)) => {
+                let inverse = field.inv(&field.sub(r, s));
+                Pair::Linear(if field.is_one(&inverse) {
+                    LinearInverse::One
+                } else if field.is_one(&field.neg(&inverse)) {
+                    LinearInverse::MinusOne
+                } else {
+                    LinearInverse::Other(inverse)
+                })
+            }
+            _ => Pair::General(
+                dense::inverse_mod(field, &factor.monic, &earlier.monic).expect("coprime factors"),
+                dense::inverse_mod(field, &earlier.monic, &factor.monic).expect("coprime factors"),
+            ),
+        }
+    }
+
     /// `(d, negated)` with `(r_g - r_h)^-1 = d`, or `-d` if `negated`, for
     /// distinct linear factors `g` and `h`, where no `d` stands for one.
     #[inline(always)]
-    fn inverse_difference(&self, g: u32, h: u32) -> (Option<&F::Element>, bool) {
+    fn inverse_difference(&self, field: &F, g: u32, h: u32) -> (Option<&F::Element>, bool) {
         let (high, low) = (g.max(h), g.min(h));
         let negated = high != g;
-        match &self.factors[high as usize].pairs[low as usize] {
+        match self.pair(field, high, low) {
             Pair::Linear(LinearInverse::One) => (None, negated),
             Pair::Linear(LinearInverse::MinusOne) => (None, !negated),
             Pair::Linear(LinearInverse::Other(d)) => (Some(d), negated),
@@ -579,20 +636,48 @@ impl<F: Field> FactorBasis<F> {
     }
 
     /// `f_h^-1 mod f_g` for distinct factors `h` and `g`, not both linear.
-    fn inverse_mod(&self, h: u32, g: u32) -> &[F::Element] {
+    fn inverse_mod(&self, field: &F, h: u32, g: u32) -> &[F::Element] {
         let (high, low) = (g.max(h), g.min(h));
-        match &self.factors[high as usize].pairs[low as usize] {
+        match self.pair(field, high, low) {
             Pair::General(high_mod_low, _) if high == h => high_mod_low,
             Pair::General(_, low_mod_high) => low_mod_high,
             Pair::Linear(..) => unreachable!("a nonlinear factor"),
         }
     }
 
-    /// The index of the monic `factor`, appended if it is new. Fails if it is
-    /// constant or not coprime to a factor of the basis.
-    fn push(&self, field: &F, factor: Vec<F::Element>) -> Result<usize, PartialFractionError> {
+    /// The index of the monic `factor`, if it is in the basis.
+    fn find(&self, factor: &[F::Element]) -> Option<usize> {
+        self.index.lock().unwrap().positions.get(factor).copied()
+    }
+
+    /// The cached factor exponents of the monic denominator `d`.
+    fn cached(&self, d: &[F::Element]) -> Option<Vec<(usize, usize)>> {
+        self.denominators.read().unwrap().get(d).cloned()
+    }
+
+    /// Cache the factor exponents of the monic denominator `d`.
+    fn cache(&self, d: &[F::Element], exponents: &[(usize, usize)]) {
+        let mut cache = self.denominators.write().unwrap();
+        if cache.len() >= DENOMINATOR_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(d.to_vec(), exponents.to_vec());
+    }
+
+    /// The index of the monic `factor`, appended if it is new. The caller
+    /// guarantees that a new factor is coprime to the factors with an index
+    /// below `coprime`; the others are checked. Fails if it is constant or
+    /// not coprime to a factor of the basis.
+    ///
+    /// No inverses are computed here: [Self::pair] computes them on first use.
+    fn push(
+        &self,
+        field: &F,
+        factor: Vec<F::Element>,
+        coprime: usize,
+    ) -> Result<usize, PartialFractionError> {
         let mut index = self.index.lock().unwrap();
-        if let Some(&i) = index.get(&factor) {
+        if let Some(&i) = index.positions.get(&factor) {
             return Ok(i);
         }
         let k = self.factors.len();
@@ -603,37 +688,33 @@ impl<F: Field> FactorBasis<F> {
             return Err(PartialFractionError::TooManyFactors);
         }
         let root = (factor.len() == 2).then(|| field.neg(&factor[0]));
-        let mut pairs = Vec::with_capacity(k);
-        for (j, earlier) in self.factors.iter().enumerate() {
-            let pair = match (&root, &earlier.root) {
-                (Some(r), Some(s)) => {
-                    let difference = field.sub(r, s);
-                    if field.is_zero(&difference) {
-                        return Err(PartialFractionError::NotCoprime(j, k));
-                    }
-                    let inverse = field.inv(&difference);
-                    Pair::Linear(if field.is_one(&inverse) {
-                        LinearInverse::One
-                    } else if field.is_one(&field.neg(&inverse)) {
-                        LinearInverse::MinusOne
-                    } else {
-                        LinearInverse::Other(inverse)
-                    })
-                }
-                _ => Pair::General(
-                    dense::inverse_mod(field, &factor, &earlier.monic)
-                        .ok_or(PartialFractionError::NotCoprime(j, k))?,
-                    dense::inverse_mod(field, &earlier.monic, &factor)
-                        .ok_or(PartialFractionError::NotCoprime(j, k))?,
-                ),
-            };
-            pairs.push(pair);
+        // Distinct monic linear factors are coprime, so a linear factor is
+        // only checked against the nonlinear ones, at its root.
+        let common = if let Some(r) = &root {
+            let first = index.nonlinear.partition_point(|&j| (j as usize) < coprime);
+            index.nonlinear[first..]
+                .iter()
+                .map(|&j| j as usize)
+                .find(|&j| field.is_zero(&dense::evaluate(field, &self.factors[j].monic, r)))
+        } else {
+            (coprime..k).find(|&j| match &self.factors[j].root {
+                Some(s) => field.is_zero(&dense::evaluate(field, &factor, s)),
+                None => dense::gcd(field, &factor, &self.factors[j].monic).len() > 1,
+            })
+        };
+        if let Some(j) = common {
+            return Err(PartialFractionError::NotCoprime(j, k));
         }
-        index.insert(factor.clone(), k);
+        if root.is_none() {
+            index.nonlinear.push(k as u32);
+        }
+        index.positions.insert(factor.clone(), k);
         let pushed = self.factors.push(Factor {
             monic: factor,
             root,
-            pairs,
+            pairs: (0..k.div_ceil(PAIR_CHUNK))
+                .map(|_| OnceLock::new())
+                .collect(),
         });
         debug_assert_eq!(pushed, k);
         Ok(k)
@@ -828,10 +909,10 @@ where
     /// are factored into monic irreducible factors that seed the basis (their
     /// order fixes the first factor indices); every denominator that later
     /// enters the ring (from a conversion, [Ring::try_inv], [Field::inv] or
-    /// [Field::div]) is trial-divided by the basis. Only the remaining cofactor
-    /// is factored, and its new irreducible factors are appended. Denominator
-    /// decompositions are cached. Sums and products never create new factors, so
-    /// arithmetic never factors.
+    /// [Field::div]) is divided by the known factors. Only the remaining
+    /// cofactor is factored, and its new irreducible factors are appended.
+    /// Recent denominator decompositions are cached. Sums and products never
+    /// create new factors, so arithmetic never factors.
     pub fn new(field: F, variable: Arc<PolyVariable>, hints: &[UnivariatePolynomial<F>]) -> Self {
         let ring = Self::from_monic_factors(field, variable, vec![], Some(factorize::<F>))
             .expect("an empty basis");
@@ -995,7 +1076,7 @@ impl<F: Field> PartialFractionRing<F> {
     ) -> Result<Self, PartialFractionError> {
         let basis = FactorBasis::new(factorizer);
         for (i, f) in factors.into_iter().enumerate() {
-            match basis.push(&field, f) {
+            match basis.push(&field, f, 0) {
                 Ok(j) if j == i => {}
                 // A repeated factor.
                 Ok(j) => return Err(PartialFractionError::NotCoprime(j, i)),
@@ -1016,22 +1097,72 @@ impl<F: Field> PartialFractionRing<F> {
     /// first. With the Factorize adapter, append irreducible remainder factors;
     /// otherwise return None for the general composite-cover path.
     fn denominator_factors(&self, d: &[F::Element]) -> Option<Vec<(usize, usize)>> {
-        if let Some(e) = self.basis.denominators.lock().unwrap().get(d) {
-            return Some(e.clone());
+        if let Some(e) = self.basis.cached(d) {
+            return Some(e);
         }
         let field = &self.field;
-        let mut exponents: Vec<(usize, usize)> = vec![];
-        let mut rest = d.to_vec();
-        // New products and powers of known factors need no factorization.
-        // Concurrent insertions after this snapshot are reconciled by `push`.
-        for i in 0..self.basis.len() {
-            if rest.len() <= 1 {
-                break;
+        let (mut exponents, rest) = self.divide_known_factors(d);
+        if rest.len() > 1 {
+            let factorizer = self.basis.factorizer?;
+            // A linear cofactor is irreducible.
+            let factors = if rest.len() == 2 {
+                vec![(rest, 1)]
+            } else {
+                factorizer(field, &rest)
+            };
+            for (f, m) in factors {
+                // Distinct monic irreducible factors are coprime.
+                let i = self.basis.push(field, f, usize::MAX).ok()?;
+                match exponents.iter_mut().find(|(j, _)| *j == i) {
+                    Some((_, e)) => *e += m,
+                    None => exponents.push((i, m)),
+                }
             }
-            let f = self.basis.monic(i as u32);
+        }
+        exponents.sort_unstable();
+        self.basis.cache(d, &exponents);
+        Some(exponents)
+    }
+
+    /// Divide the monic `d` by the powers of the basis factors that divide it,
+    /// returning their exponents and the cofactor.
+    ///
+    /// Factors of a higher degree than the cofactor are skipped, a linear
+    /// factor `x - r` is tested by evaluating the cofactor at `r`, and the
+    /// scan stops as soon as the cofactor is constant, linear or a basis
+    /// factor. Concurrent insertions after this snapshot are reconciled by
+    /// `push`.
+    fn divide_known_factors(&self, d: &[F::Element]) -> (Vec<(usize, usize)>, Vec<F::Element>) {
+        let field = &self.field;
+        // Whether the scan can stop: the cofactor is constant, a basis factor
+        // (no other factor divides it; it moves into the exponents) or linear
+        // (only itself divides it).
+        let done = |rest: &mut Vec<F::Element>, exponents: &mut Vec<(usize, usize)>| {
+            if rest.len() <= 1 {
+                return true;
+            }
+            if let Some(j) = self.basis.find(rest) {
+                exponents.push((j, 1));
+                *rest = vec![field.one()];
+                return true;
+            }
+            rest.len() == 2
+        };
+        let mut exponents = vec![];
+        let mut rest = d.to_vec();
+        if done(&mut rest, &mut exponents) {
+            return (exponents, rest);
+        }
+        for i in 0..self.basis.len() {
+            let f = &self.basis.factors[i];
             let mut e = 0;
-            while rest.len() >= f.len() {
-                let (q, r) = dense::divrem_monic(field, &rest, f);
+            while rest.len() >= f.monic.len() {
+                if let Some(root) = &f.root
+                    && !field.is_zero(&dense::evaluate(field, &rest, root))
+                {
+                    break;
+                }
+                let (q, r) = dense::divrem_monic(field, &rest, &f.monic);
                 if !r.is_empty() {
                     break;
                 }
@@ -1040,26 +1171,12 @@ impl<F: Field> PartialFractionRing<F> {
             }
             if e > 0 {
                 exponents.push((i, e));
-            }
-        }
-        if rest.len() > 1 {
-            let factorizer = self.basis.factorizer?;
-            for (f, m) in factorizer(field, &rest) {
-                // Irreducible factors are coprime to every other factor.
-                let i = self.basis.push(field, f).ok()?;
-                match exponents.iter_mut().find(|(j, _)| *j == i) {
-                    Some((_, e)) => *e += m,
-                    None => exponents.push((i, m)),
+                if done(&mut rest, &mut exponents) {
+                    break;
                 }
             }
         }
-        exponents.sort_unstable();
-        self.basis
-            .denominators
-            .lock()
-            .unwrap()
-            .insert(d.to_vec(), exponents.clone());
-        Some(exponents)
+        (exponents, rest)
     }
 
     /// The position of `variable` in the variables of `p`, checking that `p`
@@ -2177,7 +2294,7 @@ impl<F: Field> PartialFractionRing<F> {
             if g_root.is_some() && degree == 1 {
                 // a_i / ((x - r)^i (x - s)) with t = s - r:
                 // a'_e = -a_e / t, a'_i = (a'_(i+1) - a_i) / t, residue at s: -a'_1.
-                let (d, negated) = basis.inverse_difference(g, chain.factor);
+                let (d, negated) = basis.inverse_difference(field, g, chain.factor);
                 let block = &mut a.coefficients[offset..offset + e];
                 descend_linear(field, block, d, negated);
                 let a_1 = block[0].clone();
@@ -2207,7 +2324,7 @@ impl<F: Field> PartialFractionRing<F> {
         let field = &self.field;
         let hm = self.basis.monic(h);
         let gm = self.basis.monic(g);
-        let inverse = self.basis.inverse_mod(g, h);
+        let inverse = self.basis.inverse_mod(field, g, h);
         let DivisionWorkspace { carry, s, b, t } = w;
         carry.clear();
         for block in a.chunks_exact_mut(hm.len() - 1).rev() {
@@ -2356,20 +2473,23 @@ impl<F: Field> PartialFractionRing<F> {
             // Reduce before adding new composite blocks or covering proper
             // divisors of existing blocks.
             let g = dense::gcd(field, &n, &d);
-            n = dense::divrem_monic(field, &n, &g).0;
-            d = dense::divrem_monic(field, &d, &g).0;
+            if g.len() > 1 {
+                n = dense::divrem_monic(field, &n, &g).0;
+                d = dense::divrem_monic(field, &d, &g).0;
+            }
+            // An unchanged denominator has been tested against the basis.
             if d.len() == 1 {
                 vec![]
+            } else if g.len() > 1
+                && let Some(exponents) = self.denominator_factors(&d)
+            {
+                exponents
             } else {
-                if let Some(exponents) = self.denominator_factors(&d) {
-                    exponents
-                } else {
-                    // Localization at a composite factor also inverts each
-                    // of its divisors: 1/g = (f/g)/f when g divides f.
-                    let (exponents, multiplier) = self.extend_denominator_cover(&d)?;
-                    n = dense::mul(field, &n, &multiplier);
-                    exponents
-                }
+                // Localization at a composite factor also inverts each
+                // of its divisors: 1/g = (f/g)/f when g divides f.
+                let (exponents, multiplier) = self.extend_denominator_cover(&d)?;
+                n = dense::mul(field, &n, &multiplier);
+                exponents
             }
         };
         let mut a = self.element_from_dense(n);
@@ -2399,15 +2519,24 @@ impl<F: Field> PartialFractionRing<F> {
         let mut multiplier = vec![field.one()];
         let mut exponents = vec![];
         for i in 0..self.basis.len() {
-            let f = self.basis.monic(i as u32);
+            let f = &self.basis.factors[i];
             let mut e = 0;
             while rest.len() > 1 {
-                let g = dense::gcd(field, &rest, f);
-                if g.len() <= 1 {
-                    break;
+                if let Some(root) = &f.root {
+                    // The gcd with a linear block is the block or one.
+                    if !field.is_zero(&dense::evaluate(field, &rest, root)) {
+                        break;
+                    }
+                    rest = dense::divrem_monic(field, &rest, &f.monic).0;
+                } else {
+                    let g = dense::gcd(field, &rest, &f.monic);
+                    if g.len() <= 1 {
+                        break;
+                    }
+                    rest = dense::divrem_monic(field, &rest, &g).0;
+                    let cofactor = dense::divrem_monic(field, &f.monic, &g).0;
+                    multiplier = dense::mul(field, &multiplier, &cofactor);
                 }
-                rest = dense::divrem_monic(field, &rest, &g).0;
-                multiplier = dense::mul(field, &multiplier, &dense::divrem_monic(field, f, &g).0);
                 e += 1;
             }
             if e > 0 {
@@ -2426,9 +2555,11 @@ impl<F: Field> PartialFractionRing<F> {
         d: &[F::Element],
     ) -> Result<(Vec<(usize, usize)>, Vec<F::Element>), PartialFractionError> {
         loop {
+            // A remainder is coprime to the factors that the cover tries.
+            let coprime = self.basis.len();
             let (mut exponents, multiplier, rest) = self.denominator_cover_parts(d);
             if rest.len() > 1 {
-                match self.basis.push(&self.field, rest) {
+                match self.basis.push(&self.field, rest, coprime) {
                     Ok(i) => exponents.push((i, 1)),
                     // Another thread appended an overlapping block after our
                     // snapshot. Recompute the cover against the enlarged basis.
@@ -2437,11 +2568,7 @@ impl<F: Field> PartialFractionRing<F> {
                 }
             }
             if multiplier.len() == 1 && self.field.is_one(&multiplier[0]) {
-                self.basis
-                    .denominators
-                    .lock()
-                    .unwrap()
-                    .insert(d.to_vec(), exponents.clone());
+                self.basis.cache(d, &exponents);
             }
             return Ok((exponents, multiplier));
         }
