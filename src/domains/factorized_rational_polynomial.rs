@@ -436,12 +436,12 @@ fn prepare_denominators<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExpone
                 .checked_mul(multiplicity)
                 .expect("denominator factor exponent overflow");
             while power != 0 {
-                let gcd = num.gcd(&base);
+                let (gcd, num_red, rest) = num.gcd_with_cofactors_cow(&base);
                 if gcd.is_one() {
                     break;
                 }
-                *num = &*num / &gcd;
-                let rest = &base / &gcd;
+                let (num_red, rest) = (num_red.into_owned(), rest.into_owned());
+                *num = num_red;
                 if !rest.is_one() {
                     remaining.push((rest, 1));
                 }
