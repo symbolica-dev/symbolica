@@ -1844,6 +1844,114 @@ impl PythonPolynomial {
         })
     }
 
+    #[doc = reconstruction::polynomial_reconstruct_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = false, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes,
+            max_time,
+            degree_race,
+            denominator_hints: None,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let (poly, stats) = reconstruction::reconstruct::<
+            MultivariatePolynomial<RationalField, u16>,
+        >(py, &Q, &black_box, variables, settings, |py, poly| {
+            Self { poly }.into_py_any(py)
+        })?;
+        reconstruction::output(py, Self { poly }, &stats, return_stats)
+    }
+
+    #[doc = reconstruction::polynomial_reconstruct_multiple_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = false, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_multiple(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes,
+            max_time,
+            degree_race,
+            denominator_hints: None,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let results = reconstruction::reconstruct_multiple::<
+            MultivariatePolynomial<RationalField, u16>,
+        >(py, &Q, &black_box, variables, settings, |py, poly| {
+            Self { poly }.into_py_any(py)
+        })?;
+        reconstruction::multiple_output(py, results, |poly| Self { poly }, return_stats)
+    }
+
     /// Convert the coefficients of the polynomial to a number field defined by the minimal polynomial `minimal_poly`.
     ///
     /// Examples
@@ -3257,6 +3365,122 @@ impl PythonFiniteFieldPolynomial {
             .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
 
         Ok(Self { poly: e })
+    }
+
+    #[doc = reconstruction::finite_field_polynomial_reconstruct_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, prime, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_time = None, degree_race = false, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        prime: u64,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let field = reconstruction::prime_field(prime)?;
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes: None,
+            max_time,
+            degree_race,
+            denominator_hints: None,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let (poly, stats) = reconstruction::reconstruct::<MultivariatePolynomial<Zp64, u16>>(
+            py,
+            &field,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::output(py, Self { poly }, &stats, return_stats)
+    }
+
+    #[doc = reconstruction::finite_field_polynomial_reconstruct_multiple_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, prime, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_time = None, degree_race = false, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_multiple(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        prime: u64,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let field = reconstruction::prime_field(prime)?;
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes: None,
+            max_time,
+            degree_race,
+            denominator_hints: None,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let results = reconstruction::reconstruct_multiple::<MultivariatePolynomial<Zp64, u16>>(
+            py,
+            &field,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::multiple_output(py, results, |poly| Self { poly }, return_stats)
     }
 
     /// Convert the polynomial to an expression.
@@ -8451,7 +8675,7 @@ impl PythonRationalPolynomial {
     /// ZeroDivisionError
     ///     If the denominator vanishes modulo `prime`.
     pub fn to_finite_field(&self, prime: u64) -> PyResult<PythonFiniteFieldRationalPolynomial> {
-        let field = prime_field(prime)?;
+        let field = reconstruction::prime_field(prime)?;
         let den = self
             .poly
             .denominator
@@ -8542,21 +8766,129 @@ impl PythonRationalPolynomial {
         Ok(Self { poly: e })
     }
 
+    #[doc = reconstruction::rational_polynomial_reconstruct_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = false, denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        denominator_hints: Option<Vec<reconstruction::DenominatorHint>>,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes,
+            max_time,
+            degree_race,
+            denominator_hints,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let (poly, stats) = reconstruction::reconstruct::<RationalPolynomial<IntegerRing, u16>>(
+            py,
+            &Z,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::output(py, Self { poly }, &stats, return_stats)
+    }
+
+    #[doc = reconstruction::rational_polynomial_reconstruct_multiple_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = false, denominator_hints = None, output_denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_multiple(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        denominator_hints: Option<Vec<reconstruction::DenominatorHint>>,
+        output_denominator_hints: Option<
+            std::collections::BTreeMap<i64, Vec<reconstruction::DenominatorHint>>,
+        >,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes,
+            max_time,
+            degree_race,
+            denominator_hints,
+            output_denominator_hints,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let results = reconstruction::reconstruct_multiple::<RationalPolynomial<IntegerRing, u16>>(
+            py,
+            &Z,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::multiple_output(py, results, |poly| Self { poly }, return_stats)
+    }
+
     /// Convert the polynomial to an expression.
     pub fn to_expression(&self) -> PyResult<PythonExpression> {
         Ok(self.poly.to_expression().into())
     }
-}
-
-/// The finite field with modulus `prime`, or a `ValueError` if `prime` is not
-/// an odd prime.
-fn prime_field(prime: u64) -> PyResult<Zp64> {
-    if prime < 3 || prime.is_multiple_of(2) || !Integer::from(prime).is_prime(1) {
-        return Err(exceptions::PyValueError::new_err(format!(
-            "the modulus must be an odd prime, not {prime}"
-        )));
-    }
-    Ok(Zp64::new(prime))
 }
 
 /// The error for a rational polynomial whose denominator is zero modulo `prime`.
@@ -9241,13 +9573,134 @@ impl PythonFiniteFieldRationalPolynomial {
             var_name_map.push((*v).into());
         }
 
-        let field = prime_field(prime)?;
+        let field = reconstruction::prime_field(prime)?;
         let e = Token::parse(arg, ParseSettings::polynomial())
             .map_err(|e: String| exceptions::PyValueError::new_err(e.to_string()))?
             .to_rational_polynomial(&field, &field, &Arc::new(var_map), &var_name_map)
             .map_err(|e| rational_polynomial_parse_error(&e, || vanishing_denominator(prime)))?;
 
         Ok(Self { poly: e })
+    }
+
+    #[doc = reconstruction::finite_field_rational_polynomial_reconstruct_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, prime, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_time = None, degree_race = false, denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        prime: u64,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        denominator_hints: Option<Vec<reconstruction::DenominatorHint>>,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let field = reconstruction::prime_field(prime)?;
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes: None,
+            max_time,
+            degree_race,
+            denominator_hints,
+            output_denominator_hints: None,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let (poly, stats) = reconstruction::reconstruct::<RationalPolynomial<Zp64, u16>>(
+            py,
+            &field,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::output(py, Self { poly }, &stats, return_stats)
+    }
+
+    #[doc = reconstruction::finite_field_rational_polynomial_reconstruct_multiple_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, variables, prime, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_time = None, degree_race = false, denominator_hints = None, output_denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_multiple(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        variables: Vec<PythonExpression>,
+        prime: u64,
+        method: &str,
+        seed: Option<u64>,
+        verification_points: i64,
+        initial_degree_bound: Option<i64>,
+        max_degree: Option<i64>,
+        bma_degree_bounds: Option<Vec<i64>>,
+        max_probes: Option<i64>,
+        max_attempts: Option<i64>,
+        max_time: Option<f64>,
+        degree_race: bool,
+        denominator_hints: Option<Vec<reconstruction::DenominatorHint>>,
+        output_denominator_hints: Option<
+            std::collections::BTreeMap<i64, Vec<reconstruction::DenominatorHint>>,
+        >,
+        batch: bool,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let field = reconstruction::prime_field(prime)?;
+        let settings = reconstruction::Settings {
+            method: method.to_owned(),
+            seed,
+            verification_points,
+            initial_degree_bound,
+            max_degree,
+            bma_degree_bounds,
+            max_probes,
+            max_attempts,
+            max_primes: None,
+            max_time,
+            degree_race,
+            denominator_hints,
+            output_denominator_hints,
+            batch,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+        };
+        let results = reconstruction::reconstruct_multiple::<RationalPolynomial<Zp64, u16>>(
+            py,
+            &field,
+            &black_box,
+            variables,
+            settings,
+            |py, poly| Self { poly }.into_py_any(py),
+        )?;
+        reconstruction::multiple_output(py, results, |poly| Self { poly }, return_stats)
     }
 
     /// Convert the rational polynomial to an expression.
