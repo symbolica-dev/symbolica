@@ -1,7 +1,6 @@
 //! Rational polynomial field.
 
 use std::{
-    borrow::Cow,
     cmp::Ordering,
     fmt::{Display, Error},
     marker::PhantomData,
@@ -26,6 +25,7 @@ use crate::{
         univariate::UnivariatePolynomial,
     },
     printer::{PrintOptions, PrintState},
+    utils::{group_by_hash, thread_local_hash_state},
 };
 
 use super::{
@@ -399,12 +399,7 @@ where
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have positive leading coefficient
@@ -492,12 +487,7 @@ impl<E: PositiveExponent> FromNumeratorAndDenominator<IntegerRing, IntegerRing, 
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have positive leading coefficient
@@ -536,12 +526,7 @@ where
             }
         } else {
             if do_gcd {
-                let gcd = num.gcd(&den);
-
-                if !gcd.is_one() {
-                    num = num / &gcd;
-                    den = den / &gcd;
-                }
+                (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
             // normalize denominator to have leading coefficient of one
@@ -733,7 +718,6 @@ where
 
         let v = Arc::new(variables.to_vec());
         let field = RationalPolynomialField::new(self.numerator.ring().clone());
-        let mut poly = MultivariatePolynomial::new(&field, Some(hm.len()), v);
 
         if !ignore_denominator {
             let denom = RationalPolynomial::from_num_den(
@@ -749,11 +733,20 @@ where
             }
         }
 
+        // the terms come from a hash map, so sort them once
+        let mut coefficients = Vec::with_capacity(hm.len());
+        let mut exponents = Vec::with_capacity(hm.len() * variables.len());
         for (exp, coeff) in hm {
-            poly.append_monomial(coeff, &exp);
+            coefficients.push(coeff);
+            exponents.extend(exp);
         }
 
-        Ok(poly)
+        Ok(MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            exponents,
+            v,
+            &field,
+        ))
     }
 
     // Convert from a univariate polynomial with rational polynomial coefficients to a rational polynomial.
@@ -958,6 +951,14 @@ where
             denominator: num.one(),
             numerator: num,
         }
+    }
+
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    fn sum<I>(&self, elements: I) -> Self::Element
+    where
+        I: IntoIterator<Item = Self::Element>,
+    {
+        RationalPolynomial::sum(elements).unwrap_or_else(|| self.zero())
     }
 
     fn one(&self) -> Self::Element {
@@ -1165,40 +1166,130 @@ where
             );
         }
 
-        let denom_gcd = self.denominator.gcd(&other.denominator);
-
-        let mut a_denom_red = Cow::Borrowed(&self.denominator);
-        let mut b_denom_red = Cow::Borrowed(&other.denominator);
-
-        if !denom_gcd.is_one() {
-            a_denom_red = Cow::Owned(&self.denominator / &denom_gcd);
-            b_denom_red = Cow::Owned(&other.denominator / &denom_gcd);
-        }
+        let (denom_gcd, a_denom_red, b_denom_red) =
+            self.denominator.gcd_with_cofactors_cow(&other.denominator);
 
         let num1 = &self.numerator * &b_denom_red;
         let num2 = &other.numerator * &a_denom_red;
-        let mut num = num1 + num2;
+        let num = num1 + num2;
 
-        // prefer small * large over medium * medium sized polynomials
-        let mut den = if self.denominator.nterms() > other.denominator.nterms()
-            && self.denominator.nterms() > a_denom_red.nterms()
-        {
-            b_denom_red.as_ref() * &self.denominator
+        // a common factor of the numerator and the denominator divides `denom_gcd`
+        let (g, num, denom_gcd_red) = num.into_gcd_with_cofactors(denom_gcd);
+
+        let den = if g.is_one() {
+            // prefer small * large over medium * medium sized polynomials
+            if self.denominator.nterms() > other.denominator.nterms()
+                && self.denominator.nterms() > a_denom_red.nterms()
+            {
+                b_denom_red.as_ref() * &self.denominator
+            } else {
+                a_denom_red.as_ref() * &other.denominator
+            }
         } else {
-            a_denom_red.as_ref() * &other.denominator
+            // den / g = a_denom_red * b_denom_red * (denom_gcd / g); multiply the smallest first
+            let mut factors = [a_denom_red.as_ref(), b_denom_red.as_ref(), &denom_gcd_red];
+            factors.sort_by_key(|f| f.nterms());
+            &(factors[0] * factors[1]) * factors[2]
         };
-
-        let g = num.gcd(&denom_gcd);
-
-        if !g.is_one() {
-            num = num / &g;
-            den = den / &g;
-        }
 
         RationalPolynomial {
             numerator: num,
             denominator: den,
         }
+    }
+}
+
+impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> RationalPolynomial<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+{
+    /// Add all rational functions at once. The numerators of summands with the
+    /// same denominator are added in one pass and reduced with one gcd, and the
+    /// sums for distinct denominators are added pairwise in a balanced tree,
+    /// instead of adding every summand to a growing sum.
+    /// The variable maps are unified as in [`Self::unify_variables_list`].
+    /// Returns `None` if there are no summands.
+    pub fn sum(terms: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut terms = terms.into_iter().collect::<Vec<_>>();
+        if terms.len() <= 2 {
+            let last = terms.pop()?;
+            return Some(match terms.pop() {
+                Some(first) => &first + &last,
+                None => last,
+            });
+        }
+
+        Self::unify_variables_list(&mut terms);
+
+        // Denominators are normalized, so equal denominators compare equal. They also
+        // share one variable map now, so equal denominators have equal hashes.
+        let state = thread_local_hash_state();
+        let groups = group_by_hash(
+            terms,
+            |t| state.hash_one(&t.denominator),
+            |a, b| a.denominator == b.denominator,
+        );
+
+        let mut sums = groups
+            .into_iter()
+            .map(|group| {
+                let mut group = group.into_iter();
+                let first = group.next().unwrap();
+                if group.len() == 0 {
+                    return first;
+                }
+                let denominator = first.denominator;
+                let numerators = std::iter::once(first.numerator).chain(group.map(|t| t.numerator));
+                let ring = denominator.ring().clone();
+                let numerator = MultivariatePolynomial::sum(numerators).unwrap();
+                RationalPolynomial::from_num_den(numerator, denominator, &ring, true)
+            })
+            .collect::<Vec<_>>();
+
+        while sums.len() > 1 {
+            let mut next = Vec::with_capacity(sums.len().div_ceil(2));
+            let mut sums_iter = sums.into_iter();
+            while let Some(a) = sums_iter.next() {
+                next.push(match sums_iter.next() {
+                    Some(b) => &a + &b,
+                    None => a,
+                });
+            }
+            sums = next;
+        }
+        sums.pop()
+    }
+}
+
+impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> std::iter::Sum
+    for RationalPolynomial<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+{
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the rational polynomial field to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        RationalPolynomial::sum(iter).expect("cannot add an empty iterator of rational polynomials")
+    }
+}
+
+impl<'a, R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> std::iter::Sum<&'a Self>
+    for RationalPolynomial<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+{
+    /// Add the rational functions at once using [`RationalPolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the rational polynomial field to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+        iter.cloned().sum()
     }
 }
 
@@ -1250,31 +1341,13 @@ where
             return &a * &b;
         }
 
-        let gcd1 = self.numerator.gcd(&other.denominator);
-        let gcd2 = self.denominator.gcd(&other.numerator);
+        // the cofactors borrow the inputs when the gcds are one
+        let (_, num1, den2) = self.numerator.gcd_with_cofactors_cow(&other.denominator);
+        let (_, den1, num2) = self.denominator.gcd_with_cofactors_cow(&other.numerator);
 
-        if gcd1.is_one() {
-            if gcd2.is_one() {
-                RationalPolynomial {
-                    numerator: &self.numerator * &other.numerator,
-                    denominator: &self.denominator * &other.denominator,
-                }
-            } else {
-                RationalPolynomial {
-                    numerator: &self.numerator * &(&other.numerator / &gcd2),
-                    denominator: (&self.denominator / &gcd2) * &other.denominator,
-                }
-            }
-        } else if gcd2.is_one() {
-            RationalPolynomial {
-                numerator: (&self.numerator / &gcd1) * &other.numerator,
-                denominator: &self.denominator * &(&other.denominator / &gcd1),
-            }
-        } else {
-            RationalPolynomial {
-                numerator: (&self.numerator / &gcd1) * &(&other.numerator / &gcd2),
-                denominator: (&self.denominator / &gcd2) * &(&other.denominator / &gcd1),
-            }
+        RationalPolynomial {
+            numerator: num1.as_ref() * num2.as_ref(),
+            denominator: den1.as_ref() * den2.as_ref(),
         }
     }
 }
@@ -2258,5 +2331,38 @@ mod test {
             assert!(exponent <= *multiplicity);
             assert!(denominator.denominator.is_one());
         }
+    }
+
+    #[test]
+    fn sum_groups_repeated_denominators_like_addition() {
+        let term = |s: String| -> RationalPolynomial<_, u16> {
+            parse!(s.as_str()).to_rational_polynomial(&Q, &Z, None)
+        };
+
+        // 50 distinct denominators, each at six non-consecutive positions
+        let mut terms = (0..300)
+            .map(|i| term(format!("{}/(x+{})", i % 7 + 1, i % 50)))
+            .collect::<Vec<_>>();
+        // a group that sums to zero, a group whose numerators add up to its denominator,
+        // and constant denominators
+        terms.extend(
+            [
+                "x/(x+60)",
+                "1/(x+60)",
+                "-x/(x+60)",
+                "-1/(x+60)",
+                "x/(x+61)",
+                "61/(x+61)",
+                "x/3",
+                "x/6",
+                "1/3",
+            ]
+            .map(|s| term(s.to_string())),
+        );
+
+        let folded = terms[1..]
+            .iter()
+            .fold(terms[0].clone(), |sum, term| &sum + term);
+        assert_eq!(RationalPolynomial::sum(terms).unwrap(), folded);
     }
 }

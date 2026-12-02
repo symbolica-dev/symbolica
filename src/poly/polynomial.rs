@@ -619,6 +619,14 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
         MultivariatePolynomial::new(&self.ring, None, Arc::new(vec![]))
     }
 
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    fn sum<I>(&self, elements: I) -> Self::Element
+    where
+        I: IntoIterator<Item = Self::Element>,
+    {
+        MultivariatePolynomial::sum(elements).unwrap_or_else(|| self.zero())
+    }
+
     #[inline]
     fn one(&self) -> Self::Element {
         self.zero().one()
@@ -721,8 +729,10 @@ impl<R: SampleableRing, E: Exponent> SampleableRing for PolynomialRing<R, E> {
         );
 
         let term_count = rng.random_range(policy.term_count.clone());
-        let mut polynomial =
-            MultivariatePolynomial::new(&self.ring, Some(term_count), policy.variables.clone());
+
+        // the terms are random, so sort them once
+        let mut coefficients = Vec::with_capacity(term_count);
+        let mut all_exponents = Vec::with_capacity(term_count * policy.variables.len());
         for _ in 0..term_count {
             let coefficient = self.ring.sample(rng, &policy.coefficient);
             let exponents = policy
@@ -736,10 +746,16 @@ impl<R: SampleableRing, E: Exponent> SampleableRing for PolynomialRing<R, E> {
                     )
                 })
                 .collect::<Vec<_>>();
-            polynomial.append_monomial(coefficient, &exponents);
+            coefficients.push(coefficient);
+            all_exponents.extend(exponents);
         }
 
-        polynomial
+        MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            all_exponents,
+            policy.variables.clone(),
+            &self.ring,
+        )
     }
 }
 
@@ -1387,6 +1403,30 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
 
         let exp = |i: usize| &self.exponents[i * nvars..(i + 1) * nvars];
         if (1..nterms).all(|i| O::cmp(exp(i - 1), exp(i)).is_le()) {
+            if merge {
+                self.merge_sorted_terms();
+            }
+            return;
+        }
+
+        if nterms <= 16 {
+            // insertion sort in place, which avoids the allocations below for small inputs
+            for i in 1..nterms {
+                let mut j = i;
+                while j > 0
+                    && O::cmp(
+                        &self.exponents[(j - 1) * nvars..j * nvars],
+                        &self.exponents[j * nvars..(j + 1) * nvars],
+                    )
+                    .is_gt()
+                {
+                    self.coefficients.swap(j - 1, j);
+                    let (left, right) = self.exponents.split_at_mut(j * nvars);
+                    left[(j - 1) * nvars..].swap_with_slice(&mut right[..nvars]);
+                    j -= 1;
+                }
+            }
+
             if merge {
                 self.merge_sorted_terms();
             }
@@ -2279,6 +2319,32 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> Add<&MultivariatePolynomial<F, E, O
     }
 }
 
+impl<F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum for MultivariatePolynomial<F, E, O> {
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the polynomial ring to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        MultivariatePolynomial::sum(iter).expect("cannot add an empty iterator of polynomials")
+    }
+}
+
+impl<'a, F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum<&'a Self>
+    for MultivariatePolynomial<F, E, O>
+{
+    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the iterator is empty, as the coefficient ring of the sum is unknown.
+    /// Use [`Ring::sum`] of the polynomial ring to obtain zero for an empty sum.
+    fn sum<I: Iterator<Item = &'a Self>>(iter: I) -> Self {
+        iter.cloned().sum()
+    }
+}
+
 impl<F: Ring, E: Exponent, O: MonomialOrder> Sub for MultivariatePolynomial<F, E, O> {
     type Output = Self;
 
@@ -2692,7 +2758,9 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
     /// Kronecker map all variables starting from `start_index` using the powers given in `powers`:
     /// `x_i -> x_{start_index}^powers[i - start_index]` for `i > start_index`.
     pub fn kronecker_map(&self, powers: &[E], start_index: usize) -> Self {
-        let mut res = self.zero_with_capacity(self.nterms());
+        // the later variables become the most significant digits, so the terms are out of order
+        let mut coefficients = Vec::with_capacity(self.nterms());
+        let mut exponents = Vec::with_capacity(self.exponents.len());
         let mut new_exponents = vec![E::zero(); self.nvars()];
         for a in self {
             new_exponents[..(start_index + 1)].copy_from_slice(&a.exponents[..(start_index + 1)]);
@@ -2700,14 +2768,17 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
             for (i, e) in a.exponents.iter().skip(start_index + 1).enumerate() {
                 new_exponents[start_index] += powers[i] * *e;
             }
-            res.append_monomial_nonzero(a.coefficient.clone(), &new_exponents);
+            coefficients.push(a.coefficient.clone());
+            exponents.extend_from_slice(&new_exponents);
         }
-        res
+        Self::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Invert a Kronecker map.
     pub fn kronecker_inv_map(&self, powers: &[E], start_index: usize) -> Self {
-        let mut res = self.zero_with_capacity(self.nterms());
+        // decoding gives the variables after `start_index` in colexicographic order
+        let mut coefficients = Vec::with_capacity(self.nterms());
+        let mut exponents = Vec::with_capacity(self.exponents.len());
         let mut new_exponents = vec![E::zero(); self.nvars()];
         for a in self {
             new_exponents[..start_index].copy_from_slice(&a.exponents[..start_index]);
@@ -2724,9 +2795,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
                 new_exponents[i] = total % powers[i - start_index];
                 new_exponents[i] = new_exponents[i] / powers[i - start_index - 1];
             }
-            res.append_monomial_nonzero(a.coefficient.clone(), &new_exponents);
+            coefficients.push(a.coefficient.clone());
+            exponents.extend_from_slice(&new_exponents);
         }
-        res
+        Self::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Create a polynomial from an unordered list of coefficients and flattened exponents.
@@ -2740,8 +2812,41 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
         Self::fill_coefficient_list(poly, coefficients, exponents)
     }
 
-    /// Fill an empty polynomial, preserving its context.
-    fn fill_coefficient_list(
+    /// Add all polynomials at once. The terms of all summands are sorted and
+    /// merged in one pass, instead of merging every summand into a growing sum.
+    /// The variable maps are unified as in [`Self::unify_variables_list`].
+    /// Returns `None` if there are no summands.
+    pub fn sum(polys: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut polys = polys.into_iter().collect::<Vec<_>>();
+        if polys.len() <= 2 {
+            let last = polys.pop()?;
+            return Some(match polys.pop() {
+                Some(first) => first + last,
+                None => last,
+            });
+        }
+
+        for p in &polys[1..] {
+            assert_eq!(polys[0].ring(), p.ring());
+        }
+
+        Self::unify_variables_list(&mut polys);
+        let nterms = polys.iter().map(|p| p.nterms()).sum::<usize>();
+        let mut polys = polys.into_iter();
+        let mut sum = polys.next().unwrap();
+        sum.coefficients.reserve(nterms - sum.nterms());
+        sum.exponents.reserve((nterms - sum.nterms()) * sum.nvars());
+        for p in polys {
+            sum.coefficients.extend(p.coefficients);
+            sum.exponents.extend(p.exponents);
+        }
+        sum.sort_terms(true);
+        Some(sum)
+    }
+
+    /// Fill an empty polynomial with an unordered list of coefficients and flattened exponents,
+    /// preserving its context. Equal monomials are added and zero coefficients are removed.
+    pub(crate) fn fill_coefficient_list(
         mut poly: Self,
         coefficients: Vec<F::Element>,
         exponents: Vec<E>,
@@ -3300,23 +3405,60 @@ impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
             return self.replace(n, &v.lcoeff());
         }
 
-        let mut res = self.zero_with_capacity(self.nterms());
+        // write self = sum_d c_d * x_n^d and compute sum_d c_d * v^d, multiplying each
+        // c_d by a cached power of v and sorting the terms of all products once
+        let mut parts: Vec<(usize, Self)> = vec![];
+
+        // index the parts by degree directly, unless the degrees are sparse
+        let max_degree = self.degree(n).to_u32() as usize;
+        let mut dense_index = if max_degree <= 4 * self.nterms() + 16 {
+            vec![usize::MAX; max_degree + 1]
+        } else {
+            vec![]
+        };
+        let mut sparse_index: HashMap<usize, usize> = HashMap::default();
+
         let mut exp = vec![E::zero(); self.nvars()];
         for t in self {
-            if t.exponents[n] == E::zero() {
-                res.append_monomial_nonzero(t.coefficient.clone(), &t.exponents[..self.nvars()]);
-                continue;
+            let d = t.exponents[n].to_u32() as usize;
+            let index = if dense_index.is_empty() {
+                *sparse_index.entry(d).or_insert(parts.len())
+            } else {
+                if dense_index[d] == usize::MAX {
+                    dense_index[d] = parts.len();
+                }
+                dense_index[d]
+            };
+            if index == parts.len() {
+                parts.push((d, self.zero()));
             }
 
+            // the terms with the same power of x_n are in lex order, so every part stays sorted
             exp.copy_from_slice(t.exponents);
             exp[n] = E::zero();
-
-            // TODO: cache v^e
-            res = res
-                + (&v.pow(t.exponents[n].to_i32() as usize)
-                    * &self.monomial(t.coefficient.clone(), exp.clone()));
+            let part = &mut parts[index].1;
+            part.coefficients.push(t.coefficient.clone());
+            part.exponents.extend_from_slice(&exp);
         }
-        res
+
+        parts.sort_unstable_by_key(|(d, _)| *d);
+
+        let mut coefficients = vec![];
+        let mut exponents = vec![];
+        let mut power = self.one();
+        let mut power_degree = 0;
+        for (d, part) in parts {
+            if d > power_degree {
+                power = &power * &v.pow(d - power_degree);
+                power_degree = d;
+            }
+
+            let product = if d == 0 { part } else { &part * &power };
+            coefficients.extend(product.coefficients);
+            exponents.extend(product.exponents);
+        }
+
+        Self::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Replace all variables except `v` in the polynomial by elements from
@@ -3352,15 +3494,16 @@ impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
                 .or_insert(c);
         }
 
-        let mut res = self.zero();
+        // the terms come from a hash map, so sort them once
+        let mut coefficients = Vec::with_capacity(tm.len());
+        let mut exponents = Vec::with_capacity(tm.len() * self.nvars());
         let mut e = vec![E::zero(); self.nvars()];
         for (k, c) in tm {
             e[v] = k;
-            res.append_monomial(c, &e);
-            e[v] = E::zero();
+            coefficients.push(c);
+            exponents.extend_from_slice(&e);
         }
-
-        res
+        Self::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Shift a variable `var` to `var+shift`.
@@ -5746,8 +5889,8 @@ impl<F: EuclideanDomain, E: PositiveExponent> MultivariatePolynomial<F, E, LexOr
         let polys = self.to_multivariate_polynomial_list(&[var_index], false);
 
         // TODO: remove the variable from the variable map?
-        let mut poly =
-            MultivariatePolynomial::new(field, self.nterms().into(), self.variables().clone());
+        let mut coefficients = Vec::with_capacity(polys.len());
+        let mut exponents = Vec::with_capacity(polys.len() * self.nvars());
         for (e, c) in polys {
             let mut c2 = MultivariatePolynomial::new(
                 self.ring(),
@@ -5761,9 +5904,17 @@ impl<F: EuclideanDomain, E: PositiveExponent> MultivariatePolynomial<F, E, LexOr
                 .collect();
             c2.coefficients = c.coefficients;
 
-            poly.append_monomial(field.element_from_polynomial(c2), &e);
+            coefficients.push(field.element_from_polynomial(c2));
+            exponents.extend_from_slice(&e);
         }
-        poly
+
+        // the terms come from a hash map, so sort them once
+        MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            exponents,
+            self.variables().clone(),
+            field,
+        )
     }
 }
 
@@ -7730,18 +7881,26 @@ impl<R: EuclideanDomain, E: Exponent> MultivariatePolynomial<AlgebraicExtension<
             (Arc::new(v), p)
         };
 
-        let mut poly =
-            MultivariatePolynomial::new(self.ring().poly().ring(), self.nterms().into(), var_map);
-        let mut exp = vec![E::zero(); poly.nvars()];
+        // the terms are out of order when the variable of the minimal polynomial is not the last one
+        let nvars = var_map.len();
+        let mut coefficients = Vec::with_capacity(self.nterms());
+        let mut exponents = Vec::with_capacity(self.nterms() * nvars);
+        let mut exp = vec![E::zero(); nvars];
         for t in self {
             exp[..self.nvars()].copy_from_slice(t.exponents);
             for t2 in &t.coefficient.poly {
                 exp[var_index] = E::from_i32(t2.exponents[0].to_i32());
-                poly.append_monomial(t2.coefficient.clone(), &exp);
+                coefficients.push(t2.coefficient.clone());
+                exponents.extend_from_slice(&exp);
             }
         }
 
-        poly
+        MultivariatePolynomial::from_coefficient_list(
+            coefficients,
+            exponents,
+            var_map,
+            self.ring().poly().ring(),
+        )
     }
 }
 
@@ -9987,5 +10146,205 @@ mod test {
         let c = b_rev.inverse_univariate(0, 2.into());
         let d = a.exp_mod_univariate_fast(0, 4.into(), &b, &c);
         assert_eq!(d.to_expression(), parse!("367+333*x"));
+    }
+
+    /// Check that the terms are in strictly increasing order and have nonzero coefficients.
+    fn assert_valid<F: Ring, E: Exponent>(p: &MultivariatePolynomial<F, E>) {
+        for i in 1..p.nterms() {
+            assert!(
+                p.exponents(i - 1) < p.exponents(i),
+                "terms out of order: {p}"
+            );
+        }
+        assert!(
+            p.coefficients.iter().all(|c| !p.ring().is_zero(c)),
+            "zero term: {p}"
+        );
+    }
+
+    #[test]
+    fn replace_with_poly_matches_term_by_term_substitution() {
+        let vars = Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]);
+        let f = parse!("x^3*y^2+3*x*y^5-y+7+x^2*z*y^3-2*z^4*y^2+x*z+y^5*z^2-3*x*y^3+y^9")
+            .to_polynomial::<_, u16>(&Z, vars.clone());
+
+        for v in ["x+2*z-1", "y^2-x*y+3", "x*y*z", "-z"] {
+            let v = parse!(v).to_polynomial::<_, u16>(&Z, vars.clone());
+            for n in 0..3 {
+                let mut expected = f.zero();
+                for t in &f {
+                    let mut e = t.exponents.to_vec();
+                    let d = e[n] as usize;
+                    e[n] = 0;
+                    expected = expected + &f.monomial(t.coefficient.clone(), e) * &v.pow(d);
+                }
+
+                let r = f.replace_with_poly(n, &v);
+                assert_valid(&r);
+                assert_eq!(r, expected, "replacing variable {n} by {v}");
+            }
+        }
+
+        let c = f.constant(Integer::from(5));
+        assert_eq!(f.replace_with_poly(1, &c), f.replace(1, &Integer::from(5)));
+        assert!(f.zero().replace_with_poly(1, &f).is_zero());
+    }
+
+    #[test]
+    fn number_field_conversion_sorts_terms() {
+        // the variable of the minimal polynomial comes first, so the terms are not
+        // produced in order
+        let vars = Arc::new(vec![
+            symbol!("a").into(),
+            symbol!("x").into(),
+            symbol!("y").into(),
+        ]);
+        let field = AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        let f = parse!("a*x^2*y+3*x*y^2-a*y^3+x^5+7*a+a*x*y-1/2*x^2*y^2")
+            .to_polynomial::<_, u16>(&Q, vars.clone());
+
+        let g = f.to_number_field(&field);
+        assert_valid(&g);
+        let h = g.from_number_field();
+        assert_valid(&h);
+        assert_eq!(h, f);
+    }
+
+    #[test]
+    fn flatten_sorts_terms() {
+        let vars = Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]);
+        let f = parse!("x^2*y^3*z+3*x*y*z^2-y^2+5+x^4*z^3-2*x*y^4+y*z+x^3*y")
+            .to_polynomial::<_, u16>(&Z, vars.clone());
+
+        for v in 0..3 {
+            let u = f.to_univariate(v);
+            let g = u.clone().flatten();
+            assert_valid(&g);
+            assert_eq!(g, f, "variable {v}");
+
+            // univariate arithmetic leaves zero coefficients without variables in the gaps
+            let g = (&u * &u).flatten();
+            assert_valid(&g);
+            assert_eq!(g, &f * &f, "variable {v}");
+
+            let g = (&u + &u.mul_exp(5)).flatten();
+            assert_valid(&g);
+            let mut x5 = vec![0; 3];
+            x5[v] = 5;
+            assert_eq!(
+                g,
+                &f + &(&f * &f.monomial(Integer::from(1), x5)),
+                "variable {v}"
+            );
+        }
+    }
+
+    #[test]
+    fn rational_polynomial_to_polynomial_sorts_terms() {
+        use crate::domains::rational_polynomial::RationalPolynomial;
+
+        let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let mut sum = String::new();
+        for i in 0..40 {
+            sum.push_str(&format!("+{}*x^{}*y^{}+x*y^{i}", i + 1, i % 7, i));
+        }
+        let r: RationalPolynomial<_, u16> =
+            parse!(format!("({sum})/(1+x)")).to_rational_polynomial(&Z, &Z, Some(vars.clone()));
+
+        let p = r.to_polynomial(&vars[1..], false).unwrap();
+        assert_valid(&p);
+        assert_eq!(p.nterms(), 40);
+
+        // check the coefficient of y^i
+        for t in &p {
+            let i = t.exponents[0] as usize;
+            let expected = parse!(format!("({}*x^{}+x)/(1+x)", i + 1, i % 7));
+            assert_eq!(t.coefficient.to_expression(), expected, "y^{i}");
+        }
+    }
+
+    #[test]
+    fn token_to_polynomial_sorts_terms() {
+        use crate::parser::{ParseSettings, Token};
+
+        let names = ["x".into(), "y".into()];
+        let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let input = "y^3+x^2*y-5+3*x*y+x^4+y-x^2*y+2*x";
+        let p = Token::parse(input, ParseSettings::default())
+            .unwrap()
+            .to_polynomial::<_, u16>(&Z, &vars, &names)
+            .unwrap();
+        assert_valid(&p);
+        assert_eq!(p, parse!(input).to_polynomial(&Z, vars.clone()));
+    }
+
+    #[test]
+    fn kronecker_map_sorts_terms() {
+        let vars = Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]);
+        let f = parse!("x^2*y^3*z+3*x*y*z^2-y^2+5+x^4*z^3-2*x*y^4+y*z+x^3*y-x*z")
+            .to_polynomial::<_, u16>(&Z, vars.clone());
+
+        for start in 0..2 {
+            // the cumulative powers for the variables from `start` on
+            let powers: &[u16] = &[5, 25, 125][..3 - start];
+            let g = f.kronecker_map(powers, start);
+            assert_valid(&g);
+            let h = g.kronecker_inv_map(powers, start);
+            assert_valid(&h);
+            assert_eq!(h, f, "start {start}");
+        }
+    }
+
+    #[test]
+    fn coefficient_list_sorts_small_and_large_inputs() {
+        let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        for n in [0usize, 1, 2, 5, 16, 17, 40] {
+            // descending exponents with repeats and cancellations
+            let mut coefficients = vec![];
+            let mut exponents = vec![];
+            for i in (0..n).rev() {
+                coefficients.push(Integer::from(i as i64 + 1));
+                exponents.extend([(i % 4) as u16, (i / 2) as u16]);
+                coefficients.push(Integer::from(-(i as i64) - 1));
+                exponents.extend([(i % 4) as u16, (i / 2) as u16]);
+                coefficients.push(Integer::from(2));
+                exponents.extend([(i % 3) as u16, 1]);
+            }
+
+            let mut expected = MultivariatePolynomial::<_, u16>::new(&Z, None, vars.clone());
+            for (c, e) in coefficients.iter().zip(exponents.chunks(2)) {
+                expected.append_monomial(c.clone(), e);
+            }
+
+            let p = MultivariatePolynomial::from_coefficient_list(
+                coefficients,
+                exponents,
+                vars.clone(),
+                &Z,
+            );
+            assert_valid(&p);
+            assert_eq!(p, expected, "n = {n}");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sum_rejects_different_coefficient_rings() {
+        // Like `+`, the sum of more than two summands checks that the rings agree.
+        let a = parse!("x").to_polynomial::<_, u16>(&Zp::new(5), None);
+        let b = parse!("x").to_polynomial::<_, u16>(&Zp::new(7), None);
+        MultivariatePolynomial::sum([a.clone(), a, b]);
     }
 }

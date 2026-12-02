@@ -26,6 +26,30 @@ pub(crate) fn thread_local_hash_state() -> ahash::RandomState {
     HASH_STATE.with(Clone::clone)
 }
 
+/// Group the items that are equal according to `eq`, keeping the groups, and the items
+/// within each group, in order of first appearance. Equal items must have equal `hash`.
+/// Each item is only compared with the groups that have the same hash, so the cost is
+/// linear in the number of items instead of proportional to the number of groups.
+pub(crate) fn group_by_hash<T>(
+    items: impl IntoIterator<Item = T>,
+    hash: impl Fn(&T) -> u64,
+    eq: impl Fn(&T, &T) -> bool,
+) -> Vec<Vec<T>> {
+    let mut groups: Vec<Vec<T>> = vec![];
+    let mut buckets: ahash::HashMap<u64, smallvec::SmallVec<[usize; 1]>> =
+        ahash::HashMap::with_hasher(thread_local_hash_state());
+    for item in items {
+        let bucket = buckets.entry(hash(&item)).or_default();
+        if let Some(&g) = bucket.iter().find(|&&g| eq(&groups[g][0], &item)) {
+            groups[g].push(item);
+        } else {
+            bucket.push(groups.len());
+            groups.push(vec![item]);
+        }
+    }
+    groups
+}
+
 /// Find a lexicographically minimal cyclic rotation using a total-order comparator.
 /// Returns zero for an empty slice. Uses O(n) comparisons and O(1) extra space.
 pub(crate) fn minimum_rotation_by<T>(

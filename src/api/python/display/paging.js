@@ -1059,13 +1059,19 @@ function render({ model, el }) {
       clearTimeout(hoverTimer);
       clearTimeout(hideTimer);
     }
-    refitting = true;
     const base = model.get('page');
     applyFontSize(base.font_size);
     if (preservePreview !== true) {
       if (expansion?.action === 'expand_all' && !base.error) showAllLayout = true;
       else if (!expansion || expansion.action === 'collapse') showAllLayout = false;
     }
+    // A hidden or detached host has no used dimensions for comparing layouts.
+    // Keep the page state above and fit the latest page once it has a width.
+    if (!math.clientWidth) {
+      scheduleFit();
+      return;
+    }
+    refitting = true;
     // An explicit Show all must not immediately hide the same detail again
     // through a narrower alternative. Keep measured wrapping, with horizontal
     // scrolling for an indivisible wide item, until navigation or collapse.
@@ -1364,6 +1370,8 @@ function render({ model, el }) {
     cancelAnimationFrame(frame);
     if (!nearViewport) return;
     frame = requestAnimationFrame(() => {
+      // Leave the fit pending for the visibility/resize observers.
+      if (!math.clientWidth) return;
       fitNeeded = false;
       update(true);
     });
@@ -1380,7 +1388,7 @@ function render({ model, el }) {
   visibility?.observe(math);
   const observer = new ResizeObserver(entries => {
     const width = entries[0].contentRect.width;
-    if (Math.abs(width - lastWidth) > 1) {
+    if (Math.abs(width - lastWidth) > 1 || (fitNeeded && width > 0)) {
       lastWidth = width;
       scheduleFit();
     }

@@ -2285,21 +2285,23 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         row_sample_values: Vec<Vec<F::Element>>,
         samples: Vec<Vec<F::Element>>,
     ) -> MultivariatePolynomial<F, E> {
-        let mut gp = self.zero();
-
+        // the terms are out of order unless `main_var` is the first variable, so sort them once
+        let mut coefficients = vec![];
+        let mut exponents = vec![];
         for (((shape_part, ex), sample_powers), rhs) in
             shape.iter().zip(&row_sample_values).zip(&samples)
         {
             let coeffs = self.solve_shifted_transposed_vandermonde(sample_powers, rhs);
 
             for (coeff, term) in coeffs.into_iter().zip(shape_part) {
-                let mut ee: SmallVec<[E; INLINED_EXPONENTS]> = term.exponents.into();
-                ee[main_var] = *ex;
-                gp.append_monomial(coeff, &ee);
+                let start = exponents.len();
+                exponents.extend_from_slice(term.exponents);
+                exponents[start + main_var] = *ex;
+                coefficients.push(coeff);
             }
         }
 
-        gp
+        MultivariatePolynomial::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
     /// Build the master polynomial and shifted Vandermonde denominators for
@@ -4018,10 +4020,11 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
                     continue;
                 }
 
-                let g = polys[i].gcd(&polys[j]);
+                let (g, left, right) = polys[i].gcd_with_cofactors_cow(&polys[j]);
                 if !g.is_one() {
-                    polys[i] = &polys[i] / &g;
-                    polys[j] = &polys[j] / &g;
+                    let (left, right) = (left.into_owned(), right.into_owned());
+                    polys[i] = left;
+                    polys[j] = right;
                     polys.push(g);
                 }
 
@@ -4089,13 +4092,125 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
         self.gcd_impl(b, None)
     }
 
-    /// Compute a normalized GCD and retain any cofactors produced during certification.
-    /// Other GCD strategies leave the cofactors absent, so callers can defer division
-    /// until they need the quotients.
-    pub(crate) fn gcd_with_cofactors(&self, b: &Self) -> (Self, Option<(Self, Self)>) {
+    /// Compute the normalized gcd `g` of `self` and `b` together with the exact
+    /// cofactors `self/g` and `b/g`.
+    ///
+    /// The cofactors are taken from the GCD algorithm whenever it already computed them
+    /// (for example during certification) and are otherwise obtained by exact division.
+    /// They satisfy `self == g * (self/g)` and `b == g * (b/g)` exactly, so they are not
+    /// normalized themselves. When the variable maps of the inputs differ, the gcd and
+    /// the cofactors are expressed in the unified map. If both inputs are zero, the gcd
+    /// and the cofactors are zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::{atom::AtomCore, domains::integer::Z, parse, symbol};
+    ///
+    /// let (x, y) = symbol!("x", "y");
+    /// let a = parse!("(x+y)*(x-2)").to_polynomial::<_, u8>(&Z, [x, y]);
+    /// let b = parse!("(x+y)*(x+3)").to_polynomial::<_, u8>(&Z, [x, y]);
+    /// let (g, a_g, b_g) = a.gcd_with_cofactors(&b);
+    /// assert_eq!(&g * &a_g, a);
+    /// assert_eq!(&g * &b_g, b);
+    /// ```
+    pub fn gcd_with_cofactors(&self, b: &Self) -> (Self, Self, Self) {
+        let (g, left, right) = self.gcd_with_cofactors_cow(b);
+        (g, left.into_owned(), right.into_owned())
+    }
+
+    /// Compute the gcd `g` of `self` and `b` together with the exact cofactors `self/g`
+    /// and `b/g`, borrowing an input as its own cofactor when `g` is one.
+    ///
+    /// See [`Self::gcd_with_cofactors`] for the guarantees on the cofactors.
+    pub fn gcd_with_cofactors_cow<'a>(
+        &'a self,
+        b: &'a Self,
+    ) -> (Self, Cow<'a, Self>, Cow<'a, Self>) {
+        if self.variables() != b.variables() {
+            // compute everything in the unified variable map
+            let (g, left, right) = self.clone().into_gcd_with_cofactors(b.clone());
+            return (g, Cow::Owned(left), Cow::Owned(right));
+        }
+
+        let mut cofactors = None;
+        let gcd = self.gcd_impl(b, Some(&mut cofactors));
+
+        if gcd.is_one() {
+            // checked first, since a gcd normalized to one need not be a scalar multiple
+            // of the polynomial from which the cofactors were computed (e.g. for floats)
+            return (gcd, Cow::Borrowed(self), Cow::Borrowed(b));
+        }
+
+        if let Some((left, right)) = cofactors {
+            return (gcd, Cow::Owned(left), Cow::Owned(right));
+        }
+
+        let left = Self::cofactor_by_division(Cow::Borrowed(self), &gcd);
+        let right = Self::cofactor_by_division(Cow::Borrowed(b), &gcd);
+        (gcd, left, right)
+    }
+
+    /// Compute the gcd of `self` and `b` together with the exact cofactors, consuming the
+    /// inputs so that they can be returned unchanged when the gcd is one.
+    ///
+    /// See [`Self::gcd_with_cofactors`] for the guarantees on the cofactors.
+    pub fn into_gcd_with_cofactors(mut self, mut b: Self) -> (Self, Self, Self) {
+        if self.variables() != b.variables() {
+            self.unify_variables(&mut b);
+        }
+
+        let mut cofactors = None;
+        let gcd = self.gcd_impl(&b, Some(&mut cofactors));
+
+        if gcd.is_one() {
+            return (gcd, self, b);
+        }
+
+        if let Some((left, right)) = cofactors {
+            return (gcd, left, right);
+        }
+
+        let left = Self::cofactor_by_division(Cow::Owned(self), &gcd).into_owned();
+        let right = Self::cofactor_by_division(Cow::Owned(b), &gcd).into_owned();
+        (gcd, left, right)
+    }
+
+    /// Compute a normalized gcd together with the cofactors only if the GCD algorithm
+    /// produced them itself, without falling back to division.
+    #[cfg(test)]
+    pub(crate) fn gcd_with_retained_cofactors(&self, b: &Self) -> (Self, Option<(Self, Self)>) {
         let mut cofactors = None;
         let gcd = self.gcd_impl(b, Some(&mut cofactors));
         (gcd, cofactors)
+    }
+
+    /// Compute `p / g` for a gcd `g` of `p` with the same variable map, avoiding a
+    /// polynomial division when `g` is one, a constant, or an associate of `p`.
+    fn cofactor_by_division<'a>(p: Cow<'a, Self>, g: &Self) -> Cow<'a, Self> {
+        if g.is_one() {
+            return p;
+        }
+        if p.is_zero() || g.is_zero() {
+            // gcd(0, 0) = 0; any cofactor works, choose zero
+            return Cow::Owned(p.zero());
+        }
+        if g.is_constant() {
+            return Cow::Owned(p.into_owned().div_coeff(&g.lcoeff()));
+        }
+        if p.nterms() == g.nterms() && p.exponents == g.exponents {
+            // `p` is an associate of `g` exactly when it is a scalar multiple of it
+            let (unit, rem) = g.ring().quot_rem(&p.lcoeff(), &g.lcoeff());
+            if g.ring().is_zero(&rem)
+                && p.coefficients
+                    .iter()
+                    .zip(&g.coefficients)
+                    .all(|(pc, gc)| g.ring().mul(gc, &unit) == *pc)
+            {
+                return Cow::Owned(p.constant(unit));
+            }
+        }
+        Cow::Owned(R::divide_by_gcd(&p, g))
     }
 
     #[inline]
@@ -4104,6 +4219,10 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
 
         if let Some(g) = self.simple_gcd(b) {
             debug!("Simple {} ", g);
+            if g.is_zero() {
+                // gcd(0, 0) = 0 cannot be normalized
+                return g;
+            }
             return PolynomialGCD::normalize(g);
         }
 
@@ -4252,7 +4371,9 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
             debug!("Heuristic gcd succeeded: {}", g);
             let leading = cofactors.as_ref().map(|_| g.lcoeff().clone());
             let gcd = rescale_gcd(g, &shared_degree, &base_degree, &a.constant(a.ring().one()));
-            if let Some(output) = cofactors {
+            if let Some(output) = cofactors
+                && !gcd.is_one()
+            {
                 // The heuristic already certified both quotients.
                 let unit = gcd.ring().quot_rem(&leading.unwrap(), &gcd.lcoeff()).0;
                 *output = Some((
@@ -4326,19 +4447,42 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
         // try if b divides a or vice versa, doing a heuristical length check first
         if a.nterms() >= b.nterms()
             && a.gcd_trial_division_shape_allows(&b, &a_metadata, &b_metadata, &base_degree, &vars)
-            && a.try_div(&b).is_some()
+            && let Some(quotient) = a.try_div(&b)
         {
-            return rescale_gcd(b.into_owned(), &shared_degree, &base_degree, &a.one());
+            let leading = b.lcoeff();
+            let one = a.one();
+            let gcd = rescale_gcd(b.into_owned(), &shared_degree, &base_degree, &one);
+            if let Some(output) = cofactors {
+                let unit = gcd.ring().quot_rem(&leading, &gcd.lcoeff()).0;
+                *output = Some((
+                    restore_cofactor(quotient, &a_metadata, &unit),
+                    restore_cofactor(one, &b_metadata, &unit),
+                ));
+            }
+            return gcd;
         }
         if a.nterms() <= b.nterms()
             && b.gcd_trial_division_shape_allows(&a, &b_metadata, &a_metadata, &base_degree, &vars)
-            && b.try_div(&a).is_some()
+            && let Some(quotient) = b.try_div(&a)
         {
-            return rescale_gcd(a.into_owned(), &shared_degree, &base_degree, &b.one());
+            let leading = a.lcoeff();
+            let one = b.one();
+            let gcd = rescale_gcd(a.into_owned(), &shared_degree, &base_degree, &one);
+            if let Some(output) = cofactors {
+                let unit = gcd.ring().quot_rem(&leading, &gcd.lcoeff()).0;
+                *output = Some((
+                    restore_cofactor(one, &a_metadata, &unit),
+                    restore_cofactor(quotient, &b_metadata, &unit),
+                ));
+            }
+            return gcd;
         }
 
         // check if the polynomial is linear in a variable and compute the gcd using the univariate content
-        for (p1, p2, metadata) in [(&a, &b, &a_metadata), (&b, &a, &b_metadata)] {
+        for (p1_is_a, p1, p2, metadata) in [
+            (true, &a, &b, &a_metadata),
+            (false, &b, &a, &b_metadata),
+        ] {
             if let Some(var) = (0..p1.nvars()).find(|v| {
                 let degree = metadata.shifted_degree(*v);
                 base_degree[*v].is_some_and(|base| degree / base == E::one())
@@ -4346,6 +4490,9 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
                 let mut cont = p1.univariate_content(var);
 
                 let p1_prim = p1.as_ref() / &cont;
+
+                // p1 = p1_content * p1_prim, retained only for the cofactors
+                let p1_content = cofactors.as_ref().map(|_| cont.clone());
 
                 if !cont.is_one() || !R::one_is_gcd_unit() {
                     if cont.is_constant() {
@@ -4357,8 +4504,34 @@ impl<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent> MultivariatePol
                     }
                 }
 
-                if p2.try_div(&p1_prim).is_some() {
-                    return rescale_gcd(p1_prim, &shared_degree, &base_degree, &cont);
+                if let Some(p2_quotient) = p2.try_div(&p1_prim) {
+                    let Some(output) = cofactors else {
+                        return rescale_gcd(p1_prim, &shared_degree, &base_degree, &cont);
+                    };
+
+                    // with g = p1_prim * cont: p1 / g = p1_content / cont and p2 / g = p2_quotient / cont
+                    let leading = p1.ring().mul(&p1_prim.lcoeff(), &cont.lcoeff());
+                    let p1_content = p1_content.unwrap();
+                    let (p1_quotient, p2_quotient) = if cont.is_one() {
+                        (p1_content, p2_quotient)
+                    } else if cont.is_constant() {
+                        let c = cont.lcoeff();
+                        (p1_content.div_coeff(&c), p2_quotient.div_coeff(&c))
+                    } else {
+                        (&p1_content / &cont, &p2_quotient / &cont)
+                    };
+                    let gcd = rescale_gcd(p1_prim, &shared_degree, &base_degree, &cont);
+                    let unit = gcd.ring().quot_rem(&leading, &gcd.lcoeff()).0;
+                    let (left, right) = if p1_is_a {
+                        (p1_quotient, p2_quotient)
+                    } else {
+                        (p2_quotient, p1_quotient)
+                    };
+                    *output = Some((
+                        restore_cofactor(left, &a_metadata, &unit),
+                        restore_cofactor(right, &b_metadata, &unit),
+                    ));
+                    return gcd;
                 } else {
                     return rescale_gcd(
                         cont,
@@ -8613,10 +8786,10 @@ pub trait PolynomialGCD<E: PositiveExponent>: Ring {
         Self::normalize(a.constant(a.ring().gcd(&a.content(), &b.content())))
     }
 
-    /// Divide by a known polynomial GCD, retaining its exact cofactor.
-    /// Domains can specialize the division used by square-free factorization.
+    /// Divide by a known polynomial GCD, computing its exact cofactor.
+    /// Domains can specialize the exact division.
     fn divide_by_gcd(
-        dividend: MultivariatePolynomial<Self, E>,
+        dividend: &MultivariatePolynomial<Self, E>,
         divisor: &MultivariatePolynomial<Self, E>,
     ) -> MultivariatePolynomial<Self, E>
     where
@@ -8705,7 +8878,7 @@ pub trait PolynomialGCD<E: PositiveExponent>: Ring {
 
 impl<E: PositiveExponent> PolynomialGCD<E> for IntegerRing {
     fn divide_by_gcd(
-        dividend: MultivariatePolynomial<Self, E>,
+        dividend: &MultivariatePolynomial<Self, E>,
         divisor: &MultivariatePolynomial<Self, E>,
     ) -> MultivariatePolynomial<Self, E> {
         #[cfg(feature = "integer-gmp")]
@@ -9061,6 +9234,42 @@ impl<E: PositiveExponent> PolynomialGCD<E> for RationalField {
         PolynomialGCD::gcd(&a_int, &b_int, vars, bounds)
             .map_coeff(|c| c.to_rational(), Q)
             .make_monic()
+    }
+
+    fn gcd_with_cofactors(
+        a: &MultivariatePolynomial<Self, E>,
+        b: &MultivariatePolynomial<Self, E>,
+        vars: &[usize],
+        bounds: &mut [E],
+        cofactors: &mut Option<(
+            MultivariatePolynomial<Self, E>,
+            MultivariatePolynomial<Self, E>,
+        )>,
+    ) -> MultivariatePolynomial<Self, E> {
+        *cofactors = None;
+
+        // a = a_c * a_int and b = b_c * b_int with primitive integer polynomials
+        let a_c = a.content();
+        let a_int = a.map_coeff(|c| a.ring().div(c, &a_c).numerator(), Z);
+        let b_c = b.content();
+        let b_int = b.map_coeff(|c| b.ring().div(c, &b_c).numerator(), Z);
+
+        let mut int_cofactors = None;
+        let g_int =
+            PolynomialGCD::gcd_with_cofactors(&a_int, &b_int, vars, bounds, &mut int_cofactors);
+
+        // the monic gcd is g_int / lc(g_int), so a / g = a_c * lc(g_int) * (a_int / g_int)
+        let lc = g_int.lcoeff().to_rational();
+        if let Some((left, right)) = int_cofactors {
+            let a_scale = Q.mul(&a_c, &lc);
+            let b_scale = Q.mul(&b_c, &lc);
+            *cofactors = Some((
+                left.map_coeff(|c| Q.mul(&c.to_rational(), &a_scale), Q),
+                right.map_coeff(|c| Q.mul(&c.to_rational(), &b_scale), Q),
+            ));
+        }
+
+        g_int.map_coeff(|c| c.to_rational(), Q).make_monic()
     }
 
     fn get_gcd_var_bounds(
@@ -10041,7 +10250,7 @@ mod tests {
             assert_eq!(left.gcd(&right), common);
             assert_eq!(right.gcd(&left), common);
             for (a, b) in [(&left, &right), (&right, &left)] {
-                let (gcd, cofactors) = a.gcd_with_cofactors(b);
+                let (gcd, cofactors) = a.gcd_with_retained_cofactors(b);
                 assert_eq!(gcd, common);
                 let (a_cofactor, b_cofactor) = cofactors.expect("retain interpolated cofactor");
                 assert_eq!(&gcd * &a_cofactor, *a);
@@ -10099,7 +10308,7 @@ mod tests {
                         ),
                         Some(expected.clone())
                     );
-                    let (g, cofactors) = a.gcd_with_cofactors(b);
+                    let (g, cofactors) = a.gcd_with_retained_cofactors(b);
                     assert_eq!(g, expected);
                     let (qa, qb) = cofactors
                         .unwrap_or_else(|| (a.try_div(&g).unwrap(), b.try_div(&g).unwrap()));
@@ -12756,7 +12965,7 @@ mod tests {
         let left = left_factor * &common;
         let right = right_factor * &common;
         for (a, b) in [(&left, &right), (&right, &left)] {
-            let (gcd, cofactors) = a.gcd_with_cofactors(b);
+            let (gcd, cofactors) = a.gcd_with_retained_cofactors(b);
             assert_eq!(gcd, expected);
             let (a_cofactor, b_cofactor) = cofactors.expect("heuristic retains its cofactors");
             assert_eq!(&gcd * &a_cofactor, *a);
@@ -12786,7 +12995,7 @@ mod tests {
         let left = left_factor * &common;
         let right = right_factor * &common;
         for (a, b) in [(&left, &right), (&right, &left)] {
-            let (gcd, cofactors) = a.gcd_with_cofactors(b);
+            let (gcd, cofactors) = a.gcd_with_retained_cofactors(b);
             assert_eq!(gcd, expected);
             let (a_cofactor, b_cofactor) = cofactors.expect("modular GCD retains its cofactors");
             assert_eq!(&gcd * &a_cofactor, *a);
@@ -12807,5 +13016,249 @@ mod tests {
         let right = &gcd * &b;
         assert_eq!(left.gcd(&right), gcd);
         assert_eq!((-right).gcd(&left), gcd);
+    }
+
+    /// Check that `gcd_with_cofactors` and its variants agree with `gcd` and return
+    /// exact cofactors.
+    fn assert_gcd_with_cofactors<R: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent>(
+        a: &MultivariatePolynomial<R, E>,
+        b: &MultivariatePolynomial<R, E>,
+    ) -> MultivariatePolynomial<R, E> {
+        let expected = a.gcd(b);
+        let (g, qa, qb) = a.gcd_with_cofactors(b);
+        assert_eq!(g, expected);
+        assert_eq!(&g * &qa, *a);
+        assert_eq!(&g * &qb, *b);
+
+        let (g_cow, qa_cow, qb_cow) = a.gcd_with_cofactors_cow(b);
+        assert_eq!(g_cow, expected);
+        assert_eq!(*qa_cow, qa);
+        assert_eq!(*qb_cow, qb);
+        if g.is_one() {
+            assert!(matches!(qa_cow, Cow::Borrowed(_)));
+            assert!(matches!(qb_cow, Cow::Borrowed(_)));
+        }
+
+        let (g_owned, qa_owned, qb_owned) = a.clone().into_gcd_with_cofactors(b.clone());
+        assert_eq!(g_owned, expected);
+        assert_eq!(qa_owned, qa);
+        assert_eq!(qb_owned, qb);
+        g
+    }
+
+    #[test]
+    fn gcd_with_cofactors_trivial_inputs() {
+        let variables = parse!("x+y").to_polynomial::<_, u32>(&Z, None).variables().clone();
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u32>(&Z, variables.clone());
+        for (a, b) in [
+            ("0", "0"),
+            ("0", "-6*x+4*y"),
+            ("-6*x+4*y", "0"),
+            ("-6*x+4*y", "-6*x+4*y"),
+            ("-6*x+4*y", "6*x-4*y"),
+            ("-6*x+4*y", "9*x-6*y"),
+            ("-6*x+4*y", "10"),
+            ("4", "-6"),
+            ("1", "-6*x+4*y"),
+            ("-6*x+4*y", "x^2+y"),
+        ] {
+            let (a, b) = (poly(a), poly(b));
+            let g = assert_gcd_with_cofactors(&a, &b);
+            if a.is_zero() && b.is_zero() {
+                assert!(g.is_zero());
+            }
+            let field = Zp::new(101);
+            let a = a.map_coeff(|c| c.to_finite_field(&field), field.clone());
+            let b = b.map_coeff(|c| c.to_finite_field(&field), field.clone());
+            assert_gcd_with_cofactors(&a, &b);
+        }
+    }
+
+    #[test]
+    fn gcd_with_cofactors_unifies_variables() {
+        let a = parse!("(x+y)*(x-2)").to_polynomial::<_, u32>(&Z, None);
+        let b = parse!("(x+y)*(z+3)").to_polynomial::<_, u32>(&Z, None);
+        assert_ne!(a.variables(), b.variables());
+        let (g, qa, qb) = a.gcd_with_cofactors(&b);
+        assert_eq!(g.variables(), qa.variables());
+        assert_eq!(g.variables(), qb.variables());
+        assert_eq!(&g * &qa, parse!("(x+y)*(x-2)").to_polynomial::<_, u32>(&Z, g.variables().clone()));
+        assert_eq!(&g * &qb, parse!("(x+y)*(z+3)").to_polynomial::<_, u32>(&Z, g.variables().clone()));
+
+        let (g2, qa2, qb2) = a.clone().into_gcd_with_cofactors(b.clone());
+        assert_eq!((g2, qa2, qb2), (g, qa, qb));
+
+        let c = parse!("3*z+5").to_polynomial::<_, u32>(&Z, None);
+        let (g, qa, qc) = a.gcd_with_cofactors_cow(&c);
+        assert!(g.is_one());
+        assert_eq!(qa.variables(), qc.variables());
+        assert!(matches!(qa, Cow::Owned(_)));
+    }
+
+    #[test]
+    fn gcd_with_cofactors_zero_input_with_permuted_variables() {
+        use crate::symbol;
+        use std::sync::Arc;
+
+        let (x, y) = symbol!("x", "y");
+        let xy = Arc::new(vec![PolyVariable::Symbol(x), PolyVariable::Symbol(y)]);
+        let yx = Arc::new(vec![PolyVariable::Symbol(y), PolyVariable::Symbol(x)]);
+        let zero = parse!("0").to_polynomial::<_, u32>(&Z, xy.clone());
+        let b = parse!("x-y").to_polynomial::<_, u32>(&Z, yx.clone());
+        for (a, b) in [(&zero, &b), (&b, &zero)] {
+            let (g, qa, qb) = a.gcd_with_cofactors(b);
+            assert_eq!(g.variables(), qa.variables());
+            assert_eq!(g.variables(), qb.variables());
+            let a_u = (*a).clone().into_gcd_with_cofactors((*b).clone());
+            assert_eq!(a_u, (g.clone(), qa.clone(), qb.clone()));
+            let unify = |p: &MultivariatePolynomial<_, u32>| {
+                let mut p = p.clone();
+                let mut g = g.clone();
+                p.unify_variables(&mut g);
+                p
+            };
+            assert_eq!(&g * &qa, unify(a));
+            assert_eq!(&g * &qb, unify(b));
+        }
+    }
+
+    #[test]
+    fn gcd_with_cofactors_over_floats() {
+        use crate::domains::float::F64;
+
+        // the gcd over a float field is normalized to one, so the cofactors are the inputs
+        let field = FloatField::from_rep(F64::from(1.0));
+        let to_float = |s: &str, vars| {
+            parse!(s)
+                .to_polynomial::<_, u32>(&Z, vars)
+                .map_coeff(|c| F64::from(c.to_i64().unwrap() as f64), field.clone())
+        };
+        let a = to_float("x^3-x", None);
+        let b = to_float("x^2-x", Some(a.variables().clone()));
+        let (g, qa, qb) = a.gcd_with_cofactors(&b);
+        assert!(g.is_one());
+        assert_eq!(qa, a);
+        assert_eq!(qb, b);
+        assert_eq!(a.clone().into_gcd_with_cofactors(b.clone()), (g, a, b));
+    }
+
+    #[test]
+    fn gcd_with_cofactors_trial_division_retains_quotient() {
+        let field = Zp::new(1009);
+        let common = parse!("3*x^3*y^2+2*x*y+y^5+7").to_polynomial::<_, u32>(&field, None);
+        let variables = common.variables().clone();
+        let quotient = parse!("5*x^4*y+x+3*y^2+1").to_polynomial::<_, u32>(&field, variables.clone());
+        // shifts and deflation exercise the restoration of the cofactors
+        let shift = parse!("x^2*y").to_polynomial::<_, u32>(&field, variables.clone());
+        let divisor = &common.mul_coeff(field.to_element(4)) * &shift;
+        let dividend = &(&divisor * &quotient) * &parse!("y^3").to_polynomial::<_, u32>(&field, variables.clone());
+        for (a, b) in [(&dividend, &divisor), (&divisor, &dividend)] {
+            let (g, cofactors) = a.gcd_with_retained_cofactors(b);
+            assert_eq!(g, divisor.clone().make_monic());
+            let (qa, qb) = cofactors.expect("trial division retains its quotient");
+            assert_eq!(&g * &qa, *a);
+            assert_eq!(&g * &qb, *b);
+            assert_gcd_with_cofactors(a, b);
+        }
+
+        let common = parse!("x^3*y^2+2*x*y+y^5+7").to_polynomial::<_, u32>(&Q, None);
+        let variables = common.variables().clone();
+        let divisor = common.clone().mul_coeff(Rational::from((3, 7)));
+        let dividend = &divisor
+            * &parse!("5/3*x^4*y+x+3*y^2+1").to_polynomial::<_, u32>(&Q, variables.clone());
+        for (a, b) in [(&dividend, &divisor), (&divisor, &dividend)] {
+            let (g, cofactors) = a.gcd_with_retained_cofactors(b);
+            assert_eq!(g, common);
+            let (qa, qb) = cofactors.expect("trial division retains its quotient");
+            assert_eq!(&g * &qa, *a);
+            assert_eq!(&g * &qb, *b);
+        }
+    }
+
+    #[test]
+    fn gcd_with_cofactors_linear_content_retains_quotients() {
+        let field = Zp::new(1009);
+        let linear = parse!("x*(y+2)+y^3+1").to_polynomial::<_, u32>(&field, None);
+        let variables = linear.variables().clone();
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u32>(&field, variables.clone());
+        for (a_extra, b_extra, expected_extra) in [
+            // nonconstant content shared by both inputs
+            ("3*(y+1)^2", "5*(x^2+y+5)*(y+1)*(y+7)", "y+1"),
+            // constant content
+            ("3", "5*(x^2+y+5)*(y^2+3)", "1"),
+            // shifted inputs
+            ("3*y^2*(y+1)", "5*x*y*(x^2+y+5)*(y+1)*(y+7)", "y*(y+1)"),
+        ] {
+            let a = &linear * &poly(a_extra);
+            let b = &linear * &poly(b_extra);
+            let expected = (&linear * &poly(expected_extra)).make_monic();
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                let (g, cofactors) = a.gcd_with_retained_cofactors(b);
+                assert_eq!(g, expected);
+                let (qa, qb) = cofactors.expect("linear content retains the quotients");
+                assert_eq!(&g * &qa, *a);
+                assert_eq!(&g * &qb, *b);
+                assert_gcd_with_cofactors(a, b);
+            }
+        }
+
+        // the same over the rationals and the integers, with nontrivial content
+        let linear = parse!("x*(y+2)+y^3+1").to_polynomial::<_, u32>(&Z, None);
+        let variables = linear.variables().clone();
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u32>(&Z, variables.clone());
+        let a = &linear * &poly("6*(y+1)^2");
+        let b = &linear * &poly("-4*(x^2+y+5)*(y+1)*(y+7)");
+        for (a, b) in [(&a, &b), (&b, &a)] {
+            let g = assert_gcd_with_cofactors(a, b);
+            assert_eq!(g, &linear * &poly("2*(y+1)"));
+            let a_q = a.map_coeff(|c| c.to_rational() / Rational::from(5), Q);
+            let b_q = b.map_coeff(|c| c.to_rational() / Rational::from(3), Q);
+            let (g_q, cofactors) = a_q.gcd_with_retained_cofactors(&b_q);
+            let (qa, qb) = cofactors.expect("linear content retains the quotients");
+            assert_eq!(&g_q * &qa, a_q);
+            assert_eq!(&g_q * &qb, b_q);
+            assert_gcd_with_cofactors(&a_q, &b_q);
+        }
+    }
+
+    #[test]
+    fn rational_gcd_with_cofactors_rescales_integer_cofactors() {
+        use crate::symbol;
+        use std::sync::Arc;
+
+        // the same inputs as `gcd_cofactors_restore_content_shifts_deflation_and_variable_order`,
+        // whose integer GCD retains its cofactors
+        let variables = Arc::new(vec![
+            PolyVariable::Symbol(symbol!("x")),
+            PolyVariable::Symbol(symbol!("unused")),
+            PolyVariable::Symbol(symbol!("y")),
+        ]);
+        let common = parse!("(y^3-x^4+3)^17+2^50").to_polynomial::<_, u32>(&Z, variables.clone());
+        let left_factor = parse!("-6*x^6*y^9*(x^2-1)*(x^2+2)*(1+x^2+y^3)^5")
+            .to_polynomial::<_, u32>(&Z, variables.clone());
+        let right_factor = parse!("15*x^10*y^3*(x^2-1)*(x^2+3)*(2+x^2+y^3)^6")
+            .to_polynomial::<_, u32>(&Z, variables.clone());
+        let left = (left_factor * &common).map_coeff(|c| c.to_rational() / Rational::from(7), Q);
+        let right = (right_factor * &common).map_coeff(|c| c.to_rational() / Rational::from(-11), Q);
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            let (g, cofactors) = a.gcd_with_retained_cofactors(b);
+            assert!(g.lcoeff().is_one());
+            let (qa, qb) = cofactors.expect("rational GCD retains the integer cofactors");
+            assert_eq!(&g * &qa, *a);
+            assert_eq!(&g * &qb, *b);
+            assert_gcd_with_cofactors(a, b);
+        }
+    }
+
+    #[test]
+    fn gcd_with_cofactors_falls_back_to_division() {
+        // finite-field Zippel only performs a probabilistic division test
+        let field = Zp::new(1009);
+        let common = parse!("(1+x+y^2+z)^3+x*y*z").to_polynomial::<_, u32>(&field, None);
+        let variables = common.variables().clone();
+        let a = &common * &parse!("x^2*z+y^3+2").to_polynomial::<_, u32>(&field, variables.clone());
+        let b = &common * &parse!("y^2*x+z^3+5").to_polynomial::<_, u32>(&field, variables.clone());
+        assert_eq!(assert_gcd_with_cofactors(&a, &b), common.clone().make_monic());
+        assert_eq!(assert_gcd_with_cofactors(&b, &a), common.make_monic());
     }
 }

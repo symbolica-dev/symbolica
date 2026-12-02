@@ -736,13 +736,14 @@ impl<'a> AtomView<'a> {
                 let mut changed = false;
                 for (d, ds) in denominators.iter_mut().zip(&mut den_changed) {
                     for (n, ns) in numerators.iter_mut().zip(&mut num_changed) {
-                        let g = n.gcd(d);
+                        let (g, n_red, d_red) = n.gcd_with_cofactors_cow(d);
                         if !g.is_one() {
                             changed = true;
                             ds.1 = true;
                             ns.1 = true;
-                            *n = &*n / &g;
-                            *d = &*d / &g;
+                            let (n_red, d_red) = (n_red.into_owned(), d_red.into_owned());
+                            *n = n_red;
+                            *d = d_red;
                         }
                     }
                 }

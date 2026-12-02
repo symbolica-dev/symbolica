@@ -3122,22 +3122,20 @@ impl<F: EuclideanDomain + PolynomialGCD<E>, E: PositiveExponent>
             .0;
 
         let b = self.derivative(lowest_rank_var);
-        let (c, cofactors) = self.gcd_with_cofactors(&b);
+        let (c, w, y) = self.gcd_with_cofactors_cow(&b);
 
         if c.is_one() {
             return vec![(self.clone(), 1)];
         }
 
         let mut factors = vec![];
-        let (mut w, mut y) = cofactors
-            .unwrap_or_else(|| (F::divide_by_gcd(self.clone(), &c), F::divide_by_gcd(b, &c)));
+        let (mut w, mut y) = (w.into_owned(), y.into_owned());
 
         let mut i = 1;
         while !w.is_constant() {
             let z = y - w.derivative(lowest_rank_var);
-            let (g, cofactors) = w.gcd_with_cofactors(&z);
-            (w, y) =
-                cofactors.unwrap_or_else(|| (F::divide_by_gcd(w, &g), F::divide_by_gcd(z, &g)));
+            let g;
+            (g, w, y) = w.into_gcd_with_cofactors(z);
 
             if !g.is_one() {
                 factors.push((g, i));
@@ -4523,18 +4521,8 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
                 continue;
             };
 
-            let g = a.gcd(&h);
-            if g.is_zero() {
-                continue;
-            }
-
-            let Some(a_over_g) = a.clone().try_div_owned(&g) else {
-                continue;
-            };
-            let Some(h_over_g) = h.try_div_owned(&g) else {
-                continue;
-            };
-            if h_over_g.is_zero() {
+            let (g, a_over_g, h_over_g) = a.gcd_with_cofactors(&h);
+            if g.is_zero() || h_over_g.is_zero() {
                 continue;
             }
             let Some(c_over_h) = c.clone().try_div_owned(&h_over_g) else {
@@ -5534,10 +5522,11 @@ where
         for (mut k, n) in sub_factors {
             for (powh, hi) in &mut h {
                 if *powh < p {
-                    let g = k.gcd(hi);
+                    let (g, k_red, hi_red) = k.gcd_with_cofactors_cow(hi);
                     if !g.is_constant() {
-                        k = k / &g;
-                        *hi = &*hi / &g;
+                        let (k_red, hi_red) = (k_red.into_owned(), hi_red.into_owned());
+                        k = k_red;
+                        *hi = hi_red;
                         factors.push((g, n * p + *powh));
                     }
                 }
@@ -5560,18 +5549,15 @@ where
     /// A modified version of Yun's square free factorization algorithm.
     fn square_free_factorization_ff_yun(&self, var: usize) -> (Self, Vec<(Self, usize)>) {
         let b = self.derivative(var);
-        let mut c = self.gcd(&b);
-        let mut w = self / &c;
-        let mut v = &b / &c;
+        let (mut c, mut w, mut v) = self.gcd_with_cofactors(&b);
 
         let mut factors = vec![];
 
         let mut i = 1;
         while !w.is_constant() && i < self.ring().characteristic().to_u64().unwrap() as usize {
             let z = v - w.derivative(var);
-            let g = w.gcd(&z);
-            w = w / &g;
-            v = z / &g;
+            let g;
+            (g, w, v) = w.into_gcd_with_cofactors(z);
             c = c / &w;
 
             if !g.is_one() {
@@ -6972,17 +6958,20 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
 
     /// Assemble a polynomial from coefficients in increasing powers of `y`.
     fn from_dense_y_coefficients(&self, coefficients: &[Self], y: usize) -> Self {
+        // the terms are out of order when `y` is not the first variable, so sort them once
         let capacity = coefficients.iter().map(Self::nterms).sum();
-        let mut polynomial = self.zero_with_capacity(capacity);
+        let mut new_coefficients = Vec::with_capacity(capacity);
+        let mut exponents = Vec::with_capacity(capacity * self.nvars());
         for (y_degree, coefficient) in coefficients.iter().enumerate() {
             for term in coefficient {
-                let mut exponent = term.exponents.to_vec();
-                debug_assert_eq!(exponent[y], E::zero());
-                exponent[y] = E::from_u32(y_degree as u32);
-                polynomial.append_monomial(term.coefficient.clone(), &exponent);
+                let start = exponents.len();
+                exponents.extend_from_slice(term.exponents);
+                debug_assert_eq!(exponents[start + y], E::zero());
+                exponents[start + y] = E::from_u32(y_degree as u32);
+                new_coefficients.push(term.coefficient.clone());
             }
         }
-        polynomial
+        Self::fill_coefficient_list(self.zero(), new_coefficients, exponents)
     }
 
     /// Compute one coefficient row of `target - left * right` in the retained

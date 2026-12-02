@@ -595,8 +595,9 @@ impl Add for Coefficient {
                 Coefficient::Float(Complex::new(f.re + r.re, f.im + r.im))
             }
             (Coefficient::Float(f1), Coefficient::Float(f2)) => Coefficient::Float(f1 + f2),
-            (Coefficient::Float(_), _) | (_, Coefficient::Float(_)) => {
-                error!("Cannot add float to finite-field number or rational polynomial");
+            (Coefficient::Float(_), Coefficient::RationalPolynomial(_))
+            | (Coefficient::RationalPolynomial(_), Coefficient::Float(_)) => {
+                error!("Cannot add float to rational polynomial");
                 Coefficient::Indeterminate
             }
             (Coefficient::Indeterminate, _) => Coefficient::Indeterminate,
@@ -1701,28 +1702,37 @@ impl CoefficientView<'_> {
             )
         }
 
-        fn rat_pow(
-            mut base: Rational,
-            mut exp: Rational,
-        ) -> (Complex<Rational>, Rational, Rational) {
-            if !base.is_one()
-                && !exp.is_integer()
-                && let Some(denominator) = exp
-                    .denominator_ref()
-                    .to_u64()
-                    .and_then(|d| u32::try_from(d).ok())
-                && denominator > 1
-            {
+        fn integer_power(base: &Rational, exponent: &Integer) -> Option<Rational> {
+            if base == &-1 {
+                return Some(Rational::from(if exponent % 2 == 0 { 1 } else { -1 }));
+            }
+            let magnitude = u32::try_from(exponent.to_i64()?.unsigned_abs()).ok()?;
+            let power = base.pow(u64::from(magnitude));
+            Some(if exponent.is_negative() {
+                power.inv()
+            } else {
+                power
+            })
+        }
+
+        fn rat_pow(base: Rational, exp: Rational) -> (Complex<Rational>, Rational, Rational) {
+            if base.is_one() {
+                return (Rational::one().into(), Rational::one(), Rational::one());
+            }
+            let root_degree = exp
+                .denominator_ref()
+                .to_u64()
+                .and_then(|d| u32::try_from(d).ok())
+                .filter(|&d| d > 1);
+
+            if let Some(denominator) = root_degree {
                 let absolute_base = base.abs();
                 let (extracted, rest) =
                     simplify_rational_perfect_power_factors(absolute_base, denominator);
 
                 if !extracted.is_one() {
-                    let numerator = exp.numerator_ref().to_i64().unwrap();
-                    let extracted = if numerator < 0 {
-                        extracted.inv().pow(numerator.unsigned_abs())
-                    } else {
-                        extracted.pow(numerator.unsigned_abs())
+                    let Some(extracted) = integer_power(&extracted, exp.numerator_ref()) else {
+                        return (Rational::one().into(), base, exp);
                     };
                     let rest = if base.is_negative() { -rest } else { rest };
                     let (coefficient, base, exp) = rat_pow(rest, exp);
@@ -1730,16 +1740,11 @@ impl CoefficientView<'_> {
                 }
             }
 
-            if base.is_one() {
-                (Rational::one().into(), Rational::one(), Rational::one())
-            } else if base.is_negative() && !exp.is_integer() {
+            if base.is_negative() && !exp.is_integer() {
                 let pow = exp.numerator() / exp.denominator();
                 let rest = exp.numerator() - &pow * exp.denominator();
-
-                let base_integer_pow = if pow.is_negative() {
-                    base.inv().pow(pow.to_i64().unwrap().unsigned_abs())
-                } else {
-                    base.pow(pow.to_i64().unwrap().unsigned_abs())
+                let Some(base_integer_pow) = integer_power(&base, &pow) else {
+                    return (Rational::one().into(), base, exp);
                 };
 
                 if exp.denominator_ref() == &2 {
@@ -1760,18 +1765,28 @@ impl CoefficientView<'_> {
                     )
                 }
             } else {
-                if exp < 0 {
-                    base = base.inv();
-                    exp = -exp;
+                // Turning b^(p/q) into (b^p)^(1/q) can create a huge integer
+                // solely to factor it again. Bound the size of this intermediate
+                // radicand, while still allowing unit numerators and integer powers.
+                const MAX_RADICAND_BITS: u64 = 4096;
+                let numerator = exp.numerator_ref();
+                if !exp.is_integer() && numerator != &1 && numerator != &-1 {
+                    let bits = base
+                        .numerator_ref()
+                        .significant_bits()
+                        .max(base.denominator_ref().significant_bits());
+                    if numerator
+                        .to_i64()
+                        .is_none_or(|p| p.unsigned_abs() > MAX_RADICAND_BITS / bits)
+                    {
+                        return (Rational::one().into(), base, exp);
+                    }
                 }
 
-                base = base.pow(exp.numerator().to_i64().unwrap().unsigned_abs());
-                if let Some(denominator) = exp
-                    .denominator_ref()
-                    .to_u64()
-                    .and_then(|d| u32::try_from(d).ok())
-                    && denominator > 1
-                {
+                let Some(mut base) = integer_power(&base, numerator) else {
+                    return (Rational::one().into(), base, exp);
+                };
+                if let Some(denominator) = root_degree {
                     let (extracted, rest) =
                         simplify_rational_perfect_power_factors(base, denominator);
                     if !extracted.is_one() {
@@ -3785,6 +3800,40 @@ mod test {
         assert_eq!(parse!("166659413^(1/2)"), parse!("547*557^(1/2)"));
         assert_eq!(parse!("1301820637^(1/2)"), parse!("10007*13^(1/2)"));
         assert_eq!(parse!("(13/100140049)^(1/2)"), parse!("1/10007*13^(1/2)"));
+    }
+
+    #[test]
+    fn large_rational_powers_remain_exact() {
+        for k in [6, 9, 12, 19, 20, 25] {
+            let exponent = parse!(&format!("4-2/10^{k}"));
+            let power = parse!(&format!("2^(4-2/10^{k})"));
+            let AtomView::Pow(power) = power.as_view() else {
+                panic!("expected a symbolic power for k = {k}");
+            };
+            assert_eq!(
+                power.get_base_exp(),
+                (Atom::num(2).as_view(), exponent.as_view())
+            );
+        }
+
+        for (base, exponent) in [
+            ("2", "1/10^25"),
+            ("3/2", "-(4-2/10^25)"),
+            ("4", "(10^25+1)/2"),
+            ("-2", "(10^25+1)/3"),
+            ("2", "2^32"),
+        ] {
+            let power = parse!(&format!("({base})^({exponent})"));
+            let AtomView::Pow(power) = power.as_view() else {
+                panic!("expected a symbolic power of {base}");
+            };
+            assert_eq!(
+                power.get_base_exp(),
+                (parse!(base).as_view(), parse!(exponent).as_view())
+            );
+        }
+
+        assert_eq!(parse!("(-1)^((10^25+1)/2)"), parse!("1i"));
     }
 
     #[test]
