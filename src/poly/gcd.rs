@@ -7702,7 +7702,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
             let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
             let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[0]) {
+            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
                 debug!(
                     "Failed to find recurrence relation for row at x^{}: stable={}",
                     i, stable_count
@@ -7830,7 +7830,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
             let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
             let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[0]) {
+            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
                 debug!(
                     "Failed to find recurrence relation for bivariate row x^{} y^{}: stable={}",
                     e0, e1, stable_count
@@ -12858,6 +12858,48 @@ mod tests {
         assert!(HuMonaganKroneckerMap::new(&[0, u32::MAX, u32::MAX, 2], 1).is_none());
         assert!(HuMonaganKroneckerMap::new(&[0, 2, 0, 3], 1).is_none());
         assert!(HuMonaganKroneckerMap::new(&[2, 3], 3).is_none());
+    }
+
+    #[test]
+    fn hu_monagan_interpolation_accepts_roots_that_sum_to_zero() {
+        // With p = 577 and generator 5, 5^0 + 5^12 + 5^20 = 0 (mod p), so the row
+        // of y^0, y^12 and y^20 has a recurrence whose first coefficient vanishes.
+        let (prime, generator, totient_exponents) = SMOOTH_PRIMES[0];
+        assert_eq!((prime, generator), (577, 5));
+        let field = Zp64::new(prime);
+        let alpha = field.to_element(generator as u64);
+        let totient_primes = SMOOTH_PRIME_BASE
+            .iter()
+            .zip(totient_exponents)
+            .filter(|(_, e)| *e > 0)
+            .map(|(p, e)| (*p, e as u32))
+            .collect::<Vec<_>>();
+        let discrete_log_context =
+            Zp64DiscreteLogContext::new(&field, &alpha, prime - 1, &totient_primes);
+        let kronecker = HuMonaganKroneckerMap::new(&[0, 21], 1).unwrap();
+
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let expected = parse!("3+5*y^12+7*y^20").to_polynomial::<_, u16>(&field, variables.clone());
+        let sample_points = (1..=10).map(|k| field.pow(&alpha, k)).collect::<Vec<_>>();
+        let images = sample_points
+            .iter()
+            .map(|s| expected.constant(expected.replace_all(&[field.one(), *s])))
+            .collect::<Vec<_>>();
+
+        let interpolated =
+            MultivariatePolynomial::<IntegerRing, u16>::hu_monagan_sparse_interpolate(
+                &field,
+                &images,
+                &sample_points,
+                &alpha,
+                &discrete_log_context,
+                &kronecker,
+                0,
+            );
+        assert_eq!(interpolated, Some(expected));
     }
 
     #[test]
