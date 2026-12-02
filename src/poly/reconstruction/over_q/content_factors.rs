@@ -1,19 +1,40 @@
-//! Small-factor hypotheses shared across coefficient-lifting primes.
+//! Removal of small univariate factors from the lifting over Q.
+//!
+//! When the coefficients of the images do not stabilize, large coefficients
+//! can come from a factor in a single variable with small coefficients, such as
+//! `(x^2 + 3x + 5)`. Such factors are read off one image, confirmed by exact
+//! division of the next one, and then divided out of the oracle, so that only
+//! the smaller quotient is lifted.
 use super::*;
 use crate::domains::{
     finite_field::ToFiniteField,
     integer::{Integer, IntegerRing, Z},
-    rational::{Q, Rational},
+    rational::{Q, Rational, RationalField},
 };
+
+/// The factor search needs at least this many terms in the image (tuned
+/// empirically).
+const FACTOR_SEARCH_MIN_TERMS: usize = 32;
+/// A content is a candidate factor only when every coefficient reconstructs
+/// from one prime with `|num| * den` below this bound (tuned empirically).
+const SMALL_FACTOR_COEFFICIENT: u64 = 1 << 32;
+/// Factors are removed only when the quotient keeps at most this percentage of
+/// the terms (tuned empirically).
+const MAX_FACTORED_TERMS_PERCENT: usize = 75;
 
 type IntegerPolynomial = MultivariatePolynomial<IntegerRing, u16>;
 
-pub(super) struct Factors(pub [IntegerPolynomial; 2]);
+/// Primitive integer factors `[numerator, denominator]` divided out of the
+/// function.
+pub(super) struct Factors([IntegerPolynomial; 2]);
 
 impl Factors {
+    /// Candidate factors from one prime image: for each side and variable, the
+    /// content in that variable when it has at least two terms and small
+    /// rational coefficients. Requires at least two variables.
     pub(super) fn discover(image: &Fraction) -> Option<Self> {
         let total = image.numerator.nterms() + image.denominator.nterms();
-        if image.numerator.nvars() < 2 || total < 32 {
+        if image.numerator.nvars() < 2 || total < FACTOR_SEARCH_MIN_TERMS {
             return None;
         }
         let field = image.numerator.ring();
@@ -42,7 +63,7 @@ impl Factors {
                         break;
                     };
                     if coefficient.numerator_ref().abs() * coefficient.denominator_ref()
-                        >= 1u64 << 32
+                        >= SMALL_FACTOR_COEFFICIENT
                     {
                         small = false;
                         break;
@@ -65,17 +86,20 @@ impl Factors {
         let candidate = Self(factors);
         let reduced = candidate.reduce(image)?;
         // Pay for a changed lifting representation only for substantial support
-        // compression. This compares learned images, never source information.
-        (4 * (reduced.numerator.nterms() + reduced.denominator.nterms()) <= 3 * total)
+        // compression.
+        (100 * (reduced.numerator.nterms() + reduced.denominator.nterms())
+            <= MAX_FACTORED_TERMS_PERCENT * total)
             .then_some(candidate)
     }
 
+    /// The factors modulo the prime of `field`.
     pub(super) fn modular(&self, field: &Zp64) -> [Polynomial; 2] {
         self.0
             .each_ref()
             .map(|p| p.map_coeff(|c| c.to_finite_field(field), field.clone()))
     }
 
+    /// The image divided by the factors, if they divide it exactly.
     pub(super) fn reduce(&self, image: &Fraction) -> Option<Fraction> {
         let field = image.numerator.ring();
         let [numerator, denominator] = self.modular(field);
@@ -87,10 +111,11 @@ impl Factors {
         Some(Fraction::from_num_den(numerator, denominator, field, true))
     }
 
+    /// Multiply a candidate over Q by the factors.
     pub(super) fn restore(
         &self,
-        numerator: &mut MultivariatePolynomial<crate::domains::rational::RationalField, u16>,
-        denominator: &mut MultivariatePolynomial<crate::domains::rational::RationalField, u16>,
+        numerator: &mut MultivariatePolynomial<RationalField, u16>,
+        denominator: &mut MultivariatePolynomial<RationalField, u16>,
     ) {
         *numerator = &*numerator * &self.0[0].map_coeff(|c| Rational::from(c.clone()), Q);
         *denominator = &*denominator * &self.0[1].map_coeff(|c| Rational::from(c.clone()), Q);

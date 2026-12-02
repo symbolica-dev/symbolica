@@ -1,1994 +1,1344 @@
-//! Black-box rational function reconstruction over a 64-bit prime field.
+//! Reconstruction of multivariate rational functions and polynomials from their
+//! values.
 //!
-//! Two experimental, sequential implementations share Thiele interpolation and
-//! Symbolica polynomial arithmetic: Cuyt–Lee with Zippel interpolation (the
-//! algorithm used by Kira through FireFly, arXiv:1904.00009, section 2.2), and
-//! balanced Zippel (Smirnov–Zeng, arXiv:2409.19099, section 2.5).
-//! Additional opt-in polynomial and rational routes reuse the Hu–Monagan GCD's
-//! BMA interpolation primitives and require a listed smooth prime.
-//! Results are probabilistic: fresh probes check the result and failed attempts
-//! restart with new anchors. Normal searches widen inconclusive degree guesses;
-//! explicit diagnostics can cap work, while RAM/time budgets remain shared.
+//! Given only a way to evaluate an unknown rational function
+//! `f(x_1, ..., x_n) = N(x) / D(x)` at points modulo a prime (a *black box* or
+//! *oracle*), this module recovers the polynomials `N` and `D`. No degrees or
+//! monomial supports need to be known. The type of the result selects what is
+//! reconstructed, and the ring argument selects the coefficients:
+//!
+//! | Output | Ring | Reconstructs |
+//! |---|---|---|
+//! | [`RationalPolynomial<Zp64, E>`](RationalPolynomial) | a prime field [`Zp64`] | `f` over `Z_p` |
+//! | [`RationalPolynomial<IntegerRing, E>`](RationalPolynomial) | [`Z`](const@crate::domains::integer::Z) | `f` over Q, with numerator and denominator in `Z[x]` |
+//! | [`FactorizedRationalPolynomial<R, E>`](FactorizedRationalPolynomial) | `Zp64` or `Z` | as `RationalPolynomial`, with a factorized denominator |
+//! | [`MultivariatePolynomial<Zp64, E>`](MultivariatePolynomial) | a prime field `Zp64` | a polynomial `f` over `Z_p` |
+//! | [`MultivariatePolynomial<RationalField, E>`](MultivariatePolynomial) | [`Q`](const@crate::domains::rational::Q) | a polynomial `f` over Q |
+//!
+//! Each of these types has an associated function
+//! `reconstruct(ring, variables, oracle)` that uses the default settings, for
+//! example [`RationalPolynomial::reconstruct`]. A [`Reconstructor`] holds
+//! settings, such as the method and limits on the work, and reports the work of
+//! its last call in [`Reconstructor::stats`]. Over `Z_p` the function is
+//! reconstructed in that field. Over Q it is reconstructed modulo several
+//! primes, the images are combined by Chinese remaindering, and each coefficient
+//! is recovered by rational number reconstruction \[6\].
+//!
+//! The exponent type `E` of the result (`u8`, `u16` or `u32`) is usually given
+//! by a type annotation, as for
+//! [`to_rational_polynomial`](crate::atom::AtomCore::to_rational_polynomial).
+//! The reconstruction itself uses `u16` exponents. For a narrower `E` the degree
+//! bound is capped at the largest exponent of `E`, as by
+//! [`max_degree`](Reconstructor::max_degree) (for the total degree of the
+//! Cuyt–Lee methods, at that exponent times the number of variables). A function
+//! of higher degree fails as with `max_degree`: with
+//! [`DegreeLimit`](ReconstructionError::DegreeLimit) over `Z_p`, while over Q
+//! its prime images fail and the call ends with
+//! [`PrimeLimit`](ReconstructionError::PrimeLimit). A result with an exponent
+//! that `E` cannot hold fails with `DegreeLimit`.
+//!
+//! Use this module when `f` is expensive or impossible to compute symbolically
+//! but cheap to evaluate modulo a prime, for example the solution of a linear
+//! system whose entries depend on parameters, or the coefficients of an
+//! integration-by-parts reduction. The cost is counted in oracle calls
+//! (*probes*); it grows with the number of terms and the degrees of `N` and `D`,
+//! not with the size of the intermediate expressions inside the oracle.
+//!
+//! # The oracle
+//!
+//! The oracle is a closure `FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O`. It
+//! receives a prime field and a point with one coordinate per entry of
+//! `variables`, in the same order, and returns the value of `f` at that point as
+//! an element of the same field. Convert between integers and field elements
+//! with `Zp64::to_element` and `Zp64::from_element`. The value `O` is an
+//! `Option<FiniteFieldElement<u64>>`, or a
+//! `Result<Option<FiniteFieldElement<u64>>, E>` for an oracle that can fail
+//! (see [`OracleOutput`]).
+//!
+//! - It returns `None` (or `Ok(None)`) where `f` has no value, at a pole or
+//!   where the value cannot be computed (for example a singular matrix). Such
+//!   points are skipped, so they must be the exception.
+//! - It must be deterministic: a point must always give the same value. The
+//!   oracle is called sequentially, one point at a time. Over `Z_p` it is only
+//!   called with that field, and each distinct point is requested at most once.
+//! - Over Q it is called with several prime fields and must return `f mod p`
+//!   for the same `f` every time. The images use primes above 2^61, or smooth
+//!   primes for the BMA methods; the checks of every method use primes above
+//!   2^62. At a prime that divides the denominator of a coefficient of `f`,
+//!   `f mod p` does not exist: return `None` at every point, and that prime is
+//!   skipped.
+//! - Most coordinates are nonzero: powers of random field elements, or
+//!   geometric sequences for the BMA methods. The Cuyt–Lee methods (and
+//!   [`Automatic`](ReconstructionMethod::Automatic), which can select one) also
+//!   evaluate at the origin and at points with zero coordinates; an oracle that
+//!   is undefined there must return `None`.
+//! - An `Err(e)` ends the call with
+//!   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle), and the
+//!   oracle is not called again. With an `Option` oracle the error type is
+//!   [`Infallible`].
+//!
+//! # Result and guarantees
+//!
+//! Over `Z_p` the numerator and denominator of a [`RationalPolynomial`] are
+//! coprime and the leading coefficient of the denominator (in Symbolica's term
+//! order) is one. Over Q they have integer coefficients and no common factor,
+//! and the leading coefficient of the denominator is positive. A
+//! [`FactorizedRationalPolynomial`] is the same function with its denominator
+//! factored, as constructed by
+//! [`from_num_den`](crate::domains::factorized_rational_polynomial::FromNumeratorAndFactorizedDenominator::from_num_den)
+//! with factorization.
+//!
+//! A [`MultivariatePolynomial`] result requires `f` to be a polynomial. By
+//! default each attempt interpolates it with
+//! [`PolynomialBma`](ReconstructionMethod::PolynomialBma), whose probes grow
+//! with the number of terms rather than the degree, in turns with
+//! [`BalancedZippel`](ReconstructionMethod::BalancedZippel) where the field and
+//! the degree bound allow it, and with `BalancedZippel` alone otherwise (see
+//! [`Automatic`](ReconstructionMethod::Automatic)). `BalancedZippel` and the
+//! other rational methods reconstruct `f` as a rational function, and a
+//! non-constant denominator fails with
+//! [`NotAPolynomial`](ReconstructionError::NotAPolynomial), over Q already at
+//! the first prime image. So an oracle that is not a polynomial is rejected
+//! after a few times as many probes as its reconstruction as a rational
+//! function takes. An explicitly chosen `PolynomialBma` does not check this: on
+//! such an oracle it ends with `DegreeLimit` (over Q with `PrimeLimit`),
+//! possibly after very many probes.
+//!
+//! Reconstruction is probabilistic. A candidate is accepted only after it agrees
+//! with the oracle at
+//! [`verification_points`](Reconstructor::verification_points) (default 3)
+//! fresh random points; over Q these checks are made modulo a prime above 2^62
+//! that was not used to build the candidate. Over `Z_p`, a wrong candidate
+//! `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
+//! the larger total degree of `N·D'` and `N'·D`. Over Q the same bound holds at
+//! the verification prime, provided the candidate differs from `f` modulo that
+//! prime; the verification primes are fixed, not random. With primes of 61 bits
+//! or more this is negligible. With a small prime, prefer a larger one or raise
+//! `verification_points`.
+//!
+//! # Termination and limits
+//!
+//! The degrees are found adaptively. Each attempt starts from fresh random
+//! points and assumes a degree bound, initially
+//! [`initial_degree_bound`](Reconstructor::initial_degree_bound) (default 128),
+//! which is doubled after a round of four failed attempts. A call over `Z_p`
+//! ends with the result or with an error:
+//!
+//! - [`DegreeLimit`](ReconstructionError::DegreeLimit) when no candidate
+//!   verifies at the largest degree bound. That is
+//!   [`max_degree`](Reconstructor::max_degree) if set; by default the only caps
+//!   are the field limit `min(32767, p/8 - verification_points - 1)` (for an
+//!   explicitly chosen BMA method also the largest Kronecker box that fits the
+//!   field) and the largest exponent of `E`;
+//! - [`NoValues`](ReconstructionError::NoValues) when a whole round of attempts
+//!   got no value from the oracle;
+//! - [`InvalidSettings`](ReconstructionError::InvalidSettings) or
+//!   [`UnsupportedField`](ReconstructionError::UnsupportedField) before the
+//!   oracle is called, [`NotAPolynomial`](ReconstructionError::NotAPolynomial),
+//!   an oracle error, or a limit from the settings.
+//!
+//! So a call terminates with the default settings, but an oracle that is not a
+//! rational function is only rejected once the degree bound has grown to the
+//! field limit, which can take many probes; an explicitly chosen BMA method can
+//! take very long on an oracle that does not fit it. To bound the work, set
+//!
+//! - [`max_degree`](Reconstructor::max_degree), a hard cap on the degree bound;
+//! - [`max_probes`](Reconstructor::max_probes) and
+//!   [`max_attempts`](Reconstructor::max_attempts), caps on oracle calls and
+//!   attempts;
+//! - [`resource_limits`](Reconstructor::resource_limits), a time and memory
+//!   budget for the whole call. Enclosing
+//!   [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
+//!   well. Limits are checked between oracle calls and between the steps of the
+//!   reconstruction, so neither a running oracle call nor a running step is
+//!   interrupted. A long step can overrun the time budget, for example the
+//!   decoding of a BMA sequence of some 10^5 samples, which takes seconds.
+//!
+//! Over Q, a prime image that fails with `DegreeLimit`, `NoValues` or
+//! [`AttemptLimit`](ReconstructionError::AttemptLimit) is skipped. After four
+//! consecutive failed images, or four consecutive verification primes at which
+//! the oracle gave too few values to accept or reject a candidate, the call fails
+//! with [`PrimeLimit`](ReconstructionError::PrimeLimit). An oracle whose images
+//! at different primes are not reductions of one function over Q never yields a
+//! stable candidate; only [`max_primes`](Reconstructor::max_primes),
+//! `max_probes` or the resource limits stop it.
+//!
+//! # Choosing a method
+//!
+//! | Method | Prime | Use when |
+//! |---|---|---|
+//! | [`Automatic`](ReconstructionMethod::Automatic) (default) | any | You know nothing about `f`. For a rational function, each attempt probes a few univariate slices and selects `BalancedZippel`, `BalancedZippelSeparated` or `CuytLeePruned`. For a polynomial, it alternates `PolynomialBma` with `BalancedZippel` where the field and degree bound allow it, and uses `BalancedZippel` otherwise. |
+//! | [`BalancedZippel`](ReconstructionMethod::BalancedZippel) | any | `f` is sparse with high degrees in individual variables \[3\]. |
+//! | [`BalancedZippelSeparated`](ReconstructionMethod::BalancedZippelSeparated) | any | The denominator factors into a polynomial in the last variable times one in the others, as in Eq. (28) of \[3\]. Otherwise the attempt continues as `BalancedZippel`. |
+//! | [`CuytLee`](ReconstructionMethod::CuytLee) | any | `f` has a low total degree \[1, 2\]. |
+//! | [`CuytLeePruned`](ReconstructionMethod::CuytLeePruned) | any | As `CuytLee`, usually with fewer probes \[1, 2\]. |
+//! | [`PolynomialBma`](ReconstructionMethod::PolynomialBma) | in [`SMOOTH_PRIMES`] | Polynomial outputs, or rational outputs with [denominator hints](#denominator-hints) that contain the whole denominator: `f` (times the hints) is a polynomial with few terms of high degree; the probes grow with the number of terms, not the degree \[4, 5\]. |
+//! | [`HuMonagan`](ReconstructionMethod::HuMonagan) | in [`SMOOTH_PRIMES`] | `f` is a sparse rational function with high degrees in every variable but the last \[4, 5\]. |
+//!
+//! The BMA methods (`PolynomialBma`, `HuMonagan`) need a prime from
+//! [`SMOOTH_PRIMES`] whose `p - 1` exceeds their Kronecker box (see
+//! [`bma_degree_bounds`](Reconstructor::bma_degree_bounds)), for example
+//! `SMOOTH_PRIMES.iter().find(|(p, _, _)| *p > 1 << 61)`.
+//!
+//! The order of `variables` affects the cost, not the result. Balanced Zippel
+//! adds one variable at a time, starting with the first. Put the variable that
+//! separates from the rest of the denominator last for
+//! `BalancedZippelSeparated` (with five or more variables, `Automatic` looks for
+//! such a variable itself), and the variable of lowest degree last for
+//! `HuMonagan`, which interpolates it densely.
+//!
+//! # Settings and statistics
+//!
+//! [`Reconstructor::new`] has the default settings, which suit most inputs; each
+//! setter documents its default. The method is chosen with
+//! [`method`](Reconstructor::method), the confidence with
+//! [`verification_points`](Reconstructor::verification_points) and the random
+//! samples with [`seed`](Reconstructor::seed). The degree search is steered by
+//! [`initial_degree_bound`](Reconstructor::initial_degree_bound),
+//! [`max_degree`](Reconstructor::max_degree) and, for the BMA methods,
+//! [`bma_degree_bounds`](Reconstructor::bma_degree_bounds). The work is bounded
+//! by [`max_probes`](Reconstructor::max_probes),
+//! [`max_attempts`](Reconstructor::max_attempts),
+//! [`max_primes`](Reconstructor::max_primes) and
+//! [`resource_limits`](Reconstructor::resource_limits).
+//! [`degree_race`](Reconstructor::degree_race) can save probes when numerator
+//! and denominator degrees differ a lot, and
+//! [`denominator_hint`](Reconstructor::denominator_hint) passes known factors of
+//! the denominator (see below).
+//!
+//! After each call, [`Reconstructor::stats`] reports the work done, also when
+//! the call failed, as [`ReconstructionStats`]; `probes` counts the oracle
+//! calls.
+//!
+//! # Denominator hints
+//!
+//! Factors of the denominator are often known or suspected in advance: the
+//! determinant of a linear system whose solution is reconstructed, or the
+//! factors that can appear in the coefficients of an integration-by-parts
+//! reduction. Pass them with
+//! [`Reconstructor::denominator_hint`], each with a power. The reconstruction
+//! then interpolates `g = f h_1^k_1 ... h_m^k_m`, whose denominator lacks the
+//! hinted factors, and divides the hints out of `g` again. The result is the
+//! same as without hints, for every method and over `Z_p` and Q; hints apply
+//! to rational outputs only.
+//!
+//! - Hints pay off when they remove much of the degree of the denominator.
+//!   When they contain the whole denominator, `g` is a polynomial: a sparse
+//!   one then costs few probes. With hints,
+//!   [`Automatic`](ReconstructionMethod::Automatic) first probes for a sparse
+//!   polynomial, and [`PolynomialBma`](ReconstructionMethod::PolynomialBma)
+//!   accepts a rational output.
+//! - Hints may be partial, composite, scaled by a constant, or wrong. A wrong
+//!   hint, or a power that is too high, raises the degree of `g` and costs
+//!   probes, but it does not change the result.
+//! - The degree settings and the exponent type of the output describe `f`, not
+//!   `g`: the reconstruction raises its degree bounds by the degree of the
+//!   hints, so a wrong hint does not make a call fail with `DegreeLimit`.
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::{poly::reconstruction::Reconstructor, prelude::*};
+//!
+//! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let num: MultivariatePolynomial<_, u16> = parse!("x^3+2*y").to_polynomial(&field, vars.clone());
+//! let den: MultivariatePolynomial<_, u16> =
+//!     parse!("(x+y+1)^6*(x*y+3)").to_polynomial(&field, vars.clone());
+//! let oracle = |field: &Zp64, point: &[FiniteFieldElement<u64>]| {
+//!     let d = den.replace_all(point);
+//!     (!field.is_zero(&d)).then(|| field.div(&num.replace_all(point), &d))
+//! };
+//!
+//! // A guess with integer coefficients: (x + y + 1)^6 divides the denominator.
+//! let hint: MultivariatePolynomial<IntegerRing, u16> =
+//!     parse!("x+y+1").to_polynomial(&Z, vars.clone());
+//! let mut hinted = Reconstructor::new().denominator_hint(hint, 6);
+//! let r: RationalPolynomial<Zp64, u16> = hinted.reconstruct(&field, vars.clone(), oracle)?;
+//!
+//! let mut plain = Reconstructor::new();
+//! let expected: RationalPolynomial<Zp64, u16> = plain.reconstruct(&field, vars, oracle)?;
+//! assert_eq!(r, expected);
+//! assert!(hinted.stats().probes < plain.stats().probes);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Examples
+//!
+//! Over `Z_p`, with a closure standing in for an expensive computation:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::prelude::*;
+//!
+//! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let num: MultivariatePolynomial<_, u16> = parse!("3*x+7*y").to_polynomial(&field, vars.clone());
+//! let den: MultivariatePolynomial<_, u16> =
+//!     parse!("x+y+4*x*y").to_polynomial(&field, vars.clone());
+//!
+//! let r: RationalPolynomial<Zp64, u16> = RationalPolynomial::reconstruct(&field, vars, |field, point| {
+//!     let d = den.replace_all(point);
+//!     // `None` marks a point where the function has no value.
+//!     (!field.is_zero(&d)).then(|| field.div(&num.replace_all(point), &d))
+//! })?;
+//! assert_eq!(&r.numerator * &den, &r.denominator * &num);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Over Q, for `f = (x^2/3 + 5y) / (xy - 7)` evaluated modulo whichever prime
+//! the reconstruction asks for:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::prelude::*;
+//!
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars.clone(), |field, p| {
+//!     let x2_3 = field.div(&field.mul(&p[0], &p[0]), &field.to_element(3));
+//!     let num = field.add(&x2_3, &field.mul(&field.to_element(5), &p[1]));
+//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
+//!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
+//! })?;
+//! let expected: RationalPolynomial<_, u16> =
+//!     parse!("(x^2/3+5*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, Some(vars));
+//! assert_eq!(r, expected);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A [`Reconstructor`] with a time budget and a method, which reports the work
+//! of its last call:
+//!
+//! ```
+//! use std::{sync::Arc, time::Duration};
+//! use symbolica::{
+//!     poly::reconstruction::{ReconstructionMethod, Reconstructor},
+//!     prelude::*,
+//!     utils::resources::ResourceLimits,
+//! };
+//!
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let mut reconstructor = Reconstructor::new()
+//!     .method(ReconstructionMethod::BalancedZippel)
+//!     .resource_limits(ResourceLimits {
+//!         max_elapsed: Some(Duration::from_secs(60)),
+//!         ..Default::default()
+//!     });
+//! // f = (x^3 + 12345678901234567890 y) / (x + y + 1)
+//! let r: RationalPolynomial<IntegerRing, u16> = reconstructor.reconstruct(&Z, vars.clone(), |field, p| {
+//!     let c = field.to_element(12345678901234567890);
+//!     let num = field.add(&field.pow(&p[0], 3), &field.mul(&c, &p[1]));
+//!     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
+//!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
+//! })?;
+//! let expected: RationalPolynomial<_, u16> =
+//!     parse!("(x^3+12345678901234567890*y)/(x+y+1)").to_rational_polynomial(&Q, &Z, Some(vars));
+//! assert_eq!(r, expected);
+//! // At least one prime for the image and one to verify it.
+//! let stats = reconstructor.stats();
+//! assert!(stats.primes >= 2 && stats.probes > 0);
+//! println!("{r} using {} primes and {} oracle calls", stats.primes, stats.probes);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! An oracle that can fail, here because the computation was cancelled. The
+//! error ends the call:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::{poly::reconstruction::ReconstructionError, prelude::*};
+//!
+//! #[derive(Debug, PartialEq)]
+//! struct Cancelled;
+//!
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+//! let mut calls = 0;
+//! let result = RationalPolynomial::<IntegerRing, u16>::reconstruct(&Z, vars, |field, p| {
+//!     calls += 1;
+//!     if calls > 5 {
+//!         return Err(Cancelled);
+//!     }
+//!     Ok(Some(field.add(&p[0], &field.one())))
+//! });
+//! assert!(matches!(result, Err(ReconstructionError::Oracle(Cancelled))));
+//! ```
+//!
+//! A polynomial with rational coefficients, and a rational function over `Z_p`
+//! with its denominator factored:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::prelude::*;
+//!
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! // f = x^100 y / 7 + 3 y^50 + 1
+//! let p: MultivariatePolynomial<_, u16> = MultivariatePolynomial::reconstruct(&Q, vars.clone(), |field, p| {
+//!     let t = field.div(&field.mul(&field.pow(&p[0], 100), &p[1]), &field.to_element(7));
+//!     Some(field.add(&field.add(&t, &field.mul(&field.to_element(3), &field.pow(&p[1], 50))), &field.one()))
+//! })?;
+//! assert_eq!(p, parse!("x^100*y/7+3*y^50+1").to_polynomial(&Q, vars.clone()));
+//!
+//! let field = Zp64::new(1_000_003);
+//! let f: FactorizedRationalPolynomial<Zp64, u16> = FactorizedRationalPolynomial::reconstruct(&field, vars, |field, p| {
+//!     // 1 / ((x + 1) (x + y))
+//!     let den = field.mul(&field.add(&p[0], &field.one()), &field.add(&p[0], &p[1]));
+//!     (!field.is_zero(&den)).then(|| field.inv(&den))
+//! })?;
+//! assert_eq!(f.denominators.len(), 2);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The example `examples/rational_function_reconstruction.rs` reconstructs the
+//! solution of a parametric linear system that is solved numerically modulo each
+//! prime, with and without the determinant of the system as a denominator hint.
+//!
+//! # References
+//!
+//! 1. A. Cuyt, W.-s. Lee, *Sparse interpolation of multivariate rational
+//!    functions*, Theoret. Comput. Sci. 412 (2011).
+//! 2. J. Klappert, F. Lange, *Reconstructing rational functions with FireFly*,
+//!    Comput. Phys. Commun. 247 (2020), arXiv:1904.00009, Sect. 2.2.
+//! 3. A. V. Smirnov, M. Zeng, *Feynman integral reduction: balanced
+//!    reconstruction of sparse rational functions and implementation on
+//!    supercomputers in a co-design approach*, arXiv:2409.19099, Sect. 2.5.
+//! 4. M. Ben-Or, P. Tiwari, *A deterministic algorithm for sparse multivariate
+//!    polynomial interpolation*, STOC 1988.
+//! 5. J. Hu, M. Monagan, *A fast parallel sparse polynomial GCD algorithm*,
+//!    J. Symbolic Comput. (2021).
+//! 6. M. Monagan, *Maximal quotient rational reconstruction: an almost optimal
+//!    algorithm for rational reconstruction*, ISSAC 2004.
+//! 7. A. Maier, *Scaling up to multivariate rational function reconstruction*,
+//!    arXiv:2409.08757, Eqs. (6)–(7).
+//! 8. R. Zippel, *Interpolating polynomials from their values*, J. Symbolic
+//!    Comput. 9 (1990).
+//!
+//! # Implementation map
+//!
+//! For readers of the source in `src/poly/reconstruction/`:
+//!
+//! - `reconstruction.rs`: this documentation and the public API;
+//! - `output.rs`: the output types, their `reconstruct` functions and the
+//!   conversion of results to them;
+//! - `driver.rs`: validation, the attempt loop, degree-bound widening and
+//!   termination;
+//! - `context.rs`: sampling, the probe cache, oracle transforms, restoring the
+//!   variable order and verification;
+//! - `univariate.rs`: Thiele interpolation \[2, 7\], degree races, rows at learned
+//!   degrees and sparse rows;
+//! - `balanced.rs`: balanced Zippel \[3\];
+//! - `cuyt_lee.rs`: Cuyt–Lee with Zippel interpolation \[1, 2, 8\];
+//! - `bma.rs`: `PolynomialBma` and `HuMonagan` \[4, 5\], and the alternation
+//!   of `PolynomialBma` with balanced Zippel by `Automatic` for polynomials;
+//! - `automatic.rs`: the `Automatic` selection for rational functions and its
+//!   reconstruction after removing shared univariate factors;
+//! - `hints.rs`: denominator hints: their normalization, the hinted oracle, the
+//!   raised degree bounds and the division of the hints out of the result;
+//! - `over_q.rs`: lifting to Q by Chinese remaindering and rational
+//!   reconstruction \[6\]; `over_q/support_reuse.rs` reconstructs later images
+//!   from the learned support, and `over_q/content_factors.rs` removes small
+//!   univariate factors.
+//!
+//! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
 
 use crate::{
     domains::{
-        Field, Ring, RingOps,
-        finite_field::{FiniteFieldCore, FiniteFieldElement, Zp64},
-        rational_polynomial::{FromNumeratorAndDenominator, RationalPolynomial},
+        Ring,
+        factorized_rational_polynomial::FactorizedRationalPolynomial,
+        finite_field::{FiniteFieldElement, Zp64},
+        integer::IntegerRing,
+        rational_polynomial::RationalPolynomial,
     },
-    poly::{PolyVariable, polynomial::MultivariatePolynomial, univariate::UnivariatePolynomial},
-    tensors::matrix::Matrix,
+    poly::{PolyVariable, PositiveExponent, polynomial::MultivariatePolynomial},
+    utils::resources::{ResourceLimitError, ResourceLimits},
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
-};
+use std::{convert::Infallible, fmt, sync::Arc};
 
 mod automatic;
+mod balanced;
 mod bma;
-mod factors;
-mod rational;
-mod rational_factors;
-mod sparse_row;
-mod support;
-pub use rational::{
-    RationalReconstructionStats, reconstruct_rational_function_over_q,
-    reconstruct_rational_function_over_q_fallible,
-};
+mod context;
+mod cuyt_lee;
+mod driver;
+mod hints;
+mod output;
+mod over_q;
+mod univariate;
 
-type Element = FiniteFieldElement<u64>;
-type Polynomial = MultivariatePolynomial<Zp64, u16>;
-type Fraction = RationalPolynomial<Zp64, u16>;
+mod sealed {
+    /// The supertrait that keeps [`ReconstructionOutput`](super::ReconstructionOutput)
+    /// and [`OracleOutput`](super::OracleOutput) from being implemented outside
+    /// this crate.
+    pub trait Sealed {}
 
-/// Reconstruction strategy. These are implementations, not external-code bindings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReconstructionMethod {
-    /// Ben-Or/Tiwari polynomial interpolation using the Hu-Monagan GCD's BMA,
-    /// root recovery and Kronecker decoding. Assumes the oracle is polynomial;
-    /// returns denominator one, subject to ordinary fresh verification.
-    /// Requires a prime in `SMOOTH_PRIMES` and an injective exponent box.
-    PolynomialBma,
-    /// Rational interpolation with BMA coefficient rows and recursively
-    /// reconstructed normalization slices. Tries a bounded polynomial pilot
-    /// first. Univariate rational slices still use Thiele; their degrees
-    /// remain a cost. Requires a prime in `SMOOTH_PRIMES`.
-    HuMonagan,
-    /// Choose from learned slice structure and estimated dense interpolation
-    /// costs. A shared univariate factor in the last-variable pilot triggers
-    /// factor removal and balanced reconstruction with reused survey rows. All discovery
-    /// probes count toward the shared budget. Uses balanced Zippel directly
-    /// for one or two variables. In higher dimensions, a dense denominator
-    /// slice can trigger a search for a better separated last variable.
-    Automatic,
-    /// Homogenization, Thiele degree discovery, linear solves and polynomial Zippel.
-    CuytLee,
-    /// Reconstruct inexpensive shifted homogeneous components first, removing
-    /// completed components from later line solves. Removes learned monomial
-    /// factors and tries sparse shifts first.
-    CuytLeePruned,
-    /// Thiele degree discovery, degree-bounded rows and balanced sparse lifting.
-    BalancedZippel,
-    /// Try a denominator separable in the last variable, validate the result,
-    /// and fall back to ordinary balanced Zippel if that hypothesis fails.
-    BalancedZippelSeparated,
+    /// An argument of the hidden methods of the sealed traits. Code outside
+    /// this crate cannot name it, so it cannot call them.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Token;
 }
 
-/// Resource bounds and reproducible random sampling controls.
-#[derive(Clone, Debug)]
-pub struct ReconstructionOptions {
-    /// Enforce explicitly configured degree/probe/attempt/prime diagnostics.
-    /// Disabled by default; ordinary work stops only for resources or correctness.
-    pub diagnostics_enabled: bool,
-    /// One cooperative resource scope, inherited by all modular images and retries.
-    pub resources: crate::utils::resources::ResourceLimits,
-    /// Initial degree estimate for ordinary adaptive reconstruction. With
-    /// diagnostics enabled, this is the maximum degree of either univariate
-    /// numerator or denominator.
-    /// For Cuyt–Lee this bounds total degree; for balanced Zippel and BMA it
-    /// bounds individual degree. BMA may use tighter `bma_degree_bounds`.
-    pub max_degree: u16,
-    /// Diagnostic maximum distinct black-box calls, including poles and retries.
-    /// Ignored when diagnostics are disabled.
-    pub max_probes: usize,
-    /// Number of fresh successful checks for early termination and final validation.
-    pub verification_points: usize,
-    /// Maximum independently sampled anchors, enforced only in diagnostic mode.
-    pub max_attempts: usize,
-    /// Seed for reproducibility; use different seeds for independent confirmations.
-    pub seed: u64,
-    /// Race Thiele against unbalanced candidates with a small numerator or
-    /// denominator, using the same probes at additional arithmetic cost.
-    pub degree_race: bool,
-    /// Reuse learned support and coefficient hypotheses when lifting over Q.
-    /// Reduces probes at additional interpolation cost; unused for one prime.
-    pub reuse_coefficients: bool,
-    /// Retain confirmed small univariate factors when Q coefficient lifting
-    /// remains unresolved after several prime images. Requires coefficient
-    /// reuse; unused for a single finite-field reconstruction.
-    pub reuse_rational_factors: bool,
-    /// Reuse univariate powers observed in an earlier balanced row when they
-    /// are sparse enough to save probes, with fresh row checks and fallback.
-    pub reuse_row_support: bool,
-    /// Optional individual degree bounds for BMA's mixed-radix encoding.
-    /// Defaults to `max_degree` in every variable; every entry must be at most
-    /// `max_degree`. The exponent box must fit below the multiplicative order.
-    pub bma_degree_bounds: Option<Vec<u16>>,
-    /// Maximum samples in each polynomial prediction made by `HuMonagan`.
-    /// Zero disables these predictions. Unused by `PolynomialBma`.
-    pub bma_polynomial_probe_limit: usize,
+/// A type that a reconstruction can produce, with the ring that selects its
+/// coefficients.
+///
+/// The output type of [`Reconstructor::reconstruct`] and of the associated
+/// functions `reconstruct` of the implementing types. It is implemented, for
+/// every [`PositiveExponent`] `E`, for
+///
+/// - [`RationalPolynomial<Zp64, E>`](RationalPolynomial) and
+///   [`FactorizedRationalPolynomial<Zp64, E>`](FactorizedRationalPolynomial),
+///   with `Ring = Zp64`: a rational function over the prime field;
+/// - [`RationalPolynomial<IntegerRing, E>`](RationalPolynomial) and
+///   [`FactorizedRationalPolynomial<IntegerRing, E>`](FactorizedRationalPolynomial),
+///   with `Ring = IntegerRing`: a rational function over Q, with numerator and
+///   denominator in `Z[x]`;
+/// - [`MultivariatePolynomial<Zp64, E>`](MultivariatePolynomial), with
+///   `Ring = Zp64`: a polynomial over the prime field;
+/// - [`MultivariatePolynomial<RationalField, E>`](MultivariatePolynomial), with
+///   `Ring = RationalField`: a polynomial over Q.
+///
+/// The trait is sealed: it cannot be implemented outside Symbolica.
+///
+/// ```compile_fail,E0277
+/// use symbolica::{domains::integer::IntegerRing, poly::reconstruction::ReconstructionOutput};
+///
+/// struct Integers;
+///
+/// impl ReconstructionOutput for Integers {
+///     type Ring = IntegerRing;
+/// }
+/// ```
+pub trait ReconstructionOutput: Sized + sealed::Sealed {
+    /// The ring argument: `Zp64` for a prime field, `IntegerRing` for a
+    /// rational function over Q, `RationalField` for a polynomial over Q.
+    type Ring: Ring;
+
+    /// The implementation of [`Reconstructor::reconstruct`] for this type.
+    #[doc(hidden)]
+    fn reconstruct_with<F, O>(
+        reconstructor: &mut Reconstructor,
+        ring: &Self::Ring,
+        variables: Arc<Vec<PolyVariable>>,
+        oracle: F,
+        _: sealed::Token,
+    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
+    where
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O,
+        O: OracleOutput;
 }
 
-impl Default for ReconstructionOptions {
-    fn default() -> Self {
-        Self {
-            diagnostics_enabled: false,
-            resources: Default::default(),
-            max_degree: 128,
-            max_probes: 1_000_000,
-            verification_points: 3,
-            max_attempts: 4,
-            seed: 0x7265636f6e737472,
-            degree_race: false,
-            reuse_coefficients: true,
-            reuse_rational_factors: true,
-            reuse_row_support: true,
-            bma_degree_bounds: None,
-            bma_polynomial_probe_limit: 32,
-        }
+/// A value that an oracle can return.
+///
+/// Implemented for
+///
+/// - `Option<FiniteFieldElement<u64>>`: the value, or `None` where the function
+///   has no value. The error type is [`Infallible`], so the reconstruction
+///   returns a [`ReconstructionError`] with its default parameter;
+/// - `Result<Option<FiniteFieldElement<u64>>, E>`: as the `Option`, or `Err(e)`
+///   to abort. The reconstruction then fails with
+///   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle), and the
+///   oracle is not called again.
+///
+/// The trait is sealed: it cannot be implemented outside Symbolica.
+///
+/// ```compile_fail,E0277
+/// use symbolica::poly::reconstruction::OracleOutput;
+///
+/// struct Value(u64);
+///
+/// impl OracleOutput for Value {
+///     type Error = std::convert::Infallible;
+/// }
+/// ```
+pub trait OracleOutput: sealed::Sealed {
+    /// The error type of a fallible oracle, [`Infallible`] otherwise.
+    type Error;
+
+    /// The value, or the error of the oracle.
+    #[doc(hidden)]
+    fn into_result(
+        self,
+        _: sealed::Token,
+    ) -> std::result::Result<Option<FiniteFieldElement<u64>>, Self::Error>;
+}
+
+/// Reconstructs functions from their values with configurable settings, and
+/// reports the work of its last call.
+///
+/// Start from [`Reconstructor::new`], which has the default settings, and
+/// adjust it with the builder methods, each of which documents its default.
+/// The setters do not check their arguments; a value outside the documented
+/// range makes [`reconstruct`](Self::reconstruct) fail with
+/// [`ReconstructionError::InvalidSettings`] before the oracle is called. All
+/// limits are optional; with the default settings a call over a prime field
+/// always terminates (see the
+/// [module documentation](crate::poly::reconstruction#termination-and-limits)).
+///
+/// The associated functions `reconstruct` of the output types, such as
+/// [`RationalPolynomial::reconstruct`], are shorthands for
+/// `Reconstructor::new().reconstruct(..)`.
+///
+/// ```
+/// use std::sync::Arc;
+/// use symbolica::{poly::reconstruction::Reconstructor, prelude::*};
+///
+/// let field = Zp64::new(1_000_003);
+/// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+/// let mut reconstructor = Reconstructor::new().max_degree(500).max_probes(100_000);
+/// // f = 1 / (x^2 + 1)
+/// let f: RationalPolynomial<Zp64, u16> = reconstructor.reconstruct(&field, vars, |field, p| {
+///     let den = field.add(&field.mul(&p[0], &p[0]), &field.one());
+///     (!field.is_zero(&den)).then(|| field.inv(&den))
+/// })?;
+/// assert_eq!(f.denominator.degree(0), 2);
+/// assert!(reconstructor.stats().probes > 0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Reconstructor {
+    settings: Settings,
+    stats: ReconstructionStats,
+}
+
+impl Reconstructor {
+    /// Create a reconstructor with the default settings.
+    pub fn new() -> Self {
+        Self::default()
     }
-}
 
-impl ReconstructionOptions {
-    /// Explicitly enforce the retained diagnostic degree and work counters.
-    pub fn with_diagnostics(mut self) -> Self {
-        self.diagnostics_enabled = true;
+    /// Reconstruct the function that `oracle` evaluates, as a `T` in
+    /// `variables` over `ring`.
+    ///
+    /// The output type `T` and `ring` select what is reconstructed, see
+    /// [`ReconstructionOutput`]: a prime field `Zp64` reconstructs over `Z_p`,
+    /// `Z` a rational function over Q and `Q` a polynomial over Q. `T` is
+    /// usually given by a type annotation, which must name the complete type,
+    /// such as `RationalPolynomial<Zp64, u16>`: unlike in the associated
+    /// functions such as [`RationalPolynomial::reconstruct`], the ring argument
+    /// does not determine the coefficient ring of `T`. With a turbofish, write
+    /// `reconstruct::<RationalPolynomial<Zp64, u16>, _, _>`. The oracle receives a prime field
+    /// and a point with one coordinate per entry of `variables`, in the same
+    /// order, and returns the value of the function there in the same field:
+    /// `None` at a pole or where no value is available, and for a fallible
+    /// oracle `Err(e)` to abort (see [`OracleOutput`]). It must be
+    /// deterministic. Over a prime field it is called with that field only, at
+    /// most once per distinct point; over Q with the primes that the lifting
+    /// picks, see the [module documentation](crate::poly::reconstruction). The
+    /// order of `variables` affects the cost, not the result.
+    ///
+    /// The result is checked at
+    /// [`verification_points`](Self::verification_points) fresh random points,
+    /// which is a probabilistic guarantee, not a proof. A prime field must have
+    /// a prime modulus (this is not checked) of at least
+    /// `8 * (verification_points + 2)`; the BMA methods require a prime listed
+    /// in [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES).
+    ///
+    /// [`stats`](Self::stats) reports the work of this call afterwards, also
+    /// when it failed.
+    ///
+    /// # Errors
+    ///
+    /// - [`ReconstructionError::InvalidSettings`] or
+    ///   [`ReconstructionError::UnsupportedField`] before the oracle is called;
+    /// - [`ReconstructionError::Oracle`] when the oracle returned `Err`;
+    /// - [`ReconstructionError::DegreeLimit`] when no candidate verifies at the
+    ///   largest degree bound, and [`ReconstructionError::NoValues`] when a
+    ///   round of attempts gets no value at all (over Q, such prime images are
+    ///   skipped, see [`ReconstructionError::PrimeLimit`]);
+    /// - [`ReconstructionError::PrimeLimit`] over Q, when the lifting runs out
+    ///   of primes;
+    /// - [`ReconstructionError::NotAPolynomial`] for a polynomial output whose
+    ///   function has a non-constant denominator, unless the method is
+    ///   [`PolynomialBma`](ReconstructionMethod::PolynomialBma), which fails
+    ///   with `DegreeLimit` (over Q `PrimeLimit`) instead;
+    /// - [`ReconstructionError::ProbeLimit`],
+    ///   [`ReconstructionError::AttemptLimit`] and
+    ///   [`ReconstructionError::ResourceLimit`] when a limit of the settings
+    ///   is reached.
+    ///
+    /// Over a prime field the call terminates also without limits. An
+    /// explicitly chosen BMA method can take very long before that on an
+    /// oracle that does not fit it, see [`ReconstructionMethod::PolynomialBma`];
+    /// `max_probes` or a time budget bounds the work. Over Q, an oracle that is
+    /// not the reduction of one function with rational coefficients may need
+    /// `max_primes` or a resource budget to stop.
+    pub fn reconstruct<T, F, O>(
+        &mut self,
+        ring: &T::Ring,
+        variables: Arc<Vec<PolyVariable>>,
+        oracle: F,
+    ) -> std::result::Result<T, ReconstructionError<O::Error>>
+    where
+        T: ReconstructionOutput,
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O,
+        O: OracleOutput,
+    {
+        T::reconstruct_with(self, ring, variables, oracle, sealed::Token)
+    }
+
+    /// The work of the most recent call of [`reconstruct`](Self::reconstruct),
+    /// also when it failed. All counters are zero before the first call.
+    pub fn stats(&self) -> &ReconstructionStats {
+        &self.stats
+    }
+
+    /// Reset the statistics and run `body` in the resource scope of the
+    /// settings, with the oracle's errors kept aside for the caller.
+    fn run<T, O: OracleOutput>(
+        &mut self,
+        mut oracle: impl FnMut(&Zp64, &[Element]) -> O,
+        body: impl FnOnce(&mut BlackBox<'_>, &Settings, &mut ReconstructionStats) -> Result<T>,
+    ) -> std::result::Result<T, ReconstructionError<O::Error>> {
+        let Self { settings, stats } = self;
+        *stats = ReconstructionStats::default();
+        driver::run_with_oracle(
+            settings,
+            |field, point| oracle(field, point).into_result(sealed::Token),
+            |black_box| body(black_box, settings, stats),
+        )
+    }
+
+    /// Set the strategy used for each finite-field image (default:
+    /// [`ReconstructionMethod::Automatic`]).
+    pub fn method(mut self, method: ReconstructionMethod) -> Self {
+        self.settings.method = method;
+        self
+    }
+
+    /// Set the seed of the random sample points (default: a fixed constant).
+    ///
+    /// With a deterministic oracle, equal settings give the same result and the
+    /// same oracle calls for a given Symbolica version built with the same Rust
+    /// toolchain and dependencies; the sample streams use hashers and random
+    /// number generators whose output may change between their releases.
+    /// Different seeds give independent samples.
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.settings.seed = seed;
+        self
+    }
+
+    /// Set the number of fresh random points at which a candidate must agree
+    /// with the oracle before it is accepted (default: 3). Must be between 1 and
+    /// 65536.
+    ///
+    /// The same number of agreeing samples ends each univariate interpolation,
+    /// and over Q the candidate is also checked at this many points modulo an
+    /// independent prime. More points make a wrong result less likely, at the
+    /// cost of more oracle calls.
+    pub fn verification_points(mut self, points: usize) -> Self {
+        self.settings.verification_points = points;
+        self
+    }
+
+    /// Set the starting degree bound of the adaptive degree search (default:
+    /// 128). Must be positive.
+    ///
+    /// The bound limits the degree of each variable for balanced Zippel and for
+    /// the univariate rows of the BMA methods, the total degree for Cuyt–Lee, and
+    /// the exponent of each variable in the Kronecker box of the BMA methods
+    /// without [`bma_degree_bounds`](Self::bma_degree_bounds). After a round of
+    /// four failed attempts the bound is doubled, up to the ceiling described
+    /// at [`max_degree`](Self::max_degree). A bound close to the actual degree
+    /// saves work. With [denominator hints](Self::denominator_hint) it bounds
+    /// the function itself; the bound of the hinted function is raised by the
+    /// degree of the hints.
+    pub fn initial_degree_bound(mut self, degree: u16) -> Self {
+        self.settings.initial_degree_bound = degree;
+        self
+    }
+
+    /// Set a hard cap for the adaptive degree bound (default: none). Must be
+    /// positive.
+    ///
+    /// When no candidate verifies at the cap, the call fails with
+    /// [`ReconstructionError::DegreeLimit`]. Independently of this setting, the
+    /// bound never exceeds `min(32767, p/8 - verification_points - 1)` for the
+    /// prime `p`, nor the largest exponent of the output's exponent type (for
+    /// the total degree of the Cuyt–Lee methods, that exponent times the number
+    /// of variables), nor, for an explicitly chosen BMA method without
+    /// [`bma_degree_bounds`](Self::bma_degree_bounds), the largest uniform
+    /// Kronecker box that fits below `p - 1`. Over Q, a prime image that fails
+    /// this way is skipped; four consecutive skipped images fail with
+    /// [`ReconstructionError::PrimeLimit`]. With
+    /// [denominator hints](Self::denominator_hint), the cap and the exponent
+    /// type bound the function itself; the cap of the hinted function is raised
+    /// by the degree of the hints.
+    pub fn max_degree(mut self, degree: u16) -> Self {
+        self.settings.max_degree = Some(degree);
+        self
+    }
+
+    /// Set the degree of each variable in the Kronecker box of the BMA methods,
+    /// one entry per variable (default: none, the adaptive degree bound in every
+    /// variable). Ignored by the rational methods.
+    ///
+    /// The box is fixed: it is not widened, so every exponent must be at most
+    /// its entry, and no entry may exceed [`max_degree`](Self::max_degree) or
+    /// the largest exponent of the output's exponent type. The product of
+    /// `entry + 1` over the encoded variables (all variables for
+    /// `PolynomialBma`, all but the last for `HuMonagan`) must be below `p - 1`.
+    /// `HuMonagan` ignores the last entry; the last variable uses the adaptive
+    /// degree bound. With a fixed box, `PolynomialBma` fails with
+    /// [`ReconstructionError::DegreeLimit`] after one round of four failed
+    /// attempts. A tight box allows a smaller smooth prime.
+    ///
+    /// For a polynomial output, [`Automatic`](ReconstructionMethod::Automatic)
+    /// checks the bounds as well, and uses `PolynomialBma` with this box when
+    /// it fits the field (over Q, a prime of
+    /// [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES) below
+    /// 2^63) and `BalancedZippel`, which ignores them, otherwise. For a
+    /// rational output with [denominator hints](Self::denominator_hint),
+    /// `Automatic` checks them too and uses this box for its polynomial probe.
+    /// With hints, the entries bound the function itself: each is raised by
+    /// the degree of the hints in its variable, and the raised box must fit
+    /// below `p - 1`.
+    pub fn bma_degree_bounds(mut self, bounds: Vec<u16>) -> Self {
+        self.settings.bma_degree_bounds = Some(bounds);
+        self
+    }
+
+    /// Allow at most this many oracle calls (default: no limit); fail with
+    /// [`ReconstructionError::ProbeLimit`] when another call would be needed.
+    /// Must be positive.
+    ///
+    /// Every distinct call counts, including calls that return `None`, calls of
+    /// failed attempts and verification; repeated points are answered from a
+    /// cache. Over Q this is the total over all primes, including verification.
+    pub fn max_probes(mut self, probes: usize) -> Self {
+        self.settings.max_probes = Some(probes);
+        self
+    }
+
+    /// Allow at most this many attempts (default: no limit); fail with
+    /// [`ReconstructionError::AttemptLimit`] when another attempt would be
+    /// needed. Must be positive.
+    ///
+    /// Each attempt uses new random anchors; one fails at an unlucky anchor or
+    /// when the degree bound is too small. Over Q this limits each prime image:
+    /// an image that reaches the limit is skipped, and four consecutive skipped
+    /// images fail with [`ReconstructionError::PrimeLimit`].
+    pub fn max_attempts(mut self, attempts: usize) -> Self {
+        self.settings.max_attempts = Some(attempts);
+        self
+    }
+
+    /// Over Q, use at most this many primes, verification primes included
+    /// (default: no limit); fail with [`ReconstructionError::PrimeLimit`] when
+    /// another prime would be needed. Must be at least 2.
+    ///
+    /// Primes used to verify a candidate count as well. Ignored when the ring is
+    /// a prime field.
+    pub fn max_primes(mut self, primes: usize) -> Self {
+        self.settings.max_primes = Some(primes);
+        self
+    }
+
+    /// Set a cooperative RAM and elapsed-time budget for the whole call (default:
+    /// no limits).
+    ///
+    /// When it is exceeded, the call fails with
+    /// [`ReconstructionError::ResourceLimit`]. Budgets of enclosing
+    /// [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
+    /// well. The budget is checked between oracle calls and between the steps
+    /// of the reconstruction, so a running oracle call is not interrupted, and
+    /// a long step, such as decoding a long BMA sequence, can overrun it.
+    pub fn resource_limits(mut self, limits: ResourceLimits) -> Self {
+        self.settings.resource_limits = limits;
+        self
+    }
+
+    /// Also try rational functions with a much smaller numerator or denominator
+    /// degree on every univariate slice (default: false).
+    ///
+    /// The candidates use the same samples as Thiele interpolation, so this
+    /// trades extra arithmetic for fewer oracle calls on slices whose numerator
+    /// and denominator degrees differ a lot.
+    pub fn degree_race(mut self, race: bool) -> Self {
+        self.settings.degree_race = race;
+        self
+    }
+
+    /// Add a hint: a guess that `factor^power` divides the denominator of the
+    /// function (default: no hints). Unlike the other setters, this one
+    /// accumulates: every call adds a hint to those before, and the hints apply
+    /// to every later call of [`reconstruct`](Self::reconstruct).
+    ///
+    /// The reconstruction interpolates the function times the hints, whose
+    /// denominator has a lower degree, and divides the hints out again, so the
+    /// result is the same as without hints (see
+    /// [Denominator hints](crate::poly::reconstruction#denominator-hints)). A
+    /// hint may be partial (a factor of the denominator, or a lower power),
+    /// composite (a product of factors), scaled by a constant, or wrong (a
+    /// factor that does not divide the denominator, or a power that is too
+    /// high); a wrong hint only costs probes. The variables of `factor` are
+    /// matched by name to the `variables` of each call, so it may use a subset
+    /// of them, in any order. Its integer coefficients serve every ring: over a
+    /// prime field they are reduced modulo `p`.
+    ///
+    /// Hints apply to rational outputs ([`RationalPolynomial`] and
+    /// [`FactorizedRationalPolynomial`]). With hints, such an output also
+    /// accepts [`PolynomialBma`](ReconstructionMethod::PolynomialBma), for hints
+    /// that contain the whole denominator, and
+    /// [`Automatic`](ReconstructionMethod::Automatic) first probes for a sparse
+    /// polynomial. A call fails with [`ReconstructionError::InvalidSettings`]
+    /// before the oracle is called when it has hints and a
+    /// [`MultivariatePolynomial`] output, or when a hint is zero or constant
+    /// (also after reduction modulo `p`), has power zero, depends on a variable
+    /// that the call does not have, or has a degree above 32767 in a variable
+    /// (also all hints together).
+    ///
+    /// The degree settings ([`initial_degree_bound`](Self::initial_degree_bound),
+    /// [`max_degree`](Self::max_degree) and
+    /// [`bma_degree_bounds`](Self::bma_degree_bounds)) and the exponent type of
+    /// the output describe the function itself. The bounds of the hinted
+    /// function are raised by the degree of the product of the hints: by its
+    /// total degree for the Cuyt–Lee methods, by its largest degree in one
+    /// variable otherwise, and per variable for `bma_degree_bounds`, at most to
+    /// the limits of the field. So a wrong hint makes a call fail with
+    /// [`DegreeLimit`](ReconstructionError::DegreeLimit) only when the hinted
+    /// function exceeds those limits.
+    ///
+    /// The oracle is called at every point the reconstruction needs, also where
+    /// a hint vanishes; there its value is discarded and counts as a pole, so
+    /// `probes` still counts the oracle calls.
+    pub fn denominator_hint<E: PositiveExponent>(
+        mut self,
+        factor: MultivariatePolynomial<IntegerRing, E>,
+        power: usize,
+    ) -> Self {
+        self.settings
+            .denominator_hints
+            .push((hints::widen(factor), power));
+        self
+    }
+
+    // Tuning switches for benchmarks and tests. Their effect may change between
+    // versions.
+
+    /// Over Q, reconstruct later images from the support and the stable
+    /// coefficients of earlier ones (default: true).
+    #[doc(hidden)]
+    pub fn reuse_coefficients(mut self, reuse: bool) -> Self {
+        self.settings.reuse_coefficients = reuse;
+        self
+    }
+
+    /// Over Q, remove confirmed small univariate factors when lifting stalls
+    /// (default: true). Requires `reuse_coefficients`.
+    #[doc(hidden)]
+    pub fn reuse_rational_factors(mut self, reuse: bool) -> Self {
+        self.settings.reuse_rational_factors = reuse;
+        self
+    }
+
+    /// Interpolate balanced rows on the exponents of an earlier row when that
+    /// saves probes (default: true).
+    #[doc(hidden)]
+    pub fn reuse_row_support(mut self, reuse: bool) -> Self {
+        self.settings.reuse_row_support = reuse;
+        self
+    }
+
+    /// The number of samples of the polynomial probe that `HuMonagan` tries
+    /// before rational interpolation, and that `Automatic` tries first for a
+    /// rational output with denominator hints (default: 32). Zero disables
+    /// both probes.
+    #[doc(hidden)]
+    pub fn bma_polynomial_probe_limit(mut self, samples: usize) -> Self {
+        self.settings.bma_polynomial_probe_limit = samples;
         self
     }
 }
 
-/// Costs include unsuccessful attempts and validation. Cached probes are free.
-#[derive(Clone, Debug, Default)]
-pub struct ReconstructionStats {
-    /// Method used by the successful attempt (including automatic selection).
-    pub selected_method: Option<ReconstructionMethod>,
-    /// Oracle calls spent selecting a method, including rejected pilots.
-    pub selection_probes: usize,
-    /// Accepted sparse-row hypotheses, including rows in later-failed attempts.
-    pub sparse_rows: usize,
-    /// Rejected sparse rows followed by the existing degree-bounded solver.
-    pub sparse_row_fallbacks: usize,
-    pub probes: usize,
-    pub poles: usize,
-    pub cache_hits: usize,
-    pub univariate_interpolations: usize,
-    /// Univariate rows interpolated using degrees learned from an earlier row.
-    pub degree_interpolations: usize,
-    /// Rejected denominator or whole-factor separation followed by ordinary balancing.
-    pub separation_fallbacks: usize,
-    pub linear_solves: usize,
-    pub attempts: usize,
-    /// Polynomial sequences successfully decoded through BMA, including pilots.
-    pub bma_sequences: usize,
+/// The settings of a [`Reconstructor`], documented at its setters, and of one
+/// call (`polynomial`).
+#[derive(Clone, Debug)]
+struct Settings {
+    /// The output of the call is a polynomial: `Automatic` then interpolates
+    /// with `PolynomialBma` where it can (see `Settings::for_output`).
+    polynomial: bool,
+    method: ReconstructionMethod,
+    seed: u64,
+    verification_points: usize,
+    initial_degree_bound: u16,
+    max_degree: Option<u16>,
+    bma_degree_bounds: Option<Vec<u16>>,
+    max_probes: Option<usize>,
+    max_attempts: Option<usize>,
+    max_primes: Option<usize>,
+    resource_limits: ResourceLimits,
+    degree_race: bool,
+    reuse_coefficients: bool,
+    reuse_rational_factors: bool,
+    reuse_row_support: bool,
+    bma_polynomial_probe_limit: usize,
+    /// The guesses of [`Reconstructor::denominator_hint`], in the order given.
+    /// The entry points of the output types take them out of the settings of
+    /// a call (see `hints.rs`), so the reconstruction kernel never sees them.
+    denominator_hints: Vec<hints::RawHint>,
+    /// The call has denominator hints (set by `Settings::for_output`). The
+    /// function times the hints may be a polynomial: a rational `Automatic`
+    /// then probes for one (see `Context::hinted_polynomial_probe`), and over
+    /// Q it takes smooth image primes first.
+    hinted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReconstructionError {
-    /// A typed cooperative RAM/time failure; never an unlucky specialization.
-    ResourceLimit(crate::utils::resources::ResourceLimitError),
-    /// A caller-declared oracle failure, distinct from an exceptional point.
-    OracleFailure(String),
-    InvalidOptions,
-    ProbeLimit,
-    /// Too few prime images to lift and independently validate the coefficients.
-    PrimeLimit,
-    /// Degree limit, exceptional specializations, or verification failure.
-    AttemptsExhausted,
-    /// BMA needs a listed smooth prime and an injective, representable degree box.
-    UnsupportedBmaGeometry,
-}
-
-impl std::fmt::Display for ReconstructionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ResourceLimit(error) => return std::fmt::Display::fmt(error, f),
-            Self::OracleFailure(message) => {
-                return write!(f, "rational reconstruction oracle failed: {message}");
-            }
-            _ => {}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            polynomial: false,
+            method: ReconstructionMethod::Automatic,
+            seed: DEFAULT_SEED,
+            verification_points: 3,
+            initial_degree_bound: 128,
+            max_degree: None,
+            bma_degree_bounds: None,
+            max_probes: None,
+            max_attempts: None,
+            max_primes: None,
+            resource_limits: ResourceLimits::default(),
+            degree_race: false,
+            reuse_coefficients: true,
+            reuse_rational_factors: true,
+            reuse_row_support: true,
+            bma_polynomial_probe_limit: 32,
+            denominator_hints: Vec::new(),
+            hinted: false,
         }
-        f.write_str(match self {
-            Self::ResourceLimit(_) | Self::OracleFailure(_) => unreachable!(),
-            Self::InvalidOptions => "reconstruction requires variables, positive limits, and a sufficiently large prime field",
-            Self::ProbeLimit => "rational reconstruction exhausted its black-box probe budget",
-            Self::PrimeLimit => "rational reconstruction exhausted its prime budget",
-            Self::AttemptsExhausted => "rational reconstruction failed: increase the degree/attempt limit or change the seed/prime",
-            Self::UnsupportedBmaGeometry => "BMA reconstruction requires a listed smooth prime and a degree box smaller than its multiplicative order",
-        })
     }
 }
-impl std::error::Error for ReconstructionError {
+
+/// The strategy used to reconstruct each finite-field image.
+///
+/// Every method returns the same function; they differ in the number of oracle
+/// calls and in the arithmetic cost. Each method only assumes a degree bound,
+/// never the monomial support, and widens it when it is too small.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReconstructionMethod {
+    /// For a rational function, choose a method in every attempt from a few
+    /// univariate slices (the function along one variable, with the others
+    /// fixed at random values): balanced Zippel, its separated variant when the
+    /// slices suggest a separated denominator, or pruned Cuyt–Lee when its
+    /// estimated number of probes is lower, possibly after removing factors in a
+    /// single variable that the slices share. The probes spent on the choice
+    /// count towards the limits. The recommended default.
+    ///
+    /// For a polynomial output ([`MultivariatePolynomial`]), every attempt
+    /// where [`PolynomialBma`](Self::PolynomialBma) can run, that is, where `p`
+    /// is listed in [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES)
+    /// and the Kronecker box of the current degree bound in every variable fits
+    /// below `p - 1`, alternates its BMA sequence with
+    /// [`BalancedZippel`](Self::BalancedZippel). They take turns with the same
+    /// probe budget, which starts at `2 (degree bound + 1) +
+    /// verification_points` and doubles every turn, and the first to finish
+    /// wins. Sparse polynomials thus cost at most about twice the probes of
+    /// `PolynomialBma`, and a function that is not a polynomial is
+    /// reconstructed by `BalancedZippel` at about three times its cost, after
+    /// which its non-constant denominator fails with
+    /// [`NotAPolynomial`](ReconstructionError::NotAPolynomial). Other attempts
+    /// use `BalancedZippel`, so the degree bound grows as for the rational
+    /// methods, not only as far as the box fits. Over Q, the prime images are
+    /// smooth primes below 2^63 when the box of the starting degree bound fits
+    /// the largest of them. With
+    /// [`bma_degree_bounds`](Reconstructor::bma_degree_bounds), this is
+    /// `PolynomialBma` with that box where it fits, and `BalancedZippel`
+    /// otherwise.
+    ///
+    /// For a rational output with
+    /// [denominator hints](Reconstructor::denominator_hint), the function
+    /// times the hints is a polynomial when the hints contain the whole
+    /// denominator. So the first attempt in each prime field first samples it
+    /// along one geometric sequence of at most 32 points, where `p` is listed
+    /// in `SMOOTH_PRIMES` and the Kronecker box fits, and takes a polynomial
+    /// with up to about 14 terms that it finds there. Otherwise the attempt
+    /// selects a rational method as above, and the probe has cost at most
+    /// `32 + verification_points` oracle calls, counted in
+    /// [`selection_probes`](ReconstructionStats::selection_probes). Over Q,
+    /// such a call takes the smooth primes below 2^63 first.
+    #[default]
+    Automatic,
+    /// Sparse polynomial interpolation (Ben-Or–Tiwari with the Berlekamp–Massey
+    /// algorithm, BMA), as in the Hu–Monagan sparse GCD. The number of probes
+    /// grows with the number of terms rather than with the degree. For
+    /// polynomial outputs ([`MultivariatePolynomial`]), and for rational
+    /// outputs with [denominator hints](Reconstructor::denominator_hint) that
+    /// contain the whole denominator, so that the function times the hints is
+    /// a polynomial; a rational output without hints fails with
+    /// [`ReconstructionError::InvalidSettings`]. The field must be listed in
+    /// [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES), and the
+    /// degree bound only grows as far as the Kronecker box fits below `p - 1`.
+    /// For an oracle that is not a polynomial (with hints: hints that miss a
+    /// factor of the denominator), each attempt samples up to twice the number
+    /// of exponents in the Kronecker box, which in several variables takes very
+    /// long, and the call ends with
+    /// [`DegreeLimit`](ReconstructionError::DegreeLimit) (over Q with
+    /// [`PrimeLimit`](ReconstructionError::PrimeLimit)); set `max_probes` or a
+    /// time budget when the oracle may not be a polynomial, or use `Automatic`.
+    PolynomialBma,
+    /// Rational interpolation after the Hu–Monagan sparse GCD. At points where
+    /// the other variables follow a geometric progression, the function along
+    /// the last variable is reconstructed with Thiele interpolation; the
+    /// coefficients of these univariate rows are then interpolated in the other
+    /// variables with the sparse BMA interpolation of
+    /// [`PolynomialBma`](Self::PolynomialBma). Suited to sparse functions of high
+    /// degree in the other variables. The field must be listed in
+    /// [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES).
+    HuMonagan,
+    /// Cuyt–Lee reconstruction as in FireFly (arXiv:1904.00009, Sect. 2.2):
+    /// homogenize along random lines, find the degrees with Thiele
+    /// interpolation, and reconstruct each homogeneous part with polynomial
+    /// Zippel interpolation. Suited to functions of low total degree.
+    CuytLee,
+    /// [`CuytLee`](Self::CuytLee) that removes monomial factors seen in the
+    /// slices first, and finishes the homogeneous parts with the fewest unknown
+    /// terms first so that later line fits have fewer unknowns.
+    CuytLeePruned,
+    /// Balanced Zippel interpolation (Smirnov–Zeng, arXiv:2409.19099,
+    /// Sect. 2.5): reconstruct one variable at a time from univariate rows,
+    /// reusing the degrees and exponents learned from the first row. Suited to
+    /// functions of high individual degree.
+    BalancedZippel,
+    /// [`BalancedZippel`](Self::BalancedZippel) that first assumes the
+    /// denominator factors into a part in the last variable and a part in the
+    /// others. When that assumption fails verification, the same attempt
+    /// continues with ordinary balanced Zippel.
+    BalancedZippelSeparated,
+}
+
+impl ReconstructionMethod {
+    fn uses_bma(self) -> bool {
+        matches!(self, Self::PolynomialBma | Self::HuMonagan)
+    }
+}
+
+/// The work done by a call of [`Reconstructor::reconstruct`], over a prime
+/// field or summed over all primes over Q.
+///
+/// `selected_methods`, `probes`, `poles`, `attempts` and `primes` are meant for
+/// users. The other counters describe internal strategies and may change
+/// between versions. The counters of the lifting to Q are zero over a prime
+/// field.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReconstructionStats {
+    /// The method of each reconstructed prime image, in order; for
+    /// `Automatic`, the one selected. Over a prime field there is at most one.
+    /// Over Q, images reconstructed from a learned support select no method and
+    /// are omitted.
+    pub selected_methods: Vec<ReconstructionMethod>,
+    /// Distinct oracle calls, including poles, failed attempts and
+    /// verification; over Q, the total over all primes.
+    pub probes: usize,
+    /// Oracle calls that returned no value, or whose value was discarded
+    /// because a denominator hint vanishes at the point.
+    pub poles: usize,
+    /// Attempts started, each with independent random anchors; over Q, summed
+    /// over the prime images.
+    pub attempts: usize,
+    /// Primes used: one over a prime field; over Q, including verification
+    /// primes and failed images. Zero when the settings or the field were
+    /// rejected before the oracle was called.
+    pub primes: usize,
+    /// Oracle calls spent selecting a method, including rejected forecasts.
+    pub selection_probes: usize,
+    /// Rows interpolated on the exponents of an earlier row, including rows of
+    /// failed attempts.
+    pub sparse_rows: usize,
+    /// Rejected sparse rows, interpolated again at the learned degrees.
+    pub sparse_row_fallbacks: usize,
+    /// Repeated points answered from the cache instead of the oracle.
+    pub cache_hits: usize,
+    /// Univariate interpolations with degree discovery (Thiele).
+    pub univariate_interpolations: usize,
+    /// Univariate rows interpolated at degrees learned from an earlier row.
+    pub degree_interpolations: usize,
+    /// Rejected separation hypotheses, continued with ordinary balanced Zippel.
+    pub separation_fallbacks: usize,
+    /// Dense linear systems solved.
+    pub linear_solves: usize,
+    /// Polynomial sequences decoded by sparse BMA interpolation, including the
+    /// polynomial probes of `HuMonagan`.
+    pub bma_sequences: usize,
+    /// Over Q, prime images reconstructed successfully.
+    pub successful_images: usize,
+    /// Over Q, restarts of the coefficient lifting because the support of an
+    /// image changed, e.g. at an unlucky prime.
+    pub support_resets: usize,
+    /// Over Q, images reconstructed from the learned support and the stable
+    /// rational coefficients.
+    pub support_reuses: usize,
+    /// Over Q, rejected support reuses, followed by ordinary reconstruction of
+    /// the image.
+    pub support_fallbacks: usize,
+    /// Over Q, confirmed univariate factors removed from the oracle to shrink
+    /// the lifted coefficients.
+    pub factor_reductions: usize,
+    /// Over Q, univariate factor hypotheses submitted for confirmation at
+    /// another prime.
+    pub factor_hypotheses: usize,
+}
+
+/// The reasons a reconstruction fails. `E` is the error type of a fallible
+/// oracle (see [`OracleOutput`]); it is [`Infallible`] for an oracle that
+/// returns an `Option`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReconstructionError<E = Infallible> {
+    /// The oracle returned `Err`; it was not called again.
+    Oracle(E),
+    /// A RAM or elapsed-time budget was exceeded.
+    ResourceLimit(ResourceLimitError),
+    /// The variables, field or settings are unusable; the message says why.
+    /// Detected before the oracle is called.
+    InvalidSettings(String),
+    /// An explicitly chosen BMA method cannot run in this field: it must be
+    /// listed in [`SMOOTH_PRIMES`](crate::domains::finite_field::SMOOTH_PRIMES)
+    /// and `p - 1` must exceed the Kronecker box of the degree bounds. Over Q:
+    /// no listed prime below 2^63 holds the box. The message says which.
+    UnsupportedField(String),
+    /// Another oracle call would exceed
+    /// [`max_probes`](Reconstructor::max_probes).
+    ProbeLimit,
+    /// Another attempt would exceed
+    /// [`max_attempts`](Reconstructor::max_attempts). Over Q, a prime image
+    /// that fails this way is skipped; four consecutive skipped images fail
+    /// with [`PrimeLimit`](Self::PrimeLimit).
+    AttemptLimit,
+    /// Over Q: another prime would exceed
+    /// [`max_primes`](Reconstructor::max_primes), the prime source is
+    /// exhausted, four consecutive prime images failed, or four consecutive
+    /// verification primes gave too few values to accept or reject a candidate.
+    PrimeLimit,
+    /// No candidate verified up to the largest allowed degree bound (see
+    /// [`Reconstructor::max_degree`]): the function's degree exceeds the
+    /// bound, or the oracle is not a consistent rational function on this field
+    /// (for [`PolynomialBma`](ReconstructionMethod::PolynomialBma), not a
+    /// polynomial). Over Q, a prime image that fails this way is skipped; four
+    /// consecutive skipped images fail with [`PrimeLimit`](Self::PrimeLimit).
+    /// Also returned when the result has an exponent that the exponent type of
+    /// the output cannot hold.
+    DegreeLimit,
+    /// A whole round of attempts produced no oracle value (every point was
+    /// `None`). Over Q, a prime image that fails this way is skipped; four
+    /// consecutive skipped images fail with [`PrimeLimit`](Self::PrimeLimit).
+    NoValues,
+    /// The reconstructed function is not a polynomial: a rational method found
+    /// a non-constant denominator for a polynomial output. Over Q this is
+    /// reported at the first prime image with such a denominator.
+    NotAPolynomial,
+}
+
+// The oracle and resource errors are reported by `source`, not repeated here.
+impl<E> fmt::Display for ReconstructionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Oracle(_) => f.write_str("the reconstruction oracle failed"),
+            Self::ResourceLimit(_) => f.write_str("reconstruction stopped at a resource limit"),
+            Self::InvalidSettings(message) => {
+                write!(f, "invalid reconstruction settings: {message}")
+            }
+            Self::UnsupportedField(message) => {
+                write!(f, "unsupported field for BMA reconstruction: {message}")
+            }
+            Self::ProbeLimit => f.write_str("reconstruction reached its probe limit"),
+            Self::AttemptLimit => f.write_str("reconstruction reached its attempt limit"),
+            Self::PrimeLimit => f.write_str(
+                "reconstruction over Q ran out of primes: the prime limit was reached, \
+                 no prime is left, four consecutive prime images failed, or four \
+                 consecutive verification primes could not check the candidate",
+            ),
+            Self::DegreeLimit => f.write_str(
+                "no candidate verified up to the largest allowed degree bound; \
+                 the degree is too high or the oracle is not a rational function",
+            ),
+            Self::NoValues => {
+                f.write_str("the oracle returned no value during a whole round of attempts")
+            }
+            Self::NotAPolynomial => f.write_str("the reconstructed function is not a polynomial"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for ReconstructionError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Oracle(error) => Some(error),
             Self::ResourceLimit(error) => Some(error),
             _ => None,
         }
     }
 }
-impl From<crate::utils::resources::ResourceLimitError> for ReconstructionError {
-    fn from(error: crate::utils::resources::ResourceLimitError) -> Self {
+
+impl<E> From<ResourceLimitError> for ReconstructionError<E> {
+    fn from(error: ResourceLimitError) -> Self {
         Self::ResourceLimit(error)
     }
 }
 
-type Result<T> = std::result::Result<T, ReconstructionError>;
+// Internal types shared by the submodules.
 
-/// Reconstruct a rational function from evaluations only. `None` reports a pole
-/// or an otherwise unusable evaluation. The oracle must return consistent values
-/// in `field`. Variable order is significant for performance.
-///
-/// `field` must have an odd prime modulus (as required by `Zp64`); this function
-/// does not prove primality. No exact degrees or monomial supports are required;
-/// BMA additionally accepts optional individual degree bounds. BMA methods require
-/// `field` to occur in `SMOOTH_PRIMES`. Returned numerator and denominator are
-/// coprime and denominator-monic.
-/// Three random checks are the default, not a deterministic identity proof.
-/// Compatibility entrypoint for oracles that cannot report errors.
-/// `None` is an unavailable specialization, never an operational failure.
-pub fn reconstruct_rational_function<F>(
-    field: Zp64,
-    variables: Arc<Vec<PolyVariable>>,
-    mut black_box: F,
-    method: ReconstructionMethod,
-    options: &ReconstructionOptions,
-) -> Result<(Fraction, ReconstructionStats)>
-where
-    F: FnMut(&Zp64, &[Element]) -> Option<Element>,
-{
-    reconstruct_rational_function_fallible(
-        field,
-        variables,
-        |field, point| Ok(black_box(field, point)),
-        method,
-        options,
-    )
+type Element = FiniteFieldElement<u64>;
+type Polynomial = MultivariatePolynomial<Zp64, u16>;
+type Fraction = RationalPolynomial<Zp64, u16>;
+/// The caller's oracle, with its error replaced by [`Error::Oracle`].
+type BlackBox<'a> = dyn FnMut(&Zp64, &[Element]) -> Result<Option<Element>> + 'a;
+
+/// The default seed of the random samples (ASCII "reconstr").
+const DEFAULT_SEED: u64 = 0x7265636f6e737472;
+
+/// An internal failure. [`Error::Unlucky`] ends an attempt and
+/// [`Error::TrialLimit`] a turn of balanced Zippel in
+/// `Context::automatic_polynomial`; neither is returned to the caller.
+/// [`Error::Oracle`] marks an oracle error whose value the public wrapper
+/// keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Error {
+    Unlucky,
+    TrialLimit,
+    Oracle,
+    ResourceLimit(ResourceLimitError),
+    InvalidSettings(String),
+    UnsupportedField(String),
+    ProbeLimit,
+    AttemptLimit,
+    PrimeLimit,
+    DegreeLimit,
+    NoValues,
+    NotAPolynomial,
 }
 
-/// Reconstruct using a fallible oracle. An error is propagated immediately,
-/// preserving the distinction between invalid input and a pole (`Ok(None)`).
-pub fn reconstruct_rational_function_fallible<F>(
-    field: Zp64,
-    variables: Arc<Vec<PolyVariable>>,
-    black_box: F,
-    method: ReconstructionMethod,
-    options: &ReconstructionOptions,
-) -> Result<(Fraction, ReconstructionStats)>
-where
-    F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>,
-{
-    crate::utils::resources::ResourceBudget::new(options.resources).run(|| {
-        crate::utils::resources::checkpoint()?;
-        let result =
-            reconstruct_rational_function_scoped(field, variables, black_box, method, options)?;
-        crate::utils::resources::checkpoint()?;
-        Ok(result)
-    })
-}
+impl Error {
+    /// Whether another attempt with fresh random anchors may succeed.
+    fn is_retryable(&self) -> bool {
+        matches!(self, Self::Unlucky)
+    }
 
-fn reconstruct_rational_function_scoped<F>(
-    field: Zp64,
-    variables: Arc<Vec<PolyVariable>>,
-    mut black_box: F,
-    method: ReconstructionMethod,
-    options: &ReconstructionOptions,
-) -> Result<(Fraction, ReconstructionStats)>
-where
-    F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>,
-{
-    if variables.is_empty()
-        || options.max_degree == 0
-        || options.max_degree > u16::MAX / 2
-        || options.diagnostics_enabled && options.max_probes == 0
-        || options.verification_points == 0
-        || options.diagnostics_enabled && options.max_attempts == 0
-        || field.get_prime()
-            < 8 * (options.max_degree as u64 + options.verification_points as u64 + 1)
-    {
-        return Err(ReconstructionError::InvalidOptions);
-    }
-    let template = Polynomial::new(&field, None, variables);
-    if matches!(
-        method,
-        ReconstructionMethod::PolynomialBma | ReconstructionMethod::HuMonagan
-    ) {
-        bma::validate(&field, template.nvars(), method, options)?;
-    }
-    let mut ctx = Context {
-        field,
-        template,
-        black_box: &mut black_box,
-        options: options.clone(),
-        rng: StdRng::seed_from_u64(options.seed),
-        cache: HashMap::new(),
-        stats: Default::default(),
-        monomial_factors: None,
-        balanced_pilot: None,
-        balanced_initial: None,
-        balanced_survey: Vec::new(),
-        removed_factors: Vec::new(),
-        swapped_variable: None,
-        removed_numerator_factor: None,
-        fixed_last_variable: None,
-    };
-    loop {
-        crate::utils::resources::checkpoint()?;
-        if options.diagnostics_enabled && ctx.stats.attempts >= options.max_attempts {
-            return Err(ReconstructionError::AttemptsExhausted);
-        }
-        ctx.stats.attempts = ctx.stats.attempts.saturating_add(1);
-        ctx.swapped_variable = None;
-        let (selected, mut profile) = if method == ReconstructionMethod::Automatic {
-            let before = ctx.stats.probes;
-            let choice = ctx.select_method();
-            ctx.stats.selection_probes += ctx.stats.probes - before;
-            match choice {
-                Ok(choice) => choice,
-                Err(
-                    error @ (ReconstructionError::ProbeLimit
-                    | ReconstructionError::ResourceLimit(_)
-                    | ReconstructionError::OracleFailure(_)
-                    | ReconstructionError::InvalidOptions
-                    | ReconstructionError::UnsupportedBmaGeometry),
-                ) => return Err(error),
-                // A failed degree forecast need not prevent balanced reconstruction.
-                Err(_) => (ReconstructionMethod::BalancedZippel, None),
+    fn into_public<E>(self, oracle_error: &mut Option<E>) -> ReconstructionError<E> {
+        match self {
+            Self::Unlucky => unreachable!("unlucky attempts are always retried"),
+            Self::TrialLimit => {
+                unreachable!("a turn that reaches its budget is followed by another")
             }
-        } else {
-            (method, None)
-        };
-        ctx.stats.selected_method = Some(selected);
-        let candidates: &[bool] = if selected == ReconstructionMethod::BalancedZippelSeparated {
-            &[true, false]
-        } else {
-            &[false]
-        };
-        for &separate in candidates {
-            let result = match selected {
-                ReconstructionMethod::PolynomialBma => {
-                    let fixed = ctx.point();
-                    ctx.bma_polynomial(
-                        ctx.template.nvars(),
-                        &fixed,
-                        if options.diagnostics_enabled {
-                            options.max_probes
-                        } else {
-                            usize::try_from(ctx.field.get_prime() - 1)
-                                .map_err(|_| ReconstructionError::UnsupportedBmaGeometry)?
-                        },
-                    )
-                    .and_then(|p| p.ok_or(ReconstructionError::AttemptsExhausted))
-                }
-                ReconstructionMethod::HuMonagan => {
-                    let fixed = ctx.point();
-                    ctx.hu_monagan(ctx.template.nvars(), &fixed)
-                }
-                ReconstructionMethod::Automatic => unreachable!(),
-                ReconstructionMethod::CuytLee => ctx.cuyt_lee(false),
-                ReconstructionMethod::CuytLeePruned => {
-                    if let Some(profile) = profile.take() {
-                        ctx.reconstruct_profile(profile)
-                    } else {
-                        ctx.cuyt_lee(true)
-                    }
-                }
-                ReconstructionMethod::BalancedZippel
-                | ReconstructionMethod::BalancedZippelSeparated => ctx.balanced(separate),
-            };
-            match result {
-                Ok(r) if ctx.verify(&r)? => {
-                    let r = ctx.restore_variable_order(r);
-                    let r = Fraction::from_num_den(r.numerator, r.denominator, &ctx.field, true);
-                    return Ok((r, ctx.stats));
-                }
-                Err(
-                    error @ (ReconstructionError::ProbeLimit
-                    | ReconstructionError::ResourceLimit(_)
-                    | ReconstructionError::OracleFailure(_)
-                    | ReconstructionError::InvalidOptions
-                    | ReconstructionError::UnsupportedBmaGeometry),
-                ) => return Err(error),
-                _ => {}
-            }
-            if separate {
-                ctx.stats.separation_fallbacks += 1;
-                ctx.stats.selected_method = Some(ReconstructionMethod::BalancedZippel);
-            }
-        }
-        if !options.diagnostics_enabled && ctx.stats.attempts.is_multiple_of(4) {
-            // Four anchors retain the original kernel's retry schedule for
-            // each degree estimate; this never limits the ordinary request.
-            // Disabled diagnostic counters do not affect that schedule.
-            // Failed anchors or an inconclusive degree forecast do not stop
-            // ordinary work. Widen the next ansatz within the actual field and
-            // doubled-u16 exponent representation; keep trying new anchors at
-            // that representation boundary under the same resource scope.
-            let field_bound = (ctx.field.get_prime() / 8)
-                .saturating_sub(options.verification_points as u64 + 1)
-                .min(u64::from(u16::MAX / 2)) as u16;
-            ctx.options.max_degree = ctx.options.max_degree.saturating_mul(2).min(field_bound);
+            Self::Oracle => ReconstructionError::Oracle(
+                oracle_error
+                    .take()
+                    .expect("the oracle error is stored before it is reported"),
+            ),
+            Self::ResourceLimit(error) => ReconstructionError::ResourceLimit(error),
+            Self::InvalidSettings(message) => ReconstructionError::InvalidSettings(message),
+            Self::UnsupportedField(message) => ReconstructionError::UnsupportedField(message),
+            Self::ProbeLimit => ReconstructionError::ProbeLimit,
+            Self::AttemptLimit => ReconstructionError::AttemptLimit,
+            Self::PrimeLimit => ReconstructionError::PrimeLimit,
+            Self::DegreeLimit => ReconstructionError::DegreeLimit,
+            Self::NoValues => ReconstructionError::NoValues,
+            Self::NotAPolynomial => ReconstructionError::NotAPolynomial,
         }
     }
 }
 
-struct BalancedPilot {
-    point: Vec<Element>,
-    row: Fraction,
-    factorizes: bool,
-    univariate: bool,
-    numerator_factor: Option<Polynomial>,
-}
-
-struct Context<'a, F> {
-    field: Zp64,
-    template: Polynomial,
-    black_box: &'a mut F,
-    options: ReconstructionOptions,
-    rng: StdRng,
-    cache: HashMap<Vec<Element>, Option<Element>>,
-    stats: ReconstructionStats,
-    // Only active inside the pruned homogeneous reconstruction. The cache and
-    // validation always retain the original oracle values.
-    monomial_factors: Option<[Vec<u16>; 2]>,
-    // A final-variable slice already reconstructed during method selection.
-    balanced_pilot: Option<BalancedPilot>,
-    // First balanced slice already reconstructed during method selection.
-    balanced_initial: Option<(Vec<Element>, Fraction)>,
-    // Other slices from the same survey anchor, consumed as geometric row one.
-    balanced_survey: Vec<Option<Fraction>>,
-    // Sampled univariate factors, active only during a factored reconstruction.
-    removed_factors: Vec<(usize, [UnivariatePolynomial<Zp64>; 2])>,
-    // Internal swap with the last variable; raw cache keys keep caller order.
-    swapped_variable: Option<usize>,
-    // A last-variable factor hypothesized from generic numerator slices.
-    removed_numerator_factor: Option<UnivariatePolynomial<Zp64>>,
-    // Restrict probes while reconstructing the remaining variables of a factor.
-    fixed_last_variable: Option<Element>,
-}
-
-fn unlucky<T>() -> Result<T> {
-    Err(ReconstructionError::AttemptsExhausted)
-}
-
-fn coefficient(p: &Polynomial, variable: usize, degree: u16) -> Element {
-    p.into_iter()
-        .find(|m| m.exponents[variable] == degree)
-        .map_or_else(|| p.ring().zero(), |m| *m.coefficient)
-}
-
-fn value(r: &Fraction, point: &[Element]) -> Option<Element> {
-    let f = r.numerator.ring();
-    let d = r.denominator.replace_all(point);
-    (!f.is_zero(&d)).then(|| f.div(&r.numerator.replace_all(point), &d))
-}
-
-impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
-    fn random(&mut self) -> Element {
-        self.field
-            .to_element(self.rng.random_range(1..self.field.get_prime()))
-    }
-    fn point(&mut self) -> Vec<Element> {
-        (0..self.template.nvars()).map(|_| self.random()).collect()
-    }
-    fn probe(&mut self, point: &[Element]) -> Result<Option<Element>> {
-        let fixed;
-        let point = if let Some(anchor) = self.fixed_last_variable {
-            fixed = {
-                let mut p = point.to_vec();
-                *p.last_mut().unwrap() = anchor;
-                p
-            };
-            fixed.as_slice()
-        } else {
-            point
-        };
-        let Some(mut value) = self.probe_raw(point)? else {
-            return Ok(None);
-        };
-        for (variable, factors) in &self.removed_factors {
-            let numerator = factors[0].evaluate(&point[*variable]);
-            let denominator = factors[1].evaluate(&point[*variable]);
-            if self.field.is_zero(&numerator) || self.field.is_zero(&denominator) {
-                return Ok(None);
-            }
-            value = self
-                .field
-                .div(&self.field.mul(&value, &denominator), &numerator);
-        }
-        if let Some(factor) = &self.removed_numerator_factor {
-            let divisor = factor.evaluate(point.last().unwrap());
-            if self.field.is_zero(&divisor) {
-                return Ok(None);
-            }
-            value = self.field.div(&value, &divisor);
-        }
-        if let Some(powers) = &self.monomial_factors {
-            let f = &self.field;
-            for ((x, n), d) in point.iter().zip(&powers[0]).zip(&powers[1]) {
-                if n != d && f.is_zero(x) {
-                    // A removable zero or pole needs a limit, which a raw
-                    // black-box value does not supply. Use another point.
-                    return Ok(None);
-                }
-                if n > d {
-                    value = f.div(&value, &f.pow(x, (n - d) as u64));
-                } else if d > n {
-                    value = f.mul(&value, &f.pow(x, (d - n) as u64));
-                }
-            }
-        }
-        Ok(Some(value))
-    }
-    fn original_point<'b>(&self, point: &'b [Element]) -> Cow<'b, [Element]> {
-        if let Some(variable) = self.swapped_variable {
-            let mut original = point.to_vec();
-            original.swap(variable, point.len() - 1);
-            Cow::Owned(original)
-        } else {
-            Cow::Borrowed(point)
-        }
-    }
-    fn has_cached_probe(&self, point: &[Element]) -> bool {
-        self.cache.contains_key(self.original_point(point).as_ref())
-    }
-    fn restore_variable_order(&self, r: Fraction) -> Fraction {
-        let Some(variable) = self.swapped_variable else {
-            return r;
-        };
-        let restore = |p: Polynomial| {
-            let mut restored = p.zero();
-            for term in &p {
-                let mut exponents = term.exponents.to_vec();
-                exponents.swap(variable, p.nvars() - 1);
-                restored.append_monomial(*term.coefficient, &exponents);
-            }
-            restored
-        };
-        Fraction {
-            numerator: restore(r.numerator),
-            denominator: restore(r.denominator),
-        }
-    }
-    fn probe_raw(&mut self, point: &[Element]) -> Result<Option<Element>> {
-        crate::utils::resources::checkpoint()?;
-        let point = self.original_point(point);
-        if let Some(v) = self.cache.get(point.as_ref()) {
-            self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
-            return Ok(*v);
-        }
-        if self.options.diagnostics_enabled && self.stats.probes >= self.options.max_probes {
-            return Err(ReconstructionError::ProbeLimit);
-        }
-        self.stats.probes = self.stats.probes.saturating_add(1);
-        let v = (self.black_box)(&self.field, &point)?;
-        crate::utils::resources::checkpoint()?;
-        self.stats.poles += usize::from(v.is_none());
-        self.cache.insert(point.into_owned(), v);
-        Ok(v)
-    }
-    fn verify(&mut self, r: &Fraction) -> Result<bool> {
-        let mut good = 0;
-        for _ in 0..self.options.verification_points * 16 {
-            let point = self.point();
-            if self.has_cached_probe(&point) {
-                continue;
-            }
-            if let Some(v) = self.probe_raw(&point)? {
-                if value(r, &point) != Some(v) {
-                    return Ok(false);
-                }
-                good += 1;
-                if good == self.options.verification_points {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    // Eq. (22)-(25) of FireFly. Convergents are built with Symbolica polynomials.
-    fn thiele(
-        &mut self,
-        variable: usize,
-        map: impl Fn(Element) -> Vec<Element>,
-    ) -> Result<Fraction> {
-        self.thiele_seeded(variable, map, None)
-    }
-
-    fn thiele_seeded(
-        &mut self,
-        variable: usize,
-        map: impl Fn(Element) -> Vec<Element>,
-        mut known: Option<(Element, Element)>,
-    ) -> Result<Fraction> {
-        // Consume one structural seed, irrespective of the discovered degree.
-        // Later anchors then agree between outputs with different row lengths.
-        let mut sample_rng = StdRng::seed_from_u64(self.rng.random::<u64>() ^ 0x746869656c65726f);
-        self.stats.univariate_interpolations += 1;
-        let f = self.field.clone();
-        let mut nodes = Vec::new();
-        let mut differences = Vec::new();
-        let mut seen = HashSet::new();
-        let dense = UnivariatePolynomial::new(
-            &f,
-            None,
-            Arc::new(self.template.variables()[variable].clone()),
-        );
-        let mut p_prev = dense.one();
-        let mut q_prev = dense.zero();
-        let mut p = dense.zero();
-        let mut q = dense.one();
-        let mut checks = 0;
-        let mut race = self
-            .options
-            .degree_race
-            .then(|| DegreeRace::new(&dense, self.options.max_degree as usize));
-        let mut reciprocal_race = self
-            .options
-            .degree_race
-            .then(|| DegreeRace::new(&dense, self.options.max_degree as usize));
-        for _ in 0..8 * (self.options.max_degree as usize + self.options.verification_points + 8) {
-            // An already reconstructed slice supplies its intersection with
-            // this row. This is derived data, not another black-box call.
-            let sample = known.take();
-            let t = sample.map_or_else(
-                || f.to_element(sample_rng.random_range(1..f.get_prime())),
-                |(t, _)| t,
-            );
-            if !seen.insert(t) {
-                continue;
-            }
-            let Some(y) = (if let Some((_, y)) = sample {
-                Some(y)
-            } else {
-                self.probe(&map(t))?
-            }) else {
-                continue;
-            };
-            if let Some((p, q)) = race
-                .as_mut()
-                .and_then(|race| race.add(t, y, self.options.verification_points))
-            {
-                return Ok(Fraction::from_num_den(
-                    embed(&self.template, variable, p),
-                    embed(&self.template, variable, q),
-                    &f,
-                    true,
-                ));
-            }
-            // The reciprocal covers large denominator degree with a small
-            // numerator. Its poles are zeros of the original oracle; skip them
-            // without extra calls. Final full-dimensional checks are unchanged.
-            if !f.is_zero(&y)
-                && let Some((p, q)) = reciprocal_race
-                    .as_mut()
-                    .and_then(|race| race.add(t, f.inv(&y), self.options.verification_points))
-            {
-                return Ok(Fraction::from_num_den(
-                    embed(&self.template, variable, q),
-                    embed(&self.template, variable, p),
-                    &f,
-                    true,
-                ));
-            }
-            let dv = q.evaluate(&t);
-            if !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t) {
-                checks += 1;
-                if checks == self.options.verification_points {
-                    return Ok(Fraction::from_num_den(
-                        embed(&self.template, variable, p),
-                        embed(&self.template, variable, q),
-                        &f,
-                        true,
-                    ));
-                }
-                continue;
-            }
-            checks = 0;
-            // Division-free reciprocal differences (arXiv:2409.08757, Eq. 6-7).
-            // Keeping b = numerator/denominator replaces one inversion per
-            // previous node with a single final inversion. Check intermediate
-            // zero denominators exactly as in the ordinary Thiele recurrence.
-            let mut numerator = y;
-            let mut denominator = f.one();
-            let mut valid = true;
-            for (x, a) in nodes.iter().zip(&differences) {
-                let den = f.sub(&numerator, &f.mul(a, &denominator));
-                if f.is_zero(&den) {
-                    valid = false;
-                    break;
-                }
-                numerator = f.mul(&f.sub(&t, x), &denominator);
-                denominator = den;
-            }
-            if !valid {
-                continue;
-            }
-            let b = f.div(&numerator, &denominator);
-            if nodes.is_empty() {
-                p = dense.constant(b);
-            } else {
-                let factor = &dense.monomial(f.one(), 1) - &dense.constant(*nodes.last().unwrap());
-                let next_p = p.clone().mul_coeff(&b) + &factor * &p_prev;
-                let next_q = q.clone().mul_coeff(&b) + &factor * &q_prev;
-                p_prev = p;
-                q_prev = q;
-                p = next_p;
-                q = next_q;
-            }
-            nodes.push(t);
-            differences.push(b);
-            if p.degree() > self.options.max_degree as usize
-                || q.degree() > self.options.max_degree as usize
-            {
-                return unlucky();
-            }
-        }
-        unlucky()
-    }
-
-    // Rational interpolation at learned degrees: interpolate the samples as a
-    // polynomial, then use a partial extended Euclidean algorithm to recover
-    // P/Q modulo the product of (x-x_i). This costs O((deg P + deg Q)^2)
-    // field operations rather than a dense rational linear solve.
-    fn degree_row(
-        &mut self,
-        variable: usize,
-        point: &[Element],
-        known: Element,
-        degrees: (u16, u16),
-        min_degrees: (u16, u16),
-        denominator: Option<&Polynomial>,
-        reciprocal: bool,
-        powers: &[Vec<u16>; 2],
-    ) -> Result<Fraction> {
-        // Key sampling to the geometric row rather than its position in the
-        // control flow. Outputs may need different numbers of earlier rows.
-        // Keep the enclosing stream independent for later anchors and checks.
-        let mut key = DefaultHasher::new();
-        (0x646567726565726fu64, self.options.seed, variable, point).hash(&mut key);
-        let outer_rng = std::mem::replace(&mut self.rng, StdRng::seed_from_u64(key.finish()));
-        let result = self.degree_row_inner(
-            variable,
-            point,
-            known,
-            degrees,
-            min_degrees,
-            denominator,
-            reciprocal,
-            powers,
-        );
-        self.rng = outer_rng;
-        result
-    }
-
-    fn degree_row_inner(
-        &mut self,
-        variable: usize,
-        point: &[Element],
-        known: Element,
-        degrees: (u16, u16),
-        min_degrees: (u16, u16),
-        denominator: Option<&Polynomial>,
-        reciprocal: bool,
-        powers: &[Vec<u16>; 2],
-    ) -> Result<Fraction> {
-        self.stats.degree_interpolations += 1;
-        let ordered: [&[u16]; 2] = if reciprocal {
-            [&powers[1], &powers[0]]
-        } else {
-            [&powers[0], &powers[1]]
-        };
-        let sparse_count = ordered[0].len()
-            + if denominator.is_some() {
-                0
-            } else {
-                ordered[1].len().saturating_sub(1)
-            };
-        let dense_count = usize::from(degrees.0 - min_degrees.0)
-            + if denominator.is_some() {
-                0
-            } else {
-                usize::from(degrees.1 - min_degrees.1)
-            }
-            + 1;
-        if self.options.reuse_row_support
-            && 2 * (sparse_count + self.options.verification_points) < dense_count
-        {
-            match self.sparse_row(variable, point, known, ordered, denominator, reciprocal) {
-                Ok(row) => {
-                    self.stats.sparse_rows += 1;
-                    return Ok(row);
-                }
-                Err(
-                    error @ (ReconstructionError::ProbeLimit
-                    | ReconstructionError::ResourceLimit(_)
-                    | ReconstructionError::OracleFailure(_)
-                    | ReconstructionError::InvalidOptions
-                    | ReconstructionError::UnsupportedBmaGeometry),
-                ) => return Err(error),
-                Err(_) => self.stats.sparse_row_fallbacks += 1,
-            }
-        }
-        let f = self.field.clone();
-        let dense = UnivariatePolynomial::new(
-            &f,
-            None,
-            Arc::new(self.template.variables()[variable].clone()),
-        );
-        let mut interpolant = dense.zero();
-        let mut modulus = dense.one();
-        // A monomial factor seen in the first generic row predicts zero low
-        // coefficients in later rows. Remove it from the interpolation problem;
-        // the unchanged final identity checks guard exceptional specializations.
-        let degrees = (degrees.0 - min_degrees.0, degrees.1 - min_degrees.1);
-        let known_denominator = denominator.map(|p| {
-            let cs = (min_degrees.1..=p.degree(variable))
-                .map(|d| coefficient(p, variable, d))
-                .collect();
-            UnivariatePolynomial::from_coefficients(&f, cs, dense.variable.clone())
-        });
-        let count = degrees.0 as usize
-            + if denominator.is_some() {
-                0
-            } else {
-                degrees.1 as usize
-            }
-            + 1;
-        let mut samples = Vec::with_capacity(count);
-        let mut seen = HashSet::new();
-        for _ in 0..count * 16 + 16 {
-            let (t, y) = if samples.is_empty() {
-                seen.insert(point[variable]);
-                if reciprocal && f.is_zero(&known) {
-                    return unlucky();
-                }
-                (
-                    point[variable],
-                    if reciprocal { f.inv(&known) } else { known },
-                )
-            } else {
-                let t = self.random();
-                if !seen.insert(t) {
-                    continue;
-                }
-                let mut p = point.to_vec();
-                p[variable] = t;
-                let Some(y) = self.probe(&p)? else {
-                    continue;
-                };
-                if reciprocal && f.is_zero(&y) {
-                    continue;
-                }
-                (t, if reciprocal { f.inv(&y) } else { y })
-            };
-            let y = if min_degrees.0 != 0 {
-                f.div(&y, &f.pow(&t, min_degrees.0 as u64))
-            } else {
-                y
-            };
-            let y = if min_degrees.1 != 0 {
-                f.mul(&y, &f.pow(&t, min_degrees.1 as u64))
-            } else {
-                y
-            };
-            let polynomial_value = known_denominator
-                .as_ref()
-                .map_or(y, |d| f.mul(&y, &d.evaluate(&t)));
-            let c = f.div(
-                &f.sub(&polynomial_value, &interpolant.evaluate(&t)),
-                &modulus.evaluate(&t),
-            );
-            if !f.is_zero(&c) {
-                interpolant = interpolant + modulus.clone().mul_coeff(&c);
-            }
-            modulus = modulus * &(dense.monomial(f.one(), 1) - dense.constant(t));
-            samples.push((t, y));
-            if samples.len() == count {
-                break;
-            }
-        }
-        if samples.len() != count {
-            return unlucky();
-        }
-        if let Some(denominator) = denominator {
-            return Ok(Fraction {
-                numerator: embed_shifted(&self.template, variable, interpolant, min_degrees.0),
-                denominator: denominator.clone(),
-            });
-        }
-        let (mut r0, mut r1) = (modulus, interpolant);
-        let (mut q0, mut q1) = (dense.zero(), dense.one());
-        while !r1.is_zero() && r1.degree() > degrees.0 as usize {
-            let (quotient, remainder) = r0.quot_rem(&r1);
-            (r0, r1) = (r1, remainder);
-            let next = q0 - &quotient * &q1;
-            (q0, q1) = (q1, next);
-        }
-        if q1.is_zero() || q1.degree() > degrees.1 as usize {
-            return unlucky();
-        }
-        // These checks use the existing samples. Fresh full-dimensional checks
-        // remain mandatory before any reconstruction is returned to the caller.
-        if samples.iter().any(|(t, y)| {
-            let d = q1.evaluate(t);
-            f.is_zero(&d) || r1.evaluate(t) != f.mul(y, &d)
-        }) {
-            return unlucky();
-        }
-        Ok(Fraction::from_num_den(
-            embed_shifted(&self.template, variable, r1, min_degrees.0),
-            embed_shifted(&self.template, variable, q1, min_degrees.1),
-            &f,
-            true,
-        ))
-    }
-
-    fn balanced(&mut self, separate: bool) -> Result<Fraction> {
-        let mut pilot = self.balanced_pilot.take();
-        let factor = if separate {
-            pilot.as_mut().and_then(|p| p.numerator_factor.take())
-        } else {
-            None
-        };
-        if let Some(factor) = &factor {
-            let row = &mut pilot.as_mut().unwrap().row;
-            row.numerator = row
-                .numerator
-                .try_div(factor)
-                .ok_or(ReconstructionError::AttemptsExhausted)?;
-            self.removed_numerator_factor =
-                Some(factor.to_univariate_from_univariate(self.template.nvars() - 1));
-        }
-        let result = self.balanced_with_pilot(separate, pilot);
-        // Clear the transformed oracle even on error, before ordinary fallback.
-        self.removed_numerator_factor = None;
-        result.map(|mut result| {
-            if let Some(factor) = factor {
-                result.numerator = &result.numerator * &factor;
-            }
-            result
-        })
-    }
-
-    fn balanced_with_pilot(
-        &mut self,
-        separate: bool,
-        mut pilot: Option<BalancedPilot>,
-    ) -> Result<Fraction> {
-        if separate && pilot.as_ref().is_some_and(|p| p.univariate) {
-            // Identical slices predict dependence on only the last variable.
-            // The caller still performs fresh full-dimensional verification.
-            return Ok(pilot.take().unwrap().row);
-        }
-        // Intersect the first row with the pilot already paid for during
-        // selection. It uses the same numerator-factor transformation as the oracle.
-        let (anchors, mut result) = if let Some(initial) = self.balanced_initial.take() {
-            // A rejected prediction may have hidden support on this slice.
-            // Consume it so ordinary fallback chooses a fresh anchor.
-            initial
-        } else {
-            let anchors = pilot
-                .as_ref()
-                .map_or_else(|| self.point(), |p| p.point.clone());
-            let known = pilot
-                .as_ref()
-                .and_then(|p| value(&p.row, &anchors))
-                .map(|v| (anchors[0], v));
-            let result = self.thiele_seeded(
-                0,
-                |t| {
-                    let mut p = anchors.clone();
-                    p[0] = t;
-                    p
-                },
-                known,
-            )?;
-            (anchors, result)
-        };
-        let mut surveyed_rows = std::mem::take(&mut self.balanced_survey);
-        // A dense denominator with a constant numerator predicts expensive
-        // balanced rows for a reciprocal polynomial. Reconstruct the remaining
-        // variables with the bounded homogeneous method instead.
-        if separate
-            && self.template.nvars() > 3
-            && pilot.as_ref().is_some_and(|p| p.factorizes)
-            && result.numerator.degree(0) == 0
-            && result.denominator.degree(0) >= 3
-            && result.denominator.nterms() == usize::from(result.denominator.degree(0)) + 1
-        {
-            let last = self.template.nvars() - 1;
-            self.fixed_last_variable = Some(anchors[last]);
-            let before = self.stats.probes;
-            let survey = self.survey_remaining_variables(&result, &anchors);
-            self.stats.selection_probes += self.stats.probes - before;
-            self.fixed_last_variable = None;
-            let (profile, rows) = survey?;
-            if profile.bounds[1][last - 1] >= 3 {
-                self.fixed_last_variable = Some(anchors[last]);
-                let remaining = self.cuyt_lee_profile(true, profile.bounds, profile.minimum);
-                self.fixed_last_variable = None;
-                result = remaining?;
-                let row = &pilot.as_ref().unwrap().row;
-                let at_anchor = value(row, &anchors)
-                    .filter(|v| !self.field.is_zero(v))
-                    .ok_or(ReconstructionError::AttemptsExhausted)?;
-                return Ok(Fraction {
-                    numerator: &result.numerator * &row.numerator,
-                    denominator: (&result.denominator * &row.denominator).mul_coeff(at_anchor),
-                });
-            }
-            // Low degree in the final remaining variable favors balanced rows.
-            // Reuse the survey itself as geometric row one at each stage.
-            surveyed_rows = rows;
-        }
-        for variable in 1..self.template.nvars() {
-            let last = variable + 1 == self.template.nvars();
-            if last
-                && separate
-                && let Some(pilot) = &pilot
-                && pilot.factorizes
-            {
-                // If f(x,t)=g(x)*h(t), the preceding result is g(x)*h(a).
-                // Restore t by multiplying by h(t)/h(a). The two pilot slices
-                // only predict this factorization; final verification and the
-                // ordinary balanced fallback remain mandatory.
-                let at_anchor = value(&pilot.row, &anchors)
-                    .filter(|v| !self.field.is_zero(v))
-                    .ok_or(ReconstructionError::AttemptsExhausted)?;
-                return Ok(Fraction {
-                    numerator: &result.numerator * &pilot.row.numerator,
-                    denominator: (&result.denominator * &pilot.row.denominator)
-                        .mul_coeff(at_anchor),
-                });
-            }
-            // At geometric power one, this base reproduces the pilot's fixed
-            // coordinates. Its row can therefore be reused without new probes.
-            let base = if surveyed_rows.get(variable).is_some_and(Option::is_some) {
-                anchors.clone()
-            } else if last && let Some(pilot) = &pilot {
-                pilot.point.clone()
-            } else {
-                self.point()
-            };
-            let polys = [&result.numerator, &result.denominator];
-            let z = polys.iter().map(|p| p.nterms()).max().unwrap();
-            let mut nodes = Vec::new();
-            for p in polys {
-                let x = monomial_nodes(p, &base, variable);
-                distinct_nonzero(&self.field, &x)?;
-                nodes.push(x);
-            }
-            let mut rows: Vec<Fraction> = Vec::new();
-            let mut degrees: Option<(u16, u16)> = None;
-            let mut min_degrees = (0, 0);
-            let mut row_powers = [Vec::new(), Vec::new()];
-            let mut completed: [Option<Polynomial>; 2] = [None, None];
-            for i in 1..=z {
-                let mut point = anchors.clone();
-                for j in 0..variable {
-                    point[j] = self.field.pow(&base[j], i as u64);
-                }
-                let known = value(&result, &point).ok_or(ReconstructionError::AttemptsExhausted)?;
-                let mut row = if i == 1 && surveyed_rows.get(variable).is_some_and(Option::is_some)
-                {
-                    surveyed_rows[variable].take().unwrap()
-                } else if last && i == 1 && pilot.is_some() {
-                    pilot.take().unwrap().row
-                } else if last
-                    && separate
-                    && let Some(numerator) = &completed[0]
-                {
-                    // Both row shapes are now known: the completed numerator
-                    // and the hypothesized separated denominator. The previous
-                    // slice fixes the denominator's scale without another probe.
-                    let mut numerator = numerator.clone();
-                    for (j, x) in point.iter().enumerate().take(variable) {
-                        numerator = numerator.replace(j, x);
-                    }
-                    let denominator = rows[0].denominator.clone();
-                    let at_anchor = denominator.replace_all(&point);
-                    if self.field.is_zero(&at_anchor) {
-                        return unlucky();
-                    }
-                    let scale = self
-                        .field
-                        .div(&result.denominator.replace_all(&point), &at_anchor);
-                    Fraction {
-                        numerator,
-                        denominator: denominator.mul_coeff(scale),
-                    }
-                } else if let Some(degrees) = degrees {
-                    // The first row predicts the last-variable denominator
-                    // factor. Fresh final verification guards this hypothesis.
-                    let fixed = completed[1].as_ref().map(|p| (false, p)).or_else(|| {
-                        completed[0]
-                            .as_ref()
-                            .filter(|p| !p.is_zero())
-                            .map(|p| (true, p))
-                    });
-                    let specialized = fixed.map(|(inverse, p)| {
-                        let mut p = p.clone();
-                        for (j, x) in point.iter().enumerate().take(variable) {
-                            p = p.replace(j, x);
-                        }
-                        (inverse, p)
-                    });
-                    let reciprocal = specialized.as_ref().is_some_and(|(inverse, _)| *inverse);
-                    let denominator = if let Some((_, p)) = &specialized {
-                        Some(p)
-                    } else if separate && variable + 1 == self.template.nvars() {
-                        Some(&rows[0].denominator)
-                    } else {
-                        None
-                    };
-                    let degrees = if reciprocal {
-                        (degrees.1, degrees.0)
-                    } else {
-                        degrees
-                    };
-                    let min_degrees = if reciprocal {
-                        (min_degrees.1, min_degrees.0)
-                    } else {
-                        min_degrees
-                    };
-                    let mut row = self.degree_row(
-                        variable,
-                        &point,
-                        known,
-                        degrees,
-                        min_degrees,
-                        denominator,
-                        reciprocal,
-                        &row_powers,
-                    )?;
-                    if reciprocal {
-                        std::mem::swap(&mut row.numerator, &mut row.denominator);
-                    }
-                    row
-                } else {
-                    self.thiele_seeded(
-                        variable,
-                        |t| {
-                            let mut p = point.clone();
-                            p[variable] = t;
-                            p
-                        },
-                        Some((point[variable], known)),
-                    )?
-                };
-                if degrees.is_none() {
-                    for (side, p) in [&row.numerator, &row.denominator].into_iter().enumerate() {
-                        row_powers[side] = p.into_iter().map(|m| m.exponents[variable]).collect();
-                        row_powers[side].sort_unstable();
-                    }
-                    let min = |p: &Polynomial| {
-                        p.into_iter()
-                            .map(|m| m.exponents[variable])
-                            .min()
-                            .unwrap_or(0)
-                    };
-                    min_degrees = (min(&row.numerator), min(&row.denominator));
-                }
-                degrees.get_or_insert((
-                    row.numerator.degree(variable),
-                    row.denominator.degree(variable),
-                ));
-                let den = row.denominator.replace_all(&point);
-                let num = row.numerator.replace_all(&point);
-                let scale = if !self.field.is_zero(&den) {
-                    self.field
-                        .div(&result.denominator.replace_all(&point), &den)
-                } else if !self.field.is_zero(&num) {
-                    self.field.div(&result.numerator.replace_all(&point), &num)
-                } else {
-                    return unlucky();
-                };
-                if self.field.is_zero(&scale) {
-                    return unlucky();
-                }
-                row.numerator = row.numerator.mul_coeff(scale);
-                row.denominator = row.denominator.mul_coeff(scale);
-                rows.push(row);
-                for side in 0..2 {
-                    if completed[side].is_none() && rows.len() >= polys[side].nterms() {
-                        completed[side] = Some(lift_rows(
-                            &self.template,
-                            polys[side],
-                            &rows,
-                            &nodes[side],
-                            variable,
-                            side,
-                        ));
-                    }
-                }
-            }
-            result = Fraction {
-                numerator: completed[0].take().unwrap(),
-                denominator: completed[1].take().unwrap(),
-            };
-        }
-        Ok(result)
-    }
-
-    fn survey_remaining_variables(
-        &mut self,
-        first: &Fraction,
-        anchors: &[Element],
-    ) -> Result<(automatic::DegreeProfile, Vec<Option<Fraction>>)> {
-        let nv = self.template.nvars();
-        let mut bounds = [vec![0; nv], vec![0; nv]];
-        let mut minimum = [vec![0; nv], vec![0; nv]];
-        let mut rows = vec![None; nv];
-        let known = value(first, anchors).ok_or(ReconstructionError::AttemptsExhausted)?;
-        for variable in 0..nv - 1 {
-            let row = if variable == 0 {
-                first.clone()
-            } else {
-                self.thiele_seeded(
-                    variable,
-                    |t| {
-                        let mut p = anchors.to_vec();
-                        p[variable] = t;
-                        p
-                    },
-                    Some((anchors[variable], known)),
-                )?
-            };
-            for (side, p) in [&row.numerator, &row.denominator].into_iter().enumerate() {
-                let lo = p
-                    .into_iter()
-                    .map(|m| m.exponents[variable])
-                    .min()
-                    .unwrap_or(0);
-                minimum[side][variable] = lo;
-                bounds[side][variable] = p.degree(variable) - lo;
-            }
-            rows[variable] = Some(row);
-        }
-        // The final variable is fixed in the oracle and has support bound zero.
-        Ok((
-            automatic::DegreeProfile {
-                bounds,
-                minimum,
-                factor_hint: None,
-            },
-            rows,
-        ))
-    }
-
-    fn cuyt_lee(&mut self, prune: bool) -> Result<Fraction> {
-        if self.template.nvars() == 1 {
-            return self.thiele(0, |t| vec![t]);
-        }
-        let degree_anchor = self.point();
-        let mut bounds = [Vec::new(), Vec::new()];
-        let mut minimum = [Vec::new(), Vec::new()];
-        for variable in 0..self.template.nvars() {
-            let slice = self.thiele(variable, |t| {
-                let mut p = degree_anchor.clone();
-                p[variable] = t;
-                p
-            })?;
-            bounds[0].push(slice.numerator.degree(variable));
-            bounds[1].push(slice.denominator.degree(variable));
-            for (side, p) in [&slice.numerator, &slice.denominator]
-                .into_iter()
-                .enumerate()
-            {
-                let lo = if prune {
-                    p.into_iter()
-                        .map(|m| m.exponents[variable])
-                        .min()
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
-                minimum[side].push(lo);
-                bounds[side][variable] -= lo;
-            }
-        }
-        self.cuyt_lee_profile(prune, bounds, minimum)
-    }
-
-    fn cuyt_lee_profile(
-        &mut self,
-        prune: bool,
-        bounds: [Vec<u16>; 2],
-        minimum: [Vec<u16>; 2],
-    ) -> Result<Fraction> {
-        let f = self.field.clone();
-        // Generic slices expose factors shared by every term. Reduce the
-        // degrees before homogenization, without additional discovery probes.
-        self.monomial_factors = minimum.iter().flatten().any(|d| *d != 0).then_some(minimum);
-        let result = self.cuyt_lee_bounded(prune, &bounds);
-        // Clear the transformation on errors too, before another attempt can
-        // reuse the original cached probes for degree discovery.
-        let factors = self.monomial_factors.take();
-        result.map(|mut r| {
-            if let Some([n, d]) = factors {
-                r.numerator = &r.numerator * &self.template.monomial(f.one(), n);
-                r.denominator = &r.denominator * &self.template.monomial(f.one(), d);
-            }
-            r
-        })
-    }
-
-    fn cuyt_lee_bounded(&mut self, prune: bool, bounds: &[Vec<u16>; 2]) -> Result<Fraction> {
-        let f = self.field.clone();
-        let mut shift = vec![f.zero(); self.template.nvars()];
-        if self.probe(&shift)?.is_none() {
-            if prune {
-                let trial = self.point();
-                let mut found = false;
-                for i in 0..shift.len() {
-                    shift[i] = trial[i];
-                    if self.probe(&shift)?.is_some() {
-                        found = true;
-                        break;
-                    }
-                    shift[i] = f.zero();
-                }
-                if !found {
-                    for i in 0..shift.len() {
-                        shift[i] = trial[i];
-                        if self.probe(&shift)?.is_some() {
-                            found = true;
-                            break;
-                        }
-                    }
-                }
-                if !found {
-                    return unlucky();
-                }
-            } else {
-                shift = self.point();
-            }
-        }
-        let mut anchors = self.point();
-        anchors[0] = f.one();
-        let first = self.thiele(0, |t| line_point(&f, &shift, &anchors, t))?;
-        let nd = first.numerator.degree(0);
-        let dd = first.denominator.degree(0);
-        if let Some(factors) = &self.monomial_factors {
-            for (degree, powers) in [nd, dd].into_iter().zip(factors) {
-                if degree as u64 + powers.iter().map(|d| *d as u64).sum::<u64>()
-                    > self.options.max_degree as u64
-                {
-                    return unlucky();
-                }
-            }
-        }
-        let first = normalize_constant(first)?;
-        if prune {
-            return self.cuyt_lee_components(&shift, &anchors, first, bounds);
-        }
-        let num_powers: Vec<_> = (&first.numerator)
-            .into_iter()
-            .map(|m| m.exponents[0])
-            .collect();
-        let den_powers: Vec<_> = (&first.denominator)
-            .into_iter()
-            .map(|m| m.exponents[0])
-            .filter(|d| *d != 0)
-            .collect();
-        let mut lines = HashMap::from([(anchors.clone(), first)]);
-        let mut reconstructed = Vec::new();
-        for (side, degree) in [(0, nd), (1, dd)] {
-            let mut output = self.template.zero();
-            let mut corrections = self.template.zero();
-            for d in (0..=degree).rev() {
-                let template = self.template.clone();
-                let correction = homogeneous_part(&corrections, d);
-                let component = zippel(&template, &anchors, d, &bounds[side], 0, |direction| {
-                    if !lines.contains_key(direction) {
-                        let r =
-                            self.line_solve(&shift, direction, &num_powers, &den_powers, None)?;
-                        lines.insert(direction.to_vec(), r);
-                    }
-                    let r = &lines[direction];
-                    let p = if side == 0 {
-                        &r.numerator
-                    } else {
-                        &r.denominator
-                    };
-                    Ok(f.sub(&coefficient(p, 0, d), &correction.replace_all(direction)))
-                })?;
-                let mut homogeneous = self.template.zero();
-                for m in &component {
-                    let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
-                    if sum > d as u32 {
-                        return unlucky();
-                    }
-                    let mut ex = m.exponents.to_vec();
-                    ex[0] = d - sum as u16;
-                    homogeneous.append_monomial(*m.coefficient, &ex);
-                }
-                // Remove shifts degree by degree to preserve the original sparse support.
-                let translated = translate(&homogeneous, &shift);
-                corrections = corrections + (&translated - &homogeneous);
-                output = output + homogeneous;
-            }
-            reconstructed.push(output);
-        }
-        Ok(Fraction {
-            numerator: reconstructed.remove(0),
-            denominator: reconstructed.remove(0),
-        })
-    }
-
-    fn cuyt_lee_components(
-        &mut self,
-        shift: &[Element],
-        anchors: &[Element],
-        first: Fraction,
-        bounds: &[Vec<u16>; 2],
-    ) -> Result<Fraction> {
-        let f = self.field.clone();
-        let mut powers: [Vec<u16>; 2] = [
-            (&first.numerator)
-                .into_iter()
-                .map(|m| m.exponents[0])
-                .collect(),
-            (&first.denominator)
-                .into_iter()
-                .map(|m| m.exponents[0])
-                .filter(|d| *d != 0)
-                .collect(),
-        ];
-        for p in &mut powers {
-            p.sort_unstable();
-        }
-        let mut lines = HashMap::from([(anchors.to_vec(), first)]);
-        let mut known = [self.template.zero(), self.template.one()];
-        // Degree bounds predict an upper bound on each component's support.
-        // Small components on either side can finish before large ones need
-        // new directions. No support is supplied by the source function.
-        let sizes = [
-            homogeneous_sizes(&bounds[0], powers[0].iter().copied().max().unwrap_or(0)),
-            homogeneous_sizes(&bounds[1], powers[1].iter().copied().max().unwrap_or(0)),
-        ];
-        let mut components: Vec<_> = powers
-            .iter()
-            .enumerate()
-            .flat_map(|(s, ds)| ds.iter().map(move |d| (s, *d)))
-            .collect();
-        let denominator_work = powers[1]
-            .iter()
-            .fold(0u64, |n, &d| n.saturating_add(sizes[1][d as usize]));
-        let largest_numerator = powers[0]
-            .iter()
-            .map(|&d| sizes[0][d as usize])
-            .max()
-            .unwrap_or(0);
-        // Finishing an inexpensive denominator avoids carrying its unknowns
-        // through a large numerator component. Otherwise interleave both sides.
-        let denominator_first = denominator_work < largest_numerator;
-        components.sort_by_key(|&(side, d)| {
-            (
-                usize::from(denominator_first && side == 0),
-                sizes[side][d as usize],
-                d,
-                1 - side,
-            )
-        });
-        for (side, d) in components {
-            let template = self.template.clone();
-            let component = zippel(
-                &template,
-                anchors,
-                d,
-                &bounds[side],
-                self.options.verification_points,
-                |direction| {
-                    if !lines.contains_key(direction) {
-                        let fixed = [
-                            homogeneous_line(&known[0], direction),
-                            homogeneous_line(&known[1], direction),
-                        ];
-                        let r = self.line_solve(
-                            shift,
-                            direction,
-                            &powers[0],
-                            &powers[1],
-                            Some(&fixed),
-                        )?;
-                        lines.insert(direction.to_vec(), r);
-                    }
-                    let r = &lines[direction];
-                    Ok(coefficient(
-                        if side == 0 {
-                            &r.numerator
-                        } else {
-                            &r.denominator
-                        },
-                        0,
-                        d,
-                    ))
-                },
-            )?;
-            for m in &component {
-                let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
-                if sum > d as u32 {
-                    return unlucky();
-                }
-                let mut ex = m.exponents.to_vec();
-                ex[0] = d - sum as u16;
-                known[side].append_monomial(*m.coefficient, &ex);
-            }
-            powers[side].retain(|power| *power != d);
-        }
-        let inverse_shift: Vec<_> = shift.iter().map(|x| f.neg(x)).collect();
-        Ok(Fraction {
-            numerator: translate(&known[0], &inverse_shift),
-            denominator: translate(&known[1], &inverse_shift),
-        })
-    }
-
-    // FireFly Eq. (27), after Thiele has discovered the degrees. The constant
-    // denominator coefficient fixes the scale on every homogenized line.
-    fn line_solve(
-        &mut self,
-        shift: &[Element],
-        direction: &[Element],
-        num_powers: &[u16],
-        den_powers: &[u16],
-        known: Option<&[Vec<Element>; 2]>,
-    ) -> Result<Fraction> {
-        let f = self.field.clone();
-        let n = num_powers.len() + den_powers.len();
-        let degree = num_powers
-            .iter()
-            .chain(den_powers)
-            .copied()
-            .max()
-            .unwrap_or(0) as usize;
-        let degree = degree.max(known.map_or(0, |v| {
-            v.iter().map(|p| p.len().saturating_sub(1)).max().unwrap()
-        }));
-        let mut data = Vec::new();
-        let mut rhs = Vec::new();
-        let mut seen = HashSet::new();
-        for _ in 0..n * 16 + 16 {
-            let t = self.random();
-            if !seen.insert(t) {
-                continue;
-            }
-            let Some(y) = self.probe(&line_point(&f, shift, direction, t))? else {
-                continue;
-            };
-            let mut powers = vec![f.one(); degree + 1];
-            for j in 1..powers.len() {
-                powers[j] = f.mul(&powers[j - 1], &t);
-            }
-            data.extend(num_powers.iter().map(|j| powers[*j as usize]));
-            data.extend(
-                den_powers
-                    .iter()
-                    .map(|j| f.neg(&f.mul(&y, &powers[*j as usize]))),
-            );
-            rhs.push(if let Some(known) = known {
-                let eval = |p: &[Element]| {
-                    p.iter()
-                        .zip(&powers)
-                        .fold(f.zero(), |v, (c, t)| f.add(&v, &f.mul(c, t)))
-                };
-                f.sub(&f.mul(&y, &eval(&known[1])), &eval(&known[0]))
-            } else {
-                y
-            });
-            if rhs.len() == n {
-                break;
-            }
-        }
-        if rhs.len() != n {
-            return unlucky();
-        }
-        self.stats.linear_solves += 1;
-        let matrix = Matrix::from_linear(data, n as u32, n as u32, f.clone()).unwrap();
-        let solution = matrix
-            .solve(&Matrix::new_vec(rhs, f))
-            .map_err(|_| ReconstructionError::AttemptsExhausted)?;
-        let mut num = self.template.zero();
-        let mut den = self.template.zero();
-        if let Some(known) = known {
-            for (p, cs) in [&mut num, &mut den].into_iter().zip(known) {
-                for (d, c) in cs.iter().enumerate() {
-                    let mut ex = vec![0; self.template.nvars()];
-                    ex[0] = d as u16;
-                    p.append_monomial(*c, &ex);
-                }
-            }
-        } else {
-            den = self.template.one();
-        }
-        for i in 0..n {
-            let mut ex = vec![0; self.template.nvars()];
-            ex[0] = if i < num_powers.len() {
-                num_powers[i]
-            } else {
-                den_powers[i - num_powers.len()]
-            };
-            if i < num_powers.len() {
-                num.append_monomial(solution[(i as u32, 0)], &ex);
-            } else {
-                den.append_monomial(solution[(i as u32, 0)], &ex);
-            }
-        }
-        Ok(Fraction {
-            numerator: num,
-            denominator: den,
-        })
+impl From<ResourceLimitError> for Error {
+    fn from(error: ResourceLimitError) -> Self {
+        Self::ResourceLimit(error)
     }
 }
 
-// Race Thiele against unbalanced approximants with small denominator degree.
-// These use exactly the same samples. All winning candidates must satisfy the
-// stored samples and the usual number of subsequent independent checks.
-struct DegreeRace {
-    interpolant: UnivariatePolynomial<Zp64>,
-    modulus: UnivariatePolynomial<Zp64>,
-    samples: Vec<(Element, Element)>,
-    candidates: Vec<(
-        UnivariatePolynomial<Zp64>,
-        UnivariatePolynomial<Zp64>,
-        usize,
-    )>,
-    max_degree: usize,
-}
-
-impl DegreeRace {
-    fn new(template: &UnivariatePolynomial<Zp64>, max_degree: usize) -> Self {
-        Self {
-            interpolant: template.zero(),
-            modulus: template.one(),
-            samples: Vec::new(),
-            candidates: Vec::new(),
-            max_degree,
-        }
-    }
-    fn add(
-        &mut self,
-        x: Element,
-        y: Element,
-        checks: usize,
-    ) -> Option<(UnivariatePolynomial<Zp64>, UnivariatePolynomial<Zp64>)> {
-        let f = self.interpolant.coefficient_ring().clone();
-        self.candidates.retain_mut(|(p, q, good)| {
-            let d = q.evaluate(&x);
-            if f.is_zero(&d) || p.evaluate(&x) != f.mul(&y, &d) {
-                return false;
-            }
-            *good += 1;
-            true
-        });
-        for (p, q, good) in &self.candidates {
-            if *good >= checks
-                && self.samples.iter().all(|(t, v)| {
-                    let d = q.evaluate(t);
-                    !f.is_zero(&d) && p.evaluate(t) == f.mul(v, &d)
-                })
-            {
-                return Some((p.clone(), q.clone()));
-            }
-        }
-        let c = f.div(
-            &f.sub(&y, &self.interpolant.evaluate(&x)),
-            &self.modulus.evaluate(&x),
-        );
-        // mul_coeff(0) need not canonicalize the dense representation. Avoid
-        // feeding an all-zero coefficient vector to Euclidean division.
-        if !f.is_zero(&c) {
-            self.interpolant = &self.interpolant + &self.modulus.clone().mul_coeff(&c);
-        }
-        self.modulus =
-            &self.modulus * &(self.modulus.monomial(f.one(), 1) - self.modulus.constant(x));
-        self.samples.push((x, y));
-        let (mut r0, mut r1) = (self.modulus.clone(), self.interpolant.clone());
-        let (mut q0, mut q1) = (self.modulus.zero(), self.modulus.one());
-        // Balanced degrees are already handled efficiently by Thiele. The
-        // bounded race targets polynomial-like rows without changing probes.
-        while !r1.is_zero() && q1.degree() <= 32.min(self.max_degree) {
-            if r1.degree() > q1.degree() + 1
-                && r1.degree() <= self.max_degree
-                && r1.degree() + q1.degree() < self.samples.len()
-                && !self
-                    .candidates
-                    .iter()
-                    .any(|(p, q, _)| p.degree() == r1.degree() && q.degree() == q1.degree())
-            {
-                self.candidates.push((r1.clone(), q1.clone(), 0));
-            }
-            let (a, r) = r0.quot_rem(&r1);
-            (r0, r1) = (r1, r);
-            let q = q0 - &a * &q1;
-            (q0, q1) = (q1, q);
-        }
-        None
-    }
-}
-
-fn lift_rows(
-    template: &Polynomial,
-    old: &Polynomial,
-    rows: &[Fraction],
-    nodes: &[Element],
-    variable: usize,
-    side: usize,
-) -> Polynomial {
-    let parts: Vec<_> = rows
-        .iter()
-        .take(old.nterms())
-        .map(|r| {
-            if side == 0 {
-                &r.numerator
-            } else {
-                &r.denominator
-            }
-        })
-        .collect();
-    let degree = parts.iter().map(|p| p.degree(variable)).max().unwrap_or(0);
-    let mut p = template.zero();
-    if old.is_zero() {
-        return p;
-    }
-    for d in 0..=degree {
-        let rhs: Vec<_> = parts.iter().map(|r| coefficient(r, variable, d)).collect();
-        let cs = template.solve_shifted_transposed_vandermonde(nodes, &rhs);
-        for (c, m) in cs.into_iter().zip(old) {
-            let mut ex = m.exponents.to_vec();
-            ex[variable] = d;
-            p.append_monomial(c, &ex);
-        }
-    }
-    p
-}
-
-fn embed(template: &Polynomial, variable: usize, dense: UnivariatePolynomial<Zp64>) -> Polynomial {
-    embed_shifted(template, variable, dense, 0)
-}
-
-fn embed_shifted(
-    template: &Polynomial,
-    variable: usize,
-    dense: UnivariatePolynomial<Zp64>,
-    shift: u16,
-) -> Polynomial {
-    let mut p = template.zero();
-    let mut ex = vec![0; p.nvars()];
-    for (d, c) in dense.coefficients.into_iter().enumerate() {
-        ex[variable] = d as u16 + shift;
-        p.append_monomial(c, &ex);
-    }
-    p
-}
-
-fn normalize_constant(mut r: Fraction) -> Result<Fraction> {
-    let c = r.denominator.get_constant();
-    if r.denominator.ring().is_zero(&c) {
-        return unlucky();
-    }
-    r.numerator = r.numerator.div_coeff(&c);
-    r.denominator = r.denominator.div_coeff(&c);
-    Ok(r)
-}
-fn line_point(f: &Zp64, shift: &[Element], direction: &[Element], t: Element) -> Vec<Element> {
-    shift
-        .iter()
-        .zip(direction)
-        .map(|(s, z)| f.add(s, &f.mul(&t, z)))
-        .collect()
-}
-fn homogeneous_part(p: &Polynomial, degree: u16) -> Polynomial {
-    let mut r = p.zero();
-    for m in p {
-        if m.exponents.iter().map(|e| *e as u32).sum::<u32>() == degree as u32 {
-            r.append_monomial(*m.coefficient, m.exponents);
-        }
-    }
-    r
-}
-
-// Number of possible monomials of each total degree at the learned bounds.
-// Saturation affects scheduling only, never an interpolation bound.
-fn homogeneous_sizes(bounds: &[u16], degree: u16) -> Vec<u64> {
-    let mut counts = vec![0u64; degree as usize + 1];
-    counts[0] = 1;
-    for &bound in bounds {
-        let mut next = vec![0u64; counts.len()];
-        for (d, n) in next.iter_mut().enumerate() {
-            for e in 0..=d.min(bound as usize) {
-                *n = n.saturating_add(counts[d - e]);
-            }
-        }
-        counts = next;
-    }
-    counts
-}
-
-// Coefficients of p(t * direction), using only reconstructed components.
-fn homogeneous_line(p: &Polynomial, direction: &[Element]) -> Vec<Element> {
-    let f = p.ring();
-    let mut bounds = vec![0; p.nvars()];
-    let mut degree = 0;
-    for m in p {
-        let mut total = 0;
-        for (bound, &e) in bounds.iter_mut().zip(m.exponents) {
-            *bound = (*bound).max(e as usize);
-            total += e as usize;
-        }
-        degree = degree.max(total);
-    }
-    let powers: Vec<Vec<_>> = bounds
-        .iter()
-        .zip(direction)
-        .map(|(&bound, x)| {
-            let mut powers = vec![f.one(); bound + 1];
-            for i in 1..powers.len() {
-                powers[i] = f.mul(&powers[i - 1], x);
-            }
-            powers
-        })
-        .collect();
-    let mut result = vec![f.zero(); degree + 1];
-    for m in p {
-        let mut c = *m.coefficient;
-        let mut degree = 0;
-        for (&e, powers) in m.exponents.iter().zip(&powers) {
-            degree += e as usize;
-            if e != 0 {
-                f.mul_assign(&mut c, &powers[e as usize]);
-            }
-        }
-        f.add_assign(&mut result[degree], &c);
-    }
-    result
-}
-fn translate(p: &Polynomial, shift: &[Element]) -> Polynomial {
-    let mut r = p.clone();
-    for (i, s) in shift.iter().enumerate() {
-        if p.ring().is_zero(s) {
-            continue;
-        }
-        r = r.shift_var_cached(i, s);
-    }
-    r
-}
-fn monomial_nodes(p: &Polynomial, anchors: &[Element], end: usize) -> Vec<Element> {
-    let f = p.ring();
-    p.into_iter()
-        .map(|m| {
-            (0..end).fold(f.one(), |r, j| {
-                f.mul(&r, &f.pow(&anchors[j], m.exponents[j] as u64))
-            })
-        })
-        .collect()
-}
-fn distinct_nonzero(f: &Zp64, x: &[Element]) -> Result<()> {
-    let mut seen = HashSet::new();
-    if x.iter().any(|v| f.is_zero(v) || !seen.insert(*v)) {
-        return unlucky();
-    }
-    Ok(())
-}
-
-// Polynomial Zippel, with x_0 = 1 and a known total-degree bound. The previous
-// slice supplies only its nonzero support. Symbolica solves the transposed
-// Vandermonde systems and expands the Newton interpolant.
-fn zippel(
-    template: &Polynomial,
-    anchors: &[Element],
-    degree: u16,
-    bounds: &[u16],
-    early_checks: usize,
-    mut oracle: impl FnMut(&[Element]) -> Result<Element>,
-) -> Result<Polynomial> {
-    let f = template.ring();
-    let mut p = template.constant(oracle(anchors)?);
-    for variable in 1..template.nvars() {
-        if p.is_zero() {
-            return Ok(p);
-        }
-        let nodes = monomial_nodes(&p, anchors, variable);
-        distinct_nonzero(f, &nodes)?;
-        let exponents: Vec<_> = (&p).into_iter().map(|m| m.exponents.to_vec()).collect();
-        // Homogeneity supplies both a lower and an upper bound. Factoring out
-        // x_k^lower before Newton interpolation is particularly effective for
-        // a high-total-degree coefficient with small individual degrees.
-        let remaining: u32 = bounds[0] as u32
-            + bounds[variable + 1..]
-                .iter()
-                .map(|d| *d as u32)
-                .sum::<u32>();
-        let mut lower = Vec::new();
-        let mut widths = Vec::new();
-        for ex in &exponents {
-            let used: u32 = ex.iter().map(|d| *d as u32).sum();
-            if used > degree as u32 {
-                return unlucky();
-            }
-            let hi = (bounds[variable] as u32).min(degree as u32 - used);
-            let lo = (degree as u32).saturating_sub(used + remaining);
-            if lo > hi {
-                return unlucky();
-            }
-            lower.push(lo as u16);
-            widths.push((hi - lo) as usize);
-        }
-        let mut active: Vec<_> = (0..p.nterms()).collect();
-        let mut values: Vec<Vec<Polynomial>> = vec![Vec::new(); p.nterms()];
-        let mut differences: Vec<Vec<Element>> = vec![Vec::new(); p.nterms()];
-        let mut zero_runs = vec![0; p.nterms()];
-        let mut finished = vec![false; p.nterms()];
-        let mut solved = template.zero();
-        let mut xs = Vec::new();
-        for j in 0..=widths.iter().copied().max().unwrap() {
-            let x = f.pow(&anchors[variable], j as u64 + 1);
-            if xs.contains(&x) {
-                return unlucky();
-            }
-            xs.push(x);
-            let cs = if j == 0 {
-                p.coefficients.clone()
-            } else {
-                let active_nodes: Vec<_> = active.iter().map(|i| nodes[*i]).collect();
-                let mut rhs = Vec::new();
-                for i in 1..=active.len() {
-                    let mut point = anchors.to_vec();
-                    for k in 1..variable {
-                        point[k] = f.pow(&anchors[k], i as u64);
-                    }
-                    point[variable] = x;
-                    rhs.push(f.sub(&oracle(&point)?, &solved.replace_all(&point)));
-                }
-                template.solve_shifted_transposed_vandermonde(&active_nodes, &rhs)
-            };
-            let inverse_differences: Vec<_> = if early_checks > 0 {
-                xs[..j].iter().map(|t| f.inv(&f.sub(&x, t))).collect()
-            } else {
-                Vec::new()
-            };
-            for (index, c) in active.iter().copied().zip(cs) {
-                let c = f.div(&c, &f.pow(&x, lower[index] as u64));
-                values[index].push(template.constant(c));
-                if early_checks > 0 {
-                    let mut delta = c;
-                    for (old, inverse) in differences[index].iter().zip(&inverse_differences) {
-                        delta = f.mul(&f.sub(&delta, old), inverse);
-                    }
-                    zero_runs[index] = if f.is_zero(&delta) {
-                        zero_runs[index] + 1
-                    } else {
-                        0
-                    };
-                    differences[index].push(delta);
-                }
-                if j == widths[index] || (early_checks > 0 && zero_runs[index] >= early_checks) {
-                    let coefficient =
-                        Polynomial::newton_interpolation(&xs, &values[index], variable);
-                    let mut ex = exponents[index].clone();
-                    ex[variable] = lower[index];
-                    solved = solved + coefficient * &template.monomial(f.one(), ex);
-                    finished[index] = true;
-                }
-            }
-            active.retain(|i| !finished[*i]);
-            if active.is_empty() {
-                break;
-            }
-        }
-        p = solved;
-    }
-    Ok(p)
-}
+type Result<T> = std::result::Result<T, Error>;

@@ -1,16 +1,52 @@
-//! A probe-count heuristic based only on reconstructed generic slices.
+//! The `Automatic` method: in every attempt, select a method from a few
+//! univariate slices, and the reconstruction after removing univariate factors
+//! that the slices share.
+//!
+//! The selection estimates probe counts from the slices only:
+//! - one variable: balanced Zippel;
+//! - two variables: the separated variant when the slice denominator has small
+//!   integer coefficients, otherwise balanced Zippel;
+//! - more variables: two slices along the last variable. With five or more
+//!   variables, a variable whose slices share their denominator may be swapped
+//!   to the last position. Equal monic denominators select the separated
+//!   variant. Otherwise slices along every variable give a degree profile, and
+//!   a cost model compares balanced rows with the homogeneous parts of pruned
+//!   Cuyt–Lee. Slices with large gaps select balanced Zippel directly.
+//!
+//! The slices are handed on to the selected method, so selection costs few
+//! extra probes. Every prediction is a hypothesis: the final verification
+//! decides, and a failed attempt selects again at new anchors.
 use super::*;
+use super::{
+    balanced::BalancedPilot,
+    context::{Context, evaluate, univariate_coefficient},
+    cuyt_lee::{homogeneous_sizes, line_point},
+};
+use crate::domains::{
+    Ring, finite_field::FiniteFieldCore, rational_polynomial::FromNumeratorAndDenominator,
+};
 
+/// A slice denominator whose coefficients are all integers of at most this
+/// size, up to sign, predicts a separated denominator (tuned empirically).
+const SMALL_COEFFICIENT: u64 = 16;
+/// The search for a variable to swap to the last position needs at least this
+/// many variables (tuned empirically).
+const SWAP_SEARCH_MIN_VARIABLES: usize = 5;
+
+/// Per side (numerator, denominator) and variable, the lowest exponent of the
+/// slices and the degree span above it.
 pub(super) struct DegreeProfile {
-    pub bounds: [Vec<u16>; 2],
-    pub minimum: [Vec<u16>; 2],
-    pub factor_hint: Option<Fraction>,
+    /// The degree minus the lowest exponent.
+    pub(super) bounds: [Vec<u16>; 2],
+    /// The lowest exponent, a monomial factor.
+    pub(super) minimum: [Vec<u16>; 2],
+    /// Univariate factors in the last variable shared by two slices.
+    pub(super) factor_hint: Option<Fraction>,
 }
 
-impl<F> Context<'_, F>
-where
-    F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>,
-{
+impl Context<'_> {
+    /// Select the method of this attempt, with the degree profile when it
+    /// selects pruned Cuyt–Lee. The slices are left in the context.
     pub(super) fn select_method(
         &mut self,
     ) -> Result<(ReconstructionMethod, Option<DegreeProfile>)> {
@@ -23,17 +59,16 @@ where
             return Ok((BalancedZippel, None));
         }
         if nv == 2 {
-            let anchor = self.point();
+            let anchor = self.random_point();
             let slice = self.thiele(0, |t| vec![t, anchor[1]])?;
             // A monic denominator with small integer coefficients after a
             // generic specialization predicts independence from the other
-            // variable. Mixed-variable coefficients normally become generic
-            // field elements. This is a hypothesis, checked by ordinary final
-            // validation with balanced fallback, not a height bound or proof.
+            // variable: mixed-variable coefficients normally become generic
+            // field elements.
             let prime = self.field.get_prime();
             let simple = slice.denominator.coefficients.iter().all(|c| {
                 let c = self.field.from_element(c);
-                c <= 16 || c >= prime - 16
+                c <= SMALL_COEFFICIENT || c >= prime - SMALL_COEFFICIENT
             });
             self.balanced_initial = Some((anchor, slice));
             return Ok((
@@ -45,37 +80,37 @@ where
                 None,
             ));
         }
-        let anchor = self.point();
+        let anchor = self.random_point();
         let last = nv - 1;
         let slice = self.thiele(last, |t| {
             let mut p = anchor.clone();
             p[last] = t;
             p
         })?;
-        let other_anchor = self.point();
+        let other_anchor = self.random_point();
         let other = self.thiele(last, |t| {
             let mut p = other_anchor.clone();
             p[last] = t;
             p
         })?;
-        // Search only in higher dimensions when the current denominator slice
-        // is dense and does not already expose a nonconstant separated factor.
-        // Sparse, high-degree slices are expensive to survey and favor the
-        // existing sparse-row path. The heuristic uses no variable names.
+        // Search for a variable to swap last only when the denominator slice is
+        // dense and does not already expose a nonconstant separated factor.
+        // Sparse, high-degree slices are expensive to survey and cheap for
+        // sparse rows.
         let lowest = (&slice.denominator)
             .into_iter()
             .map(|m| m.exponents[last])
             .min()
             .unwrap_or(0);
         let span = usize::from(slice.denominator.degree(last) - lowest) + 1;
-        if nv > 4
+        if nv >= SWAP_SEARCH_MIN_VARIABLES
             && self.swapped_variable.is_none()
             && 2 * slice.denominator.nterms() > span
             && (slice.denominator.degree(last) == 0 || slice.denominator != other.denominator)
             && (slice.numerator != other.numerator || slice.denominator != other.denominator)
         {
-            let known = value(&slice, &anchor);
-            let other_known = value(&other, &other_anchor);
+            let known = evaluate(&slice, &anchor);
+            let other_known = evaluate(&other, &other_anchor);
             for variable in 0..last {
                 let row = self.thiele_seeded(
                     variable,
@@ -107,19 +142,17 @@ where
             }
         }
         // Monic denominators agree when the last-variable factor separates.
-        // This is only a hypothesis; ordinary final validation and fallback
-        // remain responsible for accepting the reconstructed function.
         if slice.denominator == other.denominator {
             let univariate = slice.numerator == other.numerator;
             // Proportional numerators predict separation of the whole
             // rational factor, including its numerator's variable dependence.
             let factorizes = !slice.numerator.is_zero()
                 && !other.numerator.is_zero()
-                && slice.numerator.clone().mul_coeff(coefficient(
+                && slice.numerator.clone().mul_coeff(univariate_coefficient(
                     &other.numerator,
                     last,
                     other.numerator.degree(last),
-                )) == other.numerator.clone().mul_coeff(coefficient(
+                )) == other.numerator.clone().mul_coeff(univariate_coefficient(
                     &slice.numerator,
                     last,
                     slice.numerator.degree(last),
@@ -145,13 +178,13 @@ where
             bounds: [vec![0; nv], vec![0; nv]],
             minimum: [vec![0; nv], vec![0; nv]],
             factor_hint: {
-                let common = factors::common_factors(&slice, &other, last);
+                let common = common_factors(&slice, &other, last);
                 (common.numerator.degree(last) > 0 || common.denominator.degree(last) > 0)
                     .then_some(common)
             },
         };
         let mut term_counts = [vec![0u64; nv], vec![0u64; nv]];
-        let intersection = value(&slice, &anchor);
+        let intersection = evaluate(&slice, &anchor);
         // If this survey selects balanced reconstruction, its slices are
         // already the first geometric rows at this anchor. Keep them even
         // when a sparse slice ends the survey early. Each is consumed once;
@@ -225,14 +258,14 @@ where
                 .zip(&profile.minimum[side])
                 .map(|(hi, lo)| u64::from(*hi) + u64::from(*lo))
                 .sum::<u64>()
-                <= u64::from(self.options.max_degree)
+                <= u64::from(self.degree_bound)
         });
         if degrees_fit && box_bound < balanced {
             return Ok((CuytLeePruned, Some(profile)));
         }
         // A generic affine line avoids cancellation of a common power of t at
         // the origin. Remove learned monomials while estimating residual degree.
-        let direction = self.point();
+        let direction = self.random_point();
         let field = self.field.clone();
         self.monomial_factors = Some(profile.minimum.clone());
         let line = self.thiele(0, |t| line_point(&field, &anchor, &direction, t));
@@ -245,7 +278,7 @@ where
                     .iter()
                     .map(|d| u64::from(*d))
                     .sum::<u64>()
-                > u64::from(self.options.max_degree)
+                > u64::from(self.degree_bound)
         }) {
             return Ok((BalancedZippel, None));
         }
@@ -254,12 +287,173 @@ where
                 .into_iter()
                 .fold(cost, u64::saturating_add)
         });
-        // These dense support bounds estimate work, not actual support. Their
-        // ranking can be wrong on sparse inputs; explicit methods remain available.
+        // These dense support bounds estimate work, not actual support, so the
+        // ranking can be wrong on sparse inputs.
         if homogeneous < balanced {
             Ok((CuytLeePruned, Some(profile)))
         } else {
             Ok((BalancedZippel, None))
         }
+    }
+}
+
+/// The common factors of two slices along `variable`, without monomial
+/// factors.
+fn common_factors(a: &Fraction, b: &Fraction, variable: usize) -> Fraction {
+    let common = |a: &Polynomial, b: &Polynomial| {
+        let factor = a.gcd(b);
+        // Monomials are already handled by the ordinary degree survey.
+        let minimum = (&factor)
+            .into_iter()
+            .map(|m| m.exponents[variable])
+            .min()
+            .unwrap_or(0);
+        let mut result = factor.zero();
+        for m in &factor {
+            let mut exponents = m.exponents.to_vec();
+            exponents[variable] -= minimum;
+            result.append_monomial(*m.coefficient, &exponents);
+        }
+        result
+    };
+    Fraction {
+        numerator: common(&a.numerator, &b.numerator),
+        denominator: common(&a.denominator, &b.denominator),
+    }
+}
+
+// Reconstruction after removing univariate factors that the slices share.
+
+impl Context<'_> {
+    /// Reconstruct with the profile of a `CuytLeePruned` selection: by pruned
+    /// Cuyt–Lee, or, when two slices share a factor in the last variable, by
+    /// dividing the univariate factors of every variable out of the oracle and
+    /// running balanced Zippel on the rest.
+    pub(super) fn cuyt_lee_or_factored(&mut self, mut profile: DegreeProfile) -> Result<Fraction> {
+        let Some(last_factor) = profile.factor_hint.take() else {
+            return self.cuyt_lee_profile(true, profile.bounds, profile.minimum);
+        };
+        // The two last-variable slices of the selection exposed a nonmonomial
+        // factor. Only now pay for a second slice along each other variable.
+        let last = self.template.nvars() - 1;
+        let anchor = self.random_point();
+        let known = self.probe(&anchor)?.ok_or(Error::Unlucky)?;
+        let mut factors = Vec::new();
+        for variable in 0..=last {
+            let factor = if variable == last {
+                last_factor.clone()
+            } else {
+                let first = if variable == 0 {
+                    self.balanced_initial.as_ref().map(|(_, r)| r.clone())
+                } else {
+                    self.balanced_survey.get(variable).cloned().flatten()
+                }
+                .ok_or(Error::Unlucky)?;
+                // The first survey already supplies degree bounds. Share the
+                // new intersection and interpolate at those bounds instead of
+                // repeating Thiele degree discovery for every second slice.
+                let powers = [&first.numerator, &first.denominator]
+                    .map(|p| p.into_iter().map(|m| m.exponents[variable]).collect());
+                let other = self.degree_row(
+                    variable,
+                    &anchor,
+                    known,
+                    (
+                        first.numerator.degree(variable),
+                        first.denominator.degree(variable),
+                    ),
+                    (profile.minimum[0][variable], profile.minimum[1][variable]),
+                    None,
+                    false,
+                    &powers,
+                )?;
+                common_factors(&first, &other, variable)
+            };
+            for (side, p) in [&factor.numerator, &factor.denominator]
+                .into_iter()
+                .enumerate()
+            {
+                profile.bounds[side][variable] = profile.bounds[side][variable]
+                    .checked_sub(p.degree(variable))
+                    .ok_or(Error::Unlucky)?;
+            }
+            if factor.numerator.degree(variable) > 0 || factor.denominator.degree(variable) > 0 {
+                factors.push((variable, factor));
+            }
+        }
+        let (initial_anchor, initial_row) = self.balanced_initial.as_ref().ok_or(Error::Unlucky)?;
+        let transform = |mut row: Fraction, variable: usize| -> Result<Fraction> {
+            for (factor_variable, factor) in &factors {
+                if *factor_variable == variable {
+                    row.numerator = row
+                        .numerator
+                        .try_div(&factor.numerator)
+                        .ok_or(Error::Unlucky)?;
+                    row.denominator = row
+                        .denominator
+                        .try_div(&factor.denominator)
+                        .ok_or(Error::Unlucky)?;
+                } else {
+                    let n = factor.numerator.replace_all(initial_anchor);
+                    let d = factor.denominator.replace_all(initial_anchor);
+                    if self.field.is_zero(&n) || self.field.is_zero(&d) {
+                        return Err(Error::Unlucky);
+                    }
+                    row.numerator = row.numerator.mul_coeff(d);
+                    row.denominator = row.denominator.mul_coeff(n);
+                }
+            }
+            Ok(Fraction::from_num_den(
+                row.numerator,
+                row.denominator,
+                &self.field,
+                true,
+            ))
+        };
+        let initial = transform(initial_row.clone(), 0)?;
+        let survey: Vec<_> = self
+            .balanced_survey
+            .iter()
+            .enumerate()
+            .map(|(variable, row)| row.clone().map(|r| transform(r, variable)).transpose())
+            .collect::<Result<_>>()?;
+        self.balanced_initial = Some((initial_anchor.clone(), initial));
+        self.balanced_survey = survey;
+        self.removed_factors = factors
+            .iter()
+            .map(|(variable, factor)| {
+                (
+                    *variable,
+                    [
+                        factor.numerator.to_univariate_from_univariate(*variable),
+                        factor.denominator.to_univariate_from_univariate(*variable),
+                    ],
+                )
+            })
+            .collect();
+        self.selected_method = Some(ReconstructionMethod::BalancedZippel);
+        let result = self.balanced(false);
+        // Cached values remain raw. Clear the transformation on errors too.
+        self.removed_factors.clear();
+        result.and_then(|mut result| {
+            for (_, factor) in factors {
+                result.numerator = result.numerator * &factor.numerator;
+                result.denominator = result.denominator * &factor.denominator;
+            }
+            // The selection estimated Cuyt–Lee, whose degree bound limits the
+            // total degree; keep that meaning for the factored result.
+            if [&result.numerator, &result.denominator]
+                .into_iter()
+                .any(|p| {
+                    p.into_iter().any(|m| {
+                        m.exponents.iter().map(|e| u64::from(*e)).sum::<u64>()
+                            > u64::from(self.degree_bound)
+                    })
+                })
+            {
+                return Err(Error::Unlucky);
+            }
+            Ok(result)
+        })
     }
 }

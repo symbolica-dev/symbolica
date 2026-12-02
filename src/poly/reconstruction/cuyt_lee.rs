@@ -1,0 +1,626 @@
+//! Cuyt–Lee reconstruction with Zippel interpolation, as in FireFly
+//! (arXiv:1904.00009, Sect. 2.2).
+//!
+//! The function is restricted to lines `shift + t * z` with `z_0 = 1`. Thiele
+//! interpolation along one line gives the total degrees of numerator and
+//! denominator; on every further line a linear solve (FireFly Eq. (27)) gives
+//! the coefficients of the powers of `t`, normalized by the constant term of
+//! the denominator. Once the contributions of the shift are removed, the
+//! coefficient of `t^d` is the value at `z` of the homogeneous part of degree
+//! `d`, so each part is interpolated in `z_1..z_{n-1}` by Zippel interpolation
+//! with a total-degree bound (`zippel`).
+//!
+//! The pruned variant divides out monomial factors seen in univariate slices,
+//! prefers a shift with zero coordinates, stops each Zippel interpolation early
+//! and reconstructs the parts with the fewest possible terms first, so that
+//! later line solves have fewer unknowns.
+use super::*;
+use super::{
+    balanced::{distinct_nonzero, monomial_nodes},
+    context::{Context, DRAWS_PER_SAMPLE, univariate_coefficient},
+};
+use crate::{
+    domains::{Field, Ring, RingOps},
+    tensors::matrix::Matrix,
+};
+use std::collections::{HashMap, HashSet};
+
+impl Context<'_> {
+    /// Cuyt–Lee, pruned if `prune`, after degree slices along every variable.
+    pub(super) fn cuyt_lee(&mut self, prune: bool) -> Result<Fraction> {
+        if self.template.nvars() == 1 {
+            return self.thiele(0, |t| vec![t]);
+        }
+        let degree_anchor = self.random_point();
+        let mut bounds = [Vec::new(), Vec::new()];
+        let mut minimum = [Vec::new(), Vec::new()];
+        for variable in 0..self.template.nvars() {
+            let slice = self.thiele(variable, |t| {
+                let mut p = degree_anchor.clone();
+                p[variable] = t;
+                p
+            })?;
+            bounds[0].push(slice.numerator.degree(variable));
+            bounds[1].push(slice.denominator.degree(variable));
+            for (side, p) in [&slice.numerator, &slice.denominator]
+                .into_iter()
+                .enumerate()
+            {
+                let lo = if prune {
+                    p.into_iter()
+                        .map(|m| m.exponents[variable])
+                        .min()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                minimum[side].push(lo);
+                bounds[side][variable] -= lo;
+            }
+        }
+        self.cuyt_lee_profile(prune, bounds, minimum)
+    }
+
+    /// Cuyt–Lee with known per-variable degree `bounds` above the `minimum`
+    /// exponents, which are divided out as monomial factors.
+    pub(super) fn cuyt_lee_profile(
+        &mut self,
+        prune: bool,
+        bounds: [Vec<u16>; 2],
+        minimum: [Vec<u16>; 2],
+    ) -> Result<Fraction> {
+        let f = self.field.clone();
+        // Generic slices expose factors shared by every term. Reduce the
+        // degrees before homogenization, without additional discovery probes.
+        self.monomial_factors = minimum.iter().flatten().any(|d| *d != 0).then_some(minimum);
+        let result = self.cuyt_lee_bounded(prune, &bounds);
+        // Clear the transformation on errors too, before another attempt can
+        // reuse the original cached probes for degree discovery.
+        let factors = self.monomial_factors.take();
+        result.map(|mut r| {
+            if let Some([n, d]) = factors {
+                r.numerator = &r.numerator * &self.template.monomial(f.one(), n);
+                r.denominator = &r.denominator * &self.template.monomial(f.one(), d);
+            }
+            r
+        })
+    }
+
+    /// Find a shift with a value, the first line and its degrees, then
+    /// reconstruct the homogeneous parts from the highest degree down, or,
+    /// pruned, the smallest parts first (see [`Self::cuyt_lee_components`]).
+    fn cuyt_lee_bounded(&mut self, prune: bool, bounds: &[Vec<u16>; 2]) -> Result<Fraction> {
+        let f = self.field.clone();
+        let mut shift = vec![f.zero(); self.template.nvars()];
+        if self.probe(&shift)?.is_none() {
+            if prune {
+                let trial = self.random_point();
+                let mut found = false;
+                for i in 0..shift.len() {
+                    shift[i] = trial[i];
+                    if self.probe(&shift)?.is_some() {
+                        found = true;
+                        break;
+                    }
+                    shift[i] = f.zero();
+                }
+                if !found {
+                    for i in 0..shift.len() {
+                        shift[i] = trial[i];
+                        if self.probe(&shift)?.is_some() {
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found {
+                    return Err(Error::Unlucky);
+                }
+            } else {
+                shift = self.random_point();
+            }
+        }
+        let mut anchors = self.random_point();
+        anchors[0] = f.one();
+        let first = self.thiele(0, |t| line_point(&f, &shift, &anchors, t))?;
+        let nd = first.numerator.degree(0);
+        let dd = first.denominator.degree(0);
+        if let Some(factors) = &self.monomial_factors {
+            for (degree, powers) in [nd, dd].into_iter().zip(factors) {
+                if degree as u64 + powers.iter().map(|d| *d as u64).sum::<u64>()
+                    > self.degree_bound as u64
+                {
+                    return Err(Error::Unlucky);
+                }
+            }
+        }
+        let first = normalize_constant(first)?;
+        if prune {
+            return self.cuyt_lee_components(&shift, &anchors, first, bounds);
+        }
+        let num_powers: Vec<_> = (&first.numerator)
+            .into_iter()
+            .map(|m| m.exponents[0])
+            .collect();
+        let den_powers: Vec<_> = (&first.denominator)
+            .into_iter()
+            .map(|m| m.exponents[0])
+            .filter(|d| *d != 0)
+            .collect();
+        let mut lines = HashMap::from([(anchors.clone(), first)]);
+        let mut reconstructed = Vec::new();
+        for (side, degree) in [(0, nd), (1, dd)] {
+            let mut output = self.template.zero();
+            let mut corrections = self.template.zero();
+            for d in (0..=degree).rev() {
+                let template = self.template.clone();
+                let correction = homogeneous_part(&corrections, d);
+                let component = zippel(&template, &anchors, d, &bounds[side], 0, |direction| {
+                    if !lines.contains_key(direction) {
+                        let r =
+                            self.line_solve(&shift, direction, &num_powers, &den_powers, None)?;
+                        lines.insert(direction.to_vec(), r);
+                    }
+                    let r = &lines[direction];
+                    let p = if side == 0 {
+                        &r.numerator
+                    } else {
+                        &r.denominator
+                    };
+                    Ok(f.sub(
+                        &univariate_coefficient(p, 0, d),
+                        &correction.replace_all(direction),
+                    ))
+                })?;
+                let mut homogeneous = self.template.zero();
+                for m in &component {
+                    let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
+                    if sum > d as u32 {
+                        return Err(Error::Unlucky);
+                    }
+                    let mut ex = m.exponents.to_vec();
+                    ex[0] = d - sum as u16;
+                    homogeneous.append_monomial(*m.coefficient, &ex);
+                }
+                // Undo the shift degree by degree: the translated lower-degree
+                // terms are subtracted from the lines of the next parts.
+                let translated = translate(&homogeneous, &shift);
+                corrections = corrections + (&translated - &homogeneous);
+                output = output + homogeneous;
+            }
+            reconstructed.push(output);
+        }
+        Ok(Fraction {
+            numerator: reconstructed.remove(0),
+            denominator: reconstructed.remove(0),
+        })
+    }
+
+    /// The pruned reconstruction: the homogeneous parts with the fewest
+    /// possible terms first, each removed from the later line solves.
+    fn cuyt_lee_components(
+        &mut self,
+        shift: &[Element],
+        anchors: &[Element],
+        first: Fraction,
+        bounds: &[Vec<u16>; 2],
+    ) -> Result<Fraction> {
+        let f = self.field.clone();
+        let mut powers: [Vec<u16>; 2] = [
+            (&first.numerator)
+                .into_iter()
+                .map(|m| m.exponents[0])
+                .collect(),
+            (&first.denominator)
+                .into_iter()
+                .map(|m| m.exponents[0])
+                .filter(|d| *d != 0)
+                .collect(),
+        ];
+        for p in &mut powers {
+            p.sort_unstable();
+        }
+        let mut lines = HashMap::from([(anchors.to_vec(), first)]);
+        let mut known = [self.template.zero(), self.template.one()];
+        // The degree bounds give an upper bound on each component's number of
+        // terms. Small components on either side can finish before large ones
+        // need new directions.
+        let sizes = [
+            homogeneous_sizes(&bounds[0], powers[0].iter().copied().max().unwrap_or(0)),
+            homogeneous_sizes(&bounds[1], powers[1].iter().copied().max().unwrap_or(0)),
+        ];
+        let mut components: Vec<_> = powers
+            .iter()
+            .enumerate()
+            .flat_map(|(s, ds)| ds.iter().map(move |d| (s, *d)))
+            .collect();
+        let denominator_work = powers[1]
+            .iter()
+            .fold(0u64, |n, &d| n.saturating_add(sizes[1][d as usize]));
+        let largest_numerator = powers[0]
+            .iter()
+            .map(|&d| sizes[0][d as usize])
+            .max()
+            .unwrap_or(0);
+        // Finishing an inexpensive denominator avoids carrying its unknowns
+        // through a large numerator component. Otherwise interleave both sides.
+        let denominator_first = denominator_work < largest_numerator;
+        components.sort_by_key(|&(side, d)| {
+            (
+                usize::from(denominator_first && side == 0),
+                sizes[side][d as usize],
+                d,
+                1 - side,
+            )
+        });
+        for (side, d) in components {
+            let template = self.template.clone();
+            let component = zippel(
+                &template,
+                anchors,
+                d,
+                &bounds[side],
+                self.settings.verification_points,
+                |direction| {
+                    if !lines.contains_key(direction) {
+                        let fixed = [
+                            homogeneous_line(&known[0], direction),
+                            homogeneous_line(&known[1], direction),
+                        ];
+                        let r = self.line_solve(
+                            shift,
+                            direction,
+                            &powers[0],
+                            &powers[1],
+                            Some(&fixed),
+                        )?;
+                        lines.insert(direction.to_vec(), r);
+                    }
+                    let r = &lines[direction];
+                    Ok(univariate_coefficient(
+                        if side == 0 {
+                            &r.numerator
+                        } else {
+                            &r.denominator
+                        },
+                        0,
+                        d,
+                    ))
+                },
+            )?;
+            for m in &component {
+                let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
+                if sum > d as u32 {
+                    return Err(Error::Unlucky);
+                }
+                let mut ex = m.exponents.to_vec();
+                ex[0] = d - sum as u16;
+                known[side].append_monomial(*m.coefficient, &ex);
+            }
+            powers[side].retain(|power| *power != d);
+        }
+        let inverse_shift: Vec<_> = shift.iter().map(|x| f.neg(x)).collect();
+        Ok(Fraction {
+            numerator: translate(&known[0], &inverse_shift),
+            denominator: translate(&known[1], &inverse_shift),
+        })
+    }
+
+    /// Solve for the coefficients of the powers `num_powers` and `den_powers`
+    /// of `t` on the line `shift + t * direction` (FireFly Eq. (27)). The
+    /// constant denominator coefficient fixes the scale on every line. `known`
+    /// holds the coefficients of the parts already reconstructed, which are
+    /// moved to the right-hand side.
+    pub(super) fn line_solve(
+        &mut self,
+        shift: &[Element],
+        direction: &[Element],
+        num_powers: &[u16],
+        den_powers: &[u16],
+        known: Option<&[Vec<Element>; 2]>,
+    ) -> Result<Fraction> {
+        let f = self.field.clone();
+        let n = num_powers.len() + den_powers.len();
+        let degree = num_powers
+            .iter()
+            .chain(den_powers)
+            .copied()
+            .max()
+            .unwrap_or(0) as usize;
+        let degree = degree.max(known.map_or(0, |v| {
+            v.iter().map(|p| p.len().saturating_sub(1)).max().unwrap()
+        }));
+        let mut data = Vec::new();
+        let mut rhs = Vec::new();
+        let mut seen = HashSet::new();
+        for _ in 0..n * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE {
+            let t = self.random_nonzero();
+            if !seen.insert(t) {
+                continue;
+            }
+            let Some(y) = self.probe(&line_point(&f, shift, direction, t))? else {
+                continue;
+            };
+            let mut powers = vec![f.one(); degree + 1];
+            for j in 1..powers.len() {
+                powers[j] = f.mul(&powers[j - 1], &t);
+            }
+            data.extend(num_powers.iter().map(|j| powers[*j as usize]));
+            data.extend(
+                den_powers
+                    .iter()
+                    .map(|j| f.neg(&f.mul(&y, &powers[*j as usize]))),
+            );
+            rhs.push(if let Some(known) = known {
+                let eval = |p: &[Element]| {
+                    p.iter()
+                        .zip(&powers)
+                        .fold(f.zero(), |v, (c, t)| f.add(&v, &f.mul(c, t)))
+                };
+                f.sub(&f.mul(&y, &eval(&known[1])), &eval(&known[0]))
+            } else {
+                y
+            });
+            if rhs.len() == n {
+                break;
+            }
+        }
+        if rhs.len() != n {
+            return Err(Error::Unlucky);
+        }
+        self.stats.linear_solves += 1;
+        let matrix = Matrix::from_linear(data, n as u32, n as u32, f.clone()).unwrap();
+        let solution = matrix
+            .solve(&Matrix::new_vec(rhs, f))
+            .map_err(|_| Error::Unlucky)?;
+        let mut num = self.template.zero();
+        let mut den = self.template.zero();
+        if let Some(known) = known {
+            for (p, cs) in [&mut num, &mut den].into_iter().zip(known) {
+                for (d, c) in cs.iter().enumerate() {
+                    let mut ex = vec![0; self.template.nvars()];
+                    ex[0] = d as u16;
+                    p.append_monomial(*c, &ex);
+                }
+            }
+        } else {
+            den = self.template.one();
+        }
+        for i in 0..n {
+            let mut ex = vec![0; self.template.nvars()];
+            ex[0] = if i < num_powers.len() {
+                num_powers[i]
+            } else {
+                den_powers[i - num_powers.len()]
+            };
+            if i < num_powers.len() {
+                num.append_monomial(solution[(i as u32, 0)], &ex);
+            } else {
+                den.append_monomial(solution[(i as u32, 0)], &ex);
+            }
+        }
+        Ok(Fraction {
+            numerator: num,
+            denominator: den,
+        })
+    }
+}
+
+/// Scale `r` so that the constant term of its denominator is one.
+fn normalize_constant(mut r: Fraction) -> Result<Fraction> {
+    let c = r.denominator.get_constant();
+    if r.denominator.ring().is_zero(&c) {
+        return Err(Error::Unlucky);
+    }
+    r.numerator = r.numerator.div_coeff(&c);
+    r.denominator = r.denominator.div_coeff(&c);
+    Ok(r)
+}
+
+/// The point `shift + t * direction`.
+pub(super) fn line_point(
+    f: &Zp64,
+    shift: &[Element],
+    direction: &[Element],
+    t: Element,
+) -> Vec<Element> {
+    shift
+        .iter()
+        .zip(direction)
+        .map(|(s, z)| f.add(s, &f.mul(&t, z)))
+        .collect()
+}
+
+/// The terms of `p` of total degree `degree`.
+pub(super) fn homogeneous_part(p: &Polynomial, degree: u16) -> Polynomial {
+    let mut r = p.zero();
+    for m in p {
+        if m.exponents.iter().map(|e| *e as u32).sum::<u32>() == degree as u32 {
+            r.append_monomial(*m.coefficient, m.exponents);
+        }
+    }
+    r
+}
+
+/// The number of possible monomials of each total degree up to `degree`
+/// within the per-variable `bounds`. Saturation affects scheduling only, never
+/// an interpolation bound.
+pub(super) fn homogeneous_sizes(bounds: &[u16], degree: u16) -> Vec<u64> {
+    let mut counts = vec![0u64; degree as usize + 1];
+    counts[0] = 1;
+    for &bound in bounds {
+        let mut next = vec![0u64; counts.len()];
+        for (d, n) in next.iter_mut().enumerate() {
+            for e in 0..=d.min(bound as usize) {
+                *n = n.saturating_add(counts[d - e]);
+            }
+        }
+        counts = next;
+    }
+    counts
+}
+
+/// The coefficients of `p(t * direction)` as a polynomial in `t`.
+pub(super) fn homogeneous_line(p: &Polynomial, direction: &[Element]) -> Vec<Element> {
+    let f = p.ring();
+    let mut bounds = vec![0; p.nvars()];
+    let mut degree = 0;
+    for m in p {
+        let mut total = 0;
+        for (bound, &e) in bounds.iter_mut().zip(m.exponents) {
+            *bound = (*bound).max(e as usize);
+            total += e as usize;
+        }
+        degree = degree.max(total);
+    }
+    let powers: Vec<Vec<_>> = bounds
+        .iter()
+        .zip(direction)
+        .map(|(&bound, x)| {
+            let mut powers = vec![f.one(); bound + 1];
+            for i in 1..powers.len() {
+                powers[i] = f.mul(&powers[i - 1], x);
+            }
+            powers
+        })
+        .collect();
+    let mut result = vec![f.zero(); degree + 1];
+    for m in p {
+        let mut c = *m.coefficient;
+        let mut degree = 0;
+        for (&e, powers) in m.exponents.iter().zip(&powers) {
+            degree += e as usize;
+            if e != 0 {
+                f.mul_assign(&mut c, &powers[e as usize]);
+            }
+        }
+        f.add_assign(&mut result[degree], &c);
+    }
+    result
+}
+
+/// `p(x + shift)`.
+fn translate(p: &Polynomial, shift: &[Element]) -> Polynomial {
+    let mut r = p.clone();
+    for (i, s) in shift.iter().enumerate() {
+        if p.ring().is_zero(s) {
+            continue;
+        }
+        r = r.shift_var_cached(i, s);
+    }
+    r
+}
+
+/// Zippel interpolation of a homogeneous part of total degree `degree`,
+/// dehomogenized with `x_0 = 1`, from its values `oracle(z)` at points `z`
+/// with `z_0 = 1`. Variable `k` is added with Newton interpolation at powers of
+/// `anchors[k]`; the support found so far gives the transposed Vandermonde
+/// systems. `bounds` are per-variable degree bounds. With `early_checks > 0` a
+/// coefficient finishes after that many consecutive vanishing Newton
+/// differences.
+fn zippel(
+    template: &Polynomial,
+    anchors: &[Element],
+    degree: u16,
+    bounds: &[u16],
+    early_checks: usize,
+    mut oracle: impl FnMut(&[Element]) -> Result<Element>,
+) -> Result<Polynomial> {
+    let f = template.ring();
+    let mut p = template.constant(oracle(anchors)?);
+    for variable in 1..template.nvars() {
+        if p.is_zero() {
+            return Ok(p);
+        }
+        let nodes = monomial_nodes(&p, anchors, variable);
+        distinct_nonzero(f, &nodes)?;
+        let exponents: Vec<_> = (&p).into_iter().map(|m| m.exponents.to_vec()).collect();
+        // Homogeneity supplies both a lower and an upper bound. Factoring out
+        // x_k^lower before Newton interpolation is particularly effective for
+        // a high-total-degree coefficient with small individual degrees.
+        let remaining: u32 = bounds[0] as u32
+            + bounds[variable + 1..]
+                .iter()
+                .map(|d| *d as u32)
+                .sum::<u32>();
+        let mut lower = Vec::new();
+        let mut widths = Vec::new();
+        for ex in &exponents {
+            let used: u32 = ex.iter().map(|d| *d as u32).sum();
+            if used > degree as u32 {
+                return Err(Error::Unlucky);
+            }
+            let hi = (bounds[variable] as u32).min(degree as u32 - used);
+            let lo = (degree as u32).saturating_sub(used + remaining);
+            if lo > hi {
+                return Err(Error::Unlucky);
+            }
+            lower.push(lo as u16);
+            widths.push((hi - lo) as usize);
+        }
+        let mut active: Vec<_> = (0..p.nterms()).collect();
+        let mut values: Vec<Vec<Polynomial>> = vec![Vec::new(); p.nterms()];
+        let mut differences: Vec<Vec<Element>> = vec![Vec::new(); p.nterms()];
+        let mut zero_runs = vec![0; p.nterms()];
+        let mut finished = vec![false; p.nterms()];
+        let mut solved = template.zero();
+        let mut xs = Vec::new();
+        for j in 0..=widths.iter().copied().max().unwrap() {
+            let x = f.pow(&anchors[variable], j as u64 + 1);
+            if xs.contains(&x) {
+                return Err(Error::Unlucky);
+            }
+            xs.push(x);
+            let cs = if j == 0 {
+                p.coefficients.clone()
+            } else {
+                let active_nodes: Vec<_> = active.iter().map(|i| nodes[*i]).collect();
+                let mut rhs = Vec::new();
+                for i in 1..=active.len() {
+                    let mut point = anchors.to_vec();
+                    for k in 1..variable {
+                        point[k] = f.pow(&anchors[k], i as u64);
+                    }
+                    point[variable] = x;
+                    rhs.push(f.sub(&oracle(&point)?, &solved.replace_all(&point)));
+                }
+                template.solve_shifted_transposed_vandermonde(&active_nodes, &rhs)
+            };
+            let inverse_differences: Vec<_> = if early_checks > 0 {
+                xs[..j].iter().map(|t| f.inv(&f.sub(&x, t))).collect()
+            } else {
+                Vec::new()
+            };
+            for (index, c) in active.iter().copied().zip(cs) {
+                let c = f.div(&c, &f.pow(&x, lower[index] as u64));
+                values[index].push(template.constant(c));
+                if early_checks > 0 {
+                    let mut delta = c;
+                    for (old, inverse) in differences[index].iter().zip(&inverse_differences) {
+                        delta = f.mul(&f.sub(&delta, old), inverse);
+                    }
+                    zero_runs[index] = if f.is_zero(&delta) {
+                        zero_runs[index] + 1
+                    } else {
+                        0
+                    };
+                    differences[index].push(delta);
+                }
+                if j == widths[index] || (early_checks > 0 && zero_runs[index] >= early_checks) {
+                    let coefficient =
+                        Polynomial::newton_interpolation(&xs, &values[index], variable);
+                    let mut ex = exponents[index].clone();
+                    ex[variable] = lower[index];
+                    solved = solved + coefficient * &template.monomial(f.one(), ex);
+                    finished[index] = true;
+                }
+            }
+            active.retain(|i| !finished[*i]);
+            if active.is_empty() {
+                break;
+            }
+        }
+        p = solved;
+    }
+    Ok(p)
+}

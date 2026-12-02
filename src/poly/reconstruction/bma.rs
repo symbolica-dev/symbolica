@@ -1,15 +1,45 @@
-//! Sparse exponential-sum interpolation using the Hu-Monagan GCD primitives.
+//! The BMA methods. `PolynomialBma` is sparse polynomial interpolation after
+//! Ben-Or–Tiwari: the oracle is sampled along a geometric sequence
+//! `shift * alpha^k`, the Berlekamp–Massey algorithm (BMA) finds the linear
+//! recurrence of the samples, its roots give the monomials through discrete
+//! logarithms and a Kronecker map, and a transposed Vandermonde solve gives the
+//! coefficients. `HuMonagan` interpolates rational functions: rows along the
+//! last variable are reconstructed with Thiele interpolation at geometric points
+//! of the other variables, scaled by a recursively reconstructed slice, and each
+//! row coefficient is recovered by BMA. Both reuse the primitives of the
+//! Hu–Monagan sparse GCD and need a prime from `SMOOTH_PRIMES`, whose
+//! multiplicative group has a known factorization. For a polynomial output,
+//! `Automatic` alternates the BMA sequence with balanced Zippel
+//! ([`Context::automatic_polynomial`]).
 use super::*;
+use super::{
+    context::{Context, evaluate, univariate_coefficient},
+    driver::{FIELD_ELEMENTS_PER_SAMPLE, MAX_DEGREE_BOUND, field_degree_cap},
+};
 use crate::{
-    domains::finite_field::{SMOOTH_PRIME_BASE, SMOOTH_PRIMES, Zp64DiscreteLogContext},
+    domains::{
+        Field, Ring, RingOps,
+        finite_field::{FiniteFieldCore, SMOOTH_PRIME_BASE, SMOOTH_PRIMES, Zp64DiscreteLogContext},
+        rational_polynomial::FromNumeratorAndDenominator,
+    },
     poly::{gcd::HuMonaganKroneckerMap, univariate::DenseFiniteFieldRootContext},
+    utils::resources,
 };
 
+/// Over Q, the BMA methods use the smooth primes below this bound.
+const MAX_IMAGE_PRIME: u64 = 1 << 63;
+/// The number of samples before the first recovery attempt of a sequence.
+const MIN_RECOVERY_SAMPLES: usize = 4;
+/// Up to this many samples, recovery is attempted after every sample; beyond,
+/// only at powers of two (tuned empirically).
+const RECOVERY_AT_EVERY_SAMPLE_UP_TO: usize = 32;
+
 fn parameters(field: &Zp64) -> Result<(Element, Vec<(u64, u32)>)> {
+    let prime = field.get_prime();
     let (_, generator, factors) = SMOOTH_PRIMES
         .iter()
-        .find(|(prime, _, _)| *prime == field.get_prime())
-        .ok_or(ReconstructionError::UnsupportedBmaGeometry)?;
+        .find(|(p, _, _)| *p == prime)
+        .ok_or_else(|| Error::UnsupportedField(format!("{prime} is not in SMOOTH_PRIMES")))?;
     Ok((
         field.to_element(u64::from(*generator)),
         SMOOTH_PRIME_BASE
@@ -20,58 +50,167 @@ fn parameters(field: &Zp64) -> Result<(Element, Vec<(u64, u32)>)> {
     ))
 }
 
-fn encoding(options: &ReconstructionOptions, active: usize) -> Result<HuMonaganKroneckerMap> {
+/// The number of variables in the Kronecker box: `HuMonagan` reconstructs the
+/// last variable with Thiele interpolation; `PolynomialBma`, also under
+/// `Automatic`, encodes all.
+fn active_variables(variables: usize, method: ReconstructionMethod) -> usize {
+    if method == ReconstructionMethod::HuMonagan {
+        variables - 1
+    } else {
+        variables
+    }
+}
+
+/// Whether `PolynomialBma` can run in `field` at `degree_bound` for
+/// `Automatic`: the prime is listed in `SMOOTH_PRIMES` and the uniform
+/// Kronecker box of the degree bound in all `variables` fits below `p - 1`.
+pub(super) fn fits(field: &Zp64, degree_bound: u16, variables: usize) -> bool {
+    parameters(field).is_ok()
+        && largest_fitting_degree(field.get_prime(), variables) >= degree_bound
+}
+
+/// The first probe budget of each method in [`Context::automatic_polynomial`]:
+/// enough for the BMA sequence of a polynomial with as many terms as a dense
+/// univariate polynomial of degree `degree_bound`, plus the checks.
+fn automatic_sample_limit(degree_bound: u16, checks: usize) -> usize {
+    (usize::from(degree_bound) + 1)
+        .saturating_mul(2)
+        .saturating_add(checks)
+}
+
+/// The Kronecker map of the first `active` variables: the explicit bounds, or
+/// `degree_bound` in every variable.
+fn encoding(
+    settings: &Settings,
+    degree_bound: u16,
+    active: usize,
+) -> Result<HuMonaganKroneckerMap> {
     let radices: Vec<_> = (0..active)
         .map(|i| {
             u32::from(
-                options
+                settings
                     .bma_degree_bounds
                     .as_ref()
-                    .map_or(options.max_degree, |b| b[i]),
+                    .map_or(degree_bound, |b| b[i]),
             ) + 1
         })
         .collect();
-    HuMonaganKroneckerMap::new(&radices, 0).ok_or(ReconstructionError::UnsupportedBmaGeometry)
+    HuMonaganKroneckerMap::new(&radices, 0)
+        .ok_or_else(|| Error::UnsupportedField("the Kronecker box exceeds 2^64 exponents".into()))
 }
 
-pub(super) fn validate(
-    field: &Zp64,
-    variables: usize,
-    method: ReconstructionMethod,
-    options: &ReconstructionOptions,
-) -> Result<()> {
+/// Check that a BMA method can run in `field`. Returns the largest degree bound
+/// whose uniform Kronecker box fits. Explicit bounds fix the box: `HuMonagan`
+/// then only uses the degree bound for the last variable, which is not encoded,
+/// and `PolynomialBma` uses none, so its search ends at the starting bound.
+pub(super) fn validate(field: &Zp64, variables: usize, settings: &Settings) -> Result<u16> {
     parameters(field)?;
-    if field.get_prime() <= minimum_prime(variables, method, options)? {
-        return Err(ReconstructionError::UnsupportedBmaGeometry);
+    let prime = field.get_prime();
+    let active = active_variables(variables, settings.method);
+    if settings.bma_degree_bounds.is_some() {
+        let range = encoding(settings, 0, active)?.range();
+        if range >= prime - 1 {
+            return Err(Error::UnsupportedField(format!(
+                "the Kronecker box of bma_degree_bounds has {range} exponents, \
+                 which does not fit below p - 1 = {}",
+                prime - 1
+            )));
+        }
+        return Ok(if settings.method == ReconstructionMethod::PolynomialBma {
+            settings.starting_degree_bound()
+        } else {
+            MAX_DEGREE_BOUND
+        });
     }
-    Ok(())
+    let degree = largest_fitting_degree(prime, active);
+    if degree == 0 {
+        return Err(Error::UnsupportedField(format!(
+            "{prime} is too small for a Kronecker box in {active} variables"
+        )));
+    }
+    Ok(degree)
 }
 
-pub(super) fn minimum_prime(
-    variables: usize,
-    method: ReconstructionMethod,
-    options: &ReconstructionOptions,
-) -> Result<u64> {
-    if variables == 0 {
-        return Err(ReconstructionError::InvalidOptions);
-    }
-    if options.bma_degree_bounds.as_ref().is_some_and(|bounds| {
-        bounds.len() != variables || bounds.iter().any(|&b| b > options.max_degree)
-    }) {
-        return Err(ReconstructionError::InvalidOptions);
-    }
-    let active = if method == ReconstructionMethod::PolynomialBma {
-        variables
-    } else {
-        variables - 1
+/// The largest `d <= MAX_DEGREE_BOUND` with `(d + 1)^active < p - 1`, so that
+/// the uniform Kronecker box of degree `d` fits in the multiplicative group.
+fn largest_fitting_degree(prime: u64, active: usize) -> u16 {
+    let fits = |degree: u16| {
+        (0..active)
+            .try_fold(1u64, |range, _| range.checked_mul(u64::from(degree) + 1))
+            .is_some_and(|range| range < prime - 1)
     };
-    encoding(options, active)?
+    if fits(MAX_DEGREE_BOUND) {
+        return MAX_DEGREE_BOUND;
+    }
+    // Invariant: `fits(high)` is false, and `fits(low)` is true unless low = 0.
+    let (mut low, mut high) = (0, MAX_DEGREE_BOUND);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        if fits(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The smooth primes below 2^63, largest first.
+fn image_candidates() -> impl Iterator<Item = u64> {
+    SMOOTH_PRIMES
+        .iter()
+        .rev()
+        .map(|&(p, _, _)| p)
+        .filter(|&p| p < MAX_IMAGE_PRIME)
+}
+
+/// Over Q, the image primes of `Automatic` for a polynomial output: those of
+/// [`image_primes`] when the largest smooth prime below 2^63 holds the uniform
+/// box of the starting degree bound, so that `PolynomialBma` can run in the
+/// first attempts. Otherwise `None`, and the images use the primes of the
+/// rational methods, of which there are more.
+pub(super) fn automatic_image_primes(variables: usize, settings: &Settings) -> Option<Vec<u64>> {
+    let largest = image_candidates().max()?;
+    if largest_fitting_degree(largest, variables) < settings.starting_degree_bound() {
+        return None;
+    }
+    image_primes(variables, settings).ok()
+}
+
+/// The smooth primes below 2^63 for the prime images over Q, largest first.
+///
+/// Every returned prime holds the explicit box, or else the uniform box of the
+/// starting degree bound clamped to what the largest of these primes holds, so
+/// that all images start from the same box.
+pub(super) fn image_primes(variables: usize, settings: &Settings) -> Result<Vec<u64>> {
+    let active = active_variables(variables, settings.method);
+    let mut degree = settings.starting_degree_bound();
+    if settings.bma_degree_bounds.is_none() {
+        let largest = image_candidates().max().unwrap_or(0);
+        degree = degree
+            .min(largest_fitting_degree(largest, active))
+            .min(field_degree_cap(largest, settings.verification_points));
+    }
+    let samples = u64::from(degree)
+        .saturating_add(u64::try_from(settings.verification_points).unwrap_or(u64::MAX))
+        .saturating_add(1)
+        .saturating_mul(FIELD_ELEMENTS_PER_SAMPLE);
+    let minimum = encoding(settings, degree, active)?
         .range()
         .checked_add(1)
-        .map(|range| {
-            range.max(8 * (u64::from(options.max_degree) + options.verification_points as u64 + 1))
-        })
-        .ok_or(ReconstructionError::UnsupportedBmaGeometry)
+        .ok_or_else(|| Error::UnsupportedField("the Kronecker box exceeds 2^64 exponents".into()))?
+        .max(samples);
+    let primes: Vec<_> = if degree == 0 {
+        Vec::new()
+    } else {
+        image_candidates().filter(|&p| p > minimum).collect()
+    };
+    if primes.is_empty() {
+        return Err(Error::UnsupportedField(format!(
+            "no prime of SMOOTH_PRIMES below 2^63 holds the Kronecker box in {active} variables"
+        )));
+    }
+    Ok(primes)
 }
 
 struct Geometry {
@@ -83,20 +222,26 @@ struct Geometry {
 // Small supports are checked near 2T samples. For larger supports, geometric
 // checkpoints keep repeated batch-BMA work quadratic overall.
 fn recovery_checkpoint(samples: usize) -> bool {
-    samples >= 4 && (samples <= 32 || samples.is_power_of_two())
+    samples >= MIN_RECOVERY_SAMPLES
+        && (samples <= RECOVERY_AT_EVERY_SAMPLE_UP_TO || samples.is_power_of_two())
 }
 
 impl Geometry {
     fn new(
         field: &Zp64,
-        options: &ReconstructionOptions,
+        settings: &Settings,
+        degree_bound: u16,
         active: usize,
         shift: &[Element],
         alpha: Element,
     ) -> Result<Self> {
-        let map = encoding(options, active)?;
+        let map = encoding(settings, degree_bound, active)?;
         if map.range() >= field.get_prime() - 1 {
-            return Err(ReconstructionError::UnsupportedBmaGeometry);
+            return Err(Error::UnsupportedField(format!(
+                "the Kronecker box has {} exponents, which does not fit below p - 1 = {}",
+                map.range(),
+                field.get_prime() - 1
+            )));
         }
         let bases = (0..active)
             .map(|i| {
@@ -119,40 +264,70 @@ impl Geometry {
             field.mul_assign(x, base);
         }
     }
+
+    fn sample_limit(&self, field: &Zp64, checks: usize) -> usize {
+        sample_limit(self.map.range(), field, checks)
+    }
 }
 
-/// Recover a coefficient polynomial from consecutive samples starting at k=0.
-/// The recurrence, roots, logarithms, and shifted Vandermonde solver are exactly
-/// the primitives used by the GCD route; no source support is supplied.
+/// The number of samples of one sequence after which every polynomial in a
+/// box of `range` exponents has been recovered: it has at most `range` terms.
+/// The points repeat after `p - 1` samples.
+fn sample_limit(range: u64, field: &Zp64, checks: usize) -> usize {
+    let limit = range
+        .saturating_mul(2)
+        .saturating_add(checks as u64)
+        .min(field.get_prime() - 1);
+    usize::try_from(limit).unwrap_or(usize::MAX)
+}
+
+/// The outcome of [`recover`].
+enum Recovery {
+    Found(Polynomial),
+    /// The recurrence is not stable yet.
+    NeedMore,
+    /// A stable recurrence does not describe a polynomial in the box.
+    Refuted,
+}
+
+/// Recover a polynomial from its consecutive samples at `shift * alpha^k`,
+/// `k = 0, 1, ...`, with the linear recurrence, root finding, discrete
+/// logarithms and the shifted Vandermonde solver of the Hu–Monagan GCD.
 fn recover(
     template: &Polynomial,
     samples: &[Element],
     geometry: &Geometry,
     logs: &Zp64DiscreteLogContext<'_>,
     checks: usize,
-) -> Option<Polynomial> {
+) -> Recovery {
     let f = template.ring();
     if samples.iter().all(|x| f.is_zero(x)) {
-        return Some(template.zero());
+        return Recovery::Found(template.zero());
     }
     let (recurrence, stable) = f.find_linear_recurrence_relation(samples);
     let terms = recurrence.len();
-    if terms == 0
-        || samples.len() < 2 * terms + checks
-        || stable < checks
-        || f.is_zero(&recurrence[0])
-    {
-        return None;
+    if terms == 0 || samples.len() < 2 * terms + checks || stable < checks {
+        return Recovery::NeedMore;
+    }
+    // A polynomial in the box has at most `range` terms and nonzero roots, so
+    // the constant term of the characteristic polynomial, `-recurrence[terms - 1]`,
+    // is nonzero. (The roots may sum to zero: `recurrence[0]` can vanish.)
+    if terms as u64 > geometry.map.range() || f.is_zero(&recurrence[terms - 1]) {
+        return Recovery::Refuted;
     }
     let mut characteristic: Vec<_> = recurrence.iter().rev().map(|x| f.neg(x)).collect();
     characteristic.push(f.one());
-    let roots = DenseFiniteFieldRootContext::new(f).find_distinct_nonzero_roots(&characteristic)?;
+    let Some(roots) =
+        DenseFiniteFieldRootContext::new(f).find_distinct_nonzero_roots(&characteristic)
+    else {
+        return Recovery::Refuted;
+    };
     if roots.len() != terms {
-        return None;
+        return Recovery::Refuted;
     }
     let encoded: Vec<_> = roots.iter().map(|root| logs.discrete_log(root)).collect();
     if encoded.iter().any(|&e| e >= geometry.map.range()) {
-        return None;
+        return Recovery::Refuted;
     }
     let mut coefficients = template.solve_shifted_transposed_vandermonde(&roots, &samples[..terms]);
     // That solver starts at power one; our first sample is at power zero.
@@ -162,7 +337,7 @@ fn recover(
     let mut current = coefficients.clone();
     for expected in samples {
         if current.iter().fold(f.zero(), |s, c| f.add(&s, c)) != *expected {
-            return None;
+            return Recovery::Refuted;
         }
         for (c, root) in current.iter_mut().zip(&roots) {
             f.mul_assign(c, root);
@@ -171,18 +346,26 @@ fn recover(
     let mut result = template.zero();
     for (mut coefficient, exponent) in coefficients.into_iter().zip(encoded) {
         let mut powers = vec![0u16; template.nvars()];
-        geometry
+        if geometry
             .map
-            .decode(exponent, &mut powers[..geometry.bases.len()])?;
+            .decode(exponent, &mut powers[..geometry.bases.len()])
+            .is_none()
+        {
+            return Recovery::Refuted;
+        }
         for (shift, &power) in geometry.shift.iter().zip(&powers) {
             f.div_assign(&mut coefficient, &f.pow(shift, u64::from(power)));
         }
         result.append_monomial(coefficient, &powers);
     }
-    Some(result)
+    Recovery::Found(result)
 }
 
-impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
+impl Context<'_> {
+    /// Interpolate the polynomial in the first `active` variables through at
+    /// most `limit` geometric samples. Returns `None` when the samples run out
+    /// and fails with [`Error::Unlucky`] at a pole or when a stable recurrence
+    /// refutes a polynomial in the box.
     pub(super) fn bma_polynomial(
         &mut self,
         active: usize,
@@ -191,37 +374,89 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
     ) -> Result<Option<Fraction>> {
         let field = self.field.clone();
         let (alpha, factors) = parameters(&field)?;
-        let geometry = Geometry::new(&field, &self.options, active, fixed, alpha)?;
+        let geometry = Geometry::new(
+            &field,
+            self.settings,
+            self.degree_bound,
+            active,
+            fixed,
+            alpha,
+        )?;
         let logs = Zp64DiscreteLogContext::new(&field, &alpha, field.get_prime() - 1, &factors);
+        let checks = self.settings.verification_points;
+        let limit = limit.min(geometry.sample_limit(&field, checks));
         let mut point = fixed.to_vec();
         let mut samples = Vec::new();
-        for _ in 0..limit.min((field.get_prime() - 1) as usize) {
+        for _ in 0..limit {
             // A missing value breaks the consecutive sequence; retry a new
             // shift instead of silently feeding a gapped sequence to BMA.
-            samples.push(
-                self.probe(&point)?
-                    .ok_or(ReconstructionError::AttemptsExhausted)?,
-            );
-            if recovery_checkpoint(samples.len())
-                && let Some(numerator) = recover(
-                    &self.template,
-                    &samples,
-                    &geometry,
-                    &logs,
-                    self.options.verification_points,
-                )
-            {
-                self.stats.bma_sequences += 1;
-                return Ok(Some(Fraction {
-                    numerator,
-                    denominator: self.template.one(),
-                }));
+            samples.push(self.probe(&point)?.ok_or(Error::Unlucky)?);
+            if recovery_checkpoint(samples.len()) || samples.len() == limit {
+                resources::checkpoint()?;
+                match recover(&self.template, &samples, &geometry, &logs, checks) {
+                    Recovery::Found(numerator) => {
+                        self.stats.bma_sequences += 1;
+                        return Ok(Some(Fraction {
+                            numerator,
+                            denominator: self.template.one(),
+                        }));
+                    }
+                    Recovery::NeedMore => {}
+                    Recovery::Refuted => return Err(Error::Unlucky),
+                }
             }
             geometry.advance(&field, &mut point);
         }
         Ok(None)
     }
 
+    /// Reconstruct a polynomial output under `Automatic` with the anchor
+    /// `fixed`, when the box of the degree bound fits the field: the BMA
+    /// sequence and balanced Zippel take turns with the same probe budget,
+    /// which starts at [`automatic_sample_limit`] and doubles every turn, and
+    /// the first to finish wins. So a polynomial with many terms costs at most
+    /// about twice its BMA probes, and a function that is not a polynomial
+    /// about three times the probes of its rational reconstruction by balanced
+    /// Zippel, after which its denominator fails the check of the output.
+    ///
+    /// Every turn of balanced Zippel restarts from the same random stream, so
+    /// its earlier probes come from the cache; so do those of the BMA
+    /// sequence, which restarts with the larger budget. Once the budget covers
+    /// the whole box, balanced Zippel runs without a budget.
+    pub(super) fn automatic_polynomial(&mut self, fixed: &[Element]) -> Result<Fraction> {
+        let active = self.template.nvars();
+        let checks = self.settings.verification_points;
+        let whole_box = sample_limit(
+            encoding(self.settings, self.degree_bound, active)?.range(),
+            &self.field,
+            checks,
+        );
+        let random_stream = self.rng.clone();
+        let mut budget = automatic_sample_limit(self.degree_bound, checks);
+        let mut balanced_probes = 0;
+        loop {
+            self.selected_method = Some(ReconstructionMethod::PolynomialBma);
+            if let Some(polynomial) = self.bma_polynomial(active, fixed, budget)? {
+                return Ok(polynomial);
+            }
+            self.selected_method = Some(ReconstructionMethod::BalancedZippel);
+            self.rng = random_stream.clone();
+            let before = self.stats.probes;
+            self.trial_probe_limit =
+                (budget < whole_box).then(|| before + budget.saturating_sub(balanced_probes));
+            let result = self.balanced(false);
+            self.trial_probe_limit = None;
+            balanced_probes += self.stats.probes - before;
+            match result {
+                Err(Error::TrialLimit) => budget = budget.saturating_mul(2),
+                result => return result,
+            }
+        }
+    }
+
+    /// Whether `candidate` agrees with the oracle at `verification_points`
+    /// fresh points that are random in the first `active` coordinates and equal
+    /// to `fixed` in the others.
     fn verify_active(
         &mut self,
         candidate: &Fraction,
@@ -229,20 +464,20 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
         fixed: &[Element],
     ) -> Result<bool> {
         let mut checked = 0;
-        for _ in 0..self.options.verification_points * 16 {
+        for _ in 0..self.verification_samples() {
             let mut point = fixed.to_vec();
             for x in &mut point[..active] {
-                *x = self.random();
+                *x = self.random_nonzero();
             }
             if self.has_cached_probe(&point) {
                 continue;
             }
             if let Some(y) = self.probe(&point)? {
-                if value(candidate, &point) != Some(y) {
+                if evaluate(candidate, &point) != Some(y) {
                     return Ok(false);
                 }
                 checked += 1;
-                if checked == self.options.verification_points {
+                if checked == self.settings.verification_points {
                     return Ok(true);
                 }
             }
@@ -250,13 +485,20 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
         Ok(false)
     }
 
+    /// Reconstruct the function of the first `active` variables, with the
+    /// others at `fixed`: try a short polynomial probe first, then Thiele rows
+    /// along variable `active - 1` with BMA in the variables before it.
     pub(super) fn hu_monagan(&mut self, active: usize, fixed: &[Element]) -> Result<Fraction> {
-        if self.options.bma_polynomial_probe_limit > 0 {
-            match self.bma_polynomial(active, fixed, self.options.bma_polynomial_probe_limit) {
+        if self.settings.bma_polynomial_probe_limit > 0 {
+            // The polynomial probe is optional. Its box covers one more variable
+            // than the rational rows and need not fit the field.
+            match self.bma_polynomial(active, fixed, self.settings.bma_polynomial_probe_limit) {
                 Ok(Some(candidate)) if self.verify_active(&candidate, active, fixed)? => {
                     return Ok(candidate);
                 }
-                Err(ReconstructionError::UnsupportedBmaGeometry) | Ok(_) => {}
+                Ok(_) => {}
+                Err(error)
+                    if error.is_retryable() || matches!(error, Error::UnsupportedField(_)) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -279,28 +521,22 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
             if self.verify_active(&slice, active, fixed)? {
                 return Ok(slice);
             }
-            return unlucky();
+            return Err(Error::Unlucky);
         }
         let field = self.field.clone();
         let (alpha, factors) = parameters(&field)?;
-        let geometry = Geometry::new(&field, &self.options, main, fixed, alpha)?;
+        let geometry = Geometry::new(&field, self.settings, self.degree_bound, main, fixed, alpha)?;
         let logs = Zp64DiscreteLogContext::new(&field, &alpha, field.get_prime() - 1, &factors);
         let mut point = fixed.to_vec();
         let mut rows = Vec::new();
         let mut degrees = None;
         let mut minimum = (0, 0);
         let mut powers = [Vec::new(), Vec::new()];
-        // Every noninitial row requires at least one new sample except for
-        // constant slices. The explicit row bound also covers that case.
-        let distinct_points = usize::try_from(field.get_prime() - 1)
-            .map_err(|_| ReconstructionError::UnsupportedBmaGeometry)?;
-        let row_samples = if self.options.diagnostics_enabled {
-            self.options.max_probes.min(distinct_points)
-        } else {
-            distinct_points
-        };
-        for _ in 0..row_samples {
-            let known = value(&slice, &point).ok_or(ReconstructionError::AttemptsExhausted)?;
+        // Every row is one sample of each coefficient sequence. The limit also
+        // ends constant slices, whose rows need no new oracle values.
+        let row_limit = geometry.sample_limit(&field, self.settings.verification_points);
+        for _ in 0..row_limit {
+            let known = evaluate(&slice, &point).ok_or(Error::Unlucky)?;
             let mut row = if let Some(degrees) = degrees {
                 self.degree_row(main, &point, known, degrees, minimum, None, false, &powers)?
             } else {
@@ -326,16 +562,17 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
             };
             let denominator = row.denominator.replace_all(&point);
             if field.is_zero(&denominator) {
-                return unlucky();
+                return Err(Error::Unlucky);
             }
             let scale = field.div(&slice.denominator.replace_all(&point), &denominator);
             if field.is_zero(&scale) {
-                return unlucky();
+                return Err(Error::Unlucky);
             }
             row.numerator = row.numerator.mul_coeff(scale);
             row.denominator = row.denominator.mul_coeff(scale);
             rows.push(row);
-            if recovery_checkpoint(rows.len()) {
+            if recovery_checkpoint(rows.len()) || rows.len() == row_limit {
+                resources::checkpoint()?;
                 let mut result = [self.template.zero(), self.template.zero()];
                 let mut complete = true;
                 for side in 0..2 {
@@ -343,7 +580,7 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
                         let samples: Vec<_> = rows
                             .iter()
                             .map(|row| {
-                                coefficient(
+                                univariate_coefficient(
                                     if side == 0 {
                                         &row.numerator
                                     } else {
@@ -354,15 +591,19 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
                                 )
                             })
                             .collect();
-                        let Some(poly) = recover(
+                        let poly = match recover(
                             &self.template,
                             &samples,
                             &geometry,
                             &logs,
-                            self.options.verification_points,
-                        ) else {
-                            complete = false;
-                            break;
+                            self.settings.verification_points,
+                        ) {
+                            Recovery::Found(poly) => poly,
+                            Recovery::NeedMore => {
+                                complete = false;
+                                break;
+                            }
+                            Recovery::Refuted => return Err(Error::Unlucky),
                         };
                         for monomial in &poly {
                             let mut exponents = monomial.exponents.to_vec();
@@ -386,11 +627,11 @@ impl<F: FnMut(&Zp64, &[Element]) -> Result<Option<Element>>> Context<'_, F> {
                     }
                     // A stable but invalid support/normalization hypothesis
                     // needs a new anchor, not further repetitions of this row.
-                    return unlucky();
+                    return Err(Error::Unlucky);
                 }
             }
             geometry.advance(&field, &mut point);
         }
-        unlucky()
+        Err(Error::Unlucky)
     }
 }

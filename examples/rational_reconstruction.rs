@@ -1,3 +1,4 @@
+// Reconstructs one rational number; for whole functions see rational_function_reconstruction.rs.
 use symbolica::prelude::*;
 
 /// An arbitrarily complicated black-box function.
