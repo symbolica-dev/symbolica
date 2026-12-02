@@ -165,6 +165,7 @@ pub use integer::stub_info;
 mod integration;
 mod matrix;
 mod polynomial;
+mod reconstruction;
 mod series;
 mod symbolic_integration;
 
@@ -708,6 +709,11 @@ pub fn create_symbolica_module<'a, 'b>(
     m.add(
         "IncompleteCoverage",
         m.py().get_type::<solution::errors::IncompleteCoverage>(),
+    )?;
+    m.add(
+        "ReconstructionError",
+        m.py()
+            .get_type::<reconstruction::errors::ReconstructionError>(),
     )?;
     m.add_class::<PythonPrintMode>()?;
     m.add_class::<PythonCondition>()?;

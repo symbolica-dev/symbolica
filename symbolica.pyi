@@ -1916,6 +1916,9 @@ class UnsupportedProblem(SolveError):
 class IncompleteCoverage(SolveError):
     """The requested conclusion cannot be established for all relevant cases."""
 
+class ReconstructionError(RuntimeError):
+    """A rational-function or polynomial reconstruction failed or reached a limit."""
+
 class SolutionCondition:
     """A formula or domain restriction under which a solution branch is valid."""
 
@@ -9016,6 +9019,294 @@ class Polynomial:
             The values associated with the sample points.
         """
 
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        return_stats: Literal[False] = False,
+    ) -> Polynomial:
+        """
+        Reconstruct a polynomial with rational coefficients from its values modulo
+        primes, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It returns an int (any int: it is
+        reduced modulo `prime`, negative values are allowed) or None where `f` has no
+        value, for example at a pole; such points are skipped, so they must be the
+        exception. The reconstruction chooses the primes (above 2^61, or smooth primes
+        for the BMA methods), so the black box must return `f mod prime` for the same
+        `f` at every prime; at a prime that divides the denominator of a coefficient of
+        `f`, return None at every point.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points, modulo a prime that was not used to
+        build it. With primes of 61 bits or more a wrong result is very unlikely.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            alternates "polynomial_bma", whose probes grow with the number of
+            terms, with "balanced_zippel" where the field allows it, and rejects a
+            function that is not a polynomial.
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma" for sparse polynomials.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls, over all primes (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts per prime image (default: no limit).
+        max_primes: int | None
+            The largest number of primes, verification primes included (default:
+            no limit). At least 2.
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        Polynomial | tuple[Polynomial, dict[str, int | list[str]]]
+            The polynomial.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings or the variables are invalid, or the method is unknown or
+            does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the primes run out, the function is not a polynomial,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
+        >>> f = Polynomial.reconstruct(black_box, [x, y])
+        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
+        True
+        """
+
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        return_stats: Literal[True],
+    ) -> tuple[Polynomial, dict[str, int | list[str]]]:
+        """
+        Reconstruct a polynomial with rational coefficients from its values modulo
+        primes, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It returns an int (any int: it is
+        reduced modulo `prime`, negative values are allowed) or None where `f` has no
+        value, for example at a pole; such points are skipped, so they must be the
+        exception. The reconstruction chooses the primes (above 2^61, or smooth primes
+        for the BMA methods), so the black box must return `f mod prime` for the same
+        `f` at every prime; at a prime that divides the denominator of a coefficient of
+        `f`, return None at every point.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points, modulo a prime that was not used to
+        build it. With primes of 61 bits or more a wrong result is very unlikely.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            alternates "polynomial_bma", whose probes grow with the number of
+            terms, with "balanced_zippel" where the field allows it, and rejects a
+            function that is not a polynomial.
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma" for sparse polynomials.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls, over all primes (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts per prime image (default: no limit).
+        max_primes: int | None
+            The largest number of primes, verification primes included (default:
+            no limit). At least 2.
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        Polynomial | tuple[Polynomial, dict[str, int | list[str]]]
+            The polynomial.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings or the variables are invalid, or the method is unknown or
+            does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the primes run out, the function is not a polynomial,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
+        >>> f = Polynomial.reconstruct(black_box, [x, y])
+        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
+        True
+        """
+
     def to_number_field(self, min_poly: Polynomial) -> NumberFieldPolynomial:
         """
         Convert the coefficients of the polynomial to a number field defined by the minimal polynomial `min_poly`.
@@ -10584,6 +10875,300 @@ class FiniteFieldPolynomial:
             The minimal polynomial that defines the algebraic extension.
         """
 
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        prime: int,
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        return_stats: Literal[False] = False,
+    ) -> FiniteFieldPolynomial:
+        """
+        Reconstruct a polynomial over the finite field of `prime` from its values,
+        given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It is only called with the
+        `prime` of this call, and each distinct point is requested at most once. It
+        returns an int (any int: it is reduced modulo `prime`, negative values are
+        allowed) or None where `f` has no value, for example at a pole; such points
+        are skipped, so they must be the exception.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points. A wrong candidate passes one
+        check with probability at most `d / (prime - 1)`, with `d` about the total
+        degree of the result. Prefer a prime of 61 bits or more, or raise
+        `verification_points` for a small prime.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        prime: int
+            The odd prime of the finite field. The degree bound cannot exceed about
+            `prime / 8`.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            alternates "polynomial_bma", whose probes grow with the number of
+            terms, with "balanced_zippel" where the field allows it, and rejects a
+            function that is not a polynomial.
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma" for sparse polynomials.
+            "hu_monagan" and "polynomial_bma" need a prime whose `p - 1` is
+            smooth; with another prime they raise ValueError.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts (default: no limit).
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        FiniteFieldPolynomial | tuple[FiniteFieldPolynomial, dict[str, int | list[str]]]
+            The polynomial.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables or the prime are invalid, or the method is
+            unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the function is not a polynomial,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return x**3 * y + 5 * x - 2
+        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+        """
+
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        prime: int,
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        return_stats: Literal[True],
+    ) -> tuple[FiniteFieldPolynomial, dict[str, int | list[str]]]:
+        """
+        Reconstruct a polynomial over the finite field of `prime` from its values,
+        given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It is only called with the
+        `prime` of this call, and each distinct point is requested at most once. It
+        returns an int (any int: it is reduced modulo `prime`, negative values are
+        allowed) or None where `f` has no value, for example at a pole; such points
+        are skipped, so they must be the exception.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points. A wrong candidate passes one
+        check with probability at most `d / (prime - 1)`, with `d` about the total
+        degree of the result. Prefer a prime of 61 bits or more, or raise
+        `verification_points` for a small prime.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        prime: int
+            The odd prime of the finite field. The degree bound cannot exceed about
+            `prime / 8`.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            alternates "polynomial_bma", whose probes grow with the number of
+            terms, with "balanced_zippel" where the field allows it, and rejects a
+            function that is not a polynomial.
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma" for sparse polynomials.
+            "hu_monagan" and "polynomial_bma" need a prime whose `p - 1` is
+            smooth; with another prime they raise ValueError.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts (default: no limit).
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        FiniteFieldPolynomial | tuple[FiniteFieldPolynomial, dict[str, int | list[str]]]
+            The polynomial.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables or the prime are invalid, or the method is
+            unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the function is not a polynomial,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return x**3 * y + 5 * x - 2
+        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+        """
+
 class RationalPolynomial:
     """A Symbolica rational polynomial."""
 
@@ -10961,6 +11546,330 @@ class RationalPolynomial:
             The variable with respect to which to perform the partial-fraction decomposition.
         """
 
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
+        return_stats: Literal[False] = False,
+    ) -> RationalPolynomial:
+        """
+        Reconstruct a rational function with rational coefficients from its values
+        modulo primes, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It returns an int (any int: it is
+        reduced modulo `prime`, negative values are allowed) or None where `f` has no
+        value, for example at a pole; such points are skipped, so they must be the
+        exception. The reconstruction chooses the primes (above 2^61, or smooth primes
+        for the BMA methods), so the black box must return `f mod prime` for the same
+        `f` at every prime; at a prime that divides the denominator of a coefficient of
+        `f`, return None at every point.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points, modulo a prime that was not used to
+        build it. With primes of 61 bits or more a wrong result is very unlikely.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            probes a few univariate slices in each attempt and selects
+            "balanced_zippel", "balanced_zippel_separated" or "cuyt_lee_pruned".
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma", only with denominator hints that contain the whole
+            denominator.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls, over all primes (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts per prime image (default: no limit).
+        max_primes: int | None
+            The largest number of primes, verification primes included (default:
+            no limit). At least 2.
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
+            Known or suspected factors of the denominator, each a polynomial or a
+            `(polynomial, power)` tuple; a bare factor has power 1 (default: no
+            hints). The reconstruction interpolates the function times the hints
+            and divides them out again, so the result does not change. Hints save
+            probes when they remove much of the degree of the denominator. They may
+            be partial, composite, scaled by a constant, or wrong: a wrong hint only
+            costs probes. Their variables must be among `variables`.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        RationalPolynomial | tuple[RationalPolynomial, dict[str, int | list[str]]]
+            The function in lowest terms, with integer coefficients and a
+            denominator with a positive leading coefficient.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables or a denominator hint are invalid, or the
+            method is unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the primes run out,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return None  # a pole
+        ...     num = x * x * pow(3, -1, prime) + 5 * y
+        ...     return num * pow(den, -1, prime)
+        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
+        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> f, stats = RationalPolynomial.reconstruct(
+        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
+        >>> stats['probes'] > 0
+        True
+        """
+
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
+        return_stats: Literal[True],
+    ) -> tuple[RationalPolynomial, dict[str, int | list[str]]]:
+        """
+        Reconstruct a rational function with rational coefficients from its values
+        modulo primes, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It returns an int (any int: it is
+        reduced modulo `prime`, negative values are allowed) or None where `f` has no
+        value, for example at a pole; such points are skipped, so they must be the
+        exception. The reconstruction chooses the primes (above 2^61, or smooth primes
+        for the BMA methods), so the black box must return `f mod prime` for the same
+        `f` at every prime; at a prime that divides the denominator of a coefficient of
+        `f`, return None at every point.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points, modulo a prime that was not used to
+        build it. With primes of 61 bits or more a wrong result is very unlikely.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            probes a few univariate slices in each attempt and selects
+            "balanced_zippel", "balanced_zippel_separated" or "cuyt_lee_pruned".
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma", only with denominator hints that contain the whole
+            denominator.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls, over all primes (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts per prime image (default: no limit).
+        max_primes: int | None
+            The largest number of primes, verification primes included (default:
+            no limit). At least 2.
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
+            Known or suspected factors of the denominator, each a polynomial or a
+            `(polynomial, power)` tuple; a bare factor has power 1 (default: no
+            hints). The reconstruction interpolates the function times the hints
+            and divides them out again, so the result does not change. Hints save
+            probes when they remove much of the degree of the denominator. They may
+            be partial, composite, scaled by a constant, or wrong: a wrong hint only
+            costs probes. Their variables must be among `variables`.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        RationalPolynomial | tuple[RationalPolynomial, dict[str, int | list[str]]]
+            The function in lowest terms, with integer coefficients and a
+            denominator with a positive leading coefficient.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables or a denominator hint are invalid, or the
+            method is unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values, the primes run out,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return None  # a pole
+        ...     num = x * x * pow(3, -1, prime) + 5 * y
+        ...     return num * pow(den, -1, prime)
+        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
+        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> f, stats = RationalPolynomial.reconstruct(
+        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
+        >>> stats['probes'] > 0
+        True
+        """
+
 class FiniteFieldRationalPolynomial:
     """A Symbolica rational polynomial."""
 
@@ -11274,6 +12183,320 @@ class FiniteFieldRationalPolynomial:
         ----------
         x: Expression | None
             The variable with respect to which to perform the partial-fraction decomposition.
+        """
+
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        prime: int,
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
+        return_stats: Literal[False] = False,
+    ) -> FiniteFieldRationalPolynomial:
+        """
+        Reconstruct a rational function over the finite field of `prime` from its
+        values, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It is only called with the
+        `prime` of this call, and each distinct point is requested at most once. It
+        returns an int (any int: it is reduced modulo `prime`, negative values are
+        allowed) or None where `f` has no value, for example at a pole; such points
+        are skipped, so they must be the exception.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points. A wrong candidate passes one
+        check with probability at most `d / (prime - 1)`, with `d` about the total
+        degree of the result. Prefer a prime of 61 bits or more, or raise
+        `verification_points` for a small prime.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        prime: int
+            The odd prime of the finite field. The degree bound cannot exceed about
+            `prime / 8`.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            probes a few univariate slices in each attempt and selects
+            "balanced_zippel", "balanced_zippel_separated" or "cuyt_lee_pruned".
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma", only with denominator hints that contain the whole
+            denominator.
+            "hu_monagan" and "polynomial_bma" need a prime whose `p - 1` is
+            smooth; with another prime they raise ValueError.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts (default: no limit).
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
+            Known or suspected factors of the denominator, each a polynomial or a
+            `(polynomial, power)` tuple; a bare factor has power 1 (default: no
+            hints). The reconstruction interpolates the function times the hints
+            and divides them out again, so the result does not change. Hints save
+            probes when they remove much of the degree of the denominator. They may
+            be partial, composite, scaled by a constant, or wrong: a wrong hint only
+            costs probes. Their variables must be among `variables`.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        FiniteFieldRationalPolynomial | tuple[FiniteFieldRationalPolynomial, dict[str, int | list[str]]]
+            The function in lowest terms, with a monic denominator.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables, a denominator hint or the prime are invalid,
+            or the method is unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
+        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
+        """
+
+    @overload
+    @classmethod
+    def reconstruct(
+        _cls,
+        black_box: Callable[[int, list[int]], int | None],
+        variables: Sequence[Expression],
+        prime: int,
+        *,
+        method: Literal["automatic", "cuyt_lee", "cuyt_lee_pruned", "balanced_zippel", "balanced_zippel_separated", "hu_monagan", "polynomial_bma"] = "automatic",
+        seed: int | None = None,
+        verification_points: int = 3,
+        initial_degree_bound: int | None = None,
+        max_degree: int | None = None,
+        bma_degree_bounds: Sequence[int] | None = None,
+        max_probes: int | None = None,
+        max_attempts: int | None = None,
+        max_time: float | None = None,
+        degree_race: bool = False,
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
+        return_stats: Literal[True],
+    ) -> tuple[FiniteFieldRationalPolynomial, dict[str, int | list[str]]]:
+        """
+        Reconstruct a rational function over the finite field of `prime` from its
+        values, given by a black box.
+
+        No degrees or monomials need to be known: they are found adaptively, and the
+        cost, counted in black-box calls (probes), grows with the number of terms and
+        the degrees of the result.
+
+        `black_box(prime, point)` returns the value of the unknown function `f`
+        modulo `prime` at `point`, a list of ints in `[0, prime)` with one coordinate
+        per entry of `variables`, in the same order. It is only called with the
+        `prime` of this call, and each distinct point is requested at most once. It
+        returns an int (any int: it is reduced modulo `prime`, negative values are
+        allowed) or None where `f` has no value, for example at a pole; such points
+        are skipped, so they must be the exception.
+
+        The black box must be deterministic: a point must always give the same value.
+        It is called sequentially, with the GIL held. Most coordinates are nonzero,
+        but some methods also evaluate at points with zero coordinates. An exception
+        raised by the black box stops the reconstruction and is re-raised unchanged,
+        and the black box is not called again; a return value that is not an int or
+        None raises TypeError in the same way. Ctrl-C interrupts the reconstruction
+        between two calls.
+
+        With the same settings and black box, the black box is called at the same
+        points and gives the same result, for a given Symbolica version. The result is
+        probabilistic: a candidate is accepted only after it agrees with the black box
+        at `verification_points` fresh random points. A wrong candidate passes one
+        check with probability at most `d / (prime - 1)`, with `d` about the total
+        degree of the result. Prefer a prime of 61 bits or more, or raise
+        `verification_points` for a small prime.
+
+        Parameters
+        ----------
+        black_box: Callable[[int, list[int]], int | None]
+            Evaluates the function modulo a prime at a point, see above.
+        variables: Sequence[Expression]
+            The variables of the function, as for `Expression.to_polynomial(vars=...)`.
+            Their order affects the cost, not the result.
+        prime: int
+            The odd prime of the finite field. The degree bound cannot exceed about
+            `prime / 8`.
+        method: str
+            The method of each prime image (default: "automatic"). "automatic"
+            probes a few univariate slices in each attempt and selects
+            "balanced_zippel", "balanced_zippel_separated" or "cuyt_lee_pruned".
+            The others: "balanced_zippel" for sparse functions with high degrees in
+            single variables; "balanced_zippel_separated" when the denominator is a
+            polynomial in the last variable times one in the others; "cuyt_lee" and
+            "cuyt_lee_pruned" for a low total degree; "hu_monagan" for sparse rational
+            functions with high degrees in all but the last variable; and
+            "polynomial_bma", only with denominator hints that contain the whole
+            denominator.
+            "hu_monagan" and "polynomial_bma" need a prime whose `p - 1` is
+            smooth; with another prime they raise ValueError.
+        seed: int | None
+            The seed of the random sample points, between 0 and 2^64 - 1 (default:
+            a fixed constant).
+        verification_points: int
+            The number of fresh random points at which a candidate must agree with
+            the black box (default: 3), between 1 and 65536. More points make a
+            wrong result less likely, at the cost of more probes.
+        initial_degree_bound: int | None
+            The starting degree bound of the adaptive degree search (default: 128).
+            It is doubled after four failed attempts. A bound close to the actual
+            degree saves work.
+        max_degree: int | None
+            A hard cap on the degree bound (default: none, only the limits of the
+            field and of the 16-bit exponents).
+        bma_degree_bounds: Sequence[int] | None
+            The degree of each variable in the Kronecker box of "polynomial_bma" and
+            "hu_monagan", one entry per variable (default: none, the adaptive degree
+            bound). Ignored by the other methods.
+        max_probes: int | None
+            The largest number of black-box calls (default: no
+            limit).
+        max_attempts: int | None
+            The largest number of attempts (default: no limit).
+        max_time: float | None
+            A time budget in seconds for the whole call (default: none). It is
+            checked between black-box calls and between the steps of the
+            reconstruction, so a long step can overrun it.
+        degree_race: bool
+            Also try rational functions with a much smaller numerator or denominator
+            degree on every univariate slice (default: False). This can save probes
+            when the two degrees differ a lot.
+        denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
+            Known or suspected factors of the denominator, each a polynomial or a
+            `(polynomial, power)` tuple; a bare factor has power 1 (default: no
+            hints). The reconstruction interpolates the function times the hints
+            and divides them out again, so the result does not change. Hints save
+            probes when they remove much of the degree of the denominator. They may
+            be partial, composite, scaled by a constant, or wrong: a wrong hint only
+            costs probes. Their variables must be among `variables`.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        FiniteFieldRationalPolynomial | tuple[FiniteFieldRationalPolynomial, dict[str, int | list[str]]]
+            The function in lowest terms, with a monic denominator.
+            With `return_stats=True`, a tuple of the result and a dict with the
+            work of the call, keyed by the fields of the Rust `ReconstructionStats`:
+            `probes` (black-box calls, including those that returned None), `poles`,
+            `attempts`, `primes`, `selected_methods` (a list of method names) and more
+            counters.
+
+        Raises
+        ------
+        ValueError
+            If the settings, the variables, a denominator hint or the prime are invalid,
+            or the method is unknown or does not support the field.
+        ReconstructionError
+            If the reconstruction fails: no candidate verifies up to the largest
+            degree bound, the black box gives no values,
+            or a limit of the settings is reached.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
+        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
         """
 
 class Matrix:
