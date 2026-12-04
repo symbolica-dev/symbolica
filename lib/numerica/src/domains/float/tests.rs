@@ -441,6 +441,208 @@ fn lower_exp_preserves_precision() {
     assert!(formatted.starts_with("3.14159265358979323846264338327950288419716939937510"));
 }
 
+/// The float with the exact value `mantissa * 2^exponent`.
+fn dyadic_float(prec: u32, mantissa: &Integer, exponent: i64) -> Float {
+    let power = Integer::from(2u64).pow(exponent.unsigned_abs());
+    let value = if exponent >= 0 {
+        Rational::from(mantissa * power)
+    } else {
+        Rational::from((mantissa.clone(), power))
+    };
+    let float = value.to_multi_prec_float(prec);
+    assert_eq!(
+        float.to_rational(),
+        value,
+        "{mantissa} * 2^{exponent} at {prec} bits"
+    );
+    float
+}
+
+/// `mantissa * 2^exponent` with `digits` significant digits, rounded half to
+/// even with integer arithmetic and laid out like `Float`'s `{:.N}` / `{:.Ne}`.
+fn exact_decimal(mantissa: &Integer, exponent: i64, digits: usize, scientific: bool) -> String {
+    let ten = |k: i64| Integer::from(10u64).pow(k as u64);
+    let power = Integer::from(2u64).pow(exponent.unsigned_abs());
+    let (num, den) = if exponent >= 0 {
+        (mantissa.abs() * power, Integer::from(1u64))
+    } else {
+        (mantissa.abs(), power)
+    };
+    // `num * 10^shift / den` with the decimal exponent `k`.
+    let scaled = |k: i64| {
+        let shift = digits as i64 - 1 - k;
+        if shift >= 0 {
+            (&num * ten(shift), den.clone())
+        } else {
+            (num.clone(), &den * ten(-shift))
+        }
+    };
+    let bits = mantissa.abs().significant_bits() as i64 + exponent;
+    let mut k = ((bits - 1) as f64 * std::f64::consts::LOG10_2).floor() as i64;
+    loop {
+        let (n, d) = scaled(k);
+        if n < &d * ten(digits as i64 - 1) {
+            k -= 1;
+        } else if n >= d * ten(digits as i64) {
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    let (n, d) = scaled(k);
+    let (mut quotient, remainder) = n.quot_rem(&d);
+    let twice = remainder * Integer::from(2u64);
+    if twice > d || (twice == d && &quotient % Integer::from(2u64) == 1u64) {
+        quotient += Integer::from(1u64);
+        if quotient == ten(digits as i64) {
+            quotient = ten(digits as i64 - 1);
+            k += 1;
+        }
+    }
+
+    let mut text = quotient.to_string();
+    if !scientific && (0..digits as i64).contains(&k) {
+        if (k as usize) + 1 < digits {
+            text.insert(k as usize + 1, '.');
+        }
+    } else {
+        if digits > 1 {
+            text.insert(1, '.');
+        }
+        text = format!("{text}e{k}");
+    }
+    if mantissa.is_negative() {
+        text.insert(0, '-');
+    }
+    text
+}
+
+fn check_decimal(prec: u32, mantissa: &Integer, exponent: i64, digits: &[usize]) {
+    let x = dyadic_float(prec, mantissa, exponent);
+    // `{}` prints floor(prec * log10 2) digits, or round-trip digits when that is 0.
+    let round_trip = 1 + (f64::from(prec) * std::f64::consts::LOG10_2).ceil() as usize;
+    let default = (f64::from(prec) * std::f64::consts::LOG10_2).floor() as usize;
+    let default = if default == 0 { round_trip } else { default };
+    let outputs = [
+        (format!("{x}"), default, false),
+        (format!("{x:e}"), default, true),
+        (format!("{x:.0}"), round_trip, false),
+        (format!("{x:?}"), round_trip, false),
+    ]
+    .into_iter()
+    .chain(digits.iter().flat_map(|&digits| {
+        [
+            (format!("{x:.digits$}"), digits, false),
+            (format!("{x:.digits$e}"), digits, true),
+        ]
+    }));
+    for (text, digits, scientific) in outputs {
+        assert_eq!(
+            text,
+            exact_decimal(mantissa, exponent, digits, scientific),
+            "{digits} digits of {mantissa} * 2^{exponent} at {prec} bits"
+        );
+    }
+}
+
+#[test]
+fn decimal_output_is_correctly_rounded() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut random_bits = |bits: u32| {
+        let mut mantissa = Integer::from(1u64);
+        for _ in 1..bits {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            mantissa = mantissa * Integer::from(2u64) + Integer::from(state & 1);
+        }
+        mantissa
+    };
+    let digits = [1, 2, 9, 15, 17, 21, 40, 100, 300];
+    for prec in [1, 2, 24, 32, 53, 64, 65, 96, 128, 200] {
+        let p = i64::from(prec);
+        for exponent in [1 - p, 30 - p, -40 - p, -300 - p, 1000, -3000] {
+            for i in 0..12 {
+                let mantissa = random_bits(prec);
+                let mantissa = if i % 2 == 0 { mantissa } else { -mantissa };
+                check_decimal(prec, &mantissa, exponent, &digits);
+            }
+        }
+        let mantissa = random_bits(prec);
+        check_decimal(prec, &mantissa, 100_000, &[1, 17, 40]);
+        check_decimal(prec, &-mantissa, -100_000, &[1, 17, 40]);
+    }
+
+    for (prec, mantissa, exponent) in [
+        // The default 15 digits of these doubles lie next to a decimal tie,
+        // which rounding first to 20 digits turns into an exact one.
+        (53, "8194405522515167", -52),
+        (53, "6010081244032040", -52),
+        (53, "7559689723279181", -52),
+        // One 32-bit limb holds only 10 decimal digits.
+        (32, "2469135781", -1),
+        (32, "4294967295", -31),
+        (32, "4037536652", -31),
+        (32, "4088039282", -31),
+        (24, "8833543", -23),
+        (65, "32157937971057354094", -105),
+        (128, "203996285518744585537236558671159300505", -127),
+        // 1.25 + 2^-127: the 39 digits of 128 bits read 1.25000…, not a tie.
+        (128, "212676479325586539664609129644855132161", -127),
+        // Exact decimal ties round to even.
+        (53, "5", -2),
+        (53, "3", -3),
+        (53, "45", -1),
+        (53, "1", -1074),
+    ] {
+        let mantissa = Integer::from_str(mantissa).unwrap();
+        for mantissa in [mantissa.clone(), -mantissa] {
+            check_decimal(prec, &mantissa, exponent, &[1, 2, 3, 10, 12, 26, 40, 100]);
+        }
+    }
+}
+
+#[test]
+fn decimal_output_of_extreme_exponents() {
+    // `scale * 2^exponent`, by exact squaring (a rational would be too slow).
+    let scaled = |scale: f64, mut exponent: i64| {
+        let mut power = Float::with_val(53, if exponent < 0 { 0.5 } else { 2. });
+        let mut x = Float::with_val(53, scale);
+        exponent = exponent.abs();
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                x *= &power;
+            }
+            power = power.clone() * &power;
+            exponent >>= 1;
+        }
+        x
+    };
+    let x = scaled(1.5, 10_000_000);
+    assert_eq!(
+        format!("{x:.40e}"),
+        "1.357472595954120045209460400156306103437e3010300"
+    );
+    let x = scaled(-1.5, -10_000_000);
+    assert_eq!(
+        format!("{x:.40e}"),
+        "-1.657492023563505998839901186747424555045e-3010300"
+    );
+    assert_eq!(format!("{x}"), "-1.65749202356351e-3010300");
+}
+
+#[test]
+fn float_debug_prints_decimal() {
+    assert_eq!(
+        format!("{:?}", Float::with_val(53, 1.5)),
+        "1.5000000000000000"
+    );
+    assert_eq!(format!("{:.3?}", Float::with_val(53, -0.1)), "-1.00e-1");
+    assert_eq!(format!("{:?}", Float::with_val(53, -0.)), "-0");
+    assert_eq!(format!("{:?}", Float::with_val(53, f64::INFINITY)), "inf");
+    assert_eq!(format!("{:?}", Float::with_val(53, f64::NAN)), "NaN");
+}
+
 #[test]
 fn float_rational() {
     let a = Float::with_val(53, 1000);

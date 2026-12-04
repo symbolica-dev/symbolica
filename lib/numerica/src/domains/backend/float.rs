@@ -528,71 +528,70 @@ mod astro {
             .unwrap_or_else(|_| value.to_string())
     }
 
-    fn format_lower_exp_value(value: &BigFloat, precision: Option<usize>) -> String {
-        let value = format_value(value, Radix::Dec);
-        let Some(precision) = precision else {
-            return value;
-        };
-        let Some((mantissa, exponent)) = value.split_once('e') else {
-            return value;
-        };
-
-        let (sign, mantissa) = mantissa
-            .strip_prefix('-')
-            .map_or(("", mantissa), |mantissa| ("-", mantissa));
-        let mut digits = mantissa.chars().filter(|c| *c != '.').collect::<String>();
-        if digits.is_empty() {
-            digits.push('0');
-        }
-        let kept_digits = precision + 1;
-        while digits.len() <= kept_digits {
-            digits.push('0');
-        }
-        let discarded = &digits.as_bytes()[kept_digits..];
-        let round_up = discarded[0] > b'5'
-            || (discarded[0] == b'5'
-                && (discarded[1..].iter().any(|&d| d != b'0')
-                    || (digits.as_bytes()[kept_digits - 1] - b'0') % 2 != 0));
-        let mut digits = digits.as_bytes()[..kept_digits].to_vec();
-        let mut exponent = exponent.to_owned();
-
-        if round_up {
-            let mut carry = true;
-            for digit in digits.iter_mut().rev() {
-                if *digit == b'9' {
-                    *digit = b'0';
-                } else {
-                    *digit += 1;
-                    carry = false;
-                    break;
-                }
-            }
-
-            if carry {
-                digits[0] = b'1';
-                for digit in &mut digits[1..] {
-                    *digit = b'0';
-                }
-                if let Ok(parsed_exponent) = exponent.parse::<i32>() {
-                    exponent = format!("{:+}", parsed_exponent + 1);
-                }
-            }
-        }
-
-        let digits = String::from_utf8(digits).unwrap();
-
-        if precision == 0 {
-            format!("{sign}{}e{exponent}", &digits[..1])
+    /// The leading `digits` significant decimal digits of the finite nonzero
+    /// `value`, rounded once to nearest with ties to even, and the exponent
+    /// `e` with `|value| ≈ 0.d₁d₂… × 10^e`.
+    ///
+    /// Astro converts to floor(p * log10 2) + 1 digits, with p the storage
+    /// bits, and strips trailing zeros. Widening the storage (exact) makes it
+    /// produce at least `digits + 3` digits; truncating them bounds the value
+    /// to `[T, T + ulp)`, so the guard digits decide the rounding (below 5 the
+    /// value is below the midpoint), except for a guard of exactly 5, which is
+    /// a tie only if the value is exact at that length.
+    fn decimal_digits(value: &BigFloat, digits: usize) -> Option<(Vec<u8>, i64)> {
+        let last = digits.checked_sub(1)?;
+        let bits =
+            usize::try_from((digits as u128 + 3) * 3_321_928_095 / 1_000_000_000 + 2).ok()?;
+        let widened;
+        let value = if value.mantissa_max_bit_len()? < bits {
+            let mut value = value.clone();
+            value.set_precision(bits, RoundingMode::None).ok()?;
+            widened = value;
+            &widened
         } else {
-            format!(
-                "{sign}{}.{}e{exponent}",
-                &digits[..1],
-                &digits[1..=precision]
-            )
+            value
+        };
+        let convert = |rm| {
+            with_constants(|constants| value.convert_to_radix(Radix::Dec, rm, constants))
+                .ok()
+                .map(|(_, digits, exponent)| (digits, exponent))
+        };
+
+        let (mut truncated, exponent) = convert(RoundingMode::ToZero)?;
+        if truncated.is_empty() {
+            return None;
         }
+        let round_up = match truncated.get(digits..).unwrap_or_default() {
+            [] => false,
+            [5] => {
+                truncated[last] % 2 == 1 || {
+                    let (away, away_exponent) = convert(RoundingMode::FromZero)?;
+                    away != truncated || away_exponent != exponent
+                }
+            }
+            [guard, ..] => *guard >= 5,
+        };
+        let mut exponent = i64::from(exponent);
+        truncated.resize(digits, 0);
+        if round_up {
+            if let Some(last) = truncated.iter().rposition(|&digit| digit != 9) {
+                truncated[last] += 1;
+                truncated[last + 1..].fill(0);
+            } else {
+                truncated.fill(0);
+                truncated[0] = 1;
+                exponent += 1;
+            }
+        }
+        Some((truncated, exponent))
     }
 
     fn format_decimal_value(value: &BigFloat, digits: usize, scientific: bool) -> String {
+        use std::fmt::Write;
+
+        if value.is_nan() {
+            return "NaN".to_owned();
+        }
         if value.is_zero() {
             return if value.is_negative() { "-0" } else { "0" }.to_owned();
         }
@@ -600,26 +599,31 @@ mod astro {
             return if value.is_negative() { "-inf" } else { "inf" }.to_owned();
         }
 
-        let text = format_lower_exp_value(value, Some(digits.saturating_sub(1)));
-        let Some((mantissa, exponent)) = text.split_once('e') else {
-            return text;
+        let digits = digits.max(1);
+        let Some((significand, exponent)) = decimal_digits(value, digits) else {
+            return format_value(value, Radix::Dec);
         };
-        let Ok(exponent) = exponent.parse::<i32>() else {
-            return text;
-        };
+        let mut text = String::with_capacity(digits + 24);
+        if value.is_negative() {
+            text.push('-');
+        }
+        let start = text.len();
+        text.extend(significand.iter().map(|&digit| char::from(b'0' + digit)));
 
         // Like MPFR, use decimal notation only when the rounded significant
         // digits contain every digit before the point, and the value is >= 1.
-        if !scientific && exponent >= 0 && (exponent as usize) < digits {
-            let mut text = mantissa.replace('.', "");
-            let point = exponent as usize + 1 + usize::from(text.starts_with('-'));
-            if point < text.len() {
-                text.insert(point, '.');
+        let exponent = exponent - 1;
+        if !scientific && (0..digits as i64).contains(&exponent) {
+            if exponent as usize + 1 < digits {
+                text.insert(start + exponent as usize + 1, '.');
             }
-            text
         } else {
-            format!("{mantissa}e{exponent}")
+            if digits > 1 {
+                text.insert(start + 1, '.');
+            }
+            write!(text, "e{exponent}").unwrap();
         }
+        text
     }
 
     fn parse_integer_at_precision(value: impl Display, prec: usize) -> BigFloat {
@@ -1506,8 +1510,9 @@ mod astro {
     }
 
     impl Debug for MultiPrecisionFloat {
+        /// Prints the decimal value, like [`Display`] and rug.
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-            Debug::fmt(&self.value, f)
+            self.fmt_decimal(f, false)
         }
     }
 
