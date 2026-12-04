@@ -463,24 +463,100 @@ mod astro {
         }
     }
 
+    /// Serializes as `(prec, text)`. A finite nonzero value is written exactly,
+    /// with every stored bit, as `[-]0x0.<hex>p<exp>`: the hexadecimal fraction
+    /// (first digit at least 8) times `2^exp`, with `exp` in decimal. Other
+    /// values are `0`, `-0`, `inf`, `-inf` and `nan`.
     #[cfg(feature = "serde")]
     impl serde::Serialize for MultiPrecisionFloat {
         fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
         where
             S: serde::Serializer,
         {
-            (self.prec, self.value.to_string()).serialize(serializer)
+            (self.prec, self.exact_text()).serialize(serializer)
         }
     }
 
+    /// Also accepts the earlier `(prec, decimal)` form, rounded to `prec` bits.
     #[cfg(feature = "serde")]
     impl<'de> serde::Deserialize<'de> for MultiPrecisionFloat {
         fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
         where
             D: serde::Deserializer<'de>,
         {
-            let (prec, value) = <(u32, String)>::deserialize(deserializer)?;
-            Self::parse_at_prec(&value, prec).map_err(serde::de::Error::custom)
+            let (prec, text) = <(u32, String)>::deserialize(deserializer)?;
+            Self::from_exact_text(&text, prec).map_err(serde::de::Error::custom)
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    impl MultiPrecisionFloat {
+        fn exact_text(&self) -> String {
+            use std::fmt::Write;
+
+            let sign = if self.is_sign_negative() { "-" } else { "" };
+            let Some((words, exponent)) = self.binary_parts() else {
+                return if self.is_nan() {
+                    "nan".into()
+                } else if self.is_zero() {
+                    format!("{sign}0")
+                } else {
+                    format!("{sign}inf")
+                };
+            };
+            const BITS: usize = astro_float::WORD_BIT_SIZE;
+            let bit = |index: usize| (words[index / BITS] >> (index % BITS)) as u32 & 1;
+            let last = words.iter().rposition(|&word| word != 0).unwrap();
+            let top = last * BITS + BITS - 1 - words[last].leading_zeros() as usize;
+            let first = words.iter().position(|&word| word != 0).unwrap();
+            let low = first * BITS + words[first].trailing_zeros() as usize;
+
+            let mut text = format!("{sign}0x0.");
+            // Nibbles from the leading one down to the last nonzero bit; bits
+            // below the least significant limb bit are zero.
+            for end in (0..=top - low).step_by(4).map(|offset| top - offset) {
+                let nibble = (0..4).fold(0, |nibble, i| {
+                    nibble << 1 | end.checked_sub(i).map_or(0, bit)
+                });
+                text.push(char::from_digit(nibble, 16).unwrap());
+            }
+            let exponent = exponent - (words.len() * BITS - 1 - top) as i64;
+            write!(text, "p{exponent}").unwrap();
+            text
+        }
+
+        fn from_exact_text(text: &str, prec: u32) -> Result<Self, String> {
+            let (negative, unsigned) = text
+                .strip_prefix('-')
+                .map_or((false, text), |unsigned| (true, unsigned));
+            let Some(fraction) = unsigned.strip_prefix("0x0.") else {
+                if unsigned.eq_ignore_ascii_case("nan") {
+                    return Ok(Self { value: NAN, prec });
+                }
+                return Self::parse_at_prec(text, prec);
+            };
+            let (digits, exponent) = fraction
+                .split_once('p')
+                .ok_or_else(|| format!("missing binary exponent in `{text}`"))?;
+            let exponent = exponent
+                .parse::<i64>()
+                .map_err(|e| format!("invalid binary exponent in `{text}`: {e}"))?;
+            let nibbles = digits
+                .chars()
+                .map(|c| c.to_digit(16).map(|d| d as u8))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("invalid hexadecimal digits in `{text}`"))?;
+            // Little-endian bytes without low zero bytes, as from_binary_parts expects.
+            let mut bytes: Vec<u8> = nibbles
+                .chunks(2)
+                .rev()
+                .map(|pair| pair[0] << 4 | pair.get(1).copied().unwrap_or(0))
+                .collect();
+            let zeros = bytes.iter().take_while(|&&byte| byte == 0).count();
+            bytes.drain(..zeros);
+            let mut value = Self::from_binary_parts(prec.max(1), negative, exponent, &bytes)?;
+            value.prec = prec;
+            Ok(value)
         }
     }
 
@@ -3105,6 +3181,59 @@ mod astro {
                 previous = value;
             }
             assert!(previous.is_zero());
+        }
+
+        #[cfg(feature = "serde")]
+        #[test]
+        fn serde_is_exact() {
+            let round_trip = |value: &MultiPrecisionFloat| {
+                let json = serde_json::to_string(value).unwrap();
+                let back: MultiPrecisionFloat = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.prec(), value.prec(), "{json}");
+                assert_eq!(back.is_sign_negative(), value.is_sign_negative(), "{json}");
+                assert!(back == *value, "{json}");
+                json
+            };
+
+            assert_eq!(
+                round_trip(&MultiPrecisionFloat::with_val(53, 1.5)),
+                r#"[53,"0x0.cp1"]"#
+            );
+            assert_eq!(
+                round_trip(&MultiPrecisionFloat::with_val(8, -0.0)),
+                r#"[8,"-0"]"#
+            );
+            assert_eq!(
+                round_trip(&MultiPrecisionFloat::with_val(8, f64::NAN)),
+                r#"[8,"nan"]"#
+            );
+            round_trip(&MultiPrecisionFloat::with_val(8, f64::NEG_INFINITY));
+            round_trip(&pow2(53, i64::from(astro_float::EXPONENT_MIN) - 40));
+            round_trip(&pow2(53, i64::from(astro_float::EXPONENT_MAX) - 1));
+            for prec in [1, 24, 32, 53, 64, 65, 96, 128, 200] {
+                for (n, d) in [(1, 3), (-7919, 104729), (2, 1_000_003), (1i64 << 40, 3)] {
+                    // Astro quotients can keep bits beyond `prec`.
+                    let quotient = MultiPrecisionFloat::with_val(prec, n)
+                        / &MultiPrecisionFloat::with_val(prec, d);
+                    round_trip(&quotient);
+                    round_trip(&parse(&format!("{n}e-{d}"), 10, prec));
+                }
+            }
+
+            // The earlier `(prec, decimal)` form is still read, rounded to `prec` bits.
+            let legacy = |json: &str| serde_json::from_str::<MultiPrecisionFloat>(json).unwrap();
+            assert_eq!(
+                legacy(r#"[24,"1.000000059604644775390625e+0"]"#),
+                parse("1", 10, 24)
+            );
+            assert_eq!(
+                legacy(r#"[53,"-2.5e-1"]"#),
+                MultiPrecisionFloat::with_val(53, -0.25)
+            );
+            assert!(legacy(r#"[53,"NaN"]"#).is_nan());
+            assert!(legacy(r#"[53,"-0.0"]"#).is_sign_negative());
+            assert!(!legacy(r#"[53,"-Inf"]"#).is_finite());
+            assert!(serde_json::from_str::<MultiPrecisionFloat>(r#"[53,"0x0.4p1"]"#).is_err());
         }
     }
 }
