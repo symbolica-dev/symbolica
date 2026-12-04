@@ -1417,3 +1417,403 @@ fn float_integer_relation() {
         &[-3, 7, -11, 1]
     );
 }
+
+/// `value` rounded once to `prec` bits in `direction`, by integer arithmetic.
+fn round_to_bits_in(value: &Rational, prec: u32, direction: super::RoundingDirection) -> Rational {
+    use super::RoundingDirection;
+
+    if value.is_zero() {
+        return Rational::zero();
+    }
+    let negative = value.is_negative();
+    let num = value.numerator_ref().abs();
+    let den = value.denominator();
+    // The quotient has `prec` or `prec + 1` bits at this shift.
+    let mut shift = i64::from(prec) - num.significant_bits() as i64 + den.significant_bits() as i64;
+    let (mut quotient, remainder, divisor) = loop {
+        let (n, d) = if shift >= 0 {
+            (&num << shift as u64, den.clone())
+        } else {
+            (num.clone(), &den << shift.unsigned_abs())
+        };
+        let (quotient, remainder) = n.quot_rem(&d);
+        if quotient.significant_bits() == u64::from(prec) {
+            break (quotient, remainder, d);
+        }
+        shift -= 1;
+    };
+    let inexact = !remainder.is_zero();
+    let round_up = match direction {
+        RoundingDirection::Nearest => {
+            let twice = &remainder + &remainder;
+            twice > divisor || (twice == divisor && quotient.quot_rem(&Integer::new(2)).1.is_one())
+        }
+        RoundingDirection::Up => inexact && !negative,
+        RoundingDirection::Down => inexact && negative,
+    };
+    if round_up {
+        quotient += Integer::one();
+    }
+    let magnitude = if shift >= 0 {
+        Rational::new(quotient, Integer::one() << shift as u64)
+    } else {
+        Rational::from(quotient << shift.unsigned_abs())
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+fn splitmix(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// A random integer with a random length in `bits` and a random sign. Runs of
+/// equal bits make ties and near-ties likely at every precision.
+fn random_integer(state: &mut u64, bits: std::ops::RangeInclusive<u32>) -> Integer {
+    let bits = bits.start() + (splitmix(state) % u64::from(bits.end() - bits.start() + 1)) as u32;
+    let mut value = Integer::one();
+    let mut remaining = bits - 1;
+    while remaining > 0 {
+        let chunk = remaining.min(64);
+        let mut word = splitmix(state);
+        match splitmix(state) % 4 {
+            0 => word = 0,
+            1 => word = u64::MAX,
+            _ => {}
+        }
+        let word = if chunk == 64 {
+            word
+        } else {
+            word >> (64 - chunk)
+        };
+        value = (value << chunk) + Integer::from(word);
+        remaining -= chunk;
+    }
+    if splitmix(state) % 2 == 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+#[test]
+fn integers_convert_with_one_rounding_to_the_precision() {
+    use super::RoundingDirection::Nearest;
+
+    for (value, prec, expected) in [
+        ((1i128 << 24) + 1, 24, 1i128 << 24),
+        ((1 << 24) + 3, 24, (1 << 24) + 4),
+        (-((1 << 24) + 3), 24, -((1 << 24) + 4)),
+        (i64::MAX as i128, 24, 1 << 63),
+        ((1 << 33) + 1, 33, 1 << 33),
+        ((1 << 53) + 1, 53, 1 << 53),
+        (u64::MAX as i128, 53, 1 << 64),
+        (u32::MAX as i128, 8, 1 << 32),
+        (-((1 << 20) + (1 << 12) + 1), 9, -((1 << 20) + (1 << 12))),
+        (1000001, 10, 1000448),
+        ((1 << 64) + (1 << 11) + 1, 53, (1 << 64) + (1 << 12)),
+        (i128::MIN, 1, i128::MIN),
+        (3, 1, 4),
+        (5, 2, 4),
+        (7, 2, 8),
+        (0, 1, 0),
+    ] {
+        let expected = Rational::from(expected);
+        let mut results = vec![
+            Float::with_val(prec, value),
+            Float::with_integer(prec, Integer::from(value).to_multi_prec()),
+        ];
+        if let Ok(value) = i64::try_from(value) {
+            results.push(Float::with_val(prec, value));
+        }
+        if let Ok(value) = u64::try_from(value) {
+            results.push(Float::with_val(prec, value));
+        }
+        if let Ok(value) = usize::try_from(value) {
+            results.push(Float::with_val(prec, value));
+        }
+        if let Ok(value) = i32::try_from(value) {
+            results.push(Float::with_val(prec, value));
+        }
+        if let Ok(value) = u32::try_from(value) {
+            results.push(Float::with_val(prec, value));
+        }
+        for result in results {
+            assert_eq!(result.to_rational(), expected, "{value} at {prec} bits");
+            assert_eq!(result.prec(), prec);
+        }
+    }
+    assert_eq!(
+        Float::with_val(24, (1i64 << 24) + 1),
+        Float::with_val(24, 1i64 << 24)
+    );
+    // Rounding to 64 bits first would make this a tie that rounds to even.
+    let x = Float::with_val(53, (1i128 << 64) + (1 << 11) + 1);
+    assert_eq!(x.to_f64(), 2f64.powi(64) + 2f64.powi(12));
+
+    let big = (Integer::from(2).pow(200) + Integer::from(2).pow(147)) + Integer::one();
+    let x = Float::with_integer(53, big.clone().to_multi_prec());
+    assert_eq!(x.to_f64(), 2f64.powi(200) + 2f64.powi(148));
+    assert_eq!(
+        Rational::from(big).to_f64(),
+        2f64.powi(200) + 2f64.powi(148)
+    );
+
+    let mut state = 0x1170;
+    for _ in 0..4000 {
+        let prec = 1 + (splitmix(&mut state) % 130) as u32;
+        let value = random_integer(&mut state, 1..=127);
+        let expected = round_to_bits_in(&Rational::from(value.clone()), prec, Nearest);
+        let fixed = match &value {
+            Integer::Single(value) => Float::with_val(prec, *value),
+            Integer::Double(value) => Float::with_val(prec, value.get()),
+            Integer::Large(_) => unreachable!(),
+        };
+        assert_eq!(fixed.to_rational(), expected, "{value} at {prec} bits");
+    }
+    for _ in 0..1000 {
+        let prec = 1 + (splitmix(&mut state) % 300) as u32;
+        let value = random_integer(&mut state, 1..=500);
+        let expected = round_to_bits_in(&Rational::from(value.clone()), prec, Nearest);
+        let result = Float::with_integer(prec, value.clone().to_multi_prec());
+        assert_eq!(result.to_rational(), expected, "{value} at {prec} bits");
+    }
+}
+
+#[test]
+fn rationals_convert_with_one_rounding_to_the_precision() {
+    use super::RoundingDirection::{self, Down, Nearest, Up};
+
+    let third = Rational::from((1, 3));
+    for (value, direction, expected) in [
+        (third.clone(), Nearest, Rational::from((1, 4))),
+        (third.clone(), Down, Rational::from((1, 4))),
+        (third.clone(), Up, Rational::from((1, 2))),
+        (-third.clone(), Down, Rational::from((-1, 2))),
+        (-third.clone(), Up, Rational::from((-1, 4))),
+    ] {
+        let result = Float::from_rational_round(&value, 1, direction);
+        assert_eq!(result.to_rational(), expected, "{value} {direction:?}");
+    }
+    assert_eq!(
+        third.to_multi_prec_float(24).to_f64(),
+        f64::from(1f32 / 3f32)
+    );
+    // The canonical encoding holds exactly the requested bits on every backend.
+    let third_20 = Float::from_rational_round(&third, 20, Nearest);
+    assert_eq!(third_20.serialize(), [0x01, 0x01, 0xb0, 0xaa, 0xaa]);
+
+    let directions = [Nearest, Up, Down];
+    let check = |value: &Rational, prec: u32, direction: RoundingDirection| {
+        let result = Float::from_rational_round(value, prec, direction);
+        let expected = round_to_bits_in(value, prec, direction);
+        assert_eq!(
+            result.to_rational(),
+            expected,
+            "{value} at {prec} bits, {direction:?}"
+        );
+        assert_eq!(result.prec(), prec);
+    };
+    for prec in [1, 2, 24, 31, 32, 33, 53, 63, 64, 65, 100, 128, 129] {
+        for value in [third.clone(), -third.clone(), Rational::from((2, 7))] {
+            for direction in directions {
+                check(&value, prec, direction);
+            }
+        }
+    }
+
+    let mut state = 0x4a710;
+    for _ in 0..3000 {
+        let num = random_integer(&mut state, 1..=200);
+        let den = random_integer(&mut state, 1..=200);
+        let prec = 1 + (splitmix(&mut state) % 150) as u32;
+        let value = Rational::new(num, den);
+        for direction in directions {
+            check(&value, prec, direction);
+        }
+        // An odd numerator over a power of two is a tie one bit below its length.
+        let num = random_integer(&mut state, 1..=200);
+        let num = &num + &num + Integer::new(if num.is_negative() { -1 } else { 1 });
+        let tie = Rational::new(
+            num.clone(),
+            Integer::from(2).pow(splitmix(&mut state) % 300),
+        );
+        for direction in directions {
+            check(&tie, num.significant_bits() as u32 - 1, direction);
+        }
+    }
+
+    // Far outside the double range, the value is still exact.
+    let tiny = Rational::new(Integer::one(), Integer::from(2).pow(100_000));
+    assert_eq!(Float::from_rational_round(&tiny, 5, Up).to_rational(), tiny);
+    let huge = Rational::new(
+        Integer::from(3) * Integer::from(2).pow(100_000),
+        Integer::from(7),
+    );
+    for direction in directions {
+        check(&huge, 5, direction);
+    }
+
+    // Numerators or denominators beyond 128 bits convert to doubles with one rounding.
+    for _ in 0..2000 {
+        let num = random_integer(&mut state, 130..=249);
+        let den = random_integer(&mut state, 130..=249).abs();
+        let value = Rational::new(num, den);
+        if !matches!(value.numerator_ref(), Integer::Large(_))
+            && !matches!(value.denominator_ref(), Integer::Large(_))
+        {
+            continue;
+        }
+        let expected = round_to_bits_in(&value, 53, Nearest);
+        assert_eq!(
+            Rational::try_from(value.to_f64()).unwrap(),
+            expected,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn integer_and_rational_operands_are_converted_exactly() {
+    use crate::domains::backend::float::{MultiPrecisionFloatInteger, MultiPrecisionFloatRational};
+
+    use super::RoundingDirection::Nearest;
+
+    // Multiples of 64 bits are whole limbs on every backend and word size,
+    // so a single correctly rounded operation is the reference.
+    let mut state = 0x0fe7a;
+    for prec in [64, 128, 192] {
+        for _ in 0..300 {
+            let x = random_integer(&mut state, prec..=prec);
+            let x = Float::from_rational_round(
+                &Rational::new(x, Integer::from(2).pow(splitmix(&mut state) % 200)),
+                prec,
+                Nearest,
+            );
+            let exact = x.to_rational();
+            let n = random_integer(&mut state, 1..=300);
+            let d = random_integer(&mut state, 1..=300).abs();
+            let n_rat = Rational::from(n.clone());
+            let ratio = Rational::new(n.clone(), d.clone());
+            let round = |value: Rational| round_to_bits_in(&value, prec, Nearest);
+
+            let large = n.clone().to_multi_prec();
+            let raw = x.to_raw();
+            for (result, expected, op) in [
+                (
+                    raw.clone().add_integer(large.clone()),
+                    round(&exact + &n_rat),
+                    "+",
+                ),
+                (
+                    raw.clone().mul_integer(large.clone()),
+                    round(&exact * &n_rat),
+                    "*",
+                ),
+                (
+                    raw.clone().div_integer(large.clone()),
+                    round(&exact / &n_rat),
+                    "/",
+                ),
+                (
+                    (x.clone() * n.clone()).into_raw(),
+                    round(&exact * &n_rat),
+                    "* Integer",
+                ),
+                (
+                    (x.clone() / n.clone()).into_raw(),
+                    round(&exact / &n_rat),
+                    "/ Integer",
+                ),
+                (
+                    (x.clone() * ratio.clone()).into_raw(),
+                    round(&exact * &ratio),
+                    "* Rational",
+                ),
+                (
+                    (x.clone() / ratio.clone()).into_raw(),
+                    round(&exact / &ratio),
+                    "/ Rational",
+                ),
+                (
+                    raw.clone()
+                        .mul_integer_ratio(n.clone().to_multi_prec(), d.clone().to_multi_prec()),
+                    round(&exact * &ratio),
+                    "* ratio",
+                ),
+                (
+                    raw.clone()
+                        .div_integer_ratio(n.clone().to_multi_prec(), d.clone().to_multi_prec()),
+                    round(&exact / &ratio),
+                    "/ ratio",
+                ),
+            ]
+            .map(|(result, expected, op)| (Float::from(result), expected, op))
+            {
+                assert_eq!(
+                    result.to_rational(),
+                    expected,
+                    "{x} {op} {n}/{d} at {prec} bits"
+                );
+                assert_eq!(result.prec(), prec);
+            }
+
+            if let Integer::Single(_) | Integer::Double(_) = n {
+                let n = match n {
+                    Integer::Single(n) => i128::from(n),
+                    Integer::Double(n) => n.get(),
+                    Integer::Large(_) => unreachable!(),
+                };
+                for (result, expected) in [
+                    (raw.clone() + n, round(&exact + &n_rat)),
+                    (raw.clone() * n, round(&exact * &n_rat)),
+                    (raw.clone() / n, round(&exact / &n_rat)),
+                ] {
+                    assert_eq!(Float::from(result).to_rational(), expected, "{x} op {n}");
+                }
+                if let Ok(n) = i64::try_from(n) {
+                    for (result, expected) in [
+                        (raw.clone() + n, round(&exact + &n_rat)),
+                        (raw.clone() * n, round(&exact * &n_rat)),
+                        (raw.clone() / n, round(&exact / &n_rat)),
+                        (n - raw.clone(), round(&n_rat - &exact)),
+                        (n / raw.clone(), round(&n_rat / &exact)),
+                    ] {
+                        assert_eq!(Float::from(result).to_rational(), expected, "{x} op {n}");
+                    }
+                }
+            }
+
+            let y = f64::from_bits(splitmix(&mut state) >> 2) * if prec == 64 { -1. } else { 1. };
+            let y_rat = Rational::try_from(y).unwrap();
+            for (result, expected) in [
+                (raw.clone() + y, round(&exact + &y_rat)),
+                (raw.clone() - y, round(&exact - &y_rat)),
+                (raw.clone() * y, round(&exact * &y_rat)),
+                (raw.clone() / y, round(&exact / &y_rat)),
+            ] {
+                assert_eq!(Float::from(result).to_rational(), expected, "{x} op {y:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_float_compares_exactly_with_primitives() {
+    // Each case is the 1-, 8- or 24-bit float `x` next to an integer that
+    // rounds to it but is not equal to it.
+    for (prec, x, other) in [(1, 4u32, 3u32), (8, 256, 257), (24, 1 << 24, (1 << 24) + 1)] {
+        let float = Float::with_val(prec, x).into_raw();
+        assert!(float == x && float == x as i32 && float == x as f64);
+        assert!(float != other, "{x} == {other}u32 at {prec} bits");
+        assert!(float != other as i32, "{x} == {other}i32 at {prec} bits");
+        assert!(float != -(x as i32));
+        assert!(float != other as f64, "{x} == {other}f64 at {prec} bits");
+    }
+    let third = Float::with_val(8, 1.0 / 3.0).into_raw();
+    assert!(third != 1.0 / 3.0 && third == third.to_f64());
+    assert!(Float::with_val(8, f64::INFINITY).into_raw() == f64::INFINITY);
+}

@@ -631,16 +631,124 @@ mod astro {
         text
     }
 
-    fn parse_integer_at_precision(value: impl Display, prec: usize) -> BigFloat {
-        with_constants(|constants| {
-            BigFloat::parse(
-                &value.to_string(),
-                Radix::Dec,
-                prec.max(1),
-                ROUNDING_MODE,
-                constants,
-            )
-        })
+    /// The little-endian words of `|value|`.
+    fn magnitude_words(value: &MultiPrecisionInteger) -> Vec<astro_float::Word> {
+        #[cfg(feature = "integer-malachite")]
+        {
+            use malachite_base::num::conversion::traits::PowerOf2Digits;
+            value
+                .as_raw()
+                .unsigned_abs_ref()
+                .to_power_of_2_digits_asc(astro_float::WORD_BIT_SIZE as u64)
+        }
+        #[cfg(feature = "integer-gmp")]
+        {
+            value.as_raw().to_digits(rug::integer::Order::Lsf)
+        }
+    }
+
+    /// The little-endian words of `value`.
+    fn u128_words(value: u128) -> [astro_float::Word; 128 / astro_float::WORD_BIT_SIZE] {
+        std::array::from_fn(|i| (value >> (i * astro_float::WORD_BIT_SIZE)) as astro_float::Word)
+    }
+
+    /// The `p`-bit result of rounding a value beyond the exponent range in
+    /// `rm`, like MPFR: an overflow becomes infinity or the largest finite
+    /// value, an underflow the smallest normal value `2^(EXPONENT_MIN - 1)` or
+    /// zero. To nearest, an overflow becomes infinity and an underflow becomes
+    /// the smallest normal value only if `above_half`, i.e. if its magnitude
+    /// exceeds `2^(EXPONENT_MIN - 2)`.
+    fn out_of_range(
+        negative: bool,
+        overflow: bool,
+        above_half: bool,
+        p: usize,
+        rm: RoundingMode,
+    ) -> BigFloat {
+        let away = match rm {
+            RoundingMode::Up => !negative,
+            RoundingMode::Down => negative,
+            RoundingMode::ToZero => false,
+            RoundingMode::FromZero => true,
+            _ => overflow || above_half,
+        };
+        let mut value = match (overflow, away) {
+            (true, true) => INF_POS,
+            (true, false) => {
+                let mut max = BigFloat::max_value(p);
+                let _ = max.set_precision(p, RoundingMode::ToZero);
+                max
+            }
+            (false, true) => BigFloat::min_positive_normal(p),
+            (false, false) => BigFloat::new(p),
+        };
+        if negative {
+            value.set_sign(Sign::Neg);
+        }
+        value
+    }
+
+    /// Rounds `±words * 2^shift`, with `words` a little-endian magnitude, once
+    /// to exactly `p` bits in `rm`. Zero is positive.
+    fn round_words(
+        words: &[astro_float::Word],
+        negative: bool,
+        shift: i64,
+        p: usize,
+        rm: RoundingMode,
+    ) -> BigFloat {
+        let Some(top) = words.iter().rposition(|&word| word != 0) else {
+            return BigFloat::new(p);
+        };
+        let words = &words[..=top];
+        let bits = (top + 1) * astro_float::WORD_BIT_SIZE - words[top].leading_zeros() as usize;
+        // The exponent of the normalized significand 0.1...
+        let exponent = bits as i64 + shift;
+        let range = i64::from(astro_float::EXPONENT_MIN)..=i64::from(astro_float::EXPONENT_MAX);
+        if !range.contains(&exponent) {
+            // Below the range, the value exceeds half the smallest normal value
+            // `2^(EXPONENT_MIN - 1)` unless it is at most that power of two.
+            let above_half = exponent == range.start() - 1
+                && words.iter().map(|word| word.count_ones()).sum::<u32>() > 1;
+            return out_of_range(negative, exponent > 0, above_half, p, rm);
+        }
+        let sign = if negative { Sign::Neg } else { Sign::Pos };
+        // Exact, with the full words as storage; the exponent is set afterwards
+        // so that the unnormalized one cannot leave the range.
+        let mut value = BigFloat::from_words(words, sign, 0);
+        value.set_exponent(exponent as astro_float::Exponent);
+        match value.set_precision(p, rm) {
+            Err(astro_float::Error::ExponentOverflow(_)) => {
+                out_of_range(negative, true, true, p, rm)
+            }
+            _ => value,
+        }
+    }
+
+    /// `value` rounded once to exactly `p` bits in `rm`.
+    fn integer_to_float(value: &MultiPrecisionInteger, p: usize, rm: RoundingMode) -> BigFloat {
+        round_words(&magnitude_words(value), value.is_negative(), 0, p, rm)
+    }
+
+    /// `value` rounded once to exactly `p` bits in `rm`.
+    fn i128_to_float(value: i128, p: usize, rm: RoundingMode) -> BigFloat {
+        round_words(&u128_words(value.unsigned_abs()), value < 0, 0, p, rm)
+    }
+
+    /// `value` exactly.
+    fn exact_integer(value: &MultiPrecisionInteger) -> BigFloat {
+        let bits = value.significant_bits().max(1) as usize;
+        integer_to_float(value, bits, ROUNDING_MODE)
+    }
+
+    /// `value` exactly.
+    fn exact_i128(value: i128) -> BigFloat {
+        i128_to_float(value, 128, ROUNDING_MODE)
+    }
+
+    /// `value` exactly.
+    fn exact_f64(value: f64) -> BigFloat {
+        MultiPrecisionFloat::from_f64(f64::MANTISSA_DIGITS, value).value
     }
 
     fn rounded_value(mut value: BigFloat, prec: u32) -> MultiPrecisionFloat {
@@ -648,18 +756,42 @@ mod astro {
         MultiPrecisionFloat { value, prec }
     }
 
+    /// `num / den` rounded once to exactly `p` bits in `rm`.
     fn ratio_to_float(
         num: MultiPrecisionInteger,
         den: MultiPrecisionInteger,
-        prec: u32,
+        p: usize,
+        rm: RoundingMode,
     ) -> BigFloat {
-        let p = precision(prec);
-        let work_precision = guard_precision(prec)
-            .max(num.significant_bits() as usize)
-            .max(den.significant_bits() as usize);
-        let num = parse_integer_at_precision(num, work_precision);
-        let den = parse_integer_at_precision(den, work_precision);
-        num.div(&den, p, ROUNDING_MODE)
+        if den.is_zero() {
+            return match num.signum_ref() {
+                0 => NAN,
+                1 => INF_POS,
+                _ => INF_NEG,
+            };
+        }
+        if num.is_zero() {
+            return BigFloat::new(p);
+        }
+        let negative = num.is_negative() != den.is_negative();
+        let (num, den) = (num.abs(), den.abs());
+        // Scale so that q = floor(num * 2^shift / den) has p + 2 or p + 3 bits.
+        // Rounding boundaries (p-bit values and their midpoints) are then even
+        // multiples of 2^-shift-1, so the sticky value 2q + [remainder != 0]
+        // rounds like num/den: it is equal when exact, and otherwise both lie
+        // strictly between 2q and 2q + 2.
+        let shift = (p + 2) as i64 + den.significant_bits() as i64 - num.significant_bits() as i64;
+        let (num, den) = if shift >= 0 {
+            (num << shift as u64, den)
+        } else {
+            (num, den << shift.unsigned_abs())
+        };
+        let (quotient, remainder) = num.div_rem_ref(&den);
+        let mut quotient = quotient << 1u64;
+        if !remainder.is_zero() {
+            quotient += 1i64;
+        }
+        round_words(&magnitude_words(&quotient), negative, -shift - 1, p, rm)
     }
 
     impl super::MultiPrecisionFloatRounding for MultiPrecisionFloat {
@@ -724,11 +856,11 @@ mod astro {
 
     impl super::MultiPrecisionFloatRational for MultiPrecisionFloat {
         fn mul_integer_ratio(self, num: MultiPrecisionInteger, den: MultiPrecisionInteger) -> Self {
-            self * rational_from_integer_ratio(num, den)
+            self.mul_div_exact(&exact_integer(&num), &exact_integer(&den))
         }
 
         fn div_integer_ratio(self, num: MultiPrecisionInteger, den: MultiPrecisionInteger) -> Self {
-            self / rational_from_integer_ratio(num, den)
+            self.mul_div_exact(&exact_integer(&den), &exact_integer(&num))
         }
 
         fn from_integer_ratio_round(
@@ -737,14 +869,8 @@ mod astro {
             prec: u32,
             direction: RoundingDirection,
         ) -> Self {
-            let p = precision(prec);
-            let work_precision = guard_precision(prec)
-                .max(num.significant_bits() as usize)
-                .max(den.significant_bits() as usize);
-            let num = parse_integer_at_precision(num, work_precision);
-            let den = parse_integer_at_precision(den, work_precision);
             MultiPrecisionFloat {
-                value: num.div(&den, p, rounding_mode(direction)),
+                value: ratio_to_float(num, den, precision(prec), rounding_mode(direction)),
                 prec,
             }
         }
@@ -754,10 +880,6 @@ mod astro {
         }
     }
 
-    fn integer_to_float(value: impl Display, prec: u32) -> BigFloat {
-        parse_integer_at_precision(value, precision(prec))
-    }
-
     /// Convert between the integer backend and malachite (used by astro's
     /// rationals) through binary limbs.
     #[cfg(feature = "integer-malachite")]
@@ -765,7 +887,7 @@ mod astro {
         MultiPrecisionInteger::from_raw(value)
     }
 
-    #[cfg(feature = "integer-malachite")]
+    #[cfg(all(test, feature = "integer-malachite"))]
     fn malachite_from_integer(value: MultiPrecisionInteger) -> MalachiteInteger {
         value.into_raw()
     }
@@ -779,7 +901,7 @@ mod astro {
         MultiPrecisionInteger::from_raw(if negative { -magnitude } else { magnitude })
     }
 
-    #[cfg(feature = "integer-gmp")]
+    #[cfg(all(test, feature = "integer-gmp"))]
     fn malachite_from_integer(value: MultiPrecisionInteger) -> MalachiteInteger {
         let value = value.into_raw();
         let digits = value.to_digits::<u64>(rug::integer::Order::Lsf);
@@ -787,6 +909,7 @@ mod astro {
         MalachiteInteger::from_sign_and_abs(!value.is_negative(), magnitude)
     }
 
+    #[cfg(test)]
     fn rational_from_integer_ratio(
         num: MultiPrecisionInteger,
         den: MultiPrecisionInteger,
@@ -878,6 +1001,12 @@ mod astro {
         quotient.sub(&log_x, target_precision, ROUNDING_MODE)
     }
 
+    /// The number of significant decimal digits that identify a `prec`-bit
+    /// value, as MPFR uses by default.
+    fn round_trip_digits(prec: u32) -> usize {
+        1 + (f64::from(prec) * std::f64::consts::LOG10_2).ceil() as usize
+    }
+
     impl MultiPrecisionFloat {
         fn fmt_decimal(&self, f: &mut Formatter<'_>, scientific: bool) -> fmt::Result {
             // Zero precision, like omitted precision, requests enough digits
@@ -885,9 +1014,7 @@ mod astro {
             let digits = f
                 .precision()
                 .filter(|&digits| digits != 0)
-                .unwrap_or_else(|| {
-                    1 + (f64::from(self.prec) * std::f64::consts::LOG10_2).ceil() as usize
-                });
+                .unwrap_or_else(|| round_trip_digits(self.prec));
             let text = format_decimal_value(&self.value, digits, scientific);
             f.pad_integral(
                 !text.starts_with('-'),
@@ -980,7 +1107,7 @@ mod astro {
 
         pub(crate) fn from_rational(prec: u32, value: MalachiteRational) -> Self {
             let (num, den) = rational_into_integer_ratio(value);
-            let value = ratio_to_float(num, den, prec);
+            let value = ratio_to_float(num, den, precision(prec), ROUNDING_MODE);
             Self { value, prec }
         }
 
@@ -1224,9 +1351,14 @@ mod astro {
             }
         }
 
+        /// The decimal digits that read back as this value at its precision.
+        fn round_trip_text(&self) -> String {
+            format_decimal_value(&self.value, round_trip_digits(self.prec), true)
+        }
+
         pub fn get_significand(&self) -> Option<String> {
             if self.is_finite() && !self.is_zero() {
-                Some(format_value(&self.value, Radix::Dec))
+                Some(self.round_trip_text())
             } else {
                 None
             }
@@ -1443,7 +1575,55 @@ mod astro {
             if self.is_zero() {
                 b"0".to_vec()
             } else {
-                format_value(&self.value, Radix::Dec).into_bytes()
+                self.round_trip_text().into_bytes()
+            }
+        }
+    }
+
+    impl MultiPrecisionFloat {
+        /// Applies `op` to `self` and an exactly converted operand, rounding
+        /// once at `self`'s precision.
+        fn op_exact(
+            self,
+            rhs: &BigFloat,
+            op: fn(&BigFloat, &BigFloat, usize, RoundingMode) -> BigFloat,
+        ) -> Self {
+            let value = op(&self.value, rhs, precision(self.prec), ROUNDING_MODE);
+            Self { value, ..self }
+        }
+
+        /// `self * num / den` for exact integers `num` and `den`, rounded once at
+        /// `self`'s precision. `self` is rescaled to an exponent <= 0 first, so
+        /// the exact product cannot overflow when `self` is large. Integers
+        /// beyond the exponent range (about 2^29 bits on 32-bit targets, 2^31
+        /// on 64-bit) are not supported: they become infinity or NaN before
+        /// the product.
+        fn mul_div_exact(self, num: &BigFloat, den: &BigFloat) -> Self {
+            let p = precision(self.prec);
+            let scale = self.value.exponent().filter(|&e| e > 0).unwrap_or(0);
+            let mut value = self.value;
+            if scale > 0 {
+                value.set_exponent(0);
+            }
+            let exact =
+                value.mantissa_max_bit_len().unwrap_or(p) + num.mantissa_max_bit_len().unwrap_or(p);
+            let mut value = value
+                .mul(num, exact, ROUNDING_MODE)
+                .div(den, p, ROUNDING_MODE);
+            if scale > 0
+                && !value.is_zero()
+                && let Some(exponent) = value.exponent()
+            {
+                let exponent = i64::from(exponent) + i64::from(scale);
+                if exponent > i64::from(astro_float::EXPONENT_MAX) {
+                    value = out_of_range(value.is_negative(), true, true, p, ROUNDING_MODE);
+                } else {
+                    value.set_exponent(exponent as astro_float::Exponent);
+                }
+            }
+            Self {
+                value,
+                prec: self.prec,
             }
         }
     }
@@ -1481,8 +1661,7 @@ mod astro {
 
     impl IntoMultiPrecisionFloat for i64 {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
-            MultiPrecisionFloat { value, prec }
+            i128::from(self).into_float(prec)
         }
     }
 
@@ -1494,7 +1673,7 @@ mod astro {
 
     impl IntoMultiPrecisionFloat for i128 {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
+            let value = i128_to_float(self, precision(prec), ROUNDING_MODE);
             MultiPrecisionFloat { value, prec }
         }
     }
@@ -1507,8 +1686,7 @@ mod astro {
 
     impl IntoMultiPrecisionFloat for u64 {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
-            MultiPrecisionFloat { value, prec }
+            i128::from(self).into_float(prec)
         }
     }
 
@@ -1520,21 +1698,19 @@ mod astro {
 
     impl IntoMultiPrecisionFloat for usize {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
-            MultiPrecisionFloat { value, prec }
+            (self as u64).into_float(prec)
         }
     }
 
     impl IntoMultiPrecisionFloat for MultiPrecisionInteger {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
-            MultiPrecisionFloat { value, prec }
+            (&self).into_float(prec)
         }
     }
 
     impl IntoMultiPrecisionFloat for &MultiPrecisionInteger {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = integer_to_float(self, prec);
+            let value = integer_to_float(self, precision(prec), ROUNDING_MODE);
             MultiPrecisionFloat { value, prec }
         }
     }
@@ -1667,21 +1843,23 @@ mod astro {
         }
     }
 
+    /// Compares with the exact value of `other`, like MPFR, not with `other`
+    /// rounded to `self`'s precision.
     impl PartialEq<f64> for MultiPrecisionFloat {
         fn eq(&self, other: &f64) -> bool {
-            self == &Self::with_val(self.prec, *other)
+            self.value == exact_f64(*other)
         }
     }
 
     impl PartialEq<i32> for MultiPrecisionFloat {
         fn eq(&self, other: &i32) -> bool {
-            self == &Self::with_val(self.prec, *other)
+            self.value == exact_i128(i128::from(*other))
         }
     }
 
     impl PartialEq<u32> for MultiPrecisionFloat {
         fn eq(&self, other: &u32) -> bool {
-            self == &Self::with_val(self.prec, *other)
+            self.value == exact_i128(i128::from(*other))
         }
     }
 
@@ -1742,8 +1920,7 @@ mod astro {
         type Output = Self;
 
         fn add(self, rhs: f64) -> Self::Output {
-            let prec = self.prec;
-            self + &Self::with_val(prec, rhs)
+            self.op_exact(&exact_f64(rhs), BigFloat::add)
         }
     }
 
@@ -1751,8 +1928,7 @@ mod astro {
         type Output = Self;
 
         fn add(self, rhs: i64) -> Self::Output {
-            let prec = self.prec;
-            self + &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs.into()), BigFloat::add)
         }
     }
 
@@ -1760,8 +1936,7 @@ mod astro {
         type Output = Self;
 
         fn add(self, rhs: i128) -> Self::Output {
-            let prec = self.prec;
-            self + &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs), BigFloat::add)
         }
     }
 
@@ -1769,8 +1944,7 @@ mod astro {
         type Output = Self;
 
         fn add(self, rhs: &MultiPrecisionInteger) -> Self::Output {
-            let prec = self.prec;
-            self + &Self::parse_at_prec(&rhs.to_string(), prec).unwrap()
+            self.op_exact(&exact_integer(rhs), BigFloat::add)
         }
     }
 
@@ -1804,8 +1978,7 @@ mod astro {
         type Output = Self;
 
         fn sub(self, rhs: f64) -> Self::Output {
-            let prec = self.prec;
-            self - &Self::with_val(prec, rhs)
+            self.op_exact(&exact_f64(rhs), BigFloat::sub)
         }
     }
 
@@ -1831,8 +2004,7 @@ mod astro {
         type Output = Self;
 
         fn mul(self, rhs: f64) -> Self::Output {
-            let prec = self.prec;
-            self * &Self::with_val(prec, rhs)
+            self.op_exact(&exact_f64(rhs), BigFloat::mul)
         }
     }
 
@@ -1840,8 +2012,7 @@ mod astro {
         type Output = Self;
 
         fn mul(self, rhs: i64) -> Self::Output {
-            let prec = self.prec;
-            self * &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs.into()), BigFloat::mul)
         }
     }
 
@@ -1849,8 +2020,7 @@ mod astro {
         type Output = Self;
 
         fn mul(self, rhs: i128) -> Self::Output {
-            let prec = self.prec;
-            self * &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs), BigFloat::mul)
         }
     }
 
@@ -1858,8 +2028,7 @@ mod astro {
         type Output = Self;
 
         fn mul(self, rhs: &MultiPrecisionInteger) -> Self::Output {
-            let prec = self.prec;
-            self * &Self::parse_at_prec(&rhs.to_string(), prec).unwrap()
+            self.op_exact(&exact_integer(rhs), BigFloat::mul)
         }
     }
 
@@ -1875,8 +2044,8 @@ mod astro {
         type Output = Self;
 
         fn mul(self, rhs: MalachiteRational) -> Self::Output {
-            let prec = self.prec;
-            self * &Self::with_val(prec, rhs)
+            let (num, den) = rational_into_integer_ratio(rhs);
+            <Self as super::MultiPrecisionFloatRational>::mul_integer_ratio(self, num, den)
         }
     }
 
@@ -1902,8 +2071,7 @@ mod astro {
         type Output = Self;
 
         fn div(self, rhs: f64) -> Self::Output {
-            let prec = self.prec;
-            self / &Self::with_val(prec, rhs)
+            self.op_exact(&exact_f64(rhs), BigFloat::div)
         }
     }
 
@@ -1911,8 +2079,7 @@ mod astro {
         type Output = Self;
 
         fn div(self, rhs: i64) -> Self::Output {
-            let prec = self.prec;
-            self / &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs.into()), BigFloat::div)
         }
     }
 
@@ -1920,8 +2087,7 @@ mod astro {
         type Output = Self;
 
         fn div(self, rhs: i128) -> Self::Output {
-            let prec = self.prec;
-            self / &Self::with_val(prec, rhs)
+            self.op_exact(&exact_i128(rhs), BigFloat::div)
         }
     }
 
@@ -1929,8 +2095,7 @@ mod astro {
         type Output = Self;
 
         fn div(self, rhs: &MultiPrecisionInteger) -> Self::Output {
-            let prec = self.prec;
-            self / &Self::parse_at_prec(&rhs.to_string(), prec).unwrap()
+            self.op_exact(&exact_integer(rhs), BigFloat::div)
         }
     }
 
@@ -1946,8 +2111,8 @@ mod astro {
         type Output = Self;
 
         fn div(self, rhs: MalachiteRational) -> Self::Output {
-            let prec = self.prec;
-            self / &Self::with_val(prec, rhs)
+            let (num, den) = rational_into_integer_ratio(rhs);
+            <Self as super::MultiPrecisionFloatRational>::div_integer_ratio(self, num, den)
         }
     }
 
@@ -2023,7 +2188,8 @@ mod astro {
         type Output = MultiPrecisionFloat;
 
         fn sub(self, rhs: MultiPrecisionFloat) -> Self::Output {
-            MultiPrecisionFloat::with_val(rhs.prec, self) - rhs
+            let value = exact_i128(self.into()).sub(&rhs.value, precision(rhs.prec), ROUNDING_MODE);
+            MultiPrecisionFloat { value, ..rhs }
         }
     }
 
@@ -2039,7 +2205,8 @@ mod astro {
         type Output = MultiPrecisionFloat;
 
         fn div(self, rhs: MultiPrecisionFloat) -> Self::Output {
-            MultiPrecisionFloat::with_val(rhs.prec, self) / rhs
+            let value = exact_i128(self.into()).div(&rhs.value, precision(rhs.prec), ROUNDING_MODE);
+            MultiPrecisionFloat { value, ..rhs }
         }
     }
 
@@ -2523,6 +2690,124 @@ mod astro {
                 MultiPrecisionFloat::from_binary_parts(53, false, minimum_exponent, &[0x81])
                     .is_err()
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod conversion_tests {
+        use super::*;
+
+        fn signed(mut value: BigFloat, negative: bool) -> BigFloat {
+            if negative {
+                value.set_sign(Sign::Neg);
+            }
+            value
+        }
+
+        #[test]
+        fn exponent_range_saturates_in_the_rounding_direction() {
+            let p = 24;
+            let max = i64::from(astro_float::EXPONENT_MAX);
+            let min = i64::from(astro_float::EXPONENT_MIN);
+            let mut largest = BigFloat::max_value(p);
+            largest.set_precision(p, RoundingMode::ToZero).unwrap();
+            for negative in [false, true] {
+                let (away, toward_zero) = if negative {
+                    (RoundingMode::Down, RoundingMode::Up)
+                } else {
+                    (RoundingMode::Up, RoundingMode::Down)
+                };
+                // 2^max, and 2^max - 1 whose rounding carries past the largest binade.
+                for (words, shift) in [(&[1][..], max), (&[(1 << 25) - 1][..], max - 25)] {
+                    let round = |rm| round_words(words, negative, shift, p, rm);
+                    let infinity = signed(INF_POS, negative);
+                    assert_eq!(round(RoundingMode::ToEven), infinity);
+                    assert_eq!(round(away), infinity);
+                    assert_eq!(round(toward_zero), signed(largest.clone(), negative));
+                }
+                let round = |shift, rm| round_words(&[1], negative, shift, p, rm);
+                assert_eq!(
+                    round(max - 1, RoundingMode::ToEven).exponent(),
+                    Some(astro_float::EXPONENT_MAX)
+                );
+                assert_eq!(
+                    round(min - 1, RoundingMode::ToEven),
+                    signed(BigFloat::min_positive_normal(p), negative)
+                );
+                // Below the smallest normal number 2^(min - 1), like MPFR: away
+                // from zero gives that number, toward zero gives zero, and to
+                // nearest the half 2^(min - 2) and below give zero.
+                let smallest = signed(BigFloat::min_positive_normal(p), negative);
+                for (words, shift, nearest_is_zero) in [
+                    (&[1][..], min - 2, true),
+                    (&[1][..], min - 100, true),
+                    (&[3][..], min - 3, false),
+                    (&[(1 << 20) + 1][..], min - 22, false),
+                ] {
+                    let round = |rm| round_words(words, negative, shift, p, rm);
+                    let nearest = round(RoundingMode::ToEven);
+                    if nearest_is_zero {
+                        assert!(nearest.is_zero() && nearest.is_negative() == negative);
+                    } else {
+                        assert_eq!(nearest, smallest);
+                    }
+                    let zero = round(toward_zero);
+                    assert!(zero.is_zero() && zero.is_negative() == negative);
+                    assert_eq!(round(away), smallest);
+                    assert_eq!(round(RoundingMode::FromZero), smallest);
+                }
+            }
+        }
+
+        #[test]
+        fn rational_operands_scale_without_intermediate_overflow() {
+            // x = 2^(max - 2): x * 4 overflows, but x * 3 * 2^40 / 2^41 does not.
+            let mut value = BigFloat::from_word(1, 64);
+            value.set_exponent(astro_float::EXPONENT_MAX - 1);
+            let x = MultiPrecisionFloat { value, prec: 64 };
+            let mut expected = BigFloat::from_word(3, 64);
+            expected.set_exponent(astro_float::EXPONENT_MAX - 1);
+            let integer = |value: i64, shift: u32| MultiPrecisionInteger::from(value) << shift;
+            use super::super::MultiPrecisionFloatRational;
+            for result in [
+                x.clone().mul_integer_ratio(integer(3, 40), integer(1, 41)),
+                x.clone()
+                    .div_integer_ratio(integer(-1, 41), integer(-3, 40)),
+                x.clone() * "3/2".parse::<MalachiteRational>().unwrap(),
+                x.clone() / "2/3".parse::<MalachiteRational>().unwrap(),
+            ] {
+                assert_eq!(result.value, expected);
+                assert_eq!(result.prec, 64);
+            }
+            assert!((x.clone() * 4i64).value.is_inf_pos());
+            assert!(
+                x.mul_integer_ratio(integer(-9, 0), integer(2, 0))
+                    .value
+                    .is_inf_neg()
+            );
+        }
+
+        #[test]
+        fn rationals_convert_like_from_integer_ratio_round() {
+            use super::super::MultiPrecisionFloatRational;
+            for prec in [1, 24, 32, 33, 53, 64, 65, 100] {
+                for (num, den) in [(1i64, 3i64), (-2, 7), (0, 5), (1 << 62, 3)] {
+                    let rational: MalachiteRational = format!("{num}/{den}").parse().unwrap();
+                    let expected = MultiPrecisionFloat::from_integer_ratio_round(
+                        num.into(),
+                        den.into(),
+                        prec,
+                        RoundingDirection::Nearest,
+                    );
+                    let result = MultiPrecisionFloat::with_val(prec, rational);
+                    assert_eq!(result.value, expected.value);
+                    let storage = prec.div_ceil(astro_float::WORD_BIT_SIZE as u32) as usize
+                        * astro_float::WORD_BIT_SIZE;
+                    if num != 0 {
+                        assert_eq!(result.value.mantissa_max_bit_len(), Some(storage));
+                    }
+                }
+            }
         }
     }
 }
