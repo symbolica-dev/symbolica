@@ -484,6 +484,199 @@ mod astro {
         }
     }
 
+    /// A parsed literal `±0.d₁d₂…dₙ × radix^exponent` without leading or
+    /// trailing zero digits; no digits means zero.
+    struct Literal {
+        negative: bool,
+        digits: Vec<u8>,
+        exponent: i64,
+    }
+
+    impl Literal {
+        /// Scan a number in astro's syntax: a sign, digits with an optional
+        /// point, and an exponent (after `e`, or `_e` in radix 16) written in
+        /// the same radix. Like astro, ignore any trailing text. Returns `None`
+        /// without digits (infinity, NaN or invalid input).
+        fn scan(s: &str, radix: u8) -> Option<Self> {
+            let digit = |b: u8| (b as char).to_digit(radix.into()).map(|d| d as u8);
+            let sign = |b: &u8| matches!(b, b'+' | b'-');
+            let mut bytes = s.bytes().map(|b| b.to_ascii_lowercase()).peekable();
+            let negative = bytes.next_if(sign) == Some(b'-');
+
+            let (mut digits, mut integer_digits, mut point) = (Vec::new(), 0i64, false);
+            while let Some(b) = bytes.next_if(|&b| digit(b).is_some() || b == b'.' && !point) {
+                match digit(b) {
+                    Some(d) => {
+                        digits.push(d);
+                        integer_digits += i64::from(!point);
+                    }
+                    None => point = true,
+                }
+            }
+            if digits.is_empty() {
+                return None;
+            }
+
+            let marker = if radix == 16 {
+                bytes
+                    .next_if_eq(&b'_')
+                    .and_then(|_| bytes.next_if_eq(&b'e'))
+            } else {
+                bytes.next_if_eq(&b'e')
+            };
+            let mut exponent = 0i64;
+            if marker.is_some() {
+                let negative = bytes.next_if(sign) == Some(b'-');
+                while let Some(d) = bytes.peek().and_then(|&b| digit(b)) {
+                    bytes.next();
+                    exponent = exponent
+                        .saturating_mul(radix.into())
+                        .saturating_add(d.into());
+                }
+                if negative {
+                    exponent = -exponent;
+                }
+            }
+
+            let leading = digits.iter().take_while(|&&d| d == 0).count();
+            digits.drain(..leading);
+            while digits.last() == Some(&0) {
+                digits.pop();
+            }
+            let exponent = exponent.saturating_add(integer_digits - leading as i64);
+            Some(Self {
+                negative,
+                digits,
+                exponent,
+            })
+        }
+
+        /// Round once, to nearest with ties to even, to exactly `prec` bits.
+        ///
+        /// Astro converts with correct directed rounding, but to whole limbs.
+        /// Rounding to odd at `prec + 2` or more bits (the exact value, or else
+        /// the odd one of the two directed results), then to nearest at `prec`
+        /// bits, is a single correct rounding.
+        fn round(self, radix: u8, prec: u32) -> BigFloat {
+            let sign = if self.negative { Sign::Neg } else { Sign::Pos };
+            let signed = |mut value: BigFloat| {
+                value.set_sign(sign);
+                value
+            };
+            let zero = || signed(BigFloat::new(precision(prec)));
+            if self.digits.is_empty() {
+                return zero();
+            }
+
+            // |value| lies in [radix^(exponent-1), radix^exponent). Decide values
+            // far outside astro's range here: below it, astro's decimal
+            // conversion can run for hours. Under half the smallest value astro
+            // stores, 2^(EXPONENT_MIN - storage bits), the nearest value is zero.
+            let storage =
+                (precision(prec) as u64).next_multiple_of(astro_float::WORD_BIT_SIZE as u64);
+            let (_, upper) = log2_bounds(self.exponent, radix);
+            let (lower, _) = log2_bounds(self.exponent.saturating_sub(1), radix);
+            if upper < i128::from(astro_float::EXPONENT_MIN) - storage as i128 {
+                return zero();
+            }
+            if lower >= i128::from(astro_float::EXPONENT_MAX) {
+                return signed(INF_POS);
+            }
+
+            // Astro does not normalize binary input with leading zeros, which
+            // its rounding then mishandles. Regroup the bits as exact hex digits:
+            // 0.b₁b₂… × 2^e = 0.(0…0 b₁b₂…) × 16^((e + s)/4) with s zeros.
+            let (radix, digits, exponent) = if radix == 2 {
+                let shift = (-self.exponent).rem_euclid(4) as usize;
+                let bits: Vec<u8> = std::iter::repeat_n(0, shift).chain(self.digits).collect();
+                let hex = bits
+                    .chunks(4)
+                    .map(|nibble| (0..4).fold(0, |d, i| d << 1 | nibble.get(i).unwrap_or(&0)))
+                    .collect();
+                (Radix::Hex, hex, (self.exponent + shift as i64) / 4)
+            } else {
+                (self::radix(radix).unwrap(), self.digits, self.exponent)
+            };
+            let exponent = match astro_float::Exponent::try_from(exponent) {
+                Ok(e) if (astro_float::EXPONENT_MIN..=astro_float::EXPONENT_MAX).contains(&e) => e,
+                _ if exponent < 0 => return zero(),
+                _ => return signed(INF_POS),
+            };
+
+            // usize::MAX asks astro for automatic precision; 32-bit astro cannot
+            // store precisions this close to it anyway and yields NaN.
+            let p = precision(prec)
+                .saturating_add(2)
+                .min(usize::MAX - astro_float::WORD_BIT_SIZE);
+            let convert = |rm| {
+                with_constants(|constants| {
+                    BigFloat::convert_from_radix(sign, &digits, exponent, radix, p, rm, constants)
+                })
+            };
+            let mut value = convert(RoundingMode::ToZero);
+            if value.inexact() {
+                // The flag is sticky, so it can come from an inexact power of
+                // the radix. Without one (no decimal point shift, or 5^shift
+                // fitting in p bits), or when the value is not dyadic, the exact
+                // value lies strictly above `value`, and setting its last bit
+                // rounds to odd. Otherwise the odd one of the two directed
+                // results is the rounding to odd.
+                let shift = i64::from(exponent) - digits.len() as i64;
+                let exact_power = radix != Radix::Dec
+                    || shift >= 0
+                    || shift.unsigned_abs().saturating_mul(233) <= p as u64 * 100 // log2(5) < 2.33
+                    || !divisible_by_power_of_5(&digits, shift.unsigned_abs());
+                value = match value.as_raw_parts() {
+                    Some((words, bits, sign, exponent, _)) if exact_power && bits != 0 => {
+                        let mut words = words.to_vec();
+                        words[0] |= 1;
+                        BigFloat::from_raw_parts(&words, bits, sign, exponent, true)
+                    }
+                    _ => {
+                        let away = convert(RoundingMode::FromZero);
+                        let odd = value
+                            .as_raw_parts()
+                            .is_some_and(|(words, ..)| words[0] & 1 == 1);
+                        if value != away && !odd { away } else { value }
+                    }
+                };
+            }
+            if let Err(astro_float::Error::ExponentOverflow(_)) =
+                value.set_precision(precision(prec), ROUNDING_MODE)
+            {
+                value = INF_POS;
+            }
+            signed(value)
+        }
+    }
+
+    /// Whether `5^min(s, 27)` divides the integer with decimal `digits`, as it
+    /// must for `digits × 10^-s` to be dyadic. As `5^k` divides `10^k`, the
+    /// last `k` digits decide this, and `10^27 < 2^90` fits in a `u128`.
+    fn divisible_by_power_of_5(digits: &[u8], s: u64) -> bool {
+        let k = s.min(27) as usize;
+        let tail = digits[digits.len().saturating_sub(k)..]
+            .iter()
+            .fold(0u128, |n, &d| n * 10 + u128::from(d));
+        tail % 5u128.pow(k as u32) == 0
+    }
+
+    /// Integer bounds `(lower, upper)` on `n * log2(radix)`.
+    fn log2_bounds(n: i64, radix: u8) -> (i128, i128) {
+        let n = i128::from(n);
+        if radix.is_power_of_two() {
+            let bits = n * i128::from(radix.trailing_zeros());
+            return (bits, bits);
+        }
+        // 3.32192809 < log2(10) < 3.32192810
+        let (low, high) = (n * 332_192_809, n * 332_192_810);
+        let (low, high) = if n < 0 { (high, low) } else { (low, high) };
+        (
+            low.div_euclid(100_000_000),
+            -(-high).div_euclid(100_000_000),
+        )
+    }
+
     pub trait IntoMultiPrecisionFloat {
         fn into_float(self, prec: u32) -> MultiPrecisionFloat;
     }
@@ -1055,16 +1248,18 @@ mod astro {
             Self::parse_at_prec_radix(s.as_bytes(), 10, prec)
         }
 
+        /// Parse `s` in `radix`, rounded once to nearest (ties to even) to
+        /// exactly `prec` bits, like MPFR and independent of the limb size.
         pub(crate) fn parse_at_prec_radix(s: &[u8], radix: u8, prec: u32) -> Result<Self, String> {
             let s = std::str::from_utf8(s).map_err(|e| e.to_string())?;
-            let radix = self::radix(radix)?;
-            let mut value = with_constants(|constants| {
-                BigFloat::parse(s, radix, precision(prec), ROUNDING_MODE, constants)
-            });
-            // Astro normalizes parsed zeroes; retain the literal sign.
-            if value.is_zero() && s.starts_with('-') {
-                value.set_sign(Sign::Neg);
-            }
+            let rdx = self::radix(radix)?;
+            let value = match Literal::scan(s, radix) {
+                Some(literal) => literal.round(radix, prec),
+                // Infinity, NaN or invalid input: there are no digits to convert.
+                None => with_constants(|constants| {
+                    BigFloat::parse(s, rdx, precision(prec), ROUNDING_MODE, constants)
+                }),
+            };
             if value.is_nan() {
                 Err(format!("failed to parse float `{s}`"))
             } else {
@@ -2808,6 +3003,108 @@ mod astro {
                     }
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod parse_tests {
+        use super::*;
+
+        fn parse(text: &str, radix: u8, prec: u32) -> MultiPrecisionFloat {
+            MultiPrecisionFloat::parse_at_prec_radix(text.as_bytes(), radix, prec).unwrap()
+        }
+
+        /// The float `2^exponent` (`exponent` may lie in astro's subnormal range).
+        fn pow2(prec: u32, exponent: i64) -> MultiPrecisionFloat {
+            MultiPrecisionFloat::from_binary_parts(prec, false, exponent + 1, &[0x80]).unwrap()
+        }
+
+        /// A radix-2 literal `digits × 2^exponent`, with the exponent in binary.
+        fn binary(digits: &str, exponent: i64) -> String {
+            let exponent = exponent + digits.len() as i64;
+            let sign = if exponent < 0 { "-" } else { "" };
+            format!("0.{digits}e{sign}{:b}", exponent.unsigned_abs())
+        }
+
+        #[test]
+        fn only_dyadic_decimals_are_divisible_by_powers_of_5() {
+            let digits = |n: &str| n.bytes().map(|b| b - b'0').collect::<Vec<_>>();
+            let pow5 = |e| crate::domains::integer::Integer::from(5).pow(e).to_string();
+            // 0.1, 0.15 and 0.75 + 10^-40 are not dyadic.
+            assert!(!divisible_by_power_of_5(&digits("1"), 1));
+            assert!(!divisible_by_power_of_5(&digits("15"), 2));
+            assert!(!divisible_by_power_of_5(
+                &digits(&format!("75{}1", "0".repeat(37))),
+                40
+            ));
+            // 0.125 = 2^-3, 5^30 × 10^-30 = 2^-30 and 5^60 × 10^-60 = 2^-60 are.
+            assert!(divisible_by_power_of_5(&digits("125"), 3));
+            assert!(divisible_by_power_of_5(&digits(&pow5(30)), 30));
+            assert!(divisible_by_power_of_5(&digits(&pow5(60)), 60));
+        }
+
+        /// 32-bit astro cannot store precisions within a limb of `u32::MAX`;
+        /// parsing at them must still return instead of overflowing.
+        #[cfg(target_pointer_width = "32")]
+        #[test]
+        fn precisions_near_the_word_limit_do_not_panic() {
+            for prec in [u32::MAX, u32::MAX - 1, u32::MAX - 31] {
+                for text in ["1.5", "0", "1e-1000000000"] {
+                    let _ = MultiPrecisionFloat::parse_at_prec_radix(text.as_bytes(), 10, prec);
+                }
+                assert!(!parse("1e1000000000", 10, prec).is_finite());
+            }
+        }
+
+        #[test]
+        fn exponents_are_written_in_the_radix() {
+            assert_eq!(parse("1e-1111", 2, 8), pow2(8, -15));
+            assert_eq!(parse("-1.1e11", 2, 3), parse("-12", 10, 3));
+            assert_eq!(parse("1_e-10", 16, 8), pow2(8, -64));
+            assert_eq!(parse("1E5", 16, 12), parse("485", 10, 12));
+            assert_eq!(parse("7.4e-1", 8, 3), parse("0.9375", 10, 3));
+        }
+
+        #[test]
+        fn exponents_beyond_the_range_are_decided_directly() {
+            let limit =
+                (i64::from(astro_float::EXPONENT_MAX)).max(-i64::from(astro_float::EXPONENT_MIN));
+            for (text, radix) in [
+                (format!("1e-{}", limit), 10),
+                (format!("1e-{:b}", 2 * limit), 2),
+                (format!("1e-{:o}", limit), 8),
+                (format!("1_e-{:x}", limit), 16),
+                (format!("1e-{}", "9".repeat(40)), 10),
+            ] {
+                for sign in ["", "-"] {
+                    let value = parse(&format!("{sign}{text}"), radix, 53);
+                    assert!(value.is_zero() && value.is_sign_negative() == !sign.is_empty());
+                    let text = text.replacen('-', "", 1);
+                    let value = parse(&format!("{sign}{text}"), radix, 53);
+                    assert!(!value.is_finite() && value.is_sign_negative() == !sign.is_empty());
+                }
+            }
+
+            // Astro's smallest value at 53 bits is 2^(EXPONENT_MIN - 53): round
+            // to it exactly near the bottom of the range, without flushing.
+            let min = i64::from(astro_float::EXPONENT_MIN) - 53;
+            assert_eq!(parse(&binary("1", min), 2, 53), pow2(53, min));
+            assert!(parse(&binary("1", min - 1), 2, 53).is_zero()); // tie, to even
+            assert_eq!(parse(&binary("1000001", min - 7), 2, 53), pow2(53, min));
+            assert_eq!(parse(&binary("11", min - 1), 2, 53), pow2(53, min + 1)); // tie, to even
+            assert!(parse(&binary("1", min - 100), 2, 53).is_zero());
+            // Decimal literals around the bottom of the range finish quickly.
+            let bottom = (f64::from(astro_float::EXPONENT_MIN) * std::f64::consts::LOG10_2) as i64;
+            let mut previous = parse("1", 10, 53);
+            for exponent in (bottom - 40..bottom + 3).rev() {
+                let value = parse(&format!("1e{exponent}"), 10, 53);
+                assert!(
+                    value <= previous && !value.is_sign_negative(),
+                    "1e{exponent}"
+                );
+                previous = value;
+            }
+            assert!(previous.is_zero());
         }
     }
 }

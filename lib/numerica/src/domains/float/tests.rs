@@ -880,21 +880,6 @@ fn powf_rounds_only_the_result() {
     assert!(d * pow2(56) < 2);
 }
 
-/// `x != 0` rounded to the nearest number with `prec` significant bits.
-fn round_to_bits(x: &Rational, prec: u32) -> Rational {
-    let a = x.abs();
-    let mut e = a.to_f64().log2().floor() as i64;
-    while pow2(e) > a {
-        e -= 1;
-    }
-    while pow2(e + 1) <= a {
-        e += 1;
-    }
-    let ulp = pow2(e + 1 - prec as i64);
-    let r = Rational::from((a / ulp.clone()).round_to_nearest_integer()) * ulp;
-    if x.is_negative() { -r } else { r }
-}
-
 #[test]
 fn lowered_exp_is_correctly_rounded() {
     // exp(x) for |x| in [32, 64) at 130 bits has 125 bits, which astro stores
@@ -918,7 +903,7 @@ fn lowered_exp_is_correctly_rounded() {
         let x = Float::from_rational_round(&x, 130, RoundingDirection::Nearest);
         let r = x.exp();
         assert_eq!(r.prec(), 125);
-        let exact = round_to_bits(&reference(&x, Float::exp), 125);
+        let exact = round_to_bits_in(&reference(&x, Float::exp), 125, RoundingDirection::Nearest);
         assert_eq!(r.to_rational(), exact, "exp({x}) is not correctly rounded");
     }
 }
@@ -1816,4 +1801,267 @@ fn raw_float_compares_exactly_with_primitives() {
     let third = Float::with_val(8, 1.0 / 3.0).into_raw();
     assert!(third != 1.0 / 3.0 && third == third.to_f64());
     assert!(Float::with_val(8, f64::INFINITY).into_raw() == f64::INFINITY);
+}
+
+mod parse {
+    use std::{str::FromStr, time::Duration};
+
+    use super::{Float, Integer, Rational, RealScalar, splitmix};
+    use crate::domains::backend::float::{CompleteRound, MultiPrecisionFloat};
+
+    /// `num / den` rounded to nearest, ties to even, to `prec` bits.
+    fn round_ratio(num: &Integer, den: &Integer, prec: u32) -> Rational {
+        super::round_to_bits_in(
+            &Rational::from((num.clone(), den.clone())),
+            prec,
+            super::super::RoundingDirection::Nearest,
+        )
+    }
+
+    /// The exact value of `[-]digits * radix^exponent`, correctly rounded.
+    fn reference(
+        negative: bool,
+        digits: &Integer,
+        radix: u32,
+        exponent: i64,
+        prec: u32,
+    ) -> Rational {
+        if digits.is_zero() {
+            return Rational::from(0);
+        }
+        let power = Integer::from(radix).pow(exponent.unsigned_abs());
+        let value = if exponent >= 0 {
+            round_ratio(&(digits * &power), &Integer::from(1), prec)
+        } else {
+            round_ratio(digits, &power, prec)
+        };
+        if negative { -value } else { value }
+    }
+
+    fn check(text: &str, prec: u32, expected: &Rational) {
+        let value = Float::parse(text, Some(prec)).unwrap();
+        assert_eq!(value.prec(), prec, "{text} at {prec} bits");
+        assert_eq!(&value.to_rational(), expected, "{text} at {prec} bits");
+    }
+
+    fn random_bits(state: &mut u64, bits: u32) -> Integer {
+        let mut value = Integer::from(1);
+        for _ in 1..bits {
+            value = (value << 1u32) + Integer::from(splitmix(state) & 1);
+        }
+        value
+    }
+
+    #[test]
+    fn decimal_rounds_once_to_prec_bits() {
+        let pi = "3.14159265358979323846264338327950288419716939937510582097494459";
+        let tie = "1.00000000000000011102230246251565404236316680908203125";
+        let ratio = |n: &str, d: &str| {
+            Rational::from((Integer::from_str(n).unwrap(), Integer::from_str(d).unwrap()))
+        };
+        for (text, prec, expected) in [
+            ("0.1", 24, ratio("13421773", "134217728")),
+            ("0.1", 32, ratio("3435973837", "34359738368")),
+            ("0.1", 53, ratio("3602879701896397", "36028797018963968")),
+            ("16777217", 24, ratio("16777216", "1")),
+            ("16777219", 24, ratio("16777220", "1")),
+            ("4294967297", 31, ratio("4294967296", "1")),
+            ("4294967297", 32, ratio("4294967296", "1")),
+            ("1.5", 1, ratio("2", "1")),
+            ("2.5", 1, ratio("2", "1")),
+            ("3", 1, ratio("4", "1")),
+            ("-3", 1, ratio("-4", "1")),
+            (tie, 53, ratio("1", "1")),
+            (
+                &format!("{tie}0000000000001"),
+                53,
+                ratio("4503599627370497", "4503599627370496"),
+            ),
+            (
+                &format!("{}1249999999999", &tie[..tie.len() - 3]),
+                53,
+                ratio("1", "1"),
+            ),
+            (pi, 24, ratio("13176795", "4194304")),
+        ] {
+            check(text, prec, &expected);
+        }
+
+        // The default precision is that of f64.
+        assert_eq!(Float::parse("0.1", None).unwrap(), Float::with_val(53, 0.1));
+        let zero = Float::parse("-0.000e7", Some(20)).unwrap();
+        assert!(zero.as_raw().is_zero() && zero.is_sign_negative());
+    }
+
+    #[test]
+    fn decimal_near_ties_round_to_nearest_even() {
+        let mut state = 0x181;
+        for prec in 1..=100u32 {
+            for _ in 0..6 {
+                // An odd (prec+1)-bit integer times 2^k is a prec-bit midpoint.
+                let m = (random_bits(&mut state, prec) << 1u32) + Integer::from(1);
+                let k = (splitmix(&mut state) % 161) as i64 - 80;
+                // Write midpoint * 10^places, an integer, with `places` decimals.
+                let places = (-k).max(0) + (splitmix(&mut state) % 4) as i64;
+                let ten = Integer::from(10).pow(places as u64);
+                let two = Integer::from(1) << k.unsigned_abs();
+                let scaled = if k >= 0 {
+                    &m * &two * &ten
+                } else {
+                    &m * &ten / &two
+                };
+                for delta in [-1, 0, 1] {
+                    let digits = &scaled + &Integer::from(delta);
+                    let negative = splitmix(&mut state) & 1 == 1;
+                    let expected = reference(negative, &digits, 10, -places, prec);
+                    let sign = if negative { "-" } else { "" };
+                    let text = digits.to_string();
+                    let point = text.len() as i64 - places;
+                    let fixed = if point > 0 {
+                        format!(
+                            "{sign}{}.{}",
+                            &text[..point as usize],
+                            &text[point as usize..]
+                        )
+                    } else {
+                        format!("{sign}0.{}{text}", "0".repeat(-point as usize))
+                    };
+                    check(&fixed, prec, &expected);
+                    check(&format!("{sign}{text}e-{places}"), prec, &expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_decimals_round_correctly() {
+        let mut state = 0xdec;
+        for _ in 0..1500 {
+            let length = 1 + splitmix(&mut state) % 40;
+            let digits: String = (0..length)
+                .map(|_| char::from(b'0' + (splitmix(&mut state) % 10) as u8))
+                .collect();
+            let exponent = (splitmix(&mut state) % 701) as i64 - 350;
+            let prec = 1 + (splitmix(&mut state) % 200) as u32;
+            let expected = reference(
+                false,
+                &Integer::from_str(&digits).unwrap(),
+                10,
+                exponent,
+                prec,
+            );
+            check(&format!("{digits}e{exponent}"), prec, &expected);
+        }
+    }
+
+    #[test]
+    fn radix_parse_rounds_once() {
+        let mut state = 0x2816;
+        let cases = [
+            ("ff.8", 16, 8),
+            ("ffffff8", 16, 24),
+            (&*"1".repeat(33), 2, 32),
+            ("000.0010111001", 2, 8),
+            ("-00.0001000", 2, 1),
+            ("00.000177", 8, 5),
+        ];
+        let mut random = Vec::new();
+        for _ in 0..600 {
+            let radix = [2u32, 8, 16][(splitmix(&mut state) % 3) as usize];
+            let length = 1 + (splitmix(&mut state) % 60) as usize;
+            let mut digits: String = (0..length)
+                .map(|_| {
+                    char::from_digit((splitmix(&mut state) % u64::from(radix)) as u32, radix)
+                        .unwrap()
+                })
+                .collect();
+            digits.insert((splitmix(&mut state) as usize) % (length + 1), '.');
+            if splitmix(&mut state) & 1 == 1 {
+                digits.insert(0, '-');
+            }
+            random.push((digits, radix, 1 + (splitmix(&mut state) % 100) as u32));
+        }
+        for (text, radix, prec) in cases
+            .iter()
+            .map(|&(t, r, p)| (t.to_owned(), r, p))
+            .chain(random)
+        {
+            let unsigned = text.trim_start_matches('-');
+            let fraction = unsigned.len() - 1 - unsigned.find('.').unwrap_or(unsigned.len() - 1);
+            let mantissa = unsigned.replace('.', "");
+            let digits = mantissa.chars().fold(Integer::from(0), |n, c| {
+                n * Integer::from(radix) + Integer::from(c.to_digit(radix).unwrap())
+            });
+            let expected = reference(
+                text.starts_with('-'),
+                &digits,
+                radix,
+                -(fraction as i64),
+                prec,
+            );
+            let raw = MultiPrecisionFloat::parse_radix(&text, radix as _)
+                .unwrap()
+                .complete(prec);
+            assert_eq!(
+                Float::from_raw(raw.clone()).to_rational(),
+                expected,
+                "{text} in radix {radix} at {prec} bits"
+            );
+            // Rounding further must see a normalized significand (astro kept
+            // leading binary zeros, and set_prec then dropped significant bits).
+            let mut lower = Float::from_raw(raw);
+            lower.set_prec(prec.div_ceil(2));
+            let again = if expected.is_zero() {
+                expected
+            } else {
+                let (n, d) = (expected.numerator().abs(), expected.denominator());
+                let again = round_ratio(&n, &d, prec.div_ceil(2));
+                if expected.is_negative() {
+                    -again
+                } else {
+                    again
+                }
+            };
+            assert_eq!(
+                lower.to_rational(),
+                again,
+                "{text} in radix {radix}, set_prec"
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_exponents_finish() {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for text in [
+                "1e-1000000000",
+                "-1e-700000000",
+                "1e-200000000",
+                "0.00001e-170000000",
+                "100000e-200000005",
+                "1e1000000000",
+                "-1e1000000000",
+                "1e-99999999999999999999999",
+            ] {
+                send.send((text, Float::parse(text, Some(53)).unwrap()))
+                    .unwrap();
+            }
+        });
+        for _ in 0..8 {
+            let (text, value) = receive
+                .recv_timeout(Duration::from_secs(60))
+                .expect("parse hangs");
+            let negative = text.starts_with('-');
+            assert_eq!(value.is_sign_negative(), negative, "{text}");
+            match text.trim_start_matches('-') {
+                "1e1000000000" => assert!(value.to_f64().is_infinite(), "{text}"),
+                "1e-1000000000" | "1e-700000000" | "1e-99999999999999999999999" => {
+                    assert!(value.as_raw().is_zero(), "{text}")
+                }
+                // Representable or not depending on the backend's exponent range.
+                _ => assert!(value.is_finite() && value.to_f64() == 0., "{text}"),
+            }
+        }
+    }
 }
