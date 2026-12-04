@@ -31,7 +31,7 @@ use crate::{
         backend::integer::from_lsf_bytes,
         finite_field::{
             FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, ToFiniteField,
-            Zp64,
+            Zp64, Zp64LaneElement, Zp64Lanes,
         },
         float::{
             Complex, ElementaryFunctions, F64, Float, FloatField, Numeric, RealScalar, Scalar,
@@ -1158,6 +1158,31 @@ where
                 number.to_owned()
             )),
         }
+    }
+}
+
+/// Coefficients are converted as in [Zp64] and placed in every lane.
+impl<const N: usize> ConvertToRing for Zp64Lanes<N> {
+    #[inline]
+    fn element_from_integer(&self, number: Integer) -> Self::Element {
+        Zp64LaneElement::splat(&self.field().element_from_integer(number))
+    }
+
+    #[inline]
+    fn try_element_from_coefficient(&self, number: Coefficient) -> Result<Self::Element, String> {
+        self.field()
+            .try_element_from_coefficient(number)
+            .map(|x| Zp64LaneElement::splat(&x))
+    }
+
+    #[inline]
+    fn try_element_from_coefficient_view(
+        &self,
+        number: CoefficientView<'_>,
+    ) -> Result<Self::Element, String> {
+        self.field()
+            .try_element_from_coefficient_view(number)
+            .map(|x| Zp64LaneElement::splat(&x))
     }
 }
 

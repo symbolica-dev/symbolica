@@ -1,6 +1,7 @@
 //! Finite fields and modular rings.
 
 mod geometric_sequence_kernels;
+mod lanes;
 mod montgomery;
 mod polynomial_kernels;
 #[cfg(target_arch = "x86_64")]
@@ -24,6 +25,8 @@ use super::integer::Z;
 use super::{
     EuclideanDomain, Field, InternalOrdering, Ring, SampleableRing, UniformlySampleableRing,
 };
+
+pub use lanes::{Zp64LaneElement, Zp64Lanes, Zp64x4, Zp64x8};
 
 const HENSEL_LIFTING_MASK: [u8; 128] = [
     255, 85, 51, 73, 199, 93, 59, 17, 15, 229, 195, 89, 215, 237, 203, 33, 31, 117, 83, 105, 231,
