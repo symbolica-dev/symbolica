@@ -229,11 +229,22 @@ mod implementation {
             f
         }
 
+        /// Truncate a finite `f64` toward zero, exactly. `None` for NaN and
+        /// infinities.
         #[inline]
         pub fn from_f64(f: f64) -> Option<Self> {
-            f.is_finite()
-                .then(|| f.trunc().to_string().parse::<Self>().ok())
-                .flatten()
+            if !f.is_finite() {
+                return None;
+            }
+            // `as` truncates exactly below 2^63. Larger doubles are integers
+            // `significand * 2^exponent` with `exponent >= 11`.
+            if f.abs() < 2f64.powi(63) {
+                return Some(Self::from(f as i64));
+            }
+            let bits = f.to_bits();
+            let exponent = ((bits >> 52) & 0x7ff) - 1075;
+            let magnitude = Self::from((bits & ((1 << 52) - 1)) | (1 << 52)) << exponent;
+            Some(if f < 0. { -magnitude } else { magnitude })
         }
 
         #[inline]

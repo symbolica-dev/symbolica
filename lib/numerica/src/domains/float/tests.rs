@@ -1023,3 +1023,215 @@ fn tracked_complex_sqrt_at_uncertain_origin_has_finite_error() {
         }
     }
 }
+
+/// The integer nearest to `value`, with ties to even, by integer arithmetic.
+fn round_half_even(value: &Rational) -> Integer {
+    let (floor, remainder) = value.numerator_ref().quot_rem(value.denominator_ref());
+    match (&remainder * &Integer::from(2)).cmp(value.denominator_ref()) {
+        std::cmp::Ordering::Greater => floor + Integer::one(),
+        std::cmp::Ordering::Equal if !floor.quot_rem(&Integer::from(2)).1.is_zero() => {
+            floor + Integer::one()
+        }
+        _ => floor,
+    }
+}
+
+fn exact(value: f64) -> Rational {
+    Rational::try_from(value).unwrap()
+}
+
+/// Doubles with rounding hazards: ties, values just below a half, odd
+/// integers where `x + 0.5` rounds, and doubles whose shortest decimal is not
+/// their value.
+const ROUNDING_CASES: [f64; 20] = [
+    0.,
+    0.5,
+    1.5,
+    2.5,
+    3.5,
+    0.7,
+    2.7,
+    9.99,
+    0.49999999999999994,
+    4503599627370495.5,
+    4503599627370497.,
+    9007199254740993.,
+    1152921504606846976.,
+    1e23,
+    1e300,
+    f64::MAX,
+    f64::MIN_POSITIVE,
+    5e-324,
+    9.223372036854775e18,
+    9223372036854775808.,
+];
+
+#[test]
+fn integer_from_f64_is_exact() {
+    for value in ROUNDING_CASES {
+        for value in [value, -value] {
+            let truncated = exact(value.trunc());
+            assert_eq!(
+                Rational::from(Integer::from_f64(value)),
+                truncated,
+                "{value:e}"
+            );
+        }
+    }
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(crate::domains::integer::MultiPrecisionInteger::from_f64(value).is_none());
+    }
+}
+
+#[test]
+fn float_to_usize_truncates_and_clamps_like_f64() {
+    for value in [
+        0.,
+        -0.,
+        0.3,
+        0.5,
+        0.99,
+        1.5,
+        2.5,
+        2.7,
+        -0.4,
+        -0.6,
+        -2.5,
+        1e19,
+        1.8446744073709552e19,
+        1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ] {
+        for prec in [1, 53, 200] {
+            let float = Float::with_val(prec, value);
+            let expected = if prec == 1 { float.to_f64() } else { value } as usize;
+            assert_eq!(float.to_usize_clamped(), expected, "{value:e} at {prec} bits");
+        }
+    }
+    // A bin index of a sampler: n * r with r < 1 must stay below n.
+    let r = Float::with_val(53, 1. - 2f64.powi(-53));
+    assert_eq!((Float::with_val(53, 4.) * &r).to_usize_clamped(), 3);
+}
+
+#[test]
+fn round_to_nearest_integer_is_exact_with_ties_to_even() {
+    for value in ROUNDING_CASES {
+        for value in [value, -value] {
+            let expected = round_half_even(&exact(value));
+            assert_eq!(value.round_to_nearest_integer(), expected, "f64 {value:e}");
+            assert_eq!(
+                super::F64::from(value).round_to_nearest_integer(),
+                expected,
+                "F64 {value:e}"
+            );
+            assert_eq!(
+                DoubleFloat::from(value).round_to_nearest_integer(),
+                expected,
+                "DoubleFloat {value:e}"
+            );
+            for prec in [53, 64, 65, 200] {
+                let float = Float::with_val(prec, value);
+                assert_eq!(float.to_rational(), exact(value), "{value:e} at {prec}");
+                assert_eq!(
+                    float.round_to_nearest_integer(),
+                    expected,
+                    "{value:e} at {prec}"
+                );
+            }
+        }
+    }
+
+    // Quarters around 0 and 2^100, which need more than one limb.
+    for offset in [Integer::zero(), Integer::one() << 100u32] {
+        for k in -40..=40 {
+            let value = Rational::from((&offset * &Integer::from(4) + Integer::from(k), 4.into()));
+            for prec in [110, 128, 129, 300] {
+                let float =
+                    Float::from_rational_round(&value, prec, super::RoundingDirection::Nearest);
+                assert_eq!(float.to_rational(), value, "{value} at {prec}");
+                assert_eq!(
+                    float.round_to_nearest_integer(),
+                    round_half_even(&value),
+                    "{value} at {prec}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn double_float_rounding_uses_both_parts() {
+    let tiny = 2f64.powi(-60);
+    for (hi, lo) in [
+        (2f64.powi(60), 3.),
+        (2f64.powi(53), 1.),
+        (2f64.powi(60), 0.75),
+        (2f64.powi(53), 0.5),
+        (2f64.powi(53), 1.5),
+        (2f64.powi(54), 2.5),
+        (2f64.powi(52), 0.5),
+        (2.5, tiny),
+        (2.5, -tiny),
+        (3.5, -tiny),
+        (0.5, -tiny),
+        (0.5 - 2f64.powi(-54), 2f64.powi(-56)),
+        (0.5 - 2f64.powi(-54), -2f64.powi(-56)),
+        (0.5 - 2f64.powi(-53), 2f64.powi(-56)),
+        (2f64.powi(-54), 2f64.powi(-110)),
+        (2f64.powi(51) + 0.5, tiny),
+        (2f64.powi(51) + 1.5, -tiny),
+        (1e300, 1e280),
+    ] {
+        for sign in [1., -1.] {
+            let value = DoubleFloat::from_compensated_sum(sign * hi, sign * lo);
+            let sum = exact(sign * hi) + exact(sign * lo);
+            assert_eq!(
+                value.round_to_nearest_integer(),
+                round_half_even(&sum),
+                "{hi:e} + {lo:e}"
+            );
+        }
+    }
+
+    // Reached by ordinary arithmetic: hi = -(1/2 - 2^-54) with lo < 0.
+    let value = DoubleFloat::from(-0.5) + DoubleFloat::from(3. * 2f64.powi(-56));
+    assert_eq!(value.round_to_nearest_integer(), Integer::zero());
+}
+
+#[test]
+fn float_integer_relation() {
+    let result = Integer::solve_integer_relation(
+        &[
+            Float::with_val(53, -32.0177),
+            Float::with_val(53, 3.1416),
+            Float::with_val(53, 2.7183),
+        ],
+        Float::with_val(53, 1e-4),
+        100,
+        Some(Integer::from(100000u64)),
+        None,
+    )
+    .unwrap();
+    assert_eq!(result, &[1, 5, 6]);
+
+    let prec = 256;
+    let [l2, l3, l5] = [2u32, 3, 5].map(|n| Float::with_val(prec, n).log());
+    let x = Float::with_val(prec, 3u32) * &l2 - Float::with_val(prec, 7u32) * &l3
+        + Float::with_val(prec, 11u32) * &l5;
+    let result = Integer::solve_integer_relation(
+        &[l2, l3, l5, x],
+        Float::parse("1e-60", Some(prec)).unwrap(),
+        1000,
+        None,
+        None,
+    )
+    .unwrap();
+    let sign = result[3].clone();
+    assert_eq!(sign.abs(), 1);
+    assert_eq!(
+        result.into_iter().map(|c| c * &sign).collect::<Vec<_>>(),
+        &[-3, 7, -11, 1]
+    );
+}

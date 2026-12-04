@@ -507,7 +507,24 @@ impl RealScalar for DoubleFloat {
             };
         }
 
-        Integer::from_f64((self.0.round()).hi())
+        // The value is hi + lo with hi = fl(hi + lo), so |lo| <= ulp(hi) / 2.
+        let (hi, lo) = (self.0.hi(), self.0.lo());
+        let floor = hi.floor();
+        if floor == hi {
+            // A half-integer lo needs ulp(hi) >= 1, and then hi is even (a
+            // tie of hi + lo rounds to even hi), so hi + round_ties_even(lo)
+            // is also the even neighbour on a tie.
+            Integer::from_f64(hi) + Integer::from_f64(lo.round_ties_even())
+        } else {
+            // Then |hi| < 2^52 and hi + lo lies strictly between floor and
+            // floor + 1. The midpoint floor + 0.5 is exact, and so is hi minus
+            // it when hi is within a factor 2 of it (Sterbenz); otherwise that
+            // difference exceeds 1/4 in magnitude and lo cannot flip its sign.
+            // (`hi - floor` alone may round: -(1/2 - 2^-54) + 1 gives 1/2.)
+            let above_half = (hi - (floor + 0.5)) + lo;
+            let up = above_half > 0. || above_half == 0. && floor % 2. != 0.;
+            Integer::from_f64(if up { floor + 1. } else { floor })
+        }
     }
 }
 

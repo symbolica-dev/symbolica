@@ -18,7 +18,12 @@ integer-malachite = [
     "dep:malachite-nz",
 ]
 float-mpfr = ["dep:rug", "dep:gmp-mpfr-sys"]
-float-astro = ["dep:astro-float", "dep:malachite-q"]
+float-astro = [
+    "dep:astro-float",
+    "dep:malachite-base",
+    "dep:malachite-nz",
+    "dep:malachite-q",
+]
 # import/export objects that do not depend on the state using serde
 serde = [
     "dep:serde",

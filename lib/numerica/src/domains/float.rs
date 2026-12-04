@@ -264,7 +264,8 @@ pub trait RealScalar: Scalar {
         Magnitude::ZERO
     }
 
-    /// Round to the nearest integer.
+    /// Round the exact value to the nearest integer. The floating-point types
+    /// break ties to even, like MPFR; [`Rational`] breaks them away from zero.
     fn round_to_nearest_integer(&self) -> Integer;
 
     /// Construct zero with a binary precision hint, where supported.

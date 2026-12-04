@@ -191,6 +191,11 @@ mod astro {
     };
 
     use astro_float::{BigFloat, Consts, INF_NEG, INF_POS, NAN, Radix, RoundingMode, Sign};
+    use malachite_base::{
+        num::{arithmetic::traits::ShrRound, conversion::traits::PowerOf2Digits},
+        rounding_modes::RoundingMode as MalachiteRoundingMode,
+    };
+    use malachite_nz::{integer::Integer as MalachiteInteger, natural::Natural};
     use malachite_q::Rational as MalachiteRational;
 
     use super::RoundingDirection;
@@ -753,47 +758,84 @@ mod astro {
         parse_integer_at_precision(value, precision(prec))
     }
 
+    /// Convert between the integer backend and malachite (used by astro's
+    /// rationals) through binary limbs.
+    #[cfg(feature = "integer-malachite")]
+    fn integer_from_malachite(value: MalachiteInteger) -> MultiPrecisionInteger {
+        MultiPrecisionInteger::from_raw(value)
+    }
+
+    #[cfg(feature = "integer-malachite")]
+    fn malachite_from_integer(value: MultiPrecisionInteger) -> MalachiteInteger {
+        value.into_raw()
+    }
+
+    #[cfg(feature = "integer-gmp")]
+    fn integer_from_malachite(value: MalachiteInteger) -> MultiPrecisionInteger {
+        use malachite_base::num::arithmetic::traits::UnsignedAbs;
+        let negative = value < 0u32;
+        let digits: Vec<u64> = value.unsigned_abs().to_power_of_2_digits_asc(64);
+        let magnitude = rug::Integer::from_digits(&digits, rug::integer::Order::Lsf);
+        MultiPrecisionInteger::from_raw(if negative { -magnitude } else { magnitude })
+    }
+
+    #[cfg(feature = "integer-gmp")]
+    fn malachite_from_integer(value: MultiPrecisionInteger) -> MalachiteInteger {
+        let value = value.into_raw();
+        let digits = value.to_digits::<u64>(rug::integer::Order::Lsf);
+        let magnitude = Natural::from_power_of_2_digits_asc(64, digits.into_iter()).unwrap();
+        MalachiteInteger::from_sign_and_abs(!value.is_negative(), magnitude)
+    }
+
     fn rational_from_integer_ratio(
         num: MultiPrecisionInteger,
         den: MultiPrecisionInteger,
     ) -> MalachiteRational {
-        format!("{num}/{den}").parse().unwrap()
+        MalachiteRational::from_integers(malachite_from_integer(num), malachite_from_integer(den))
     }
 
     fn rational_into_integer_ratio(
         value: MalachiteRational,
     ) -> (MultiPrecisionInteger, MultiPrecisionInteger) {
-        let value = value.to_string();
-        if let Some((num, den)) = value.split_once('/') {
-            (num.parse().unwrap(), den.parse().unwrap())
-        } else {
-            (value.parse().unwrap(), MultiPrecisionInteger::from(1))
-        }
+        let positive = value >= 0u32;
+        let (num, den) = value.into_numerator_and_denominator();
+        (
+            integer_from_malachite(MalachiteInteger::from_sign_and_abs(positive, num)),
+            integer_from_malachite(MalachiteInteger::from(den)),
+        )
     }
 
-    fn finite_to_rational(value: &BigFloat) -> Option<MalachiteRational> {
+    /// Split a finite value into `(negative, significand, shift)` with
+    /// `|value| = significand * 2^shift`, read from the limbs. Zero limbs at
+    /// the bottom are dropped. The shift is an `i64`: on 64-bit targets
+    /// astro's exponent reaches `i32::MIN`, and the lowest limb lies below it.
+    fn finite_significand(value: &BigFloat) -> Option<(bool, Natural, i64)> {
         let (words, _, sign, exponent, _) = value.as_raw_parts()?;
-        let mut mantissa = MultiPrecisionInteger::from(0);
-        for word in words.iter().rev() {
-            mantissa =
-                (mantissa << astro_float::WORD_BIT_SIZE) + MultiPrecisionInteger::from(*word);
-        }
+        let low = words
+            .iter()
+            .position(|&word| word != 0)
+            .unwrap_or(words.len());
+        let words = &words[low..];
+        let significand = Natural::from_power_of_2_digits_asc(
+            astro_float::WORD_BIT_SIZE as u64,
+            words.iter().copied(),
+        )
+        .unwrap();
+        let shift = i64::from(exponent) - (words.len() * astro_float::WORD_BIT_SIZE) as i64;
+        Some((sign == Sign::Neg, significand, shift))
+    }
 
-        if sign == Sign::Neg {
-            mantissa = -mantissa;
-        }
-
-        let shift = exponent - (words.len() * astro_float::WORD_BIT_SIZE) as i32;
-        if shift >= 0 {
-            let num = mantissa << shift as usize;
-            Some(rational_from_integer_ratio(
-                num,
-                MultiPrecisionInteger::from(1),
-            ))
-        } else {
-            let den = MultiPrecisionInteger::from(1) << (-shift) as usize;
-            Some(rational_from_integer_ratio(mantissa, den))
-        }
+    /// The exact value as a rational, or `None` for NaN and infinities.
+    ///
+    /// The result is exact even when it is enormous: a value near astro's
+    /// exponent limits on 64-bit targets (about `2^±2^31`, wider than MPFR's
+    /// default range) has a numerator or denominator of about 2^31 bits. With
+    /// malachite integers that costs little, but with `integer-gmp` the
+    /// conversion to the integer backend copies those limbs (about 256 MiB).
+    fn finite_to_rational(value: &BigFloat) -> Option<MalachiteRational> {
+        let (negative, significand, shift) = finite_significand(value)?;
+        let magnitude = MalachiteRational::from(significand) << shift;
+        Some(if negative { -magnitude } else { magnitude })
     }
 
     fn euler_mascheroni(prec: u32) -> BigFloat {
@@ -1190,10 +1232,20 @@ mod astro {
             }
         }
 
+        /// Round to the nearest integer, with ties to even, like MPFR's
+        /// `mpfr_get_z` in round-to-nearest mode. `None` for NaN and infinities.
         pub fn to_integer(&self) -> Option<MultiPrecisionInteger> {
-            let value = finite_to_rational(&self.value)?;
-            let (num, den) = rational_into_integer_ratio(value);
-            Some(num / den)
+            let (negative, significand, shift) = finite_significand(&self.value)?;
+            let magnitude = if shift >= 0 {
+                significand << shift as u64
+            } else {
+                significand
+                    .shr_round(shift.unsigned_abs(), MalachiteRoundingMode::Nearest)
+                    .0
+            };
+            Some(integer_from_malachite(MalachiteInteger::from_sign_and_abs(
+                !negative, magnitude,
+            )))
         }
 
         pub fn sqrt_ref(&self) -> Self {
@@ -2101,6 +2153,95 @@ mod astro {
                 };
                 assert_eq!(tiny.to_f64().to_bits(), 0f64.to_bits());
                 assert_eq!((-tiny).to_f64().to_bits(), (-0f64).to_bits());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod to_integer_tests {
+        use super::*;
+        use crate::domains::backend::float::MultiPrecisionFloatRational;
+        use astro_float::{EXPONENT_MIN, WORD_BIT_SIZE, Word};
+
+        fn from_words(words: &[Word], negative: bool, exponent: i32) -> MultiPrecisionFloat {
+            let sign = if negative { Sign::Neg } else { Sign::Pos };
+            MultiPrecisionFloat {
+                value: BigFloat::from_words(words, sign, exponent),
+                prec: (words.len() * WORD_BIT_SIZE) as u32,
+            }
+        }
+
+        fn integer(value: i64, shift: u32) -> MultiPrecisionInteger {
+            MultiPrecisionInteger::from(value) << shift
+        }
+
+        #[test]
+        fn to_integer_and_to_rational_reach_the_exponent_limits() {
+            // On 64-bit targets the smallest values lie below 2^(i32::MIN), so
+            // the scale of their lowest limb does not fit an i32.
+            for p in [1, 64, 1000] {
+                let tiny = MultiPrecisionFloat {
+                    value: BigFloat::min_positive(p),
+                    prec: p as u32,
+                };
+                let (negative, significand, shift) = finite_significand(&tiny.value).unwrap();
+                assert!(!negative);
+                assert_eq!(significand, 1u32);
+                let storage = tiny.value.as_raw_parts().unwrap().0.len() * WORD_BIT_SIZE;
+                assert_eq!(shift, i64::from(EXPONENT_MIN) - storage as i64, "{p}");
+                assert_eq!(tiny.to_integer(), Some(MultiPrecisionInteger::from(0)));
+                assert_eq!((-tiny).to_integer(), Some(MultiPrecisionInteger::from(0)));
+            }
+
+            let top = 1 << (WORD_BIT_SIZE - 1);
+            let small = from_words(&[0, 0, top], true, -100_000);
+            assert_eq!(
+                small.to_rational(),
+                Some(-(MalachiteRational::from(1u32) >> 100_001u64))
+            );
+            let large = from_words(&[0, top], false, 300);
+            assert_eq!(large.to_integer(), Some(integer(1, 299)));
+            assert_eq!(
+                large.to_integer_ratio(),
+                Some((integer(1, 299), MultiPrecisionInteger::from(1)))
+            );
+        }
+
+        #[test]
+        fn to_integer_rounds_wide_significands_to_nearest_even() {
+            // (top * 2^(2W) + low * 2^W) / 2^(W + 2) = 2^(2W - 3) + low / 4,
+            // with a zero limb at the bottom.
+            let w = WORD_BIT_SIZE as u32;
+            let top = 1 << (w - 1);
+            for (low, rounded) in [(1, 0), (2, 0), (3, 1), (5, 1), (6, 2), (10, 2), (14, 4)] {
+                for negative in [false, true] {
+                    let value = from_words(&[0, low, top], negative, 2 * w as i32 - 2);
+                    let expected = integer(1, 2 * w - 3) + MultiPrecisionInteger::from(rounded);
+                    let expected = if negative { -expected } else { expected };
+                    assert_eq!(value.to_integer(), Some(expected), "{low} / 4");
+                }
+            }
+        }
+
+        #[test]
+        fn integer_ratios_convert_without_decimal_strings() {
+            let large = integer(1, 130);
+            for (num, den, reduced_num, reduced_den) in [
+                (integer(-6, 0), integer(4, 0), integer(-3, 0), integer(2, 0)),
+                (integer(6, 0), integer(-4, 0), integer(-3, 0), integer(2, 0)),
+                (integer(0, 0), integer(5, 0), integer(0, 0), integer(1, 0)),
+                (
+                    large.clone() + integer(2, 0),
+                    integer(2, 0),
+                    integer(1, 129) + integer(1, 0),
+                    integer(1, 0),
+                ),
+                (-integer(3, 0), large.clone(), -integer(3, 0), large),
+            ] {
+                assert_eq!(
+                    rational_into_integer_ratio(rational_from_integer_ratio(num, den)),
+                    (reduced_num, reduced_den)
+                );
             }
         }
     }
