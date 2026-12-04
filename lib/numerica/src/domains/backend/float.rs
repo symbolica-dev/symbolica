@@ -1248,28 +1248,40 @@ mod astro {
             )))
         }
 
-        pub fn sqrt_ref(&self) -> Self {
-            self.unary(|x, p, rm, _| x.sqrt(p, rm))
+        pub fn sqrt_ref(&self) -> UnaryIncomplete<'_> {
+            UnaryIncomplete {
+                arg: self,
+                f: |x, p, rm, _| x.sqrt(p, rm),
+            }
         }
 
-        pub fn ln_ref(&self) -> Self {
-            self.unary(BigFloat::ln)
+        pub fn ln_ref(&self) -> UnaryIncomplete<'_> {
+            UnaryIncomplete {
+                arg: self,
+                f: BigFloat::ln,
+            }
         }
 
-        pub fn exp_ref(&self) -> Self {
-            self.unary(BigFloat::exp)
+        pub fn exp_ref(&self) -> UnaryIncomplete<'_> {
+            UnaryIncomplete {
+                arg: self,
+                f: BigFloat::exp,
+            }
         }
 
-        pub fn tanh_ref(&self) -> Self {
-            self.unary(BigFloat::tanh)
+        pub fn tanh_ref(&self) -> UnaryIncomplete<'_> {
+            UnaryIncomplete {
+                arg: self,
+                f: BigFloat::tanh,
+            }
         }
 
         pub fn ln(self) -> Self {
-            self.ln_ref()
+            self.unary(BigFloat::ln)
         }
 
         pub fn exp(self) -> Self {
-            self.exp_ref()
+            self.unary(BigFloat::exp)
         }
 
         pub fn sin(self) -> Self {
@@ -1412,7 +1424,7 @@ mod astro {
         }
 
         pub fn tanh(self) -> Self {
-            self.tanh_ref()
+            self.unary(BigFloat::tanh)
         }
 
         pub fn asinh(self) -> Self {
@@ -1552,6 +1564,75 @@ mod astro {
                     prec,
                 },
             }
+        }
+    }
+
+    /// A unary function of a float that is evaluated at the precision it is
+    /// assigned to, like rug's incomplete values: `with_val(p, x.exp_ref())`
+    /// computes `exp(x)` to `p` bits, not to `x.prec()` bits.
+    pub struct UnaryIncomplete<'a> {
+        arg: &'a MultiPrecisionFloat,
+        f: fn(&BigFloat, usize, RoundingMode, &mut Consts) -> BigFloat,
+    }
+
+    impl IntoMultiPrecisionFloat for UnaryIncomplete<'_> {
+        /// Astro rounds to whole limbs, which can leave as few as one guard
+        /// bit for the final rounding to `prec`; evaluating with 64 guard bits
+        /// makes that second rounding correct except within `2^-64` units of a
+        /// tie.
+        fn into_float(self, prec: u32) -> MultiPrecisionFloat {
+            let value = with_constants(|constants| {
+                (self.f)(
+                    &self.arg.value,
+                    guard_precision(prec),
+                    ROUNDING_MODE,
+                    constants,
+                )
+            });
+            rounded_value(value, prec)
+        }
+    }
+
+    /// `base^exp` evaluated at the precision it is assigned to, like rug's
+    /// `PowIncomplete`.
+    pub struct PowIncomplete<'a> {
+        base: &'a MultiPrecisionFloat,
+        exp: &'a MultiPrecisionFloat,
+    }
+
+    impl<'a> Pow<&'a MultiPrecisionFloat> for &'a MultiPrecisionFloat {
+        type Output = PowIncomplete<'a>;
+
+        fn pow(self, rhs: &'a MultiPrecisionFloat) -> Self::Output {
+            PowIncomplete {
+                base: self,
+                exp: rhs,
+            }
+        }
+    }
+
+    impl IntoMultiPrecisionFloat for PowIncomplete<'_> {
+        /// Evaluates with the base at `w = max(prec + 64, min(base.prec, prec +
+        /// exp(e) + 64))` bits and then rounds the result to `prec`. As
+        /// `|e| < 2^exp(e)`, rounding the base to `w` bits changes `base^e` by
+        /// a relative `2^exp(e) 2^-w <= 2^-(prec + 64)`, so the cost follows
+        /// `prec` rather than the base's precision. Widening is exact and
+        /// gives the final rounding guard bits, as in `UnaryIncomplete`.
+        fn into_float(self, prec: u32) -> MultiPrecisionFloat {
+            let guard = prec.saturating_add(64);
+            let needed = self
+                .exp
+                .get_exp()
+                .map_or(u32::MAX, |e| guard.saturating_add(e.max(0) as u32));
+            let work = self.base.prec.min(needed).max(guard);
+            let value = if work == self.base.prec {
+                MultiPrecisionFloat::pow(self.base, self.exp)
+            } else {
+                let mut base = self.base.clone();
+                base.set_prec(work);
+                MultiPrecisionFloat::pow(&base, self.exp)
+            };
+            rounded_value(value.value, prec)
         }
     }
 

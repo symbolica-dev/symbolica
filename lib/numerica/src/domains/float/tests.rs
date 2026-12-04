@@ -4,7 +4,8 @@ use crate::domains::integer::Integer;
 
 use super::DoubleFloat;
 use super::{
-    Complex, ElementaryFunctions, ErrorPropagatingFloat, Float, Numeric, Rational, RealScalar,
+    Complex, ElementaryFunctions, ErrorPropagatingFloat, Float, Numeric, Rational, RealBall,
+    RealScalar, RoundingDirection,
 };
 
 fn assert_equal_hash<T: Eq + std::hash::Hash + std::fmt::Debug>(left: T, right: T) {
@@ -755,6 +756,187 @@ fn powf_prec() {
     let b = Float::with_val(53, 0.1);
     let c = a.powf(&b);
     assert_eq!(c.get_precision(), 57);
+}
+
+/// `2^k` as a rational.
+fn pow2(k: i64) -> Rational {
+    let p = Rational::from(Integer::from(2).pow(k.unsigned_abs()));
+    if k < 0 { p.inv() } else { p }
+}
+
+/// `|value - exact| / |exact|` in units of `2^-value.prec()`: below 1 when
+/// `value` is correctly rounded to its precision and below 2 when it is faithful.
+fn relative_error_units(value: &Float, exact: &Rational) -> Rational {
+    (value.to_rational() - exact).abs() / exact.abs() * pow2(value.prec() as i64)
+}
+
+/// `exp(x)` for `|x| <= 2^-10` from its Taylor series, to well over 300 bits.
+fn exp_taylor(x: &Rational) -> Rational {
+    let (mut sum, mut term) = (Rational::one(), Rational::one());
+    for k in 1..40 {
+        term = term * x / Rational::from(k);
+        sum += &term;
+    }
+    sum
+}
+
+/// `m 2^k` as a 64-bit float.
+fn dyadic(m: i64, k: i64) -> Float {
+    Float::from_rational_round(
+        &(Rational::from(m) * pow2(k)),
+        64,
+        RoundingDirection::Nearest,
+    )
+}
+
+/// The value of `x` at a high precision, as a reference for elementary functions.
+fn reference(x: &Float, f: impl Fn(&Float) -> Float) -> Rational {
+    let mut x = x.clone();
+    x.set_prec(1024);
+    f(&x).to_rational()
+}
+
+#[test]
+fn elementary_functions_compute_at_claimed_precision() {
+    // exp of a small argument claims more bits than its input has, and must
+    // compute them: exp(2^-100) at 164 bits is 1 + 2^-100, not 1.
+    let x = Float::from_rational_round(&pow2(-100), 64, RoundingDirection::Nearest);
+    let r = x.exp();
+    assert_eq!(r.prec(), 164);
+    assert_eq!(r.to_rational() - Rational::one(), pow2(-100));
+
+    let x = Float::from_rational_round(&(pow2(-10) + pow2(-70)), 64, RoundingDirection::Nearest);
+    let r = x.exp();
+    assert_eq!(r.prec(), 74);
+    assert!(relative_error_units(&r, &exp_taylor(&x.to_rational())) < Rational::one());
+
+    let x = Float::with_val(53, 2);
+    let r = x.sqrt();
+    assert_eq!(r.prec(), 54);
+    assert!(relative_error_units(&r, &reference(&x, Float::sqrt)) < Rational::one());
+
+    let log = Float::log as fn(&Float) -> Float;
+    let tanh = Float::tanh as fn(&Float) -> Float;
+    for (x, f, prec) in [
+        (dyadic(3, 200), log, 72),
+        (dyadic(5, -100), log, 71),
+        (Float::with_val(64, 20), tanh, 80),
+        (Float::with_val(64, 3), tanh, 71),
+    ] {
+        let r = f(&x);
+        assert_eq!(r.prec(), prec);
+        let error = relative_error_units(&r, &reference(&x, f));
+        assert!(error < 2, "f({x}) = {r} is off by {error} units");
+    }
+}
+
+#[test]
+fn tracked_exp_of_small_argument_keeps_its_value() {
+    let x = Float::from_rational_round(&pow2(-100), 64, RoundingDirection::Nearest);
+    let exact = exp_taylor(&x.to_rational());
+
+    let r = ErrorPropagatingFloat::new_with_absolute_error(x.clone(), 0.).exp();
+    let error = (r.get_num().to_rational() - &exact).abs();
+    assert!(error.to_f64() <= r.get_absolute_error());
+    let m1 = r - &ErrorPropagatingFloat::new_with_absolute_error(Float::with_val(64, 1), 0.);
+    assert_ne!(m1.get_num().to_rational(), Rational::zero());
+    let error = (m1.get_num().to_rational() - (exact.clone() - Rational::one())).abs();
+    assert!(error.to_f64() <= m1.get_absolute_error());
+
+    let radius = Float::from_rational_round(&pow2(-110), 64, RoundingDirection::Nearest);
+    let ball = RealBall::new(x, radius).exp();
+    assert!(ball.lower_bound().to_rational() > Rational::one());
+    assert!(ball.lower_bound().to_rational() < exact);
+    assert!(ball.upper_bound().to_rational() > exact);
+}
+
+#[test]
+fn powf_rounds_only_the_result() {
+    // The result has 84 bits; rounding the base to 84 bits first would give 1.
+    let x = Float::from_rational_round(
+        &(Rational::one() + pow2(-90)),
+        100,
+        RoundingDirection::Nearest,
+    );
+    let r = x.powf(&Float::with_val(100, 65536));
+    assert_eq!(r.prec(), 84);
+    assert_eq!(r.to_rational(), Rational::one() + pow2(-74));
+
+    for (base, prec, e, result_prec) in [(1.1, 200, 1000i64, 191), (0.7, 200, -3000, 189)] {
+        let x = Float::with_val(prec, base);
+        let r = x.powf(&Float::with_val(prec, e));
+        assert_eq!(r.prec(), result_prec);
+        let exact = x.to_rational().pow(e.unsigned_abs());
+        let exact = if e < 0 { exact.inv() } else { exact };
+        assert!(relative_error_units(&r, &exact) < Rational::one());
+    }
+
+    // Here the result has more bits than the base, which must be computed and
+    // not padded: if r = 10^(1/8) (1 + d), then r^8 = 10 (1 + 8 d + O(d^2)).
+    let r = Float::with_val(53, 10).powf(&Float::with_val(53, 0.125));
+    assert_eq!(r.prec(), 56);
+    let d =
+        (r.to_rational().pow(8) / Rational::from(10) - Rational::one()).abs() / Rational::from(8);
+    assert!(d * pow2(56) < 2);
+}
+
+/// `x != 0` rounded to the nearest number with `prec` significant bits.
+fn round_to_bits(x: &Rational, prec: u32) -> Rational {
+    let a = x.abs();
+    let mut e = a.to_f64().log2().floor() as i64;
+    while pow2(e) > a {
+        e -= 1;
+    }
+    while pow2(e + 1) <= a {
+        e += 1;
+    }
+    let ulp = pow2(e + 1 - prec as i64);
+    let r = Rational::from((a / ulp.clone()).round_to_nearest_integer()) * ulp;
+    if x.is_negative() { -r } else { r }
+}
+
+#[test]
+fn lowered_exp_is_correctly_rounded() {
+    // exp(x) for |x| in [32, 64) at 130 bits has 125 bits, which astro stores
+    // in 128 bits: computing at that storage size leaves too few guard bits
+    // to round correctly to 125 bits.
+    let example = Integer::from_str("1104845570763379572331484618928217185129").unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        Integer::from(state >> 1)
+    };
+    let mantissas = (0..100).map(|_| {
+        // 2^129 <= m < 2^130
+        Integer::from(2).pow(129) + next() * Integer::from(2).pow(66) + next()
+    });
+    for (i, m) in std::iter::once(example).chain(mantissas).enumerate() {
+        let x = Rational::from(m) * pow2(-124);
+        let x = if i % 2 == 1 { -x } else { x };
+        let x = Float::from_rational_round(&x, 130, RoundingDirection::Nearest);
+        let r = x.exp();
+        assert_eq!(r.prec(), 125);
+        let exact = round_to_bits(&reference(&x, Float::exp), 125);
+        assert_eq!(r.to_rational(), exact, "exp({x}) is not correctly rounded");
+    }
+}
+
+#[test]
+fn powf_cost_follows_result_precision() {
+    // The result has 44 bits, so the base's other 299956 bits barely matter:
+    // they must not be carried through ln and exp.
+    let e = Float::with_val(53, 1000.3);
+    let start = std::time::Instant::now();
+    let r = Float::with_val(300_000, 1.1).powf(&e);
+    let elapsed = start.elapsed();
+    assert_eq!(r.prec(), 44);
+    let mut e_ref = e.clone();
+    e_ref.set_prec(1024);
+    let exact = Float::with_val(1024, 1.1).powf(&e_ref).to_rational();
+    assert!(relative_error_units(&r, &exact) < Rational::one());
+    assert!(elapsed.as_secs_f64() < 1., "1.1^1000.3 took {elapsed:?}");
 }
 
 #[cfg(feature = "bincode")]
