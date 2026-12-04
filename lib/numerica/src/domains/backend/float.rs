@@ -963,26 +963,83 @@ mod astro {
             self.value.sign().is_some_and(|s| s.is_negative())
         }
 
+        /// Convert to the nearest `f64`, with ties to even, like MPFR's
+        /// `mpfr_get_d` in round-to-nearest mode.
+        ///
+        /// The significand is read from the binary limbs. Astro's decimal
+        /// output has only as many digits as the limbs hold (10 for a single
+        /// 32-bit limb, 20 for 64 bits), so parsing it loses digits of a short
+        /// number on 32-bit targets and rounds twice on every target.
         pub fn to_f64(&self) -> f64 {
             if self.value.is_nan() {
-                f64::NAN
-            } else if self.value.is_inf_pos() {
-                f64::INFINITY
-            } else if self.value.is_inf_neg() {
-                f64::NEG_INFINITY
-            } else if self.value.is_zero() {
-                if self.is_sign_negative() { -0.0 } else { 0.0 }
-            } else {
-                format_value(&self.value, Radix::Dec)
-                    .parse::<f64>()
-                    .unwrap_or_else(|_| {
-                        if self.is_sign_negative() {
-                            f64::NEG_INFINITY
-                        } else {
-                            f64::INFINITY
-                        }
-                    })
+                return f64::NAN;
             }
+            let sign = if self.is_sign_negative() {
+                1u64 << 63
+            } else {
+                0
+            };
+            if self.value.is_inf() {
+                return f64::from_bits(sign | 0x7ff0_0000_0000_0000);
+            }
+            // The value is integer(words) * 2^(exponent - words.len() * WORD_BIT_SIZE).
+            let Some((words, _, _, exponent, _)) = self.value.as_raw_parts() else {
+                return f64::NAN;
+            };
+            let Some(top) = words.iter().rposition(|&word| word != 0) else {
+                return f64::from_bits(sign);
+            };
+
+            // Gather the 128 bits below the top of the highest nonzero limb;
+            // `sticky` records a nonzero bit further down.
+            const WORD_BITS: usize = astro_float::WORD_BIT_SIZE;
+            const GATHERED: usize = 128 / WORD_BITS;
+            let mut significand = 0u128;
+            for offset in 0..GATHERED {
+                let word = top.checked_sub(offset).map_or(0, |index| words[index]);
+                significand |= u128::from(word) << (128 - WORD_BITS * (offset + 1));
+            }
+            let sticky = top >= GATHERED && words[..=top - GATHERED].iter().any(|&word| word != 0);
+            let leading = significand.leading_zeros();
+            let significand = significand << leading;
+
+            // Now |value| = (significand + sticky part) * 2^(e - 128) lies in [2^(e - 1), 2^e).
+            let e = i64::from(exponent)
+                - ((words.len() - 1 - top) * WORD_BITS) as i64
+                - i64::from(leading);
+            if e > 1024 {
+                return f64::from_bits(sign | 0x7ff0_0000_0000_0000);
+            }
+            // A normal f64 keeps 53 bits; a subnormal one keeps the bits down to 2^-1074.
+            let normal = e > -1022;
+            let kept = if normal { 53 } else { e + 1074 };
+            if kept < 0 {
+                return f64::from_bits(sign);
+            }
+            let dropped = (128 - kept) as u32;
+            let (mut quotient, remainder, half) = if dropped == 128 {
+                (0, significand, 1u128 << 127)
+            } else {
+                (
+                    significand >> dropped,
+                    significand & ((1u128 << dropped) - 1),
+                    1u128 << (dropped - 1),
+                )
+            };
+            if remainder > half || (remainder == half && (sticky || quotient & 1 == 1)) {
+                quotient += 1;
+            }
+            // A normal quotient includes the leading bit, so adding it to the
+            // exponent field less one also carries a round-up into the next
+            // binade (and into infinity from the largest one). A subnormal
+            // quotient is the bit pattern itself, including the carry to the
+            // smallest normal number.
+            let bits = if normal {
+                (((e + 1021) as u64) << 52) + quotient as u64
+            } else {
+                quotient as u64
+            };
+            f64::from_bits(sign | bits)
         }
 
         pub fn abs(self) -> Self {
@@ -1845,6 +1902,201 @@ mod astro {
 
         fn div(self, rhs: MultiPrecisionFloat) -> Self::Output {
             MultiPrecisionFloat::with_val(rhs.prec, self) / rhs
+        }
+    }
+
+    #[cfg(test)]
+    mod to_f64_tests {
+        use super::*;
+
+        /// The float with the exact value `mantissa * 2^exponent`.
+        fn dyadic(prec: u32, negative: bool, mantissa: u128, exponent: i64) -> MultiPrecisionFloat {
+            let shift = mantissa.leading_zeros();
+            let bytes = (mantissa << shift).to_be_bytes();
+            let length = 16 - (mantissa.trailing_zeros() + shift) as usize / 8;
+            let mut significand = bytes[..length].to_vec();
+            significand.reverse();
+            MultiPrecisionFloat::from_binary_parts(
+                prec,
+                negative,
+                exponent + 128 - i64::from(shift),
+                &significand,
+            )
+            .unwrap()
+        }
+
+        fn splitmix(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        #[test]
+        fn to_f64_is_exact_for_short_floats_on_every_word_size() {
+            // One 32-bit limb prints as 10 decimal digits; these values need more.
+            for (prec, x) in [
+                (32, 1234567890.5),
+                (32, 1. + 2f64.powi(-31)),
+                (32, 1. - 2f64.powi(-32)),
+                (25, f64::from_bits(0x3bb0_0000_1000_0000)),
+                (24, 0.1f32 as f64),
+                (24, 16777215.),
+                (3, 0.625 * 2f64.powi(-900)),
+                (1, 2f64.powi(-1000)),
+            ] {
+                for sign in [1., -1.] {
+                    let x = sign * x;
+                    assert_eq!(
+                        MultiPrecisionFloat::with_val(prec, x).to_f64().to_bits(),
+                        x.to_bits(),
+                        "{x:e} at {prec} bits"
+                    );
+                }
+            }
+
+            // Every double survives a round trip at any precision that holds it.
+            let mut state = 0x5eed;
+            for _ in 0..20_000 {
+                let bits = splitmix(&mut state);
+                let x = f64::from_bits(bits);
+                if !x.is_finite() {
+                    continue;
+                }
+                // Keep 1..=53 leading bits of the significand.
+                let kept = 1 + (splitmix(&mut state) % 53) as u32;
+                let x = f64::from_bits(bits & !((1u64 << (53 - kept)) - 1));
+                if x.is_subnormal() || x == 0. {
+                    continue;
+                }
+                for prec in [kept, 32, 53, 64, 65, 96, 128, 200] {
+                    if prec >= kept {
+                        assert_eq!(
+                            MultiPrecisionFloat::with_val(prec, x).to_f64().to_bits(),
+                            x.to_bits(),
+                            "{x:e} at {prec} bits"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn to_f64_rounds_to_nearest_even() {
+            let one = 1u128 << 53;
+            for prec in [54, 64, 96, 128, 192] {
+                for k in 0..64u128 {
+                    // 1 + k * 2^-53 lies halfway between two doubles for odd k.
+                    let expected =
+                        f64::from_bits(1f64.to_bits() + (k / 2) as u64 + (k % 4 == 3) as u64);
+                    for negative in [false, true] {
+                        let expected = if negative { -expected } else { expected };
+                        let value = dyadic(prec, negative, one + k, -53);
+                        assert_eq!(value.to_f64().to_bits(), expected.to_bits(), "k = {k}");
+                    }
+                }
+            }
+
+            // One unit in the last place above or below a tie is not a tie.
+            for prec in [64u32, 96, 128, 192, 256] {
+                let pad = prec.min(128) - 54;
+                for k in [1u128, 3, 5, 7, 9, 11, 0x000f_ffff_ffff_ffff_u128 * 2 + 1] {
+                    let tie = (one + k) << pad;
+                    let below = f64::from_bits(1f64.to_bits() + (k / 2) as u64);
+                    let above = f64::from_bits(below.to_bits() + 1);
+                    let exponent = -53 - i64::from(pad);
+                    assert_eq!(dyadic(prec, false, tie + 1, exponent).to_f64(), above);
+                    assert_eq!(dyadic(prec, false, tie - 1, exponent).to_f64(), below);
+                }
+            }
+
+            // Bits beyond the gathered limbs still break a tie.
+            let tie = dyadic(600, false, one + 3, -53);
+            let tiny = MultiPrecisionFloat::with_val(600, 2f64.powi(-550));
+            assert_eq!(tie.clone().to_f64(), 1. + 2f64.powi(-51));
+            assert_eq!((tie.clone() + &tiny).to_f64(), 1. + 2f64.powi(-51));
+            assert_eq!((tie - &tiny).to_f64(), 1. + 2f64.powi(-52));
+            let tie = dyadic(600, false, one + 1, -53);
+            assert_eq!(tie.clone().to_f64(), 1.);
+            assert_eq!((tie.clone() + &tiny).to_f64(), 1. + 2f64.powi(-52));
+            assert_eq!((tie - &tiny).to_f64(), 1.);
+        }
+
+        #[test]
+        fn to_f64_matches_integer_rounding_of_wide_significands() {
+            // `u128 as f64` rounds to nearest even; scaling by a power of two is exact here.
+            let mut state = 0xf10a7;
+            for _ in 0..20_000 {
+                let bits = 54 + (splitmix(&mut state) % 75) as u32;
+                let raw =
+                    (u128::from(splitmix(&mut state)) << 64) | u128::from(splitmix(&mut state));
+                let mantissa = (raw >> (128 - bits)) | (1u128 << (bits - 1));
+                let exponent = (splitmix(&mut state) % 400) as i64 - 200 - i64::from(bits);
+                let expected = mantissa as f64 * 2f64.powi(exponent as i32);
+                for prec in [bits, bits + 1, 128, 160, 256] {
+                    let value = dyadic(prec, false, mantissa, exponent);
+                    assert_eq!(
+                        value.to_f64().to_bits(),
+                        expected.to_bits(),
+                        "{mantissa:#x} * 2^{exponent} at {prec} bits"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn to_f64_handles_the_limits_of_the_double_range() {
+            let max = (1u128 << 53) - 1;
+            for (mantissa, exponent, expected) in [
+                (1u128, -1074i64, f64::from_bits(1)),
+                (1, -1075, 0.), // tie, to even
+                (3, -1076, f64::from_bits(1)),
+                (1, -1076, 0.),
+                (3, -1075, f64::from_bits(2)),   // tie, to even
+                (5, -1075, f64::from_bits(2)),   // tie, to even
+                (max, -1075, f64::MIN_POSITIVE), // rounds up to the smallest normal
+                (1, -1022, f64::MIN_POSITIVE),
+                (max, -1074, f64::from_bits(max as u64)), // the top of the lowest normal binade
+                (max, 971, f64::MAX),
+                ((1u128 << 55) - 3, 969, f64::MAX), // a quarter of an ulp above
+                ((1u128 << 54) - 1, 970, f64::INFINITY), // tie, away to the even infinity
+                (1, 1024, f64::INFINITY),
+                (1, 5000, f64::INFINITY),
+                (1, -5000, 0.),
+            ] {
+                for prec in [64u32, 128] {
+                    for negative in [false, true] {
+                        let expected: f64 = if negative { -expected } else { expected };
+                        let value = dyadic(prec, negative, mantissa, exponent);
+                        assert_eq!(
+                            value.to_f64().to_bits(),
+                            expected.to_bits(),
+                            "{mantissa} * 2^{exponent}"
+                        );
+                    }
+                }
+            }
+            for prec in [1, 24, 53, 128] {
+                for x in [0., -0., f64::INFINITY, f64::NEG_INFINITY] {
+                    assert_eq!(
+                        MultiPrecisionFloat::with_val(prec, x).to_f64().to_bits(),
+                        x.to_bits()
+                    );
+                }
+                assert!(
+                    MultiPrecisionFloat::with_val(prec, f64::NAN)
+                        .to_f64()
+                        .is_nan()
+                );
+                // Astro's own subnormals are far below the double range.
+                let tiny = MultiPrecisionFloat {
+                    value: BigFloat::min_positive(prec as usize),
+                    prec,
+                };
+                assert_eq!(tiny.to_f64().to_bits(), 0f64.to_bits());
+                assert_eq!((-tiny).to_f64().to_bits(), (-0f64).to_bits());
+            }
         }
     }
 
