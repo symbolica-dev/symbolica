@@ -481,6 +481,12 @@ impl<T: Clone> ExpressionEvaluator<T> {
     }
 
     /// Evaluate the expression evaluator and write the results in `out`.
+    ///
+    /// Returns an error if the number of parameters or outputs is wrong, if the evaluator
+    /// contains an instruction that is not supported in a ring (non-integer powers, builtin
+    /// functions or external functions), or if an inversion fails. For lane rings such as
+    /// [Zp64x4](crate::domains::finite_field::Zp64x4), an inversion fails if any lane is not
+    /// invertible.
     #[inline]
     pub fn try_evaluate_in_ring<R: Ring<Element = T>>(
         &mut self,
@@ -567,7 +573,26 @@ impl<T: Clone> ExpressionEvaluator<T> {
 
     /// Evaluate the expression evaluator and write the results in `out`.
     ///
-    /// # Example
+    /// # Panics
+    ///
+    /// Panics if [Self::try_evaluate_in_ring] returns an error, for example if an inversion
+    /// fails. Use [Self::try_evaluate_in_ring] to handle such errors.
+    ///
+    /// # Lane rings
+    ///
+    /// Lane rings such as [Zp64x4](crate::domains::finite_field::Zp64x4) and
+    /// [Zp64x8](crate::domains::finite_field::Zp64x8) evaluate several sample points at once,
+    /// one per lane (with SIMD if AVX2 is enabled at compile time). Two limitations apply:
+    /// - Conditionals (`if`) branch on [Ring::is_zero], which is true only if every lane is
+    ///   zero, so they give **silently wrong results** for lanes whose condition differs from
+    ///   the others.
+    /// - An inversion fails for all lanes if any lane is not invertible (zero, for a prime
+    ///   modulus), so this function panics even if the other lanes are fine.
+    ///   [Self::try_evaluate_in_ring] returns an error instead.
+    ///
+    /// See [Zp64Lanes](crate::domains::finite_field::Zp64Lanes).
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -577,6 +602,29 @@ impl<T: Clone> ExpressionEvaluator<T> {
     /// let mut out = vec![ring.zero()];
     /// evaluator.evaluate_in_ring(&[ring.nth(2.into())], &mut out, &ring);
     /// assert_eq!(out, vec![ring.nth(4.into())]);
+    /// ```
+    ///
+    /// Evaluate at four sample points at once in a lane ring:
+    /// ```
+    /// use symbolica::domains::finite_field::{FiniteFieldCore, Zp64, Zp64x4};
+    /// use symbolica::prelude::*;
+    ///
+    /// let field = Zp64::new(18446744073709551557);
+    /// let lanes = Zp64x4::from_field(field.clone());
+    /// let evaluator = parse!("x^2 + 1/(2*x)")
+    ///     .evaluator(&[parse!("x")])
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// // evaluate at x = 1, 2, 3, 4 at once
+    /// let mut lane_evaluator = evaluator.clone().map_to_ring(&lanes).unwrap();
+    /// let r = lane_evaluator.evaluate_single_in_ring(&[lanes.to_element([1, 2, 3, 4])], &lanes);
+    ///
+    /// let mut scalar_evaluator = evaluator.map_to_ring(&field).unwrap();
+    /// for (i, x) in [1, 2, 3, 4].into_iter().enumerate() {
+    ///     let expected = scalar_evaluator.evaluate_single_in_ring(&[field.to_element(x)], &field);
+    ///     assert_eq!(r.lane(i), expected);
+    /// }
     /// ```
     #[inline]
     pub fn evaluate_in_ring<R: Ring<Element = T>>(

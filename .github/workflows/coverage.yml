@@ -29,3 +29,17 @@ jobs:
           slug: symbolica-dev/symbolica
           files: codecov.json
           fail_ci_if_error: true
+
+  # The AVX2 kernels of the finite field lanes are only compiled with AVX2 enabled at compile
+  # time, which the coverage job above does not do.
+  avx2-lanes:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -C target-feature=+avx2
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: rustup update stable
+      - name: Test the AVX2 backend of the finite field lanes
+        run: cargo test -p numerica --lib finite_field::lanes

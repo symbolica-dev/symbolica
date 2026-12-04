@@ -953,6 +953,10 @@ pub trait AtomCore: private::Sealed + Sized {
     /// All variables and all user functions that do not have an evaluation hook,
     /// must occur in the map.
     ///
+    /// In lane rings such as [Zp64x4](crate::domains::finite_field::Zp64x4), `if(cond, a, b)`
+    /// takes one branch for all lanes, depending on whether `cond` is zero in every lane; see
+    /// [Zp64Lanes](crate::domains::finite_field::Zp64Lanes).
+    ///
     /// # Example
     ///
     /// ```
