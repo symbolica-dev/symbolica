@@ -49,13 +49,13 @@ fn automatic_selects_the_expected_method() {
             assert!(stats.probes <= budget, "{case}");
             // Each selection path stops after exactly `max_probes` calls.
             for limit in [1, 3, 5] {
-                let calls = Cell::new(0);
+                let calls = Calls::new();
                 let (result, _) = try_reconstruct::<Fraction, _>(
                     &settings.clone().max_degree(degree).max_probes(limit),
                     &field,
                     vars.clone(),
                     |f, p| {
-                        calls.set(calls.get() + 1);
+                        calls.add();
                         ratio(&n, &d)(f, p)
                     },
                 );
@@ -105,7 +105,7 @@ fn reconstruction_stays_within_known_probe_budgets() {
     let automatic = |degree| settings().initial_degree_bound(degree);
     // (variables, numerator, denominator, settings, probes at most)
     #[rustfmt::skip]
-    let rows: [(&[&str], &str, &str, Reconstructor, usize); 15] = [
+    let rows: [(&[&str], &str, &str, Settings, usize); 15] = [
         // Smirnov–Zeng, arXiv:2409.19099, Eq. (28) in the order (y, d). Their
         // Table 2 has 509 probes for balanced Zippel and 306 with the separated
         // denominator: 31 for the first slice, 62 for the first row, 30 for
@@ -159,7 +159,7 @@ fn strategies_save_probes() {
     // (variables, numerator, denominator, [cheaper, dearer] settings, probes
     // saved at least, whether the cheaper count starts after selection)
     #[rustfmt::skip]
-    let rows: [(&[&str], &str, &str, [Reconstructor; 2], usize, bool); 7] = [
+    let rows: [(&[&str], &str, &str, [Settings; 2], usize, bool); 7] = [
         // Pruned Cuyt–Lee finishes the homogeneous parts with few unknowns first.
         (XYZ, "(1+x+y+z)^6", "1", pruning.clone(), 1, false),
         (XYZ, "(1+x)^8+y^8+z^8", "1", pruning.clone(), 1, false),
@@ -179,7 +179,7 @@ fn strategies_save_probes() {
     ];
     for (names, num, den, [cheaper, dearer], saving, after_selection) in rows {
         for seed in SEEDS {
-            let run = |settings: &Reconstructor| {
+            let run = |settings: &Settings| {
                 let settings = settings.clone().seed(seed);
                 let stats = assert_reconstructs_ratio(&field, &vars(names), num, den, &settings);
                 let case = format!("{num}/{den}, seed {seed}: {stats:?}");
@@ -227,8 +227,11 @@ fn row_support_reuse_saves_probes() {
 
 #[test]
 fn outputs_share_probe_points_for_the_same_seed() {
-    // Functions with the same variables and settings are sampled at mostly the
-    // same points, so an oracle computing several outputs at once can cache them.
+    // Sample points are keyed by their role, not drawn in sequence. Functions
+    // with the same variables and settings are therefore sampled at the same
+    // points while their reconstructions take the same steps: here every point
+    // of the cheaper output is a point of the other one, so an oracle computing
+    // several outputs at once can cache them.
     let field = field();
     let xyz = vars(XYZ);
     let n = [
@@ -236,34 +239,36 @@ fn outputs_share_probe_points_for_the_same_seed() {
         poly(&field, &xyz, "(x+2*y+3*z+5)^5+1"),
     ];
     let d = poly(&field, &xyz, "(x+y+2*z+7)^2");
-    for seed in SEEDS {
-        for order in [[0, 1], [1, 0]] {
-            let mut cache = HashMap::new();
-            let mut requests = [0; 2];
-            for output in order {
-                let (result, stats) = reconstruct(
-                    &field,
-                    &xyz,
-                    |f, p| {
-                        requests[output] += 1;
-                        let values = cache
-                            .entry(p.to_vec())
-                            .or_insert_with(|| n.each_ref().map(|n| ratio(n, &d)(f, p)));
-                        values[output]
-                    },
-                    &settings()
-                        .method(BalancedZippel)
-                        .seed(seed)
-                        .initial_degree_bound(32),
+    for method in [BalancedZippel, CuytLee, CuytLeePruned, HuMonagan] {
+        for seed in SEEDS {
+            for order in [[0, 1], [1, 0]] {
+                let mut cache = HashMap::new();
+                let mut requests = [0; 2];
+                for output in order {
+                    let (result, stats) = reconstruct(
+                        &field,
+                        &xyz,
+                        |f, p| {
+                            requests[output] += 1;
+                            let values = cache
+                                .entry(p.to_vec())
+                                .or_insert_with(|| n.each_ref().map(|n| ratio(n, &d)(f, p)));
+                            values[output]
+                        },
+                        &settings()
+                            .method(method)
+                            .seed(seed)
+                            .initial_degree_bound(32),
+                    );
+                    assert_eq!(result, fraction(&n[output], &d));
+                    assert_eq!(stats.probes, requests[output]);
+                }
+                assert_eq!(
+                    cache.len(),
+                    requests[0].max(requests[1]),
+                    "{method:?}, seed {seed}, order {order:?}: {requests:?} requests"
                 );
-                assert_eq!(result, fraction(&n[output], &d));
-                assert_eq!(stats.probes, requests[output]);
             }
-            let hits = requests.iter().sum::<usize>() - cache.len();
-            assert!(
-                hits * 5 > requests[0] * 3,
-                "seed {seed}, order {order:?}: {requests:?} requests, {hits} hits"
-            );
         }
     }
     // Over Q, the images modulo the same primes share points as well.
@@ -290,8 +295,11 @@ fn outputs_share_probe_points_for_the_same_seed() {
         assert!(stats.support_reuses >= 3, "{stats:?}");
         assert!(stats.primes <= 32, "{stats:?}");
     }
-    let hits = requests.iter().sum::<usize>() - cache.len();
-    assert!(hits > requests[0] / 2, "{requests:?} requests, {hits} hits");
+    assert_eq!(
+        cache.len(),
+        requests[0].max(requests[1]),
+        "{requests:?} requests"
+    );
 }
 
 /// One attempt, in which a separation hypothesis was rejected.
@@ -316,7 +324,7 @@ fn rejected_hypotheses_fall_back() {
     // (variables, numerator, denominator, variables of `h`, settings, what must happen)
     // The probe caps are the limits these scenarios were written with.
     #[rustfmt::skip]
-    let rows: [(&[&str], &str, &str, &[usize], Reconstructor, Witness); 14] = [
+    let rows: [(&[&str], &str, &str, &[usize], Settings, Witness); 14] = [
         // The degree profile at the first y loses four degrees in x, and the
         // monomial factors learned there are wrong.
         (XY, "x^2+h*x^6", "y^3*(x+2)", &[1], with(CuytLeePruned).initial_degree_bound(16),
@@ -376,22 +384,62 @@ fn rejected_hypotheses_fall_back() {
     }
 }
 
+/// The keyed sample streams of the implementation (`src/poly/reconstruction/keys.rs`),
+/// written out again: SplitMix64 words, keys that absorb one word at a time,
+/// and uniform nonzero residues by rejection.
+mod keyed_stream {
+    const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+    fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn with(key: u64, word: u64) -> u64 {
+        mix(key.wrapping_add(GAMMA) ^ mix(word))
+    }
+
+    fn nonzero(key: u64, prime: u64, index: u64) -> u64 {
+        let n = prime - 1;
+        let excess = (u64::MAX % n + 1) % n;
+        let mut state = with(key, index);
+        loop {
+            state = state.wrapping_add(GAMMA);
+            let word = mix(state);
+            if word <= u64::MAX - excess {
+                return word % n + 1;
+            }
+        }
+    }
+
+    /// The coordinates of the main anchor of the first attempt, in the
+    /// caller's variable order.
+    pub fn first_anchor(seed: u64, prime: u64, variables: usize) -> Vec<u64> {
+        let root = with(with(0, seed), prime);
+        let anchor = with(with(root, u64::from_be_bytes(*b"anchor\0\0")), 0);
+        (0..variables as u64)
+            .map(|i| nonzero(anchor, prime, i))
+            .collect()
+    }
+}
+
 #[test]
 fn a_failed_first_survey_falls_back_to_a_consistent_anchor() {
-    use symbolica::rand::rngs::StdRng;
     // The denominator has a pole plane through the first survey anchor in z,
     // so every probe of the first-variable survey is a pole, while the
     // last-variable pilots are usable. No oracle query reveals that anchor
-    // before the survey, so the test derives it from the implementation's
-    // random stream: the first three draws for the seed.
+    // before the survey, so the test derives it from the keyed stream of the
+    // implementation, written out again. The test thereby also pins the
+    // derivation of the sample points.
     let field = field();
     let vars = vars(XYZ);
     let n = poly(&field, &vars, "x+y+z+1");
     let z = poly(&field, &vars, "z");
     for seed in SEEDS {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let anchor: Vec<_> = (0..3)
-            .map(|_| field.to_element(rng.random_range(1..field.get_prime())))
+        let anchor: Vec<_> = keyed_stream::first_anchor(seed, field.get_prime(), 3)
+            .into_iter()
+            .map(|x| field.to_element(x))
             .collect();
         let d = (&z - &z.constant(anchor[2])) * &poly(&field, &vars, "x-y+z+5");
         let settings = settings().seed(seed).initial_degree_bound(8);

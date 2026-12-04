@@ -1,11 +1,16 @@
 //! Balanced Zippel reconstruction (Smirnov–Zeng, arXiv:2409.19099, Sect. 2.5).
 //!
 //! The function is reconstructed one variable at a time. A univariate row along
-//! the first variable gives the start; for each further variable `x_k`, rows
-//! along `x_k` at points whose earlier coordinates are powers of a random base
-//! are scaled to the previous result and lifted by transposed Vandermonde
-//! solves, one per coefficient of `x_k`. The degrees and exponents of the first
-//! row of a stage predict the later rows (`degree_row`).
+//! the first variable through a random anchor gives the start; for each further
+//! variable `x_k`, rows along `x_k` at points whose earlier coordinates are
+//! powers of the anchor's are scaled to the previous result and lifted by
+//! transposed Vandermonde solves, one per coefficient of `x_k`. The degrees and
+//! exponents of the first row of a stage predict the later rows (`degree_row`).
+//!
+//! Using the anchor as the base of the powers makes the first row of every
+//! stage the line through the anchor along `x_k`: the slice that `Automatic`
+//! already reconstructed there, and the same line for every reconstruction that
+//! starts at this anchor.
 //!
 //! The separated variant assumes that the denominator is `g(x_1..x_{n-1}) h(x_n)`:
 //! the rows along the last variable then share their denominator. When the
@@ -14,10 +19,12 @@
 use super::*;
 use super::{
     automatic::DegreeProfile,
-    context::{Context, evaluate, univariate_coefficient},
+    context::{Context, Hook, LineSamples, evaluate, univariate_coefficient},
+    keys::Role,
+    univariate::along,
 };
 use crate::domains::{Field, Ring, RingOps};
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::RangeInclusive};
 
 /// The dense-denominator handoff to Cuyt–Lee needs at least this many
 /// variables (tuned empirically).
@@ -85,12 +92,13 @@ impl Context<'_> {
         // oracle.
         let (anchors, mut result) = if let Some(initial) = self.balanced_initial.take() {
             // A rejected prediction may have hidden support on this slice.
-            // Consume it so ordinary fallback chooses a fresh anchor.
+            // Consume it; the ordinary fallback starts a new epoch with a
+            // fresh anchor.
             initial
         } else {
             let anchors = pilot
                 .as_ref()
-                .map_or_else(|| self.random_point(), |p| p.point.clone());
+                .map_or_else(|| self.epoch_point(Role::Anchor), |p| p.point.clone());
             let known = pilot
                 .as_ref()
                 .and_then(|p| evaluate(&p.row, &anchors))
@@ -162,20 +170,15 @@ impl Context<'_> {
                         .mul_coeff(at_anchor),
                 });
             }
-            // At geometric power one, this base reproduces the pilot's fixed
-            // coordinates. Its row can therefore be reused without new probes.
-            let base = if surveyed_rows.get(variable).is_some_and(Option::is_some) {
-                anchors.clone()
-            } else if last && let Some(pilot) = &pilot {
-                pilot.point.clone()
-            } else {
-                self.random_point()
-            };
+            // The anchor is the base of the geometric rows, so row one is the
+            // line through the anchor: a surveyed or pilot slice is reused
+            // without new probes (the pilot's point is the anchor).
+            let base = &anchors;
             let polys = [&result.numerator, &result.denominator];
             let z = polys.iter().map(|p| p.nterms()).max().unwrap();
             let mut nodes = Vec::new();
             for p in polys {
-                let x = monomial_nodes(p, &base, variable);
+                let x = monomial_nodes(p, base, variable);
                 distinct_nonzero(&self.field, &x)?;
                 nodes.push(x);
             }
@@ -185,6 +188,23 @@ impl Context<'_> {
             let mut row_powers = [Vec::new(), Vec::new()];
             let mut completed: [Option<Polynomial>; 2] = [None, None];
             for i in 1..=z {
+                if i == 2
+                    && self.announcing()
+                    && let Some(degrees) = degrees
+                {
+                    self.announce_stage_rows(
+                        StageRows {
+                            variable,
+                            base,
+                            terms: [polys[0].nterms(), polys[1].nterms()],
+                            separate_last: separate && last,
+                            degrees,
+                            min_degrees,
+                            powers: &row_powers,
+                        },
+                        2..=z,
+                    );
+                }
                 let mut point = anchors.clone();
                 for j in 0..variable {
                     point[j] = self.field.pow(&base[j], i as u64);
@@ -331,6 +351,46 @@ impl Context<'_> {
         Ok(result)
     }
 
+    /// Announce the samples of the rows `rows` of a stage of balanced Zippel,
+    /// which come after its first row. Each of them is a row at the degrees
+    /// of the first one (see [`Self::degree_row`]), whose shape depends only
+    /// on how many rows came before it, or needs no probes once the numerator
+    /// of the separated last stage is complete. So the stage reads at least
+    /// these samples unless a row fails.
+    fn announce_stage_rows(&mut self, stage: StageRows<'_>, rows: RangeInclusive<usize>) {
+        let checks = self.settings.verification_points;
+        for i in rows {
+            // The numerator and the denominator are complete once there are
+            // as many rows before this one as they have terms.
+            let complete = stage.terms.map(|terms| i > terms);
+            if stage.separate_last && complete[0] {
+                // Every later row is complete too.
+                break;
+            }
+            // The rows of a complete denominator interpolate the numerator
+            // only, and so, reciprocally, do those of a complete nonzero
+            // numerator; the separated last stage knows its denominator.
+            let reciprocal = !complete[1] && complete[0] && stage.terms[0] > 0;
+            let known_denominator = complete[1] || reciprocal || stage.separate_last;
+            let swap = |(a, b): (u16, u16)| if reciprocal { (b, a) } else { (a, b) };
+            let samples = self
+                .row_plan(
+                    swap(stage.degrees),
+                    swap(stage.min_degrees),
+                    known_denominator,
+                    reciprocal,
+                    stage.powers,
+                )
+                .certain_samples(checks);
+            let mut point = stage.base.to_vec();
+            for (x, base) in point.iter_mut().zip(stage.base).take(stage.variable) {
+                *x = self.field.pow(base, i as u64);
+            }
+            let line = LineSamples::new(self, along(&point, stage.variable));
+            self.announce_line(&line, 0, samples, Hook::BalancedRows);
+        }
+    }
+
     /// The degree profile of the slices along every variable but the last
     /// through `anchors`, where `first` is the slice along the first variable.
     /// Returns the slices too, as first rows of the later stages.
@@ -379,6 +439,25 @@ impl Context<'_> {
             rows,
         ))
     }
+}
+
+/// A stage of balanced Zippel after its first row, which gave the shape of
+/// the later rows (see [`Context::announce_stage_rows`]).
+struct StageRows<'a> {
+    /// The variable of the stage.
+    variable: usize,
+    /// The anchor, whose powers are the earlier coordinates of the rows.
+    base: &'a [Element],
+    /// The terms of the numerator and the denominator of the previous stage.
+    terms: [usize; 2],
+    /// Whether this is the last stage of the separated variant.
+    separate_last: bool,
+    /// The degrees and the lowest degrees of the numerator and the
+    /// denominator of the first row in the variable of the stage.
+    degrees: (u16, u16),
+    min_degrees: (u16, u16),
+    /// The exponents of the first row in the variable of the stage.
+    powers: &'a [Vec<u16>; 2],
 }
 
 /// Lift the `side` (0: numerator, 1: denominator) of the previous stage result

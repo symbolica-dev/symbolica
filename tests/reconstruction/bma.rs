@@ -31,13 +31,10 @@ fn missing_samples_are_retried() {
     let field = field();
     let vars = vars(&["x"]);
     let (n, one) = (poly(&field, &vars, "x^100+1"), poly(&field, &vars, "1"));
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let stats = assert_reconstructs(
         &n,
-        |f, p| {
-            calls.set(calls.get() + 1);
-            (calls.get() != 2).then(|| ratio(&n, &one)(f, p).unwrap())
-        },
+        |f, p| (calls.add() != 2).then(|| ratio(&n, &one)(f, p).unwrap()),
         &settings().method(PolynomialBma),
     );
     assert_eq!((stats.attempts, stats.poles), (2, 1));
@@ -79,12 +76,12 @@ fn a_misleading_zero_sequence_is_checked_at_fresh_points() {
         .unwrap();
     let alpha = field.to_element(u64::from(*generator));
     for seed in [17, 18] {
-        let roots = RefCell::new(Vec::new());
+        let roots = Mutex::new(Vec::new());
         let (result, stats) = reconstruct_as::<Poly>(
             &field,
             &vars,
             |f, p| {
-                let mut roots = roots.borrow_mut();
+                let mut roots = roots.lock().unwrap();
                 if roots.is_empty() {
                     let mut root = p[0];
                     for _ in 0..4 {
@@ -102,7 +99,8 @@ fn a_misleading_zero_sequence_is_checked_at_fresh_points() {
         );
         let x = poly(&field, &vars, "x");
         let n = roots
-            .borrow()
+            .lock()
+            .unwrap()
             .iter()
             .fold(x.one(), |n, r| &n * &(&x - &x.constant(*r)));
         assert_eq!(result, n);

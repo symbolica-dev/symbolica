@@ -1,9 +1,15 @@
 //! The output types of a reconstruction: the implementations of the sealed
-//! traits [`ReconstructionOutput`] and [`OracleOutput`], and the associated
-//! `reconstruct` functions of [`RationalPolynomial`],
-//! [`FactorizedRationalPolynomial`] and [`MultivariatePolynomial`].
+//! traits [`ReconstructionOutput`], and of [`OracleOutput`] and
+//! [`OracleValues`] for the values of a per-point oracle (those for
+//! [`Batched`] are next to it), the associated functions `reconstructor` and
+//! `reconstruct` of [`RationalPolynomial`], [`FactorizedRationalPolynomial`]
+//! and [`MultivariatePolynomial`], and the implementations of the sealed
+//! traits `RationalRing` and `PolynomialRing`, which hold the work that
+//! depends on the coefficient ring.
 //!
-//! Every output is first reconstructed as a rational function with `u16`
+//! The work is the same for one output and for several: a session (see
+//! [`super::session`]) hands every output its own values, and each output is
+//! converted on its own. Every output is first reconstructed as a rational function with `u16`
 //! exponents, in the prime field or over Q. A factorized output then factors
 //! its denominator, and a polynomial output requires a constant denominator.
 //! For a polynomial output, `Automatic` uses `PolynomialBma` where it can run
@@ -14,26 +20,72 @@
 //! call is capped at the largest exponent of `E` (times the number of
 //! variables for the total degree of Cuyt–Lee), and an exponent that still
 //! does not fit fails with `DegreeLimit`.
-use super::driver::{MAX_DEGREE_BOUND, degree_ceiling, reconstruct_in_field};
-use super::hints::{HintedFraction, Hints};
+use super::driver::{FieldOutput, MAX_DEGREE_BOUND, degree_ceiling, field_round};
+use super::hints::{HintedFraction, OutputHints};
+use super::session::{Outcome, Session, check_hinted_outputs};
 use super::*;
 use crate::{
     domains::{
         Field,
-        finite_field::FiniteFieldCore,
         integer::{IntegerRing, Z},
         rational::{Q, Rational, RationalField},
     },
     poly::LexOrder,
 };
 
+/// The hidden method of [`OracleOutput`] for a value at one point: the oracle
+/// is evaluated one point at a time, on this thread or on the threads of
+/// `Reconstructor::cores`.
+macro_rules! per_point_output {
+    () => {
+        fn reconstruct<T, F>(
+            reconstructor: &mut Reconstructor<T>,
+            black_box: F,
+            _: sealed::Token,
+        ) -> std::result::Result<T, ReconstructionError<Self::Error>>
+        where
+            T: ReconstructionOutput,
+            F: FnMut(&Zp64, &[Element]) -> Self + Clone + Send,
+            Self::Error: Send,
+        {
+            reconstructor.reconstruct_points(black_box)
+        }
+    };
+}
+
+/// The hidden method of [`OracleValues`] for the values at one point: the
+/// oracle is evaluated one point at a time, on this thread or on the threads
+/// of `Reconstructor::cores`.
+macro_rules! per_point_values {
+    () => {
+        fn reconstruct_multiple<T, F>(
+            reconstructor: &mut Reconstructor<T>,
+            black_box: F,
+            _: sealed::Token,
+        ) -> std::result::Result<
+            Vec<std::result::Result<T, ReconstructionError>>,
+            ReconstructionError<Self::Error>,
+        >
+        where
+            T: ReconstructionOutput,
+            F: FnMut(&Zp64, &[Element]) -> Self + Clone + Send,
+            Self::Error: Send,
+        {
+            reconstructor.reconstruct_multiple_points(black_box)
+        }
+    };
+}
+
 impl sealed::Sealed for Option<Element> {}
 
 impl OracleOutput for Option<Element> {
     type Error = Infallible;
+    per_point_output!();
+}
 
-    fn into_result(self, _: sealed::Token) -> std::result::Result<Option<Element>, Infallible> {
-        Ok(self)
+impl sealed::PointOutput for Option<Element> {
+    fn into_result(self) -> std::result::Result<OracleValue<Element>, Infallible> {
+        Ok(self.map_or(OracleValue::Unusable, OracleValue::Value))
     }
 }
 
@@ -41,22 +93,151 @@ impl<E> sealed::Sealed for std::result::Result<Option<Element>, E> {}
 
 impl<E> OracleOutput for std::result::Result<Option<Element>, E> {
     type Error = E;
+    per_point_output!();
+}
 
-    fn into_result(self, _: sealed::Token) -> Self {
+impl<E> sealed::PointOutput for std::result::Result<Option<Element>, E> {
+    fn into_result(self) -> std::result::Result<OracleValue<Element>, E> {
+        self.map(|value| value.map_or(OracleValue::Unusable, OracleValue::Value))
+    }
+}
+
+impl sealed::Sealed for OracleValue<Element> {}
+
+impl OracleOutput for OracleValue<Element> {
+    type Error = Infallible;
+    per_point_output!();
+}
+
+impl sealed::PointOutput for OracleValue<Element> {
+    fn into_result(self) -> std::result::Result<OracleValue<Element>, Infallible> {
+        Ok(self)
+    }
+}
+
+impl<E> sealed::Sealed for std::result::Result<OracleValue<Element>, E> {}
+
+impl<E> OracleOutput for std::result::Result<OracleValue<Element>, E> {
+    type Error = E;
+    per_point_output!();
+}
+
+impl<E> sealed::PointOutput for std::result::Result<OracleValue<Element>, E> {
+    fn into_result(self) -> Self {
+        self
+    }
+}
+
+impl sealed::Sealed for ValueVector {}
+
+impl OracleValues for ValueVector {
+    type Error = Infallible;
+    per_point_values!();
+}
+
+impl sealed::PointValues for ValueVector {
+    fn into_values(self) -> std::result::Result<OracleValue<ValueVector>, Infallible> {
+        Ok(OracleValue::Value(self))
+    }
+}
+
+impl<E> sealed::Sealed for std::result::Result<ValueVector, E> {}
+
+impl<E> OracleValues for std::result::Result<ValueVector, E> {
+    type Error = E;
+    per_point_values!();
+}
+
+impl<E> sealed::PointValues for std::result::Result<ValueVector, E> {
+    fn into_values(self) -> std::result::Result<OracleValue<ValueVector>, E> {
+        self.map(OracleValue::Value)
+    }
+}
+
+impl sealed::Sealed for Option<ValueVector> {}
+
+impl OracleValues for Option<ValueVector> {
+    type Error = Infallible;
+    per_point_values!();
+}
+
+impl sealed::PointValues for Option<ValueVector> {
+    fn into_values(self) -> std::result::Result<OracleValue<ValueVector>, Infallible> {
+        Ok(self.map_or(OracleValue::Unusable, OracleValue::Value))
+    }
+}
+
+impl<E> sealed::Sealed for std::result::Result<Option<ValueVector>, E> {}
+
+impl<E> OracleValues for std::result::Result<Option<ValueVector>, E> {
+    type Error = E;
+    per_point_values!();
+}
+
+impl<E> sealed::PointValues for std::result::Result<Option<ValueVector>, E> {
+    fn into_values(self) -> std::result::Result<OracleValue<ValueVector>, E> {
+        self.map(|values| values.map_or(OracleValue::Unusable, OracleValue::Value))
+    }
+}
+
+impl sealed::Sealed for OracleValue<ValueVector> {}
+
+impl OracleValues for OracleValue<ValueVector> {
+    type Error = Infallible;
+    per_point_values!();
+}
+
+impl sealed::PointValues for OracleValue<ValueVector> {
+    fn into_values(self) -> std::result::Result<OracleValue<ValueVector>, Infallible> {
+        Ok(self)
+    }
+}
+
+impl<E> sealed::Sealed for std::result::Result<OracleValue<ValueVector>, E> {}
+
+impl<E> OracleValues for std::result::Result<OracleValue<ValueVector>, E> {
+    type Error = E;
+    per_point_values!();
+}
+
+impl<E> sealed::PointValues for std::result::Result<OracleValue<ValueVector>, E> {
+    fn into_values(self) -> Self {
         self
     }
 }
 
 impl<R: Ring, E: PositiveExponent> RationalPolynomial<R, E> {
+    /// Create a [`Reconstructor`] of a rational function in `variables` with
+    /// the default settings: over the prime field `ring` (a [`Zp64`]), or over
+    /// Q with `ring` = [`Z`](const@crate::domains::integer::Z).
+    ///
+    /// This is [`Reconstructor::new`], with the kind of output named here so
+    /// that only the exponent type is left, as in
+    /// `RationalPolynomial::<_, u16>::reconstructor(&Z, variables)`.
+    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    where
+        Self: ReconstructionOutput<Ring = R>,
+    {
+        Reconstructor::new(ring, variables)
+    }
+
     /// Reconstruct a rational function from its values with the default
     /// settings: over the prime field `ring` (a [`Zp64`]), or over Q with
     /// `ring` = [`Z`](const@crate::domains::integer::Z).
     ///
-    /// This is `Reconstructor::new().reconstruct(ring, variables, oracle)`; see
+    /// This is `Reconstructor::new(ring, variables).reconstruct(oracle)`; see
     /// [`Reconstructor::reconstruct`] for the oracle and the errors, and the
     /// [module documentation](crate::poly::reconstruction) for examples. Use a
     /// [`Reconstructor`] to change the settings or to read the statistics. The
     /// exponent type `E` is usually given by a type annotation.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Reconstructor::reconstruct`], with the default settings.
+    ///
+    /// # Panics
+    ///
+    /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
         variables: Arc<Vec<PolyVariable>>,
@@ -64,24 +245,48 @@ impl<R: Ring, E: PositiveExponent> RationalPolynomial<R, E> {
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where
         Self: ReconstructionOutput<Ring = R>,
-        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O,
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
         O: OracleOutput,
+        O::Error: Send,
     {
-        Reconstructor::new().reconstruct(ring, variables, oracle)
+        Reconstructor::new(ring, variables).reconstruct(oracle)
     }
 }
 
 impl<R: Ring, E: PositiveExponent> FactorizedRationalPolynomial<R, E> {
+    /// Create a [`Reconstructor`] of a rational function with a factored
+    /// denominator in `variables` with the default settings: over the prime
+    /// field `ring` (a [`Zp64`]), or over Q with
+    /// `ring` = [`Z`](const@crate::domains::integer::Z).
+    ///
+    /// This is [`Reconstructor::new`], with the kind of output named here so
+    /// that only the exponent type is left, as in
+    /// `FactorizedRationalPolynomial::<_, u16>::reconstructor(&Z, variables)`.
+    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    where
+        Self: ReconstructionOutput<Ring = R>,
+    {
+        Reconstructor::new(ring, variables)
+    }
+
     /// Reconstruct a rational function from its values with the default
     /// settings, and factor its denominator: over the prime field `ring` (a
     /// [`Zp64`]), or over Q with `ring` = [`Z`](const@crate::domains::integer::Z).
     ///
     /// The result is the function of [`RationalPolynomial::reconstruct`] with
     /// its denominator factored. This is
-    /// `Reconstructor::new().reconstruct(ring, variables, oracle)`; see
+    /// `Reconstructor::new(ring, variables).reconstruct(oracle)`; see
     /// [`Reconstructor::reconstruct`] for the oracle and the errors. Use a
     /// [`Reconstructor`] to change the settings or to read the statistics. The
     /// exponent type `E` is usually given by a type annotation.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Reconstructor::reconstruct`], with the default settings.
+    ///
+    /// # Panics
+    ///
+    /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
         variables: Arc<Vec<PolyVariable>>,
@@ -89,14 +294,29 @@ impl<R: Ring, E: PositiveExponent> FactorizedRationalPolynomial<R, E> {
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where
         Self: ReconstructionOutput<Ring = R>,
-        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O,
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
         O: OracleOutput,
+        O::Error: Send,
     {
-        Reconstructor::new().reconstruct(ring, variables, oracle)
+        Reconstructor::new(ring, variables).reconstruct(oracle)
     }
 }
 
 impl<R: Ring, E: PositiveExponent> MultivariatePolynomial<R, E, LexOrder> {
+    /// Create a [`Reconstructor`] of a polynomial in `variables` with the
+    /// default settings: over the prime field `ring` (a [`Zp64`]), or over Q
+    /// with `ring` = [`Q`](const@crate::domains::rational::Q).
+    ///
+    /// This is [`Reconstructor::new`], with the kind of output named here so
+    /// that only the exponent type is left, as in
+    /// `MultivariatePolynomial::<_, u16>::reconstructor(&Q, variables)`.
+    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    where
+        Self: ReconstructionOutput<Ring = R>,
+    {
+        Reconstructor::new(ring, variables)
+    }
+
     /// Reconstruct a polynomial from its values with the default settings:
     /// over the prime field `ring` (a [`Zp64`]), or over Q with `ring` =
     /// [`Q`](const@crate::domains::rational::Q).
@@ -110,10 +330,18 @@ impl<R: Ring, E: PositiveExponent> MultivariatePolynomial<R, E, LexOrder> {
     /// not a polynomial fails with [`ReconstructionError::NotAPolynomial`]
     /// after a few times as many probes as its reconstruction as a rational
     /// function. This is
-    /// `Reconstructor::new().reconstruct(ring, variables, oracle)`; see
+    /// `Reconstructor::new(ring, variables).reconstruct(oracle)`; see
     /// [`Reconstructor::reconstruct`] for the oracle and the errors. Use a
     /// [`Reconstructor`] to change the settings or to read the statistics. The
     /// exponent type `E` is usually given by a type annotation.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Reconstructor::reconstruct`], with the default settings.
+    ///
+    /// # Panics
+    ///
+    /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
         variables: Arc<Vec<PolyVariable>>,
@@ -121,126 +349,109 @@ impl<R: Ring, E: PositiveExponent> MultivariatePolynomial<R, E, LexOrder> {
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where
         Self: ReconstructionOutput<Ring = R>,
-        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O,
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
         O: OracleOutput,
+        O::Error: Send,
     {
-        Reconstructor::new().reconstruct(ring, variables, oracle)
+        Reconstructor::new(ring, variables).reconstruct(oracle)
     }
 }
 
-impl<E: PositiveExponent> sealed::Sealed for RationalPolynomial<Zp64, E> {}
+// One implementation of `ReconstructionOutput` per kind of output, generic in
+// the ring, so that the ring argument determines the output's ring (see
+// `sealed::RationalRing`). The ring-specific work follows below.
 
-impl<E: PositiveExponent> ReconstructionOutput for RationalPolynomial<Zp64, E> {
-    type Ring = Zp64;
+impl<R: sealed::RationalRing, E: PositiveExponent> sealed::Sealed for RationalPolynomial<R, E> {}
 
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
+impl<R: sealed::RationalRing, E: PositiveExponent> ReconstructionOutput
+    for RationalPolynomial<R, E>
+{
+    type Ring = R;
+
+    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+        R::reconstruct_rational(ring, session, token)
+    }
+}
+
+impl<R: sealed::RationalRing, E: PositiveExponent> sealed::Sealed
+    for FactorizedRationalPolynomial<R, E>
+{
+}
+
+impl<R: sealed::RationalRing, E: PositiveExponent> ReconstructionOutput
+    for FactorizedRationalPolynomial<R, E>
+{
+    type Ring = R;
+
+    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+        R::reconstruct_factorized(ring, session, token)
+    }
+}
+
+impl<R: sealed::PolynomialRing, E: PositiveExponent> sealed::Sealed
+    for MultivariatePolynomial<R, E>
+{
+}
+
+impl<R: sealed::PolynomialRing, E: PositiveExponent> ReconstructionOutput
+    for MultivariatePolynomial<R, E>
+{
+    type Ring = R;
+
+    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+        R::reconstruct_polynomial(ring, session, token)
+    }
+}
+
+impl sealed::RationalRing for Zp64 {
+    fn reconstruct_rational<E: PositiveExponent>(
         field: &Zp64,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
+        session: Session<'_>,
         _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
-            let r = rational_in_field::<E>(field, variables, black_box, settings, stats, false)?;
-            fraction_with_exponents(r.into_fraction())
-        })
+    ) -> Outcome<RationalPolynomial<Zp64, E>> {
+        rational_in_field::<E>(field, session, false)
+            .map(|r| fraction_with_exponents(r.into_fraction()))
+    }
+
+    fn reconstruct_factorized<E: PositiveExponent>(
+        field: &Zp64,
+        session: Session<'_>,
+        _: sealed::Token,
+    ) -> Outcome<FactorizedRationalPolynomial<Zp64, E>> {
+        rational_in_field::<E>(field, session, false)
+            .map(|r| factorized_with_exponents(r.into_factorized(field)))
     }
 }
 
-impl<E: PositiveExponent> sealed::Sealed for RationalPolynomial<IntegerRing, E> {}
-
-impl<E: PositiveExponent> ReconstructionOutput for RationalPolynomial<IntegerRing, E> {
-    type Ring = IntegerRing;
-
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
+impl sealed::RationalRing for IntegerRing {
+    fn reconstruct_rational<E: PositiveExponent>(
         _: &IntegerRing,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
+        session: Session<'_>,
         _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
-            let r = rational_over_q::<E>(variables, black_box, settings, stats, false)?;
-            fraction_with_exponents(r.into_fraction())
-        })
+    ) -> Outcome<RationalPolynomial<IntegerRing, E>> {
+        rational_over_q::<E>(session, false).map(|r| fraction_with_exponents(r.into_fraction()))
     }
-}
 
-impl<E: PositiveExponent> sealed::Sealed for FactorizedRationalPolynomial<Zp64, E> {}
-
-impl<E: PositiveExponent> ReconstructionOutput for FactorizedRationalPolynomial<Zp64, E> {
-    type Ring = Zp64;
-
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
-        field: &Zp64,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
-        _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
-            let r = rational_in_field::<E>(field, variables, black_box, settings, stats, false)?;
-            factorized_with_exponents(r.into_factorized(field))
-        })
-    }
-}
-
-impl<E: PositiveExponent> sealed::Sealed for FactorizedRationalPolynomial<IntegerRing, E> {}
-
-impl<E: PositiveExponent> ReconstructionOutput for FactorizedRationalPolynomial<IntegerRing, E> {
-    type Ring = IntegerRing;
-
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
+    fn reconstruct_factorized<E: PositiveExponent>(
         _: &IntegerRing,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
+        session: Session<'_>,
         _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
-            let r = rational_over_q::<E>(variables, black_box, settings, stats, false)?;
-            factorized_with_exponents(r.into_factorized(&Z))
-        })
+    ) -> Outcome<FactorizedRationalPolynomial<IntegerRing, E>> {
+        rational_over_q::<E>(session, false)
+            .map(|r| factorized_with_exponents(r.into_factorized(&Z)))
     }
 }
 
-impl<E: PositiveExponent> sealed::Sealed for MultivariatePolynomial<Zp64, E> {}
-
-impl<E: PositiveExponent> ReconstructionOutput for MultivariatePolynomial<Zp64, E> {
-    type Ring = Zp64;
-
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
+impl sealed::PolynomialRing for Zp64 {
+    fn reconstruct_polynomial<E: PositiveExponent>(
         field: &Zp64,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
+        session: Session<'_>,
         _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
+    ) -> Outcome<MultivariatePolynomial<Zp64, E>> {
+        rational_in_field::<E>(field, session, true).map(|r| {
             // A polynomial output takes no hints, so the fraction is as
             // reconstructed.
-            let r = rational_in_field::<E>(field, variables, black_box, settings, stats, true)?
-                .into_fraction();
+            let r = r.into_fraction();
             if !r.denominator.is_constant() {
                 return Err(Error::NotAPolynomial);
             }
@@ -250,25 +461,14 @@ impl<E: PositiveExponent> ReconstructionOutput for MultivariatePolynomial<Zp64, 
     }
 }
 
-impl<E: PositiveExponent> sealed::Sealed for MultivariatePolynomial<RationalField, E> {}
-
-impl<E: PositiveExponent> ReconstructionOutput for MultivariatePolynomial<RationalField, E> {
-    type Ring = RationalField;
-
-    fn reconstruct_with<F, O>(
-        reconstructor: &mut Reconstructor,
+impl sealed::PolynomialRing for RationalField {
+    fn reconstruct_polynomial<E: PositiveExponent>(
         _: &RationalField,
-        variables: Arc<Vec<PolyVariable>>,
-        oracle: F,
+        session: Session<'_>,
         _: sealed::Token,
-    ) -> std::result::Result<Self, ReconstructionError<O::Error>>
-    where
-        F: FnMut(&Zp64, &[Element]) -> O,
-        O: OracleOutput,
-    {
-        reconstructor.run(oracle, |black_box, settings, stats| {
-            let r =
-                rational_over_q::<E>(variables, black_box, settings, stats, true)?.into_fraction();
+    ) -> Outcome<MultivariatePolynomial<RationalField, E>> {
+        rational_over_q::<E>(session, true).map(|r| {
+            let r = r.into_fraction();
             if !r.denominator.is_constant() {
                 return Err(Error::NotAPolynomial);
             }
@@ -281,80 +481,102 @@ impl<E: PositiveExponent> ReconstructionOutput for MultivariatePolynomial<Ration
     }
 }
 
-/// Reconstruct over the prime `field` a rational function with `u16`
-/// exponents, whose degrees fit in `E`. For a `polynomial` output, `Automatic`
-/// uses `PolynomialBma` where it can run. With denominator hints, the hinted
-/// function is reconstructed and the hints are divided out again (see
-/// `hints.rs`).
-fn rational_in_field<E: PositiveExponent>(
-    field: &Zp64,
-    variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut BlackBox<'_>,
-    settings: &Settings,
-    stats: &mut ReconstructionStats,
+/// The settings with which every output of `session` is reconstructed, for an
+/// output type with exponents `E` that is `polynomial` or not, over `field`
+/// or over Q when it is `None`, and the hints of each output, normalized by
+/// `normalize` (see [`OutputHints`]).
+///
+/// The settings are the same for all outputs, so that outputs with different
+/// hints sample the same points: `hinted` is set when any output has hints,
+/// and each degree bound is raised to the largest of its raised values over
+/// the outputs (see [`OutputHints::raise_bounds`]). With one output, these
+/// are its own settings. The hints of an output that the session does not
+/// have are an error, here when the number of outputs is known in advance,
+/// otherwise once the oracle has told it (see `MultipleOracle`).
+fn prepare<R: Ring, E: PositiveExponent>(
+    session: &Session<'_>,
     polynomial: bool,
-) -> Result<HintedFraction<Zp64>> {
-    let mut settings = settings.for_output(
-        polynomial,
-        exponent_cap::<E>(),
-        Some(field),
-        variables.len(),
-    )?;
-    let hints = Hints::in_field(field, &variables, &settings.denominator_hints)?;
-    settings.denominator_hints = Vec::new();
-    hints.raise_bounds(&mut settings);
-    // The field counts once it is accepted, as a prime over Q counts once it
-    // is drawn.
-    degree_ceiling(field, variables.len(), &settings)?;
-    stats.primes = 1;
-    if hints.is_empty() {
-        return reconstruct_in_field(field, variables, black_box, &settings, stats).map(Into::into);
+    field: Option<&Zp64>,
+    normalize: impl Fn(&Settings) -> Result<OutputHints<R>>,
+) -> Result<(Settings, OutputHints<R>)> {
+    let Session {
+        variables,
+        settings,
+        values,
+    } = session;
+    let variables = variables.len();
+    let mut settings = settings.for_output(polynomial, exponent_cap::<E>(), field, variables)?;
+    if let Some(outputs) = values.outputs() {
+        check_hinted_outputs(settings.last_hinted_output(), outputs)?;
     }
-    // The oracle is called first, also where a hint vanishes, so that every
-    // probe is one oracle call.
-    let mut hinted = |f: &Zp64, point: &[Element]| -> Result<Option<Element>> {
-        Ok(black_box(f, point)?.and_then(|value| hints.scale(f, point, value)))
-    };
-    let g = reconstruct_in_field(field, variables, &mut hinted, &settings, stats)?;
-    hints.restore(g)
+    let hints = normalize(&settings)?;
+    // The kernel sees the hints only through `OutputHints`.
+    settings.denominator_hints = Vec::new();
+    settings.output_denominator_hints = BTreeMap::new();
+    hints.raise_bounds(&mut settings);
+    if let Some(field) = field {
+        degree_ceiling(field, variables, &settings)?;
+    }
+    Ok((settings, hints))
 }
 
-/// Reconstruct over Q a rational function with `u16` exponents, whose degrees
-/// fit in `E`. For a `polynomial` output, `Automatic` uses `PolynomialBma`
-/// where it can run, and an image that is not a polynomial ends the call. With
-/// denominator hints, the hinted function is lifted, with the hints reduced
-/// modulo each prime, and the hints are divided out over Z.
-fn rational_over_q<E: PositiveExponent>(
-    variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut BlackBox<'_>,
-    settings: &Settings,
-    stats: &mut ReconstructionStats,
+/// Reconstruct the outputs of `session` over the prime `field` as rational
+/// functions with `u16` exponents, whose degrees fit in `E`. For a
+/// `polynomial` output, `Automatic` uses `PolynomialBma` where it can run.
+/// With denominator hints, each output reconstructs its function times its
+/// hints, and they are divided out again (see `hints.rs`).
+fn rational_in_field<E: PositiveExponent>(
+    field: &Zp64,
+    session: Session<'_>,
     polynomial: bool,
-) -> Result<HintedFraction<IntegerRing>> {
-    let mut settings =
-        settings.for_output(polynomial, exponent_cap::<E>(), None, variables.len())?;
-    let hints = Hints::over_z(&variables, &settings.denominator_hints)?;
-    settings.denominator_hints = Vec::new();
-    hints.raise_bounds(&mut settings);
-    if hints.is_empty() {
-        return over_q::reconstruct(variables, black_box, &settings, stats).map(Into::into);
-    }
-    // The images of the hints at the prime of the latest oracle call. The
-    // lifting calls the oracle prime by prime.
-    let mut images: Option<(u64, Hints<Zp64>)> = None;
-    let mut hinted = |f: &Zp64, point: &[Element]| -> Result<Option<Element>> {
-        let Some(value) = black_box(f, point)? else {
-            return Ok(None);
-        };
-        let prime = f.get_prime();
-        let image = match &mut images {
-            Some((p, image)) if *p == prime => image,
-            images => &images.insert((prime, hints.image(f))).1,
-        };
-        Ok(image.scale(f, point, value))
+) -> Outcome<HintedFraction<Zp64>> {
+    let prepared = prepare::<_, E>(&session, polynomial, Some(field), |settings| {
+        OutputHints::in_field(field, &session.variables, settings)
+    });
+    let (settings, hints) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Outcome::failed(error),
     };
-    let g = over_q::reconstruct(variables, &mut hinted, &settings, stats)?;
-    hints.restore(g)
+    let Session {
+        variables, values, ..
+    } = session;
+    let new_output = |index| {
+        let hints = hints.of(index);
+        FieldOutput::new(settings.for_hints(!hints.is_empty()), hints.clone())
+    };
+    let mut outputs = vec![new_output(0)];
+    let session = field_round(field, &variables, &mut outputs, values, &new_output);
+    Outcome::collect(
+        session,
+        outputs.into_iter().map(FieldOutput::into_parts),
+        values.outputs(),
+        0,
+    )
+    .map_indexed(|index, g| hints.of(index).restore(g))
+}
+
+/// Reconstruct the outputs of `session` over Q as rational functions with
+/// `u16` exponents, whose degrees fit in `E`. For a `polynomial` output,
+/// `Automatic` uses `PolynomialBma` where it can run, and an image that is not
+/// a polynomial ends the lifting of that output. With denominator hints, each
+/// output lifts its function times its hints, with the hints reduced modulo
+/// each prime, and they are divided out over Z.
+fn rational_over_q<E: PositiveExponent>(
+    session: Session<'_>,
+    polynomial: bool,
+) -> Outcome<HintedFraction<IntegerRing>> {
+    let prepared = prepare::<_, E>(&session, polynomial, None, |settings| {
+        OutputHints::over_z(&session.variables, settings)
+    });
+    let (settings, hints) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => return Outcome::failed(error),
+    };
+    let Session {
+        variables, values, ..
+    } = session;
+    over_q::reconstruct(variables, values, &settings, &hints)
+        .map_indexed(|index, g| hints.of(index).restore(g))
 }
 
 /// The largest exponent of `E` when it is below [`MAX_DEGREE_BOUND`], the

@@ -14,10 +14,16 @@
 //! prefers a shift with zero coordinates, stops each Zippel interpolation early
 //! and reconstructs the parts with the fewest possible terms first, so that
 //! later line solves have fewer unknowns.
+//!
+//! The degree slices run through the anchor of the epoch, the shift and the
+//! base of the directions are keyed points of the epoch, and the samples `t`
+//! of a line come from the stream keyed by the line, that is by the shift and
+//! the direction (see [`Context::line_key`]).
 use super::*;
 use super::{
     balanced::{distinct_nonzero, monomial_nodes},
-    context::{Context, DRAWS_PER_SAMPLE, univariate_coefficient},
+    context::{Context, DRAWS_PER_SAMPLE, Hook, LineSamples, univariate_coefficient},
+    keys::Role,
 };
 use crate::{
     domains::{Field, Ring, RingOps},
@@ -31,7 +37,22 @@ impl Context<'_> {
         if self.template.nvars() == 1 {
             return self.thiele(0, |t| vec![t]);
         }
-        let degree_anchor = self.random_point();
+        let degree_anchor = self.epoch_point(Role::Anchor);
+        if self.announcing() {
+            // Every slice reads its first samples, and the reconstruction
+            // then starts at the origin (see `cuyt_lee_bounded`).
+            let samples = self.min_thiele_samples(false);
+            for variable in 0..self.template.nvars() {
+                let line = LineSamples::new(self, |t| {
+                    let mut p = degree_anchor.clone();
+                    p[variable] = t;
+                    p
+                });
+                self.announce_line(&line, 0, samples, Hook::CuytLeeSlices);
+            }
+            let origin = vec![self.field.zero(); self.template.nvars()];
+            self.announce(&origin, Priority::Certain, Hook::Origin);
+        }
         let mut bounds = [Vec::new(), Vec::new()];
         let mut minimum = [Vec::new(), Vec::new()];
         for variable in 0..self.template.nvars() {
@@ -94,7 +115,7 @@ impl Context<'_> {
         let mut shift = vec![f.zero(); self.template.nvars()];
         if self.probe(&shift)?.is_none() {
             if prune {
-                let trial = self.random_point();
+                let trial = self.epoch_point(Role::Shift);
                 let mut found = false;
                 for i in 0..shift.len() {
                     shift[i] = trial[i];
@@ -117,12 +138,12 @@ impl Context<'_> {
                     return Err(Error::Unlucky);
                 }
             } else {
-                shift = self.random_point();
+                shift = self.epoch_point(Role::Shift);
             }
         }
-        let mut anchors = self.random_point();
-        anchors[0] = f.one();
-        let first = self.thiele(0, |t| line_point(&f, &shift, &anchors, t))?;
+        let mut base = self.epoch_point(Role::DirectionBase);
+        base[0] = f.one();
+        let first = self.thiele(0, |t| line_point(&f, &shift, &base, t))?;
         let nd = first.numerator.degree(0);
         let dd = first.denominator.degree(0);
         if let Some(factors) = &self.monomial_factors {
@@ -136,7 +157,7 @@ impl Context<'_> {
         }
         let first = normalize_constant(first)?;
         if prune {
-            return self.cuyt_lee_components(&shift, &anchors, first, bounds);
+            return self.cuyt_lee_components(&shift, &base, first, bounds);
         }
         let num_powers: Vec<_> = (&first.numerator)
             .into_iter()
@@ -147,31 +168,50 @@ impl Context<'_> {
             .map(|m| m.exponents[0])
             .filter(|d| *d != 0)
             .collect();
-        let mut lines = HashMap::from([(anchors.clone(), first)]);
+        let mut lines = HashMap::from([(base.clone(), first)]);
         let mut reconstructed = Vec::new();
+        let announcing = self.announcing();
+        // A line solve reads the first samples of its line, one per unknown.
+        let unknowns = (num_powers.len() + den_powers.len()) as u64;
         for (side, degree) in [(0, nd), (1, dd)] {
             let mut output = self.template.zero();
             let mut corrections = self.template.zero();
             for d in (0..=degree).rev() {
                 let template = self.template.clone();
                 let correction = homogeneous_part(&corrections, d);
-                let component = zippel(&template, &anchors, d, &bounds[side], 0, |direction| {
-                    if !lines.contains_key(direction) {
-                        let r =
-                            self.line_solve(&shift, direction, &num_powers, &den_powers, None)?;
-                        lines.insert(direction.to_vec(), r);
-                    }
-                    let r = &lines[direction];
-                    let p = if side == 0 {
-                        &r.numerator
-                    } else {
-                        &r.denominator
-                    };
-                    Ok(f.sub(
-                        &univariate_coefficient(p, 0, d),
-                        &correction.replace_all(direction),
-                    ))
-                })?;
+                let component = zippel(
+                    &template,
+                    &base,
+                    d,
+                    &bounds[side],
+                    0,
+                    announcing,
+                    |direction, need| {
+                        if !lines.contains_key(direction) {
+                            let mut line =
+                                LineSamples::new(self, |t| line_point(&f, &shift, direction, t));
+                            if need == Need::Announce {
+                                self.announce_line(&line, 0, unknowns, Hook::Zippel);
+                                return Ok(f.zero());
+                            }
+                            let r = self.line_solve(&mut line, &num_powers, &den_powers, None)?;
+                            lines.insert(direction.to_vec(), r);
+                        }
+                        if need == Need::Announce {
+                            return Ok(f.zero());
+                        }
+                        let r = &lines[direction];
+                        let p = if side == 0 {
+                            &r.numerator
+                        } else {
+                            &r.denominator
+                        };
+                        Ok(f.sub(
+                            &univariate_coefficient(p, 0, d),
+                            &correction.replace_all(direction),
+                        ))
+                    },
+                )?;
                 let mut homogeneous = self.template.zero();
                 for m in &component {
                     let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
@@ -197,11 +237,12 @@ impl Context<'_> {
     }
 
     /// The pruned reconstruction: the homogeneous parts with the fewest
-    /// possible terms first, each removed from the later line solves.
+    /// possible terms first, each removed from the later line solves. The
+    /// directions are powers of `base`.
     fn cuyt_lee_components(
         &mut self,
         shift: &[Element],
-        anchors: &[Element],
+        base: &[Element],
         first: Fraction,
         bounds: &[Vec<u16>; 2],
     ) -> Result<Fraction> {
@@ -220,7 +261,7 @@ impl Context<'_> {
         for p in &mut powers {
             p.sort_unstable();
         }
-        let mut lines = HashMap::from([(anchors.to_vec(), first)]);
+        let mut lines = HashMap::from([(base.to_vec(), first)]);
         let mut known = [self.template.zero(), self.template.one()];
         // The degree bounds give an upper bound on each component's number of
         // terms. Small components on either side can finish before large ones
@@ -253,28 +294,36 @@ impl Context<'_> {
                 1 - side,
             )
         });
+        let announcing = self.announcing();
         for (side, d) in components {
             let template = self.template.clone();
             let component = zippel(
                 &template,
-                anchors,
+                base,
                 d,
                 &bounds[side],
                 self.settings.verification_points,
-                |direction| {
+                announcing,
+                |direction, need| {
                     if !lines.contains_key(direction) {
+                        let mut line =
+                            LineSamples::new(self, |t| line_point(&f, shift, direction, t));
+                        if need == Need::Announce {
+                            // The solve reads the first samples of the line,
+                            // one per unknown.
+                            let unknowns = (powers[0].len() + powers[1].len()) as u64;
+                            self.announce_line(&line, 0, unknowns, Hook::Zippel);
+                            return Ok(f.zero());
+                        }
                         let fixed = [
                             homogeneous_line(&known[0], direction),
                             homogeneous_line(&known[1], direction),
                         ];
-                        let r = self.line_solve(
-                            shift,
-                            direction,
-                            &powers[0],
-                            &powers[1],
-                            Some(&fixed),
-                        )?;
+                        let r = self.line_solve(&mut line, &powers[0], &powers[1], Some(&fixed))?;
                         lines.insert(direction.to_vec(), r);
+                    }
+                    if need == Need::Announce {
+                        return Ok(f.zero());
                     }
                     let r = &lines[direction];
                     Ok(univariate_coefficient(
@@ -307,14 +356,16 @@ impl Context<'_> {
     }
 
     /// Solve for the coefficients of the powers `num_powers` and `den_powers`
-    /// of `t` on the line `shift + t * direction` (FireFly Eq. (27)). The
-    /// constant denominator coefficient fixes the scale on every line. `known`
-    /// holds the coefficients of the parts already reconstructed, which are
-    /// moved to the right-hand side.
+    /// of `t` on the line `shift + t * direction` (FireFly Eq. (27)), whose
+    /// samples are `line`. The constant denominator coefficient fixes the
+    /// scale on every line. `known` holds the coefficients of the parts
+    /// already reconstructed, which are moved to the right-hand side.
+    ///
+    /// The samples `t` are the next usable ones of `line`, which a check of
+    /// the line can then continue at fresh points.
     pub(super) fn line_solve(
         &mut self,
-        shift: &[Element],
-        direction: &[Element],
+        line: &mut LineSamples<impl Fn(Element) -> Vec<Element>>,
         num_powers: &[u16],
         den_powers: &[u16],
         known: Option<&[Vec<Element>; 2]>,
@@ -333,12 +384,24 @@ impl Context<'_> {
         let mut data = Vec::new();
         let mut rhs = Vec::new();
         let mut seen = HashSet::new();
-        for _ in 0..n * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE {
-            let t = self.random_nonzero();
+        let draws = n * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE;
+        // The solve reads the next `n` samples of the line, and one more for
+        // each that it skips, within its draws.
+        let end = line.position() + draws as u64;
+        let mut announced = self.announce_line(
+            line,
+            line.position(),
+            (line.position() + n as u64).min(end),
+            Hook::LineSolve,
+        );
+        for _ in 0..draws {
+            let t = line.next_t();
             if !seen.insert(t) {
+                announced = self.announce_one_more(line, announced, end, Hook::LineSolve);
                 continue;
             }
-            let Some(y) = self.probe(&line_point(&f, shift, direction, t))? else {
+            let Some(y) = self.probe(&line.point(t))? else {
+                announced = self.announce_one_more(line, announced, end, Hook::LineSolve);
                 continue;
             };
             let mut powers = vec![f.one(); degree + 1];
@@ -511,23 +574,58 @@ fn translate(p: &Polynomial, shift: &[Element]) -> Polynomial {
     r
 }
 
+/// What [`zippel`] asks of its oracle at a direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    /// The value at the direction.
+    Value,
+    /// Nothing yet: zippel will ask for the value later, so the oracle can
+    /// announce the points that it will read for it (see
+    /// [`Context::announce`]). The answer is ignored.
+    Announce,
+}
+
+/// The direction of Zippel interpolation for the `i`-th row of the
+/// transposed Vandermonde system of `step` when `variable` is added: powers
+/// of the anchors before it, a power of its own anchor, and the anchors after
+/// it.
+fn zippel_direction(
+    f: &Zp64,
+    anchors: &[Element],
+    variable: usize,
+    i: usize,
+    step: usize,
+) -> Vec<Element> {
+    let mut point = anchors.to_vec();
+    for k in 1..variable {
+        point[k] = f.pow(&anchors[k], i as u64);
+    }
+    point[variable] = f.pow(&anchors[variable], step as u64 + 1);
+    point
+}
+
 /// Zippel interpolation of a homogeneous part of total degree `degree`,
-/// dehomogenized with `x_0 = 1`, from its values `oracle(z)` at points `z`
-/// with `z_0 = 1`. Variable `k` is added with Newton interpolation at powers of
-/// `anchors[k]`; the support found so far gives the transposed Vandermonde
-/// systems. `bounds` are per-variable degree bounds. With `early_checks > 0` a
-/// coefficient finishes after that many consecutive vanishing Newton
-/// differences.
+/// dehomogenized with `x_0 = 1`, from its values `oracle(z, Need::Value)` at
+/// points `z` with `z_0 = 1`. Variable `k` is added with Newton interpolation
+/// at powers of `anchors[k]`; the support found so far gives the transposed
+/// Vandermonde systems. `bounds` are per-variable degree bounds. With
+/// `early_checks > 0` a coefficient finishes after that many consecutive
+/// vanishing Newton differences.
+///
+/// When `announcing`, the directions that a step will certainly need are
+/// handed to `oracle` with [`Need::Announce`] before the step (see
+/// [`Context::announce`]).
 fn zippel(
     template: &Polynomial,
     anchors: &[Element],
     degree: u16,
     bounds: &[u16],
     early_checks: usize,
-    mut oracle: impl FnMut(&[Element]) -> Result<Element>,
+    announcing: bool,
+    mut oracle: impl FnMut(&[Element], Need) -> Result<Element>,
 ) -> Result<Polynomial> {
     let f = template.ring();
-    let mut p = template.constant(oracle(anchors)?);
+    let mut p = template.constant(oracle(anchors, Need::Value)?);
     for variable in 1..template.nvars() {
         if p.is_zero() {
             return Ok(p);
@@ -565,7 +663,45 @@ fn zippel(
         let mut finished = vec![false; p.nterms()];
         let mut solved = template.zero();
         let mut xs = Vec::new();
-        for j in 0..=widths.iter().copied().max().unwrap() {
+        let max_width = widths.iter().copied().max().unwrap();
+        // The directions of each step announced so far: those of its rows
+        // `1..=announced[step]`.
+        let mut announced = if announcing {
+            vec![0; max_width + 1]
+        } else {
+            Vec::new()
+        };
+        for j in 0..=max_width {
+            if announcing && j > 0 {
+                // A coefficient that is still active takes part in every step
+                // up to the first at which it can finish: its last step, or
+                // with early checks the step at which its run of vanishing
+                // differences can first reach `early_checks`. Each step has
+                // one row per active coefficient.
+                let last_steps: Vec<usize> = active
+                    .iter()
+                    .map(|&index| {
+                        if early_checks > 0 {
+                            widths[index].min(j - 1 + early_checks - zero_runs[index])
+                        } else {
+                            widths[index]
+                        }
+                    })
+                    .collect();
+                for (step, announced) in announced.iter_mut().enumerate().skip(j) {
+                    let rows = last_steps.iter().filter(|&&last| last >= step).count();
+                    if rows == 0 {
+                        break;
+                    }
+                    for i in *announced + 1..=rows {
+                        oracle(
+                            &zippel_direction(f, anchors, variable, i, step),
+                            Need::Announce,
+                        )?;
+                    }
+                    *announced = (*announced).max(rows);
+                }
+            }
             let x = f.pow(&anchors[variable], j as u64 + 1);
             if xs.contains(&x) {
                 return Err(Error::Unlucky);
@@ -577,12 +713,14 @@ fn zippel(
                 let active_nodes: Vec<_> = active.iter().map(|i| nodes[*i]).collect();
                 let mut rhs = Vec::new();
                 for i in 1..=active.len() {
+                    // `zippel_direction`, with the power of this step's
+                    // anchor computed once.
                     let mut point = anchors.to_vec();
                     for k in 1..variable {
                         point[k] = f.pow(&anchors[k], i as u64);
                     }
                     point[variable] = x;
-                    rhs.push(f.sub(&oracle(&point)?, &solved.replace_all(&point)));
+                    rhs.push(f.sub(&oracle(&point, Need::Value)?, &solved.replace_all(&point)));
                 }
                 template.solve_shifted_transposed_vandermonde(&active_nodes, &rhs)
             };

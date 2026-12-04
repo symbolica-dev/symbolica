@@ -31,29 +31,31 @@ fn sum_of_variables(first: &str, count: usize) -> String {
 }
 
 /// Check that `associated`, an associated function `reconstruct` applied to
-/// the oracle it is given, returns what `Reconstructor::new()` returns, with
+/// the oracle it is given, returns what `Reconstructor::new(ring, vars)` returns, with
 /// the same oracle calls: the same primes and points in the same order, which
 /// any other setting, even another seed, changes.
 #[track_caller]
 fn assert_uses_the_default_settings<T: ReconstructionOutput + PartialEq + std::fmt::Debug>(
     associated: impl FnOnce(
-        &mut dyn FnMut(&Zp64, &[Element]) -> Option<Element>,
+        &(dyn Fn(&Zp64, &[Element]) -> Option<Element> + Sync),
     ) -> Result<T, ReconstructionError>,
     ring: &T::Ring,
     vars: &Arc<Vec<PolyVariable>>,
-    mut oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
+    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
 ) {
     with_safety_net(|| {
-        let mut calls = Vec::new();
-        let result = associated(&mut |f, p| {
-            calls.push((f.get_prime(), p.to_vec()));
-            oracle(f, p)
+        let calls = Mutex::new(Vec::new());
+        let oracle = Mutex::new(oracle);
+        let result = associated(&|f, p| {
+            calls.lock().unwrap().push((f.get_prime(), p.to_vec()));
+            (oracle.lock().unwrap())(f, p)
         });
+        let calls = calls.into_inner().unwrap();
         let mut default_calls = Vec::new();
         let (expected, stats) =
-            try_reconstruct::<T, _>(&Reconstructor::new(), ring, vars.clone(), |f, p| {
+            try_reconstruct::<T, _>(&Settings::default(), ring, vars.clone(), |f, p| {
                 default_calls.push((f.get_prime(), p.to_vec()));
-                oracle(f, p)
+                (oracle.lock().unwrap())(f, p)
             });
         assert!(result.is_ok(), "{result:?}");
         assert_eq!(result, expected);
@@ -243,10 +245,10 @@ fn rational_functions_are_not_polynomials() {
     let (one, x1) = (poly(&field, &x, "1"), poly(&field, &x, "x+1"));
     let rational: [(
         &Arc<Vec<PolyVariable>>,
-        &dyn Fn(&Zp64, &[Element]) -> Option<Element>,
+        &(dyn Fn(&Zp64, &[Element]) -> Option<Element> + Sync),
     ); 2] = [(&xy, &ratio(&n, &d)), (&x, &ratio(&one, &x1))];
     for (vars, oracle) in rational {
-        let calls = Cell::new(0);
+        let calls = Calls::new();
         let (result, stats) =
             try_reconstruct::<Poly, _>(&settings(), &field, vars.clone(), |f, p| {
                 count(&calls, 2 * budget);
@@ -258,7 +260,7 @@ fn rational_functions_are_not_polynomials() {
         assert_eq!(stats.selected_methods, [BalancedZippel]);
     }
     // Over Q, already at the first prime image.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let mut oracle = q_oracle(&f);
     let (result, stats) = try_reconstruct::<QPoly, _>(&settings(), &Q, xy.clone(), |f, p| {
         count(&calls, 2 * budget);
@@ -280,7 +282,7 @@ fn rational_functions_are_not_polynomials() {
     // An explicit `PolynomialBma` does not check this: it fails to fit a
     // polynomial, and a degree cap bounds the work.
     let bma = settings().method(PolynomialBma).max_degree(8);
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, stats) = try_reconstruct::<Poly, _>(&bma, &field, xy.clone(), |f, p| {
         count(&calls, 10_000);
         ratio(&n, &d)(f, p)
@@ -289,7 +291,7 @@ fn rational_functions_are_not_polynomials() {
     assert_eq!(stats.probes, calls.get());
     // Over Q every image fails that way.
     let f = q_fraction(&xy, "x+y", "x*y+3");
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let mut oracle = q_oracle(&f);
     let (result, stats) = try_reconstruct::<QPoly, _>(&bma, &Q, xy, |field, p| {
         count(&calls, 40_000);
@@ -349,6 +351,44 @@ fn associated_functions_use_the_default_settings() {
 }
 
 #[test]
+fn the_ring_argument_determines_the_coefficient_ring_of_the_output() {
+    // Neither `Reconstructor::new` with an annotation of the result nor the
+    // associated functions `reconstructor` name the coefficient ring.
+    let field = field();
+    let x = vars(&["x"]);
+    let (one, x1) = (poly(&field, &x, "1"), poly(&field, &x, "x+1"));
+    let f = q_fraction(&x, "1", "x+1");
+    let p = q_fraction(&x, "x/3+1", "1");
+    with_safety_net(|| {
+        let r: RationalPolynomial<_, u16> = Reconstructor::new(&field, x.clone())
+            .reconstruct(ratio(&one, &x1))
+            .unwrap();
+        assert_eq!(r, fraction(&one, &x1));
+        let r: FactorizedRationalPolynomial<_, u16> = Reconstructor::new(&Z, x.clone())
+            .reconstruct(q_oracle(&f))
+            .unwrap();
+        assert_eq!(r.denominators.len(), 1);
+        let r: MultivariatePolynomial<_, u16> = Reconstructor::new(&Q, x.clone())
+            .reconstruct(q_oracle(&p))
+            .unwrap();
+        assert_eq!(r, q_polynomial(&p));
+
+        let r = RationalPolynomial::<_, u16>::reconstructor(&Z, x.clone())
+            .reconstruct(q_oracle(&f))
+            .unwrap();
+        assert_eq!(r, f);
+        let r = FactorizedRationalPolynomial::<_, u16>::reconstructor(&field, x.clone())
+            .reconstruct(ratio(&one, &x1))
+            .unwrap();
+        assert_eq!(r.denominators.len(), 1);
+        let r = MultivariatePolynomial::<_, u16>::reconstructor(&field, x.clone())
+            .reconstruct(ratio(&x1, &one))
+            .unwrap();
+        assert_eq!(r, x1);
+    });
+}
+
+#[test]
 fn narrow_exponent_types_cap_the_degree_bound() {
     let field = field();
     let x = vars(&["x"]);
@@ -388,8 +428,9 @@ fn narrow_exponent_types_cap_the_degree_bound() {
     let (result, stats) =
         try_reconstruct::<RationalPolynomial<Zp64, u8>, _>(&settings(), &field, x.clone(), x300);
     assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);
-    // Two rounds of four attempts, at the degree bounds 128 and 255.
-    assert_eq!(stats.attempts, 8, "{stats:?}");
+    // The first attempt exceeds the bound 128 and is repeated at the bound
+    // 255 with the same samples; three more attempts fail there.
+    assert_eq!(stats.attempts, 5, "{stats:?}");
     let (result, _) = try_reconstruct::<MultivariatePolynomial<Zp64, u8>, _>(
         &settings(),
         &field,

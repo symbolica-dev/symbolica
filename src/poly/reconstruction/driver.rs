@@ -1,17 +1,21 @@
 //! How one reconstruction runs: validation of the settings and their
-//! adjustment to the output type, the resource scope and oracle-error
-//! bookkeeping of the public entry points, and the attempt loop in one prime
-//! field with degree-bound widening and termination.
-use super::context::Context;
+//! adjustment to the output type, the single round of a call over a prime
+//! field, and the attempt loop in one prime field with degree-bound widening
+//! and termination.
+use super::context::{Context, Handover};
+use super::hints::Hints;
+use super::keys::{Key, Role};
+use super::session::{OracleLog, OutputValues, Values};
 use super::*;
 use crate::{
     domains::{finite_field::FiniteFieldCore, rational_polynomial::FromNumeratorAndDenominator},
-    utils::resources::{self, ResourceBudget},
+    utils::resources,
 };
 
-/// Attempts with independent random anchors at one degree bound before the
-/// bound is doubled. More than one attempt keeps a single unlucky anchor from
-/// widening the bound (tuned empirically).
+/// Failed attempts with independent random anchors at one degree bound before
+/// the bound is doubled. More than one attempt keeps a single unlucky anchor
+/// from widening the bound (tuned empirically). An interpolation that exceeds
+/// the bound widens it at once (see [`Context::search`]).
 const ATTEMPTS_PER_DEGREE_BOUND: usize = 4;
 /// The largest degree bound: sums of two exponents must still fit in `u16`.
 pub(super) const MAX_DEGREE_BOUND: u16 = u16::MAX / 2;
@@ -48,6 +52,7 @@ impl Settings {
             ("max_degree", self.max_degree == Some(0)),
             ("max_probes", self.max_probes == Some(0)),
             ("max_attempts", self.max_attempts == Some(0)),
+            ("cores", self.cores == 0),
         ] {
             if zero {
                 return invalid(format!("{name} must be positive"));
@@ -74,6 +79,15 @@ impl Settings {
         Ok(())
     }
 
+    /// The largest output named by
+    /// [`Reconstructor::output_denominator_hint`], if any: the session must
+    /// have more outputs than this.
+    pub(super) fn last_hinted_output(&self) -> Option<usize> {
+        self.output_denominator_hints
+            .last_key_value()
+            .map(|(&output, _)| output)
+    }
+
     /// Whether a BMA method may run: one was chosen, or `Automatic`
     /// reconstructs a polynomial or, with hints, probes for one.
     pub(super) fn may_use_bma(&self) -> bool {
@@ -82,12 +96,25 @@ impl Settings {
     }
 
     /// The validated settings of one call, over Q when `field` is `None`.
+    /// `hinted` is set when any output has hints, of
+    /// [`Reconstructor::denominator_hint`] or
+    /// [`Reconstructor::output_denominator_hint`]: it is a setting of the
+    /// session, like the method, since it can change the image primes.
     ///
-    /// A rational output cannot use `PolynomialBma`. For a `polynomial` output,
-    /// `Automatic` chooses between `PolynomialBma` and `BalancedZippel` in
-    /// every attempt (see `Context::attempt`). With `bma_degree_bounds` it
-    /// becomes `PolynomialBma` with that box where the box fits (in `field`, or
-    /// in a smooth image prime over Q), and `BalancedZippel` otherwise.
+    /// With several outputs, a rational `Automatic` becomes
+    /// [`MULTIPLE_OUTPUT_METHOD`]: it would choose a method per output from
+    /// that output's slices, and outputs with different methods share few
+    /// points. A polynomial `Automatic` stays, since its two methods draw
+    /// their points from keyed streams in a box that is the same for every
+    /// output.
+    ///
+    /// A rational output cannot use `PolynomialBma` unless the session has
+    /// hints. For a `polynomial`
+    /// output, `Automatic` chooses between `PolynomialBma` and
+    /// `BalancedZippel` in every attempt (see `Context::attempt`). With
+    /// `bma_degree_bounds` it becomes `PolynomialBma` with that box where the
+    /// box fits (in `field`, or in a smooth image prime over Q), and
+    /// `BalancedZippel` otherwise.
     ///
     /// The degree bound is capped at `exponent_cap`, the largest exponent of
     /// the output type, or for the total degree of Cuyt–Lee at that exponent
@@ -100,12 +127,16 @@ impl Settings {
         variables: usize,
     ) -> Result<Settings> {
         use ReconstructionMethod::*;
-        let hinted = !self.denominator_hints.is_empty();
+        let hinted =
+            !self.denominator_hints.is_empty() || !self.output_denominator_hints.is_empty();
         let mut settings = Settings {
             polynomial,
             hinted,
             ..self.clone()
         };
+        if settings.multiple && !polynomial && settings.method == Automatic {
+            settings.method = MULTIPLE_OUTPUT_METHOD;
+        }
         if polynomial && hinted {
             return Err(Error::InvalidSettings(
                 "denominator hints need a rational output; a polynomial has no denominator".into(),
@@ -151,6 +182,27 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The settings of one output in a call with these settings, which has
+    /// hints or not (`has_hints`). They are the settings of the call, except
+    /// for a rational output without hints in a `PolynomialBma` call whose
+    /// other outputs have some: its function need not be a polynomial, so its
+    /// BMA sequence takes turns with balanced Zippel, as for a polynomial
+    /// `Automatic` (`bma_alternation`). Its BMA sequence has the points of
+    /// the other outputs' sequences, so it shares them where its function is
+    /// a polynomial with few terms; otherwise balanced Zippel reconstructs it
+    /// after a turn or more of the BMA sequence, rather than the sequence
+    /// sampling the whole Kronecker box.
+    pub(super) fn for_hints(&self, has_hints: bool) -> Settings {
+        Settings {
+            bma_alternation: self.method == ReconstructionMethod::PolynomialBma
+                && !self.polynomial
+                && !has_hints,
+            ..self.clone()
+        }
+    }
+}
+
 impl ReconstructionStats {
     /// Add the counters of the reconstruction of one prime image.
     pub(super) fn add_image(&mut self, image: &ReconstructionStats) {
@@ -167,31 +219,60 @@ impl ReconstructionStats {
         self.linear_solves += image.linear_solves;
         self.bma_sequences += image.bma_sequences;
     }
-}
 
-/// Run `body` in the resource scope of `settings` with an oracle whose errors
-/// are kept aside, and convert the result for the caller.
-pub(super) fn run_with_oracle<T, E>(
-    settings: &Settings,
-    mut oracle: impl FnMut(&Zp64, &[Element]) -> std::result::Result<Option<Element>, E>,
-    body: impl FnOnce(&mut BlackBox<'_>) -> Result<T>,
-) -> std::result::Result<T, ReconstructionError<E>> {
-    let mut oracle_error = None;
-    let result = {
-        let mut black_box = |field: &Zp64, point: &[Element]| {
-            oracle(field, point).map_err(|error| {
-                oracle_error = Some(error);
-                Error::Oracle
-            })
-        };
-        ResourceBudget::new(settings.resource_limits).run(|| -> Result<T> {
-            resources::checkpoint()?;
-            let result = body(&mut black_box)?;
-            resources::checkpoint()?;
-            Ok(result)
-        })
-    };
-    result.map_err(|error| error.into_public(&mut oracle_error))
+    /// Add the work of one output, `other`, and append its selected methods.
+    /// The counters of the session (`primes`, `used_primes`,
+    /// `unusable_primes`, `unused_probes` and `batches`) are left alone: the
+    /// session sets them.
+    pub(super) fn add_output(&mut self, other: &ReconstructionStats) {
+        // Destructured so that a new counter cannot be forgotten here.
+        let ReconstructionStats {
+            selected_methods,
+            probes: _,
+            poles: _,
+            attempts: _,
+            primes: _,
+            used_primes: _,
+            unusable_primes: _,
+            selection_probes: _,
+            sparse_rows: _,
+            sparse_row_fallbacks: _,
+            cache_hits: _,
+            univariate_interpolations: _,
+            degree_interpolations: _,
+            separation_fallbacks: _,
+            linear_solves: _,
+            bma_sequences: _,
+            successful_images,
+            support_resets,
+            support_reuses,
+            support_fallbacks,
+            factor_reductions,
+            factor_hypotheses,
+            unused_probes: _,
+            batches: _,
+        } = other;
+        // The counters ignored above, except those of the session, are those
+        // of `add_image`.
+        self.add_image(other);
+        self.selected_methods.extend_from_slice(selected_methods);
+        self.successful_images += successful_images;
+        self.support_resets += support_resets;
+        self.support_reuses += support_reuses;
+        self.support_fallbacks += support_fallbacks;
+        self.factor_reductions += factor_reductions;
+        self.factor_hypotheses += factor_hypotheses;
+    }
+
+    /// Record that this output used a point modulo `prime` if its probes grew
+    /// from `probes_before`: the primes of one output are those at which it
+    /// used a point.
+    pub(super) fn note_prime(&mut self, prime: u64, probes_before: usize) {
+        if self.probes > probes_before && self.used_primes.last() != Some(&prime) {
+            self.used_primes.push(prime);
+            self.primes = self.used_primes.len();
+        }
+    }
 }
 
 /// The largest degree bound allowed in a field with this prime: at least
@@ -229,20 +310,26 @@ pub(super) fn degree_ceiling(field: &Zp64, variables: usize, settings: &Settings
 }
 
 /// Reconstruct in `field` within the current resource scope. The field-independent
-/// settings have been validated. The work is added to `stats`, also on errors,
-/// and the selected method on success.
+/// settings have been validated. `handover` holds the oracle values already
+/// known in this field, which are read instead of calling the oracle again,
+/// and the points announced earlier; the context leaves its own there (see
+/// [`Handover`]). The work is added to `stats`, also on errors, and the
+/// selected method on success.
 pub(super) fn reconstruct_in_field(
     field: &Zp64,
     variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut BlackBox<'_>,
+    black_box: &mut dyn BlackBox,
     settings: &Settings,
+    handover: &mut Handover,
     stats: &mut ReconstructionStats,
 ) -> Result<Fraction> {
     let template = Polynomial::new(field, None, variables);
     let ceiling = degree_ceiling(field, template.nvars(), settings)?;
     let degree_bound = settings.starting_degree_bound().min(ceiling);
     let mut ctx = Context::new(field.clone(), template, black_box, settings, degree_bound);
+    ctx.resume(handover);
     let result = ctx.search(ceiling);
+    ctx.handover(handover);
     stats.add_image(&ctx.stats);
     if result.is_ok() {
         stats.selected_methods.extend(ctx.selected_method);
@@ -250,39 +337,484 @@ pub(super) fn reconstruct_in_field(
     result
 }
 
+/// One output of a call over a prime field. Such a call has a single round, at
+/// the user's prime, in which every output reconstructs its function in turn
+/// (see [`field_round`]); this is the shape of the rounds over Q without the
+/// lifting.
+pub(super) struct FieldOutput {
+    settings: Settings,
+    /// The hints of this output, by which its values are scaled.
+    hints: Hints<Zp64>,
+    /// The image, once the round has reached this output.
+    result: Option<Result<Fraction>>,
+    /// The work of this output.
+    stats: ReconstructionStats,
+}
+
+impl FieldOutput {
+    /// An output reconstructed with `settings`, which have been validated,
+    /// whose values are scaled by `hints`.
+    pub(super) fn new(settings: Settings, hints: Hints<Zp64>) -> Self {
+        Self {
+            settings,
+            hints,
+            result: None,
+            stats: ReconstructionStats::default(),
+        }
+    }
+
+    /// The image, or `None` when the session ended before this output, and
+    /// the work of this output.
+    pub(super) fn into_parts(self) -> (Option<Result<Fraction>>, ReconstructionStats) {
+        (self.result, self.stats)
+    }
+
+    /// Reconstruct the image of output `index` in `field`, with its values
+    /// from `values` scaled by its hints, and a cache of its own: its probes
+    /// are the points it uses, whether another output requested them first
+    /// or not. The output has a single context, so the points that it
+    /// announces and does not use need not be carried anywhere (see
+    /// [`Handover`]).
+    fn reconstruct(
+        &mut self,
+        field: &Zp64,
+        variables: &Arc<Vec<PolyVariable>>,
+        index: usize,
+        values: &mut dyn Values,
+    ) -> Result<Fraction> {
+        let hints = &self.hints;
+        let mut black_box = Mapped::new(OutputValues::new(values, index), |f, point, value| {
+            hints.scale_value(f, point, value)
+        });
+        let image = reconstruct_in_field(
+            field,
+            variables.clone(),
+            &mut black_box,
+            &self.settings,
+            &mut Handover::default(),
+            &mut self.stats,
+        );
+        self.stats.note_prime(field.get_prime(), 0);
+        image
+    }
+}
+
+impl PhaseOutput for FieldOutput {
+    type Mark = ReconstructionStats;
+
+    /// A field output takes part in the single round only, so its image is
+    /// still to come.
+    fn mark(&self) -> ReconstructionStats {
+        debug_assert!(self.result.is_none(), "one round over a prime field");
+        self.stats.clone()
+    }
+
+    fn restore(&mut self, stats: ReconstructionStats) {
+        self.stats = stats;
+        self.result = None;
+    }
+}
+
+/// An output that a phase steps (see [`run_phase`]), which may run on a lane
+/// of its own.
+pub(super) trait PhaseOutput: Send {
+    /// The part of the output that a phase changes.
+    type Mark: Send;
+
+    /// The part of the output that a phase changes, before the phase.
+    fn mark(&self) -> Self::Mark;
+
+    /// Undo the work of a phase that the output did on a lane, but would not
+    /// have done had the outputs run in turn: a lower output ended the
+    /// session first.
+    fn restore(&mut self, mark: Self::Mark);
+}
+
+/// Create the outputs that the oracle has announced since the last call, each
+/// with `new_output` and its index: the length of the first value vector is
+/// the number of outputs (see [`Values::outputs`]). Points do not depend on
+/// the number of outputs, so an output created during a phase does the same
+/// work as if it had existed from the start.
+pub(super) fn add_announced_outputs<O>(
+    outputs: &mut Vec<O>,
+    values: &dyn Values,
+    new_output: &dyn Fn(usize) -> O,
+) {
+    if let Some(count) = values.outputs() {
+        while outputs.len() < count {
+            outputs.push(new_output(outputs.len()));
+        }
+    }
+}
+
+/// Run one phase at one prime: `step` gets the index of each output, the
+/// output and the oracle, and returns the outcome of that output, `None`
+/// when it takes no part in the phase, or an error that ends the session.
+/// Outputs that the oracle announces during the phase are created with
+/// `new_output` and take part in it. The values of the prime are forgotten
+/// afterwards (see [`Values::end_prime`]); a phase that ended normally fails
+/// when that fails, and one that an error stopped evaluates nothing more
+/// (see [`Values::abandon_prime`]).
+///
+/// On one lane the outputs run in turn, and an error stops the phase: no
+/// later output calls the oracle at that prime. On several lanes (see
+/// [`Values::lanes`]) they run as [`run_phase_on_lanes`] describes, with
+/// the same outcomes, and the same error when the phase fails.
+///
+/// This is the only loop over the outputs of a phase, over a prime field and
+/// over Q alike.
+pub(super) fn run_phase<O, T>(
+    outputs: &mut Vec<O>,
+    values: &mut dyn Values,
+    new_output: &(dyn Fn(usize) -> O + Sync),
+    step: impl Fn(usize, &mut O, &mut dyn Values) -> Result<Option<T>> + Sync,
+) -> Result<Vec<Option<T>>>
+where
+    O: PhaseOutput,
+    T: Send,
+{
+    if values.lanes() > 1 {
+        return run_phase_on_lanes(outputs, values, new_output, &step);
+    }
+    let mut outcomes = Vec::with_capacity(outputs.len());
+    let mut index = 0;
+    while index < outputs.len() {
+        match step(index, &mut outputs[index], values) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) => {
+                values.abandon_prime();
+                return Err(error);
+            }
+        }
+        add_announced_outputs(outputs, values, new_output);
+        index += 1;
+    }
+    values.end_prime()?;
+    Ok(outcomes)
+}
+
+/// The step of [`run_phase`], shared by the lanes of a phase.
+type PhaseStep<'a, O, T> = dyn Fn(usize, &mut O, &mut dyn Values) -> Result<Option<T>> + Sync + 'a;
+
+/// The outputs of a phase on lanes, handed out in the order of their index
+/// (see [`run_phase_on_lanes`]).
+struct PhaseQueue<O: PhaseOutput, T> {
+    /// The outputs; an output is taken out while a lane runs it.
+    outputs: Vec<Option<O>>,
+    /// The part of each output handed out that the phase changes, from
+    /// before the phase.
+    marks: Vec<Option<O::Mark>>,
+    outcomes: Vec<Option<T>>,
+    /// The next output to hand out.
+    next: usize,
+    /// The lowest output that failed with an error that ends the session,
+    /// and the error.
+    failure: Option<(usize, Error)>,
+}
+
+impl<O: PhaseOutput, T> PhaseQueue<O, T> {
+    fn new(outputs: Vec<O>) -> Self {
+        let mut queue = Self {
+            outputs: Vec::with_capacity(outputs.len()),
+            marks: Vec::with_capacity(outputs.len()),
+            outcomes: Vec::with_capacity(outputs.len()),
+            next: 0,
+            failure: None,
+        };
+        for output in outputs {
+            queue.push(output);
+        }
+        queue
+    }
+
+    /// Add an output that the oracle has announced.
+    fn push(&mut self, output: O) {
+        self.outputs.push(Some(output));
+        self.marks.push(None);
+        self.outcomes.push(None);
+    }
+
+    /// The next output and its index, unless every output has been handed
+    /// out or one has failed: the outputs after a failed one would not run
+    /// if they ran in turn.
+    fn take(&mut self) -> Option<(usize, O)> {
+        if self.failure.is_some() || self.next == self.outputs.len() {
+            return None;
+        }
+        let index = self.next;
+        self.next += 1;
+        let output = self.outputs[index]
+            .take()
+            .expect("an output is handed out once");
+        self.marks[index] = Some(output.mark());
+        Some((index, output))
+    }
+
+    /// Put output `index` back with `outcome`, the outcome of its step.
+    /// Returns the error of the step when it is now the error of the phase:
+    /// the error of the lowest output that failed. [`Error::Stopped`] comes
+    /// only to outputs above a failed one, or after a panic, which is raised
+    /// instead.
+    fn put(&mut self, index: usize, output: O, outcome: Result<Option<T>>) -> Option<Error> {
+        self.outputs[index] = Some(output);
+        match outcome {
+            Ok(outcome) => {
+                self.outcomes[index] = outcome;
+                None
+            }
+            Err(error) => {
+                if self
+                    .failure
+                    .as_ref()
+                    .is_some_and(|(failed, _)| *failed < index || error == Error::Stopped)
+                {
+                    return None;
+                }
+                self.failure = Some((index, error.clone()));
+                Some(error)
+            }
+        }
+    }
+}
+
+/// Lock `mutex`. A lane that panicked while it held the lock has stopped the
+/// session, whose panic is raised again; the state is only read to wind
+/// down.
+fn lock<X>(mutex: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`run_phase`] on the lanes of `values`, each of which takes an output at
+/// a time, in the order of their index, and runs its step with oracle values
+/// of its own. The outputs depend only on their own values, so each output
+/// does the work that it does when the outputs run in turn.
+///
+/// What depends on the order of the outputs is kept as it is in turn:
+///
+/// - Until the oracle has told the number of outputs, the first output runs
+///   alone, as it would, and the outputs that the first value vector
+///   announces are created then, with the history of the first output
+///   before the phase.
+/// - The error of the phase is that of the lowest output that fails, the one
+///   that would fail first in turn. No output is handed out after it; the
+///   lower outputs that run go on and may still fail, while the higher ones
+///   stop (see [`Values::failed`]) and their work in the phase is undone, as
+///   if they had not run.
+fn run_phase_on_lanes<O, T>(
+    outputs: &mut Vec<O>,
+    values: &mut dyn Values,
+    new_output: &(dyn Fn(usize) -> O + Sync),
+    step: &PhaseStep<'_, O, T>,
+) -> Result<Vec<Option<T>>>
+where
+    O: PhaseOutput,
+    T: Send,
+{
+    let lanes = values.lanes();
+    add_announced_outputs(outputs, values, new_output);
+    let known = values.outputs().is_some();
+    let before = outputs.len();
+    let queue = Mutex::new(PhaseQueue::new(std::mem::take(outputs)));
+    let initial = if known { lanes.min(before).max(1) } else { 1 };
+    values.run_lanes(initial, &|values: &mut dyn Values| {
+        loop {
+            let next = lock(&queue).take();
+            let Some((index, mut output)) = next else {
+                return;
+            };
+            let outcome = if index == 0 && !known {
+                let mut watch = Watch {
+                    values: &mut *values,
+                    queue: &queue,
+                    new_output,
+                    lanes,
+                    known,
+                };
+                step(index, &mut output, &mut watch)
+            } else {
+                step(index, &mut output, values)
+            };
+            let failed = lock(&queue).put(index, output, outcome);
+            if let Some(error) = failed {
+                values.failed(index, &error);
+            }
+        }
+    });
+    let PhaseQueue {
+        outputs: done,
+        marks,
+        outcomes,
+        mut failure,
+        ..
+    } = queue.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // An output that a lane ran when it panicked is lost. The session stops,
+    // and the panic is raised when it ends, so a new output stands in.
+    *outputs = done
+        .into_iter()
+        .enumerate()
+        .map(|(index, output)| {
+            output.unwrap_or_else(|| {
+                failure.get_or_insert((index, Error::Stopped));
+                new_output(index)
+            })
+        })
+        .collect();
+    let Some((failed, error)) = failure else {
+        values.end_prime()?;
+        return Ok(outcomes);
+    };
+    for (output, mark) in outputs.iter_mut().zip(marks).skip(failed + 1) {
+        if let Some(mark) = mark {
+            output.restore(mark);
+        }
+    }
+    // In turn, the outputs are created only after the first one has run.
+    if !known && failed == 0 {
+        outputs.truncate(before);
+    }
+    values.abandon_prime();
+    Err(error)
+}
+
+/// The oracle values of the first output of a phase that starts before the
+/// number of outputs is known: once the oracle has told it, the other
+/// outputs are created and the other lanes start on them.
+struct Watch<'a, O: PhaseOutput, T> {
+    values: &'a mut dyn Values,
+    queue: &'a Mutex<PhaseQueue<O, T>>,
+    new_output: &'a (dyn Fn(usize) -> O + Sync),
+    lanes: usize,
+    /// The number of outputs is known.
+    known: bool,
+}
+
+impl<O: PhaseOutput, T> Values for Watch<'_, O, T> {
+    fn outputs(&self) -> Option<usize> {
+        self.values.outputs()
+    }
+
+    fn value(
+        &mut self,
+        output: usize,
+        field: &Zp64,
+        point: &[Element],
+        ahead: &mut Vec<Announced>,
+    ) -> Result<Option<Element>> {
+        let value = self.values.value(output, field, point, ahead);
+        if !self.known
+            && let Some(count) = self.values.outputs()
+        {
+            self.known = true;
+            let mut queue = lock(self.queue);
+            while queue.outputs.len() < count {
+                let index = queue.outputs.len();
+                queue.push((self.new_output)(index));
+            }
+            drop(queue);
+            self.values
+                .start_lanes(self.lanes.min(count).saturating_sub(1));
+        }
+        value
+    }
+
+    fn post(&mut self, output: usize, field: &Zp64, ahead: &mut Vec<Announced>) {
+        self.values.post(output, field, ahead);
+    }
+
+    fn log(&self) -> OracleLog {
+        self.values.log()
+    }
+
+    fn unusable_at_points(&self) -> bool {
+        self.values.unusable_at_points()
+    }
+}
+
+/// The single round of a call over `field`: every output reconstructs its
+/// function, each with a cache of its own, from the oracle `values`, in turn
+/// or on the lanes of `values` (see [`run_phase`]). The first output starts
+/// before the number of outputs is known; the others are created with
+/// `new_output` and their index once the oracle has told it. Fails only with
+/// an error that ends the whole session (see `Error::ends_session`), that of
+/// the lowest output that meets one, after which the later outputs are not
+/// reconstructed; the failure of one output is its result.
+pub(super) fn field_round(
+    field: &Zp64,
+    variables: &Arc<Vec<PolyVariable>>,
+    outputs: &mut Vec<FieldOutput>,
+    values: &mut dyn Values,
+    new_output: &(dyn Fn(usize) -> FieldOutput + Sync),
+) -> Result<()> {
+    run_phase(
+        outputs,
+        values,
+        new_output,
+        |index, output, values| match output.reconstruct(field, variables, index, values) {
+            Err(error) if error.ends_session() => Err(error),
+            image => {
+                output.result = Some(image);
+                Ok(Some(()))
+            }
+        },
+    )?;
+    Ok(())
+}
+
 impl Context<'_> {
     /// Run attempts in rounds of [`ATTEMPTS_PER_DEGREE_BOUND`] at the current
-    /// degree bound. After a failed round the bound is doubled up to `ceiling`;
-    /// a failed round at the ceiling ends with [`Error::DegreeLimit`], and a
-    /// round without any oracle value with [`Error::NoValues`].
+    /// degree bound, each in a new epoch with fresh anchors. After a failed
+    /// round the bound is doubled up to `ceiling`; a failed round at the
+    /// ceiling ends with [`Error::DegreeLimit`], and a round without any oracle
+    /// value with [`Error::NoValues`].
+    ///
+    /// An attempt in which a slice of the function exceeded the bound (see
+    /// `degree_overflow`) needs a larger bound, not new anchors. The bound is
+    /// doubled at once and the attempt repeated in the same epoch, so its
+    /// lines continue from the cached samples instead of starting again.
     fn search(&mut self, ceiling: u16) -> Result<Fraction> {
+        let mut epoch = 0;
         loop {
             let finite_values = self.finite_values;
-            for _ in 0..ATTEMPTS_PER_DEGREE_BOUND {
-                if let Some(result) = self.attempt()? {
+            let mut failures = 0;
+            while failures < ATTEMPTS_PER_DEGREE_BOUND {
+                self.epoch = epoch;
+                self.degree_overflow = false;
+                self.drop_queue();
+                if let Some(result) = self.attempt(ceiling)? {
+                    self.note_success();
                     return Ok(result);
                 }
+                self.note_failure();
+                if self.must_widen(ceiling) {
+                    break;
+                }
+                failures += 1;
+                // The attempt may have moved on to a later epoch.
+                epoch = self.epoch + 1;
             }
-            if self.finite_values == finite_values {
-                return Err(Error::NoValues);
-            }
-            if self.degree_bound >= ceiling {
-                return Err(Error::DegreeLimit);
+            if failures == ATTEMPTS_PER_DEGREE_BOUND {
+                if self.finite_values == finite_values {
+                    return Err(Error::NoValues);
+                }
+                if self.degree_bound >= ceiling {
+                    return Err(Error::DegreeLimit);
+                }
             }
             self.degree_bound = self.degree_bound.saturating_mul(2).min(ceiling);
         }
     }
 
-    /// Run one attempt with fresh anchors at the current degree bound. Returns
-    /// `None` when the attempt was unlucky.
+    /// Run one attempt with the anchors of the current epoch at the current
+    /// degree bound. Returns `None` when the attempt was unlucky, or as soon as
+    /// a slice exceeded a bound that is below `ceiling`.
     ///
     /// For a rational output, `Automatic` first selects a method from a few
     /// slices. For a polynomial output, it alternates `PolynomialBma` with
     /// balanced Zippel when the box of the degree bound fits the field (see
     /// [`Context::automatic_polynomial`]), and uses balanced Zippel otherwise.
     /// A separated balanced attempt whose result does not verify continues as
-    /// ordinary balanced Zippel within the same attempt.
-    fn attempt(&mut self) -> Result<Option<Fraction>> {
+    /// ordinary balanced Zippel within the same attempt, in a new epoch.
+    fn attempt(&mut self, ceiling: u16) -> Result<Option<Fraction>> {
         use ReconstructionMethod::*;
         resources::checkpoint()?;
         if self
@@ -307,8 +839,20 @@ impl Context<'_> {
             self.stats.selection_probes += self.stats.probes - before;
             match choice {
                 Ok(choice) => choice,
-                // A failed degree forecast need not prevent balanced reconstruction.
-                Err(error) if error.is_retryable() => (BalancedZippel, None),
+                // Balanced rows at this bound would exceed it too.
+                Err(error) if error.is_retryable() && self.must_widen(ceiling) => {
+                    return Ok(None);
+                }
+                // A failed degree forecast need not prevent balanced
+                // reconstruction. It starts at new anchors unless the forecast
+                // left slices for it (see `balanced_initial`).
+                Err(error) if error.is_retryable() => {
+                    self.note_failure();
+                    if self.balanced_initial.is_none() {
+                        self.epoch += 1;
+                    }
+                    (BalancedZippel, None)
+                }
                 Err(error) => return Err(error),
             }
         } else {
@@ -323,8 +867,8 @@ impl Context<'_> {
         for &separate in candidates {
             let result = match selected {
                 PolynomialBma => {
-                    let fixed = self.random_point();
-                    if method == Automatic {
+                    let fixed = self.epoch_point(Role::BmaFixed);
+                    if method == Automatic || self.settings.bma_alternation {
                         self.automatic_polynomial(&fixed)
                     } else {
                         self.bma_polynomial(self.template.nvars(), &fixed, usize::MAX)
@@ -332,7 +876,7 @@ impl Context<'_> {
                     }
                 }
                 HuMonagan => {
-                    let fixed = self.random_point();
+                    let fixed = self.epoch_point(Role::BmaFixed);
                     self.hu_monagan(self.template.nvars(), &fixed)
                 }
                 Automatic => unreachable!(),
@@ -355,18 +899,37 @@ impl Context<'_> {
                 Err(error) if !error.is_retryable() => return Err(error),
                 Err(_) => {}
             }
+            // The candidate failed, or did not verify.
+            self.note_failure();
+            if self.must_widen(ceiling) {
+                return Ok(None);
+            }
             if separate {
                 self.stats.separation_fallbacks += 1;
                 self.selected_method = Some(BalancedZippel);
+                // The rejected prediction may hide support on the slices at
+                // these anchors; ordinary balanced Zippel starts at new ones.
+                self.epoch += 1;
             }
         }
         Ok(None)
     }
 
+    /// Whether this attempt should end because a slice exceeded the degree
+    /// bound and the bound can still grow.
+    fn must_widen(&self, ceiling: u16) -> bool {
+        self.degree_overflow && self.degree_bound < ceiling
+    }
+
     /// `r` in the caller's variable order and in normal form, if it agrees
     /// with the oracle at fresh points.
     fn accept(&mut self, r: Fraction) -> Result<Option<Fraction>> {
-        if !self.verify(&r)? {
+        self.accept_at(r, self.verification_key())
+    }
+
+    /// [`Self::accept`], checked at the points of the stream `key`.
+    fn accept_at(&mut self, r: Fraction, key: Key) -> Result<Option<Fraction>> {
+        if !self.verify_at(&r, key)? {
             return Ok(None);
         }
         let r = self.restore_variable_order(r);
@@ -390,7 +953,8 @@ impl Context<'_> {
     /// hints, and the probe has cost at most `limit + verification_points`
     /// oracle calls, counted in `selection_probes`. Where the field is not in
     /// `SMOOTH_PRIMES` or the Kronecker box does not fit, the probe makes no
-    /// oracle call.
+    /// oracle call. The probe has its own keyed points, so it does not move
+    /// the anchors of the attempt.
     fn hinted_polynomial_probe(&mut self) -> Result<Option<Fraction>> {
         let limit = self.settings.bma_polynomial_probe_limit;
         if !self.settings.hinted
@@ -402,9 +966,9 @@ impl Context<'_> {
             return Ok(None);
         }
         let before = self.stats.probes;
-        let fixed = self.random_point();
+        let fixed = self.epoch_point(Role::HintProbe);
         let result = match self.bma_polynomial(self.template.nvars(), &fixed, limit) {
-            Ok(Some(candidate)) => self.accept(candidate)?,
+            Ok(Some(candidate)) => self.accept_at(candidate, self.epoch_key(Role::HintCheck))?,
             Ok(None) => None,
             Err(error) if error.is_retryable() || matches!(error, Error::UnsupportedField(_)) => {
                 None
@@ -415,6 +979,7 @@ impl Context<'_> {
             self.selected_method = Some(ReconstructionMethod::PolynomialBma);
         } else {
             self.stats.selection_probes += self.stats.probes - before;
+            self.note_failure();
         }
         Ok(result)
     }

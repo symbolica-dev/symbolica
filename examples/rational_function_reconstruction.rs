@@ -36,11 +36,11 @@ fn main() {
     };
 
     // Over Q: the ring `Z` asks for a rational function with integer numerator
-    // and denominator. `RationalPolynomial::reconstruct` does the same without
-    // the statistics.
-    let mut reconstructor = Reconstructor::new();
-    let u0: RationalPolynomial<IntegerRing, u16> = reconstructor
-        .reconstruct(&Z, vars.clone(), oracle)
+    // and denominator, so the annotation of `u0` need not name it.
+    // `RationalPolynomial::reconstruct` does the same without the statistics.
+    let mut reconstructor = Reconstructor::new(&Z, vars.clone());
+    let u0: RationalPolynomial<_, u16> = reconstructor
+        .reconstruct(oracle)
         .expect("reconstruction failed");
     println!("u_0 = {u0}");
     let stats = reconstructor.stats();
@@ -62,10 +62,9 @@ fn main() {
     // determinant of the system, a cheap polynomial computation. Its numerator,
     // with integer coefficients, is a denominator hint.
     let det = m.det().unwrap();
-    let mut hinted = Reconstructor::new().denominator_hint(det.numerator, 1);
-    let u0_hinted: RationalPolynomial<IntegerRing, u16> = hinted
-        .reconstruct(&Z, vars.clone(), oracle)
-        .expect("reconstruction failed");
+    let mut hinted = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone())
+        .denominator_hint(det.numerator, 1);
+    let u0_hinted = hinted.reconstruct(oracle).expect("reconstruction failed");
     assert_eq!(u0_hinted, u0);
     let stats = hinted.stats();
     println!(

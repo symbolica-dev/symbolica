@@ -9098,8 +9098,8 @@ class Polynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -9242,8 +9242,8 @@ class Polynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -10959,8 +10959,8 @@ class FiniteFieldPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -11106,8 +11106,8 @@ class FiniteFieldPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -11626,8 +11626,8 @@ class RationalPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -11788,8 +11788,8 @@ class RationalPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -12270,8 +12270,8 @@ class FiniteFieldRationalPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).
@@ -12427,8 +12427,8 @@ class FiniteFieldRationalPolynomial:
             wrong result less likely, at the cost of more probes.
         initial_degree_bound: int | None
             The starting degree bound of the adaptive degree search (default: 128).
-            It is doubled after four failed attempts. A bound close to the actual
-            degree saves work.
+            It is doubled after four failed attempts, and at once when a univariate
+            slice exceeds it. A bound close to the actual degree saves work.
         max_degree: int | None
             A hard cap on the degree bound (default: none, only the limits of the
             field and of the 16-bit exponents).

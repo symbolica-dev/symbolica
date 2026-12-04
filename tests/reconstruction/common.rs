@@ -1,9 +1,11 @@
 //! Helpers shared by the reconstruction tests.
 
 pub use std::{
-    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     time::Duration,
 };
 pub use symbolica::{
@@ -13,8 +15,8 @@ pub use symbolica::{
         rational_polynomial::FromNumeratorAndDenominator,
     },
     poly::reconstruction::{
-        OracleOutput, ReconstructionError, ReconstructionMethod, ReconstructionMethod::*,
-        ReconstructionOutput, ReconstructionStats, Reconstructor,
+        Lookahead, OracleOutput, ReconstructionError, ReconstructionMethod,
+        ReconstructionMethod::*, ReconstructionOutput, ReconstructionStats, Reconstructor,
     },
     prelude::*,
     utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits},
@@ -70,7 +72,7 @@ pub fn fraction(num: &Poly, den: &Poly) -> Fraction {
 pub fn ratio<'a>(
     num: &'a Poly,
     den: &'a Poly,
-) -> impl Fn(&Zp64, &[Element]) -> Option<Element> + 'a {
+) -> impl Fn(&Zp64, &[Element]) -> Option<Element> + Clone + Send + Sync + 'a {
     move |f, p| {
         let d = den.replace_all(p);
         (!f.is_zero(&d)).then(|| f.div(&num.replace_all(p), &d))
@@ -91,8 +93,11 @@ pub fn q_polynomial(f: &QFraction) -> QPoly {
         .map_coeff(|c| Q.div(&Rational::from(c), &denominator), Q)
 }
 
-/// An oracle for `f mod p`, mapping the coefficients once per prime.
-pub fn q_oracle(f: &QFraction) -> impl FnMut(&Zp64, &[Element]) -> Option<Element> + '_ {
+/// An oracle for `f mod p`, mapping the coefficients once per prime and
+/// clone.
+pub fn q_oracle(
+    f: &QFraction,
+) -> impl FnMut(&Zp64, &[Element]) -> Option<Element> + Clone + Send + '_ {
     let mut images = HashMap::new();
     move |field, p| {
         let (num, den) = images.entry(field.get_prime()).or_insert_with(|| {
@@ -119,31 +124,141 @@ pub fn with_safety_net<R>(body: impl FnOnce() -> R) -> R {
     ResourceBudget::new(safety_net()).run(body)
 }
 
+/// A count of oracle calls, which the clones of an oracle share.
+#[derive(Debug, Default)]
+pub struct Calls(AtomicUsize);
+
+impl Calls {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Count one call, and return the number of calls so far.
+    pub fn add(&self) -> usize {
+        self.0.fetch_add(1, Relaxed) + 1
+    }
+
+    pub fn get(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+}
+
 /// Count an oracle call, and panic instead of hanging once there are more
 /// than `limit`.
-pub fn count(calls: &Cell<usize>, limit: usize) {
-    calls.set(calls.get() + 1);
-    assert!(calls.get() <= limit, "more than {limit} oracle calls");
+pub fn count(calls: &Calls, limit: usize) {
+    assert!(calls.add() <= limit, "more than {limit} oracle calls");
+}
+
+/// `oracle` as an oracle of [`Reconstructor::reconstruct`] or
+/// [`Reconstructor::reconstruct_multiple`], which must be `Clone + Send`:
+/// its clones share `oracle`, behind a mutex that one core never contends.
+/// For oracles that keep a log, or call another oracle in a box.
+pub fn shared<O>(
+    oracle: impl FnMut(&Zp64, &[Element]) -> O + Send,
+) -> impl FnMut(&Zp64, &[Element]) -> O + Clone + Send {
+    let oracle = Arc::new(Mutex::new(oracle));
+    move |field, point| (oracle.lock().unwrap())(field, point)
+}
+
+/// Declares [`Settings`] with one optional field and one setter of the same
+/// name per setter of [`Reconstructor`] that takes a value.
+macro_rules! settings {
+    ($($setter:ident: $type:ty),* $(,)?) => {
+        /// The settings of a [`Reconstructor`], for any output type, ring and
+        /// variables: the tests share settings between calls with different
+        /// outputs, which a `Reconstructor`, bound to its output type, ring and
+        /// variables, cannot. Each setter records its value, and
+        /// [`Settings::reconstructor`] passes it on to the setter of the same
+        /// name; unset values keep the defaults of `Reconstructor`.
+        #[derive(Clone, Debug, Default)]
+        pub struct Settings {
+            $($setter: Option<$type>,)*
+            denominator_hints: Vec<(MultivariatePolynomial<IntegerRing, u32>, usize)>,
+        }
+
+        impl Settings {
+            $(
+                pub fn $setter(mut self, value: $type) -> Self {
+                    self.$setter = Some(value);
+                    self
+                }
+            )*
+
+            /// A reconstructor of a `T` in `vars` over `ring` with these settings.
+            pub fn reconstructor<T: ReconstructionOutput>(
+                &self,
+                ring: &T::Ring,
+                vars: Arc<Vec<PolyVariable>>,
+            ) -> Reconstructor<T> {
+                let mut reconstructor = Reconstructor::new(ring, vars);
+                $(
+                    if let Some(value) = &self.$setter {
+                        reconstructor = reconstructor.$setter(value.clone());
+                    }
+                )*
+                for (factor, power) in &self.denominator_hints {
+                    reconstructor = reconstructor.denominator_hint(factor.clone(), *power);
+                }
+                reconstructor
+            }
+        }
+    };
+}
+
+settings! {
+    method: ReconstructionMethod,
+    seed: u64,
+    verification_points: usize,
+    initial_degree_bound: u16,
+    max_degree: u16,
+    bma_degree_bounds: Vec<u16>,
+    max_probes: usize,
+    max_attempts: usize,
+    max_primes: usize,
+    resource_limits: ResourceLimits,
+    degree_race: bool,
+    reuse_coefficients: bool,
+    reuse_rational_factors: bool,
+    reuse_row_support: bool,
+    bma_polynomial_probe_limit: usize,
+    cores: usize,
+    lookahead: Lookahead,
+}
+
+impl Settings {
+    /// Add a denominator hint, as [`Reconstructor::denominator_hint`] does. It
+    /// is kept with `u32` exponents, which hold those of every exponent type.
+    pub fn denominator_hint<E: PositiveExponent>(
+        mut self,
+        factor: MultivariatePolynomial<IntegerRing, E>,
+        power: usize,
+    ) -> Self {
+        let mut widened = MultivariatePolynomial::new(&Z, None, factor.variables().clone());
+        widened.exponents = factor.exponents.iter().map(|e| e.to_u32()).collect();
+        widened.coefficients = factor.coefficients;
+        self.denominator_hints.push((widened, power));
+        self
+    }
 }
 
 /// The default settings with the [`safety_net`].
-pub fn settings() -> Reconstructor {
-    Reconstructor::new().resource_limits(safety_net())
+pub fn settings() -> Settings {
+    Settings::default().resource_limits(safety_net())
 }
 
-/// Reconstruct a `T` with a copy of `settings`, and return the result with the
+/// Reconstruct a `T` with `settings`, and return the result with the
 /// statistics, which are available also after an error.
-pub fn try_reconstruct<T: ReconstructionOutput, O: OracleOutput>(
-    settings: &Reconstructor,
+pub fn try_reconstruct<T: ReconstructionOutput, O: OracleOutput<Error: Send>>(
+    settings: &Settings,
     ring: &T::Ring,
     vars: Arc<Vec<PolyVariable>>,
-    oracle: impl FnMut(&Zp64, &[Element]) -> O,
+    oracle: impl FnMut(&Zp64, &[Element]) -> O + Send,
 ) -> (
     Result<T, ReconstructionError<O::Error>>,
     ReconstructionStats,
 ) {
-    let mut reconstructor = settings.clone();
-    let result = reconstructor.reconstruct(ring, vars, oracle);
+    let mut reconstructor = settings.reconstructor::<T>(ring, vars);
+    let result = reconstructor.reconstruct(shared(oracle));
     (result, reconstructor.stats().clone())
 }
 
@@ -154,8 +269,8 @@ pub fn try_reconstruct<T: ReconstructionOutput, O: OracleOutput>(
 pub fn reconstruct_as<T: ReconstructionOutput<Ring = Zp64>>(
     field: &Zp64,
     vars: &Arc<Vec<PolyVariable>>,
-    mut oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
-    settings: &Reconstructor,
+    mut oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
+    settings: &Settings,
 ) -> (T, ReconstructionStats) {
     let mut points = HashSet::new();
     let (result, stats) = try_reconstruct(
@@ -186,8 +301,8 @@ pub fn reconstruct_as<T: ReconstructionOutput<Ring = Zp64>>(
 pub fn reconstruct(
     field: &Zp64,
     vars: &Arc<Vec<PolyVariable>>,
-    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
-    settings: &Reconstructor,
+    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
+    settings: &Settings,
 ) -> (Fraction, ReconstructionStats) {
     reconstruct_as(field, vars, oracle, settings)
 }
@@ -223,8 +338,8 @@ impl Expected for Poly {
 #[track_caller]
 pub fn assert_reconstructs<T: Expected>(
     expected: &T,
-    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
-    settings: &Reconstructor,
+    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
+    settings: &Settings,
 ) -> ReconstructionStats {
     let (result, stats) = reconstruct_as::<T>(expected.field(), expected.vars(), oracle, settings);
     assert_eq!(result, *expected, "{settings:?}");
@@ -238,7 +353,7 @@ pub fn assert_reconstructs_ratio(
     vars: &Arc<Vec<PolyVariable>>,
     num: &str,
     den: &str,
-    settings: &Reconstructor,
+    settings: &Settings,
 ) -> ReconstructionStats {
     let (num, den) = (poly(field, vars, num), poly(field, vars, den));
     assert_reconstructs(&fraction(&num, &den), ratio(&num, &den), settings)
@@ -250,29 +365,36 @@ pub fn assert_reconstructs_polynomial(
     field: &Zp64,
     vars: &Arc<Vec<PolyVariable>>,
     num: &str,
-    settings: &Reconstructor,
+    settings: &Settings,
 ) -> ReconstructionStats {
     let (num, one) = (poly(field, vars, num), poly(field, vars, "1"));
     assert_reconstructs(&num, ratio(&num, &one), settings)
 }
 
 /// Reconstruct a `T` over Q (`ring` is `Z` or `Q`) with the [`safety_net`], and
-/// check that `probes` counts the oracle calls and `primes` the distinct
-/// primes. Also returns the calls per prime.
+/// check that no point is queried twice modulo the same prime, that `probes`
+/// counts the oracle calls and `primes` the distinct primes. Also returns the
+/// calls per prime.
 #[track_caller]
 pub fn reconstruct_over_q_as<T: ReconstructionOutput>(
     ring: &T::Ring,
     vars: &Arc<Vec<PolyVariable>>,
-    mut oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
-    settings: &Reconstructor,
+    mut oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
+    settings: &Settings,
 ) -> (T, ReconstructionStats, HashMap<u64, usize>) {
     let mut calls = HashMap::new();
+    let mut points = HashSet::new();
     let (result, stats) = try_reconstruct(
         &settings.clone().resource_limits(safety_net()),
         ring,
         vars.clone(),
         |f, p| {
             *calls.entry(f.get_prime()).or_insert(0) += 1;
+            assert!(
+                points.insert((f.get_prime(), p.to_vec())),
+                "repeated oracle call at {p:?} modulo {}",
+                f.get_prime()
+            );
             oracle(f, p)
         },
     );
@@ -286,8 +408,8 @@ pub fn reconstruct_over_q_as<T: ReconstructionOutput>(
 #[track_caller]
 pub fn reconstruct_over_q(
     vars: &Arc<Vec<PolyVariable>>,
-    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element>,
-    settings: &Reconstructor,
+    oracle: impl FnMut(&Zp64, &[Element]) -> Option<Element> + Send,
+    settings: &Settings,
 ) -> (QFraction, ReconstructionStats, HashMap<u64, usize>) {
     reconstruct_over_q_as(&Z, vars, oracle, settings)
 }
@@ -297,7 +419,7 @@ pub fn reconstruct_over_q(
 #[track_caller]
 pub fn assert_reconstructs_over_q(
     expected: &QFraction,
-    settings: &Reconstructor,
+    settings: &Settings,
 ) -> (ReconstructionStats, HashMap<u64, usize>) {
     let (result, stats, calls) =
         reconstruct_over_q(expected.numerator.variables(), q_oracle(expected), settings);
@@ -310,7 +432,7 @@ pub fn assert_reconstructs_over_q(
 #[track_caller]
 pub fn assert_reconstructs_polynomial_over_q(
     expected: &QFraction,
-    settings: &Reconstructor,
+    settings: &Settings,
 ) -> (ReconstructionStats, HashMap<u64, usize>) {
     let (result, stats, calls) = reconstruct_over_q_as::<QPoly>(
         &Q,
@@ -331,19 +453,19 @@ pub fn assert_reconstructs_polynomial_over_q(
 /// known the term is `prod_i (x_{v_i} - c_i)`; before, it is zero.
 pub struct Hidden {
     vars: Vec<usize>,
-    values: RefCell<Vec<Element>>,
+    values: Mutex<Vec<Element>>,
 }
 
 impl Hidden {
     pub fn new(vars: &[usize]) -> Self {
         Hidden {
             vars: vars.to_vec(),
-            values: RefCell::new(Vec::new()),
+            values: Mutex::new(Vec::new()),
         }
     }
 
     pub fn value(&self, field: &Zp64, point: &[Element]) -> Element {
-        let mut values = self.values.borrow_mut();
+        let mut values = self.values.lock().unwrap();
         let off_all = self
             .vars
             .iter()
@@ -364,7 +486,7 @@ impl Hidden {
 
     /// The completed term as a polynomial in the variables of `template`.
     pub fn polynomial(&self, template: &Poly) -> Poly {
-        let values = self.values.borrow();
+        let values = self.values.lock().unwrap();
         assert_eq!(
             values.len(),
             self.vars.len(),
@@ -386,7 +508,7 @@ impl Hidden {
         &'a self,
         num: &'a Poly,
         den: &'a Poly,
-    ) -> impl Fn(&Zp64, &[Element]) -> Option<Element> + 'a {
+    ) -> impl Fn(&Zp64, &[Element]) -> Option<Element> + Clone + Send + 'a {
         move |f, p| {
             let mut point = p.to_vec();
             point.push(self.value(f, p));

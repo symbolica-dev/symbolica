@@ -4,11 +4,14 @@
 //!
 //! # Contract
 //!
-//! For every prime field the lifting hands it, the oracle returns the value
-//! modulo `p` of one fixed rational function `f` in `Q(x_1..x_n)`; `Ok(None)`
-//! where there is no value, `Err` to abort. The result is `f = N/D` with `N`
-//! and `D` in `Z[x]`, coprime, without a common integer content and with a
-//! positive leading denominator coefficient: Symbolica's canonical
+//! For every prime field the lifting hands it, the oracle returns the values
+//! modulo `p` of fixed rational functions `f` in `Q(x_1..x_n)`, one per
+//! output (a value vector, or a single value for `reconstruct`): `None` for an
+//! output, or for the whole point, where there is no value; `UnusablePrime`
+//! where no point of that prime can be evaluated, at the first call there;
+//! `Err` to abort. The result of each output is `f = N/D` with `N` and `D` in
+//! `Z[x]`, coprime, without a common integer content and with a positive
+//! leading denominator coefficient: Symbolica's canonical
 //! `RationalPolynomial<IntegerRing, u16>`, from `from_num_den` over Q with a
 //! gcd.
 //!
@@ -19,76 +22,85 @@
 //! `bma::image_primes`), and so does `Automatic` for a polynomial output when
 //! the largest of them holds the box of the starting degree bound (see
 //! `bma::automatic_image_primes`). The other methods use the consecutive
-//! primes above [`IMAGE_PRIME_START`]. Candidates are verified at primes above
-//! [`VERIFICATION_PRIME_START`] that never served as an image, so that the
-//! checks never consume smooth primes. Every prime, verification primes
-//! included, counts towards `max_primes`.
+//! primes above [`IMAGE_PRIME_START`] (and below [`VERIFICATION_PRIME_START`],
+//! which they never reach in practice). Candidates are verified at the primes
+//! above [`VERIFICATION_PRIME_START`] that the session can never draw as an
+//! image prime, so that the checks never consume smooth primes. Every prime at
+//! which the oracle is called, verification primes included, counts towards
+//! `max_primes`.
 //!
-//! # State between primes
+//! # Rounds
 //!
-//! - `support`: the `(side, exponents)` of the terms of the current image,
-//!   numerator (side 0) before denominator (side 1), in term order;
-//! - `residues` and `modulus`: per term, the Chinese remainder combination
-//!   (symmetric representative) of its coefficient over all primes since the
-//!   last reset, and the product `M` of those primes;
-//! - `previous_guesses`: the rational reconstruction of each coefficient at the
-//!   previous modulus;
-//! - `frozen`: the coefficients assumed known, handed to support reuse at the
-//!   next prime;
-//! - `factors`, `pending_factors`, `factor_search_done`: a one-shot search for
-//!   small univariate factors, which is untried, pending confirmation, then
-//!   active or abandoned.
+//! The lifting runs in rounds, and the oracle is called for one prime at a
+//! time: once the lifting moves on to the next prime, it never comes back to
+//! an earlier one, which users with per-prime setup rely on. Round `k`
+//! (counting from 1) has two phases:
 //!
-//! # One prime
+//! 1. The image phase at `p_k`, the `k`-th prime of the session's prime
+//!    source: every unfinished output without a candidate reconstructs its
+//!    image modulo `p_k` ([`Lifting::image_phase`]), one after another, with
+//!    the oracle values of the session's store (see [`super::session`]). The
+//!    outcomes are committed to the lifting states after the phase
+//!    ([`Lifting::commit_image`]).
+//! 2. If an output has a candidate after the commit, the verification phase
+//!    at `q_k`, the `k`-th verification prime: every output with a candidate
+//!    checks it there ([`Lifting::verification_phase`], then
+//!    [`Lifting::commit_check`]). The check points are keyed by the prime, so
+//!    the outputs share them. A round without a candidate leaves `q_k`
+//!    unused. Tying `q_k` to the round rather than drawing it when needed
+//!    makes the primes and points of every output a function of the round and
+//!    of its own values only, not of the rounds in which other outputs had
+//!    candidates. The price is that an output can need a verification prime
+//!    that no other output uses: a zero or constant function has its
+//!    candidate after `p_1`, and is checked at `q_1` even when every other
+//!    output still needs `p_2`.
 //!
-//! 1. Draw the next prime; fail with `PrimeLimit` when `max_primes` is reached
-//!    or the source is exhausted. Derive a fresh seed for the image and pass
-//!    on the rest of the total probe budget. With active factors, the oracle
-//!    is wrapped to divide them out (`None` where a factor vanishes).
-//! 2. With `reuse_coefficients`, try support reuse
-//!    ([`support_reuse::reconstruct`]). It needs one homogeneous component (a
-//!    side and a total degree) whose coefficients are all frozen and whose part
-//!    is nonzero modulo `p`, and no frozen coefficient whose denominator
-//!    vanishes modulo `p`. The component fixes the scale of each line; the other
-//!    coefficients are solved from lines along powers of a random anchor. The
-//!    image is verified at fresh points.
-//! 3. Otherwise, or when reuse is refuted, reconstruct the image as over `Z_p`
-//!    with the settings' method. `Oracle`, `ResourceLimit`, `InvalidSettings`,
-//!    `UnsupportedField` and `ProbeLimit` end the lifting. `DegreeLimit`,
-//!    `NoValues` and `AttemptLimit` skip the prime (it may be unusable, e.g.
-//!    where a coefficient's denominator vanishes); after
-//!    [`MAX_CONSECUTIVE_FAILED_IMAGES`] consecutive skips the lifting fails
-//!    with `PrimeLimit`.
-//! 4. Every image is coprime with a monic denominator, so the residues of one
-//!    coefficient are images of the same rational number. For a polynomial
-//!    output, an image with a non-constant denominator ends the lifting with
-//!    `NotAPolynomial`.
-//! 5. A pending factor hypothesis is confirmed by exact division of this
-//!    image. Then the lifting switches to the quotient: the state is rebuilt
-//!    from the quotient of the discovery image alone (earlier CRT work is
-//!    dropped), this image is replaced by its quotient, and later oracle values
-//!    are divided by the factors.
-//! 6. If the support of the image differs from the stored one, restart from
-//!    this image (a support reset). Otherwise combine every coefficient by
-//!    Chinese remaindering and multiply `M` by `p`.
-//! 7. Reconstruct every residue with maximal-quotient rational reconstruction.
-//! 8. Freeze a coefficient when its guess equals the previous one, or when
-//!    `|num| * den < M / 2^GUESS_MARGIN_BITS`.
-//! 9. If a coefficient has no guess yet, possibly start the factor search
-//!    (once, after [`FACTOR_SEARCH_MIN_IMAGES`] successful images, with
-//!    `reuse_coefficients` and `reuse_rational_factors`), and go to the next
-//!    prime. See [`content_factors::Factors::discover`] for the search.
-//! 10. Otherwise build the candidate over Q (with active factors multiplied
-//!     back) and check it at a fresh verification prime: up to
-//!     `DRAWS_PER_SAMPLE * verification_points` random draws; each distinct
-//!     point is one probe of the raw oracle, and repeated points are skipped.
-//!     A mismatch, including a pole of the candidate where the oracle has a
-//!     value, rejects it, and the lifting continues with its state kept.
-//!     `verification_points` matches accept it.
-//!     A prime at which a candidate coefficient's denominator vanishes, or the
-//!     oracle gives too few values to decide, is undecided; after
-//!     [`MAX_CONSECUTIVE_FAILED_IMAGES`] consecutive undecided primes (not
-//!     reset by successful images) the lifting fails with `PrimeLimit`.
+//! The store is emptied after each phase. The first output starts before the
+//! number of outputs is known; the others are created as soon as the oracle
+//! has returned its first value vector, and take part in the same phase. Until
+//! then the oracle has had no value for any output, so the first output has
+//! done what every output would have done, and the others start from its work
+//! before the phase ([`lifting::History`]).
+//!
+//! A prime counts, towards `max_primes` and in the statistics, once the oracle
+//! has been called at it; `max_primes` is checked before each prime is drawn.
+//! When it is reached, every unfinished output fails with `PrimeLimit`. When
+//! the image primes are exhausted, the outputs that need an image fail with
+//! `PrimeLimit`, and a waiting candidate is still checked at the verification
+//! prime of the round. The round driver ([`Rounds`]) chooses the primes and
+//! steps the outputs through the phases; only the phases call the oracle.
+//!
+//! # Unusable primes
+//!
+//! When the oracle answers `UnusablePrime` during a phase, every later request
+//! at that prime gets the same answer without an oracle call (see
+//! [`super::session`]). A [`Store`](super::store::Store), which serves a
+//! batched oracle or several cores, gives the answer only at the point where
+//! the oracle gave it, since on several lanes which outputs asked after it
+//! would depend on the timing; the phase then treats every output that used
+//! a value at that prime as if it had met the answer (see `collect_phase`).
+//! For an oracle that declares the whole prime unusable, as it must, both
+//! give the same outcome. The phase goes on, and each output that asked for a
+//! value there commits nothing of it: after an image phase it needs another
+//! image, and after a verification phase its candidate stays undecided and is
+//! checked at the verification prime of the next round, without a new image.
+//! An output that asked for no value there, such as a candidate whose
+//! coefficients cannot be reduced modulo the prime, commits its outcome as it
+//! would alone. So each output meets the same primes and points as it would
+//! alone, whatever the other outputs meet. After
+//! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] unusable primes in a row an output
+//! fails with `PrimeLimit`; the count belongs to the output (see [`lifting`]).
+//!
+//! # Errors
+//!
+//! An oracle error, an inconsistent number of outputs, an empty first value
+//! vector, an output hint for an output beyond the first value vector, or a
+//! resource limit ends the whole session at once (see `Error::ends_session`):
+//! the oracle is not called again. When the outputs of a phase run on several
+//! lanes, the session reports the error of the lowest output that meets one,
+//! as when they run in turn (see `run_phase`). Every other failure concerns one output,
+//! which skips the prime or ends its lifting (see [`lifting`]), and the other
+//! outputs go on. With a single output, its failure is the error of the call.
 //!
 //! # Termination
 //!
@@ -102,378 +114,352 @@
 //! # Heuristics
 //!
 //! The guess margin, the factor-search thresholds and the factor acceptance
-//! threshold are tuned empirically; their constants are in this module and in
+//! threshold are tuned empirically; their constants are in [`lifting`] and in
 //! [`content_factors`]. A support mismatch always restarts from the newest
 //! image, even after several agreeing ones.
+use super::driver::{add_announced_outputs, run_phase};
+use super::hints::OutputHints;
+use super::session::{Outcome, OutputValues, Values};
 use super::*;
-use super::{
-    context::{DRAWS_PER_SAMPLE, evaluate},
-    driver::reconstruct_in_field,
-};
 use crate::{
-    domains::{
-        Field, Ring, RingOps,
-        finite_field::{FiniteFieldCore, PrimeIteratorU64, ToFiniteField},
-        integer::{Integer, IntegerRing, Z},
-        rational::{Q, Rational},
-        rational_polynomial::FromNumeratorAndDenominator,
-    },
+    domains::{finite_field::PrimeIteratorU64, integer::IntegerRing},
     utils::resources,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use lifting::{History, Lifting};
 use std::collections::HashSet;
 
 mod content_factors;
+mod lifting;
 mod support_reuse;
 
-/// Consecutive failed prime images, or consecutive verification primes that
-/// could not decide on a candidate, after which lifting stops with
-/// [`ReconstructionError::PrimeLimit`].
-const MAX_CONSECUTIVE_FAILED_IMAGES: usize = 4;
 /// The methods other than the BMA ones reconstruct images modulo the
 /// consecutive primes above this bound.
 const IMAGE_PRIME_START: u64 = 1 << 61;
 /// Candidates are verified modulo primes above this bound.
 const VERIFICATION_PRIME_START: u64 = 1 << 62;
-/// A coefficient guess with `|num| * den < M / 2^GUESS_MARGIN_BITS` is frozen
-/// before it repeats; a wrong small guess is caught by the checks of the next
-/// image (tuned empirically).
-const GUESS_MARGIN_BITS: u32 = 32;
-/// The factor search runs at most once, after this many successful images
-/// (tuned empirically).
-const FACTOR_SEARCH_MIN_IMAGES: usize = 3;
-/// Salt of the random stream of the lifting (ASCII "crt").
-const CRT_SEED_SALT: u64 = 0x637274;
 
-/// Lift the images of the oracle to a function over Q, within the resource scope
-/// of the call. The settings have been validated. The work is added to `stats`,
-/// also on errors.
+/// Lift the images of the outputs of the oracle `values` to functions over Q,
+/// within the resource scope of the call. The settings have been validated;
+/// they choose the primes, every output has them (see `Settings::for_hints`),
+/// and its own hints from `hints`, by which its values are scaled.
 pub(super) fn reconstruct(
     variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut BlackBox<'_>,
+    values: &mut dyn Values,
     settings: &Settings,
-    stats: &mut ReconstructionStats,
-) -> Result<RationalPolynomial<IntegerRing, u16>> {
-    let automatic = settings.method == ReconstructionMethod::Automatic;
-    let smooth_primes = if settings.method.uses_bma() {
-        Some(super::bma::image_primes(variables.len(), settings)?)
-    } else if automatic && (settings.polynomial || settings.hinted) {
-        super::bma::automatic_image_primes(variables.len(), settings)
-    } else {
-        None
+    hints: &OutputHints<IntegerRing>,
+) -> Outcome<RationalPolynomial<IntegerRing, u16>> {
+    let mut rounds = match Rounds::new(variables.len(), settings) {
+        Ok(rounds) => rounds,
+        Err(error) => return Outcome::failed(error),
     };
-    let mut primes: Box<dyn Iterator<Item = u64>> = match smooth_primes {
-        // A hinted rational function is reconstructed at the smooth primes,
-        // where `Automatic` can probe for a polynomial, and then at the primes
-        // of the rational methods, so that the primes do not run out.
-        Some(smooth) if settings.hinted && !settings.method.uses_bma() => {
-            let rest = PrimeIteratorU64::new(IMAGE_PRIME_START);
-            let used: HashSet<u64> = smooth.iter().copied().collect();
-            Box::new(
-                smooth
-                    .into_iter()
-                    .chain(rest.filter(move |p| !used.contains(p))),
-            )
-        }
-        Some(primes) => Box::new(primes.into_iter()),
-        None => Box::new(PrimeIteratorU64::new(IMAGE_PRIME_START)),
+    let new_output = |index, history: &History| {
+        let hints = hints.of(index);
+        Lifting::new(
+            variables.clone(),
+            settings.for_hints(!hints.is_empty()),
+            hints.clone(),
+            history.clone(),
+        )
     };
-    // Checks use large primes that never served as an image, so that they
-    // never consume the smooth primes of the BMA methods.
-    let mut verification_primes = PrimeIteratorU64::new(VERIFICATION_PRIME_START);
-    let mut image_primes = HashSet::new();
-    let mut failed_images = 0;
-    // Successful images do not reset this: an oracle without values at the
-    // verification primes would otherwise loop forever.
-    let mut undecided_checks = 0;
-    let mut support = Vec::new();
-    let mut previous_guesses: Vec<Option<Rational>> = Vec::new();
-    let mut frozen: Vec<Option<Rational>> = Vec::new();
-    let mut residues: Vec<Integer> = Vec::new();
-    let mut modulus = Integer::one();
-    let mut factors: Option<content_factors::Factors> = None;
-    let mut pending_factors: Option<(content_factors::Factors, Fraction)> = None;
-    let mut factor_search_done = false;
-    let mut rng = StdRng::seed_from_u64(settings.seed ^ CRT_SEED_SALT);
-    loop {
-        resources::checkpoint()?;
-        if settings.max_primes.is_some_and(|max| stats.primes >= max) {
-            return Err(Error::PrimeLimit);
-        }
-        let prime = primes.next().ok_or(Error::PrimeLimit)?;
-        image_primes.insert(prime);
-        stats.primes += 1;
-        let field = Zp64::new(prime);
-        let mut image_settings = settings.clone();
-        image_settings.seed = rng.random();
-        // The probe budget is shared by all primes.
-        let remaining = |used: usize| settings.max_probes.map(|max| max.saturating_sub(used));
-        image_settings.max_probes = remaining(stats.probes);
-        if image_settings.max_probes == Some(0) {
-            return Err(Error::ProbeLimit);
-        }
-        let modular_factors = factors.as_ref().map(|factors| factors.modular(&field));
-        let mut oracle = |f: &Zp64, p: &[Element]| {
-            let Some(raw) = black_box(f, p)? else {
-                return Ok(None);
-            };
-            Ok(if let Some([numerator, denominator]) = &modular_factors {
-                let n = numerator.replace_all(p);
-                let d = denominator.replace_all(p);
-                (!f.is_zero(&n) && !f.is_zero(&d)).then(|| f.div(&f.mul(&raw, &d), &n))
-            } else {
-                Some(raw)
-            })
+    let mut outputs = vec![new_output(0, &History::default())];
+    let session = rounds.run(&mut outputs, values, &new_output);
+    Outcome::collect(
+        session,
+        outputs.into_iter().map(Lifting::into_parts),
+        values.outputs(),
+        rounds.unusable,
+    )
+}
+
+/// The primes of a session over Q: in round `k`, the image prime `p_k` and
+/// the verification prime `q_k` (see the module documentation).
+struct PrimeSchedule {
+    /// The image primes, in order.
+    images: Box<dyn Iterator<Item = u64>>,
+    /// The verification primes, in order: the primes above
+    /// [`VERIFICATION_PRIME_START`] that `images` never yields.
+    verification: Box<dyn Iterator<Item = u64>>,
+    /// The verification primes taken from `verification` so far, including
+    /// the skipped ones of rounds without a candidate.
+    verification_taken: usize,
+    /// The current round, counting from 1; zero before the first.
+    round: usize,
+}
+
+impl PrimeSchedule {
+    /// The primes of a session with `settings` in `variables` variables. Fails
+    /// when an explicitly chosen BMA method has no smooth prime that holds its
+    /// Kronecker box.
+    fn new(variables: usize, settings: &Settings) -> Result<Self> {
+        let automatic = settings.method == ReconstructionMethod::Automatic;
+        let smooth_primes = if settings.method.uses_bma() {
+            Some(super::bma::image_primes(variables, settings)?)
+        } else if automatic && (settings.polynomial || settings.hinted) {
+            super::bma::automatic_image_primes(variables, settings)
+        } else {
+            None
         };
-        let reused = settings
-            .reuse_coefficients
-            .then(|| {
-                support_reuse::reconstruct(
-                    field.clone(),
-                    variables.clone(),
-                    &mut oracle,
-                    &image_settings,
-                    &support,
-                    &frozen,
-                    stats,
-                )
-            })
-            .flatten();
-        let image = match reused {
-            Some(Ok(image)) => {
-                stats.support_reuses += 1;
-                Ok(image)
-            }
-            Some(Err(error)) if !error.is_retryable() => return Err(error),
-            attempt => {
-                if attempt.is_some() {
-                    stats.support_fallbacks += 1;
-                    image_settings.seed = rng.random();
-                }
-                // The probes of a refuted reuse count.
-                image_settings.max_probes = remaining(stats.probes);
-                if image_settings.max_probes == Some(0) {
-                    return Err(Error::ProbeLimit);
-                }
-                reconstruct_in_field(
-                    &field,
-                    variables.clone(),
-                    &mut oracle,
-                    &image_settings,
-                    stats,
+        // Stopping below the verification primes keeps the two sequences
+        // apart by construction; the source never gets that far in practice.
+        let consecutive = PrimeIteratorU64::new(IMAGE_PRIME_START)
+            .take_while(|&prime| prime < VERIFICATION_PRIME_START);
+        let smooth: HashSet<u64> = smooth_primes.iter().flatten().copied().collect();
+        let images: Box<dyn Iterator<Item = u64>> = match smooth_primes {
+            // A hinted rational function is reconstructed at the smooth primes,
+            // where `Automatic` can probe for a polynomial, and then at the
+            // primes of the rational methods, so that the primes do not run
+            // out.
+            Some(primes) if settings.hinted && !settings.method.uses_bma() => {
+                let used = smooth.clone();
+                Box::new(
+                    primes
+                        .into_iter()
+                        .chain(consecutive.filter(move |prime| !used.contains(prime))),
                 )
             }
+            Some(primes) => Box::new(primes.into_iter()),
+            None => Box::new(consecutive),
         };
-        let mut image = match image {
-            Ok(image) => {
-                failed_images = 0;
-                image
-            }
-            // This prime may be unusable, e.g. where a coefficient's denominator
-            // vanishes. Try another one, but not indefinitely.
-            Err(Error::DegreeLimit | Error::NoValues | Error::AttemptLimit) => {
-                failed_images += 1;
-                if failed_images >= MAX_CONSECUTIVE_FAILED_IMAGES {
-                    return Err(Error::PrimeLimit);
-                }
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        stats.successful_images += 1;
-        // A polynomial over Q reduces to a polynomial modulo every prime at
-        // which the oracle has values.
-        if settings.polynomial && !image.denominator.is_constant() {
-            return Err(Error::NotAPolynomial);
+        // Checks use large primes that are never image primes, so that they
+        // never consume the smooth primes of the BMA methods, and so that the
+        // `k`-th verification prime is the same in every session with the
+        // same prime source.
+        let verification = Box::new(
+            PrimeIteratorU64::new(VERIFICATION_PRIME_START)
+                .filter(move |prime| !smooth.contains(prime)),
+        );
+        Ok(Self {
+            images,
+            verification,
+            verification_taken: 0,
+            round: 0,
+        })
+    }
+
+    /// Start the next round: its image prime, or `None` when the source is
+    /// exhausted.
+    fn next_round(&mut self) -> Option<u64> {
+        self.round += 1;
+        self.images.next()
+    }
+
+    /// The verification prime of the current round, skipping those of the
+    /// earlier rounds that had no candidate. Called at most once per round.
+    fn verification_prime(&mut self) -> Option<u64> {
+        debug_assert!(self.verification_taken < self.round);
+        let skipped = self.round - 1 - self.verification_taken;
+        self.verification_taken = self.round;
+        self.verification.nth(skipped)
+    }
+}
+
+/// The round driver of a session over Q: it draws the primes, checks them
+/// against `max_primes`, and steps every unfinished output through the phases
+/// of each round (see the module documentation). It does not call the oracle;
+/// the phases of the outputs do, with the oracle it hands them.
+struct Rounds<'s> {
+    settings: &'s Settings,
+    schedule: PrimeSchedule,
+    /// The primes at which the oracle answered `UnusablePrime`.
+    unusable: usize,
+}
+
+/// The two phases of a round.
+#[derive(Clone, Copy)]
+enum Phase {
+    Image,
+    Verification,
+}
+
+impl Phase {
+    /// Whether `output` takes part in this phase. An output whose candidate
+    /// is still undecided after an unusable verification prime needs no new
+    /// image: it waits for the next verification phase.
+    fn includes(self, output: &Lifting) -> bool {
+        match self {
+            Self::Image => output.is_running() && !output.has_candidate(),
+            Self::Verification => output.has_candidate(),
         }
-        if let Some((candidate, previous)) = pending_factors.take() {
-            // A second independently reconstructed prime image must be
-            // divisible by the same integer factors. Retain the previous
-            // quotient image so confirmation does not discard its CRT work.
-            if let Some(reduced) = candidate.reduce(&image) {
-                let previous = candidate
-                    .reduce(&previous)
-                    .expect("candidate divided its discovery image");
-                support = [&previous.numerator, &previous.denominator]
-                    .into_iter()
-                    .enumerate()
-                    .flat_map(|(side, p)| p.into_iter().map(move |m| (side, m.exponents.to_vec())))
-                    .collect();
-                let previous_field = previous.numerator.ring();
-                residues = previous
-                    .numerator
-                    .coefficients
-                    .iter()
-                    .chain(&previous.denominator.coefficients)
-                    .map(|c| Integer::from(previous_field.from_element(c)))
-                    .collect();
-                modulus = previous_field.get_prime().into();
-                previous_guesses.clear();
-                frozen.clear();
-                image = reduced;
-                factors = Some(candidate);
-                stats.factor_reductions += 1;
+    }
+}
+
+/// The part of one output in a phase (see [`collect_phase`]).
+enum Step<T> {
+    /// The outcome of the phase, to commit.
+    Done(T),
+    /// The oracle declared the prime unusable when the output asked for a
+    /// value: nothing it learned there is kept.
+    Unusable,
+}
+
+impl<'s> Rounds<'s> {
+    /// The driver of a session with `settings` in `variables` variables.
+    fn new(variables: usize, settings: &'s Settings) -> Result<Self> {
+        Ok(Self {
+            settings,
+            schedule: PrimeSchedule::new(variables, settings)?,
+            unusable: 0,
+        })
+    }
+
+    /// Whether the session may not use another prime. A prime counts once the
+    /// oracle has been called at it, so a prime that no output needed, such as
+    /// a verification prime at which no candidate could be evaluated, does
+    /// not.
+    fn out_of_primes(&self, values: &dyn Values) -> bool {
+        self.settings
+            .max_primes
+            .is_some_and(|max| values.log().used_primes.len() >= max)
+    }
+
+    /// Run rounds until every output has finished. The first output exists
+    /// already; the others are created with `new_output` once the oracle has
+    /// told their number, from the work of the first one before the current
+    /// phase. Fails only with an error that ends the whole session; the
+    /// outputs keep their own results.
+    fn run(
+        &mut self,
+        outputs: &mut Vec<Lifting>,
+        values: &mut dyn Values,
+        new_output: &(dyn Fn(usize, &History) -> Lifting + Sync),
+    ) -> Result<()> {
+        let mut history = History::default();
+        while outputs.iter().any(Lifting::is_running) {
+            resources::checkpoint()?;
+            if values.outputs().is_none() {
+                history = outputs[0].history();
             }
-        }
-        let image_support: Vec<_> = [&image.numerator, &image.denominator]
-            .into_iter()
-            .enumerate()
-            .flat_map(|(side, p)| p.into_iter().map(move |m| (side, m.exponents.to_vec())))
-            .collect();
-        let cs: Vec<_> = image
-            .numerator
-            .coefficients
-            .iter()
-            .chain(&image.denominator.coefficients)
-            .map(|c| Integer::from(field.from_element(c)))
-            .collect();
-        if image_support != support {
-            stats.support_resets += usize::from(!support.is_empty());
-            support = image_support;
-            previous_guesses.clear();
-            frozen.clear();
-            residues = cs;
-            modulus = prime.into();
-        } else {
-            let p = Integer::from(prime);
-            for (residue, c) in residues.iter_mut().zip(cs) {
-                *residue =
-                    Integer::chinese_remainder(c, residue.clone(), p.clone(), modulus.clone());
+            let create = |index| new_output(index, &history);
+            if self.out_of_primes(values) {
+                finish(outputs, values, &create, Error::PrimeLimit);
+                break;
             }
-            modulus *= &p;
-        }
-        let reconstruct =
-            |r: &Integer| Rational::maximal_quotient_reconstruction(r, &modulus, None).ok();
-        let guesses: Vec<_> = if settings.reuse_coefficients {
-            residues.iter().map(reconstruct).collect()
-        } else {
-            // Without coefficient reuse, nothing is gained from partial
-            // guesses; wait until every coefficient has one.
-            let Some(cs) = residues.iter().map(reconstruct).collect::<Option<Vec<_>>>() else {
-                continue;
-            };
-            cs.into_iter().map(Some).collect()
-        };
-        // A size margin lets small coefficients be reused before they repeat.
-        // Every image built from them is checked at fresh points, and a refuted
-        // reuse falls back to ordinary reconstruction.
-        let guess_bound = modulus
-            .quot_rem(&Integer::from(1u64 << GUESS_MARGIN_BITS))
-            .0;
-        frozen = guesses
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                if c.is_some()
-                    && (previous_guesses.get(i) == Some(c)
-                        || c.as_ref().is_some_and(|c| {
-                            c.numerator_ref().abs() * c.denominator_ref() < guess_bound
-                        }))
-                {
-                    c.clone()
-                } else {
-                    None
-                }
-            })
-            .collect();
-        previous_guesses = guesses.clone();
-        let Some(coefficients) = guesses.into_iter().collect::<Option<Vec<_>>>() else {
-            if settings.reuse_coefficients
-                && settings.reuse_rational_factors
-                && !factor_search_done
-                && stats.successful_images >= FACTOR_SEARCH_MIN_IMAGES
-            {
-                factor_search_done = true;
-                pending_factors =
-                    content_factors::Factors::discover(&image).map(|candidate| (candidate, image));
-                stats.factor_hypotheses += usize::from(pending_factors.is_some());
-            }
-            continue;
-        };
-        if settings.max_primes.is_some_and(|max| stats.primes >= max) {
-            return Err(Error::PrimeLimit);
-        }
-        let mut numerator = MultivariatePolynomial::<_, u16>::new(&Q, None, variables.clone());
-        let mut denominator = numerator.zero();
-        for ((side, ex), c) in support.iter().zip(coefficients) {
-            if *side == 0 {
-                numerator.append_monomial(c, ex);
+            if let Some(prime) = self.schedule.next_round() {
+                let field = Zp64::new(prime);
+                let images =
+                    collect_phase(outputs, values, &create, Phase::Image, |output, raw| {
+                        output.image_phase(&field, raw)
+                    })?;
+                self.commit(outputs, images, Lifting::commit_image);
             } else {
-                denominator.append_monomial(c, ex);
+                // The image primes are exhausted, but a candidate needs only
+                // a verification prime: it is still checked in this round.
+                add_announced_outputs(outputs, values, &create);
+                for output in outputs.iter_mut() {
+                    if Phase::Image.includes(output) {
+                        output.finish(Error::PrimeLimit);
+                    }
+                }
             }
-        }
-        if let Some(factors) = &factors {
-            factors.restore(&mut numerator, &mut denominator);
-        }
-        let prime = loop {
-            let prime = verification_primes.next().ok_or(Error::PrimeLimit)?;
-            if !image_primes.contains(&prime) {
-                break prime;
-            }
-        };
-        stats.primes += 1;
-        let field = Zp64::new(prime);
-        // Avoid attempting to invert coefficient denominators divisible by p.
-        if numerator
-            .coefficients
-            .iter()
-            .chain(&denominator.coefficients)
-            .any(|c| field.is_zero(&c.denominator_ref().to_finite_field(&field)))
-        {
-            undecided_checks += 1;
-            if undecided_checks >= MAX_CONSECUTIVE_FAILED_IMAGES {
-                return Err(Error::PrimeLimit);
-            }
-            continue;
-        }
-        let modular = Fraction {
-            numerator: numerator.map_coeff(|c| c.to_finite_field(&field), field.clone()),
-            denominator: denominator.map_coeff(|c| c.to_finite_field(&field), field.clone()),
-        };
-        let mut checked = 0;
-        let mut refuted = false;
-        let mut seen = HashSet::new();
-        for _ in 0..settings
-            .verification_points
-            .saturating_mul(DRAWS_PER_SAMPLE)
-        {
-            resources::checkpoint()?;
-            let point: Vec<_> = (0..variables.len())
-                .map(|_| field.to_element(rng.random_range(1..prime)))
-                .collect();
-            if !seen.insert(point.clone()) {
+            if !outputs.iter().any(Lifting::has_candidate) {
                 continue;
             }
-            if settings.max_probes.is_some_and(|max| stats.probes >= max) {
-                return Err(Error::ProbeLimit);
-            }
-            stats.probes += 1;
-            let raw = black_box(&field, &point)?;
-            resources::checkpoint()?;
-            stats.poles += usize::from(raw.is_none());
-            if let Some(v) = raw {
-                if evaluate(&modular, &point) != Some(v) {
-                    refuted = true;
-                    break;
+            let prime = if self.out_of_primes(values) {
+                None
+            } else {
+                self.schedule.verification_prime()
+            };
+            let Some(prime) = prime else {
+                finish(outputs, values, &create, Error::PrimeLimit);
+                break;
+            };
+            let field = Zp64::new(prime);
+            let checks = collect_phase(
+                outputs,
+                values,
+                &create,
+                Phase::Verification,
+                |output, raw| output.verification_phase(&field, raw),
+            )?;
+            self.commit(outputs, checks, Lifting::commit_check);
+        }
+        Ok(())
+    }
+
+    /// Commit the outcome of each output that took part in a phase with
+    /// `commit`. An output that met an unusable prime there commits nothing
+    /// (see [`Lifting::note_unusable_prime`]).
+    fn commit<T>(
+        &mut self,
+        outputs: &mut [Lifting],
+        steps: Vec<Option<Step<T>>>,
+        commit: impl Fn(&mut Lifting, T),
+    ) {
+        let mut unusable = false;
+        for (output, step) in outputs.iter_mut().zip(steps) {
+            match step {
+                Some(Step::Done(outcome)) => commit(output, outcome),
+                Some(Step::Unusable) => {
+                    unusable = true;
+                    output.note_unusable_prime();
                 }
-                checked += 1;
-                if checked == settings.verification_points {
-                    return Ok(RationalPolynomial::from_num_den(
-                        numerator,
-                        denominator,
-                        &Z,
-                        true,
-                    ));
-                }
+                None => {}
             }
         }
-        if refuted {
-            undecided_checks = 0;
-        } else {
-            undecided_checks += 1;
-            if undecided_checks >= MAX_CONSECUTIVE_FAILED_IMAGES {
-                return Err(Error::PrimeLimit);
-            }
+        self.unusable += usize::from(unusable);
+    }
+}
+
+/// The part in `phase` of every output that takes part in it, from `step`:
+/// its outcome, or [`Step::Unusable`] when the oracle declared the prime
+/// unusable. Each output reads its raw values from `values`. Outputs
+/// announced during the phase are created and take part in it. Fails with
+/// the error that ends the session, as [`run_phase`] reports it, which stops
+/// the phase.
+///
+/// When the outputs learn that the prime is unusable only from their own
+/// points (see [`Values::unusable_at_points`]), every output that used a
+/// point in a phase in which an output met an unusable prime commits nothing
+/// of it either, as if it had asked after that answer. For an oracle that
+/// declares a whole prime unusable, as it must, this changes nothing: each
+/// output that asks for a value there meets the answer itself. For one that
+/// declares only some points of a prime unusable, it keeps the outcome
+/// independent of the order in which the outputs of the phase ran.
+fn collect_phase<T: Send>(
+    outputs: &mut Vec<Lifting>,
+    values: &mut dyn Values,
+    new_output: &(dyn Fn(usize) -> Lifting + Sync),
+    phase: Phase,
+    step: impl Fn(&mut Lifting, &mut dyn BlackBox) -> Result<T> + Sync,
+) -> Result<Vec<Option<Step<T>>>> {
+    let at_points = values.unusable_at_points();
+    // The part of each output, and whether it used a point.
+    let steps = run_phase(outputs, values, new_output, |index, output, values| {
+        if !phase.includes(output) {
+            return Ok(None);
         }
+        let probes = output.probes();
+        match step(output, &mut OutputValues::new(values, index)) {
+            Ok(outcome) => Ok(Some((Step::Done(outcome), output.probes() > probes))),
+            Err(Error::UnusablePrime) => Ok(Some((Step::Unusable, true))),
+            Err(error) => Err(error),
+        }
+    })?;
+    let unusable = at_points
+        && steps
+            .iter()
+            .any(|step| matches!(step, Some((Step::Unusable, _))));
+    Ok(steps
+        .into_iter()
+        .map(|step| {
+            step.map(|(step, used)| match step {
+                Step::Done(_) if unusable && used => Step::Unusable,
+                step => step,
+            })
+        })
+        .collect())
+}
+
+/// End every unfinished output with `error`, including the outputs that the
+/// oracle has announced but that have not been created yet.
+fn finish(
+    outputs: &mut Vec<Lifting>,
+    values: &dyn Values,
+    new_output: &dyn Fn(usize) -> Lifting,
+    error: Error,
+) {
+    add_announced_outputs(outputs, values, new_output);
+    for output in outputs {
+        output.finish(error.clone());
     }
 }

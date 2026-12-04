@@ -5,26 +5,20 @@
 //! from an earlier row (`degree_row`), and sparse rows on the exponents of an
 //! earlier row (`sparse_row`). Also embedding univariate results in the
 //! multivariate template.
-use super::context::{Context, DRAWS_PER_SAMPLE, evaluate, univariate_coefficient};
+//!
+//! The samples along a line come from the stream keyed by the line (see
+//! [`Context::line_key`]), so all interpolations along one line share them.
+use super::context::{
+    Context, DRAWS_PER_SAMPLE, Hook, LineSamples, evaluate, univariate_coefficient,
+};
 use super::*;
 use crate::{
-    domains::{
-        Field, Ring, RingOps, finite_field::FiniteFieldCore,
-        rational_polynomial::FromNumeratorAndDenominator,
-    },
+    domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
     poly::univariate::UnivariatePolynomial,
     tensors::matrix::Matrix,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::{
-    collections::HashSet,
-    hash::{DefaultHasher, Hash, Hasher},
-};
+use std::collections::HashSet;
 
-/// Salt of the per-interpolation sample streams of Thiele (ASCII "thielero").
-const THIELE_SEED_SALT: u64 = 0x746869656c65726f;
-/// Salt of the per-row sample streams of `degree_row` (ASCII "degreero").
-const DEGREE_ROW_SEED_SALT: u64 = 0x646567726565726f;
 /// Thiele interpolation draws at most
 /// `THIELE_DRAWS_PER_SAMPLE * (degree_bound + verification_points + THIELE_EXTRA_SAMPLES)`
 /// points before it gives up. The interpolant takes up to `2 * degree_bound + 1`
@@ -39,11 +33,42 @@ const THIELE_EXTRA_SAMPLES: usize = 8;
 /// (tuned empirically).
 const RACE_MAX_DENOMINATOR_DEGREE: usize = 32;
 
+/// How a row at known degrees is sampled (see [`Context::row_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RowPlan {
+    /// A sparse row on the exponents of the earlier row is tried first; when
+    /// it fails, the dense row follows.
+    pub(super) sparse: bool,
+    /// The samples of the linear system of a sparse row, the known point
+    /// included: one per unknown coefficient.
+    pub(super) sparse_samples: usize,
+    /// The samples of a dense row, the known point included: one per
+    /// coefficient to interpolate.
+    pub(super) dense_samples: usize,
+}
+
+impl RowPlan {
+    /// The samples of the row's line that the row reads at least, besides
+    /// the known point, when every sample has a value: those of the system
+    /// and its `checks` for a sparse row, which a dense row after a rejected
+    /// sparse one reads again (it needs more than twice as many), otherwise
+    /// those of the dense row.
+    pub(super) fn certain_samples(&self, checks: usize) -> u64 {
+        let samples = if self.sparse && self.sparse_samples > 0 {
+            self.sparse_samples - 1 + checks
+        } else {
+            self.dense_samples - 1
+        };
+        samples as u64
+    }
+}
+
 impl Context<'_> {
     /// Reconstruct the univariate function `t -> oracle(map(t))` in `variable`
     /// by Thiele interpolation, with degrees up to the current degree bound.
-    /// Fails with [`Error::Unlucky`] when a degree exceeds the bound or the
-    /// samples run out.
+    /// Fails with [`Error::Unlucky`] when a degree exceeds the bound (and then
+    /// sets `degree_overflow` if the oracle is untransformed) or the samples
+    /// run out.
     pub(super) fn thiele(
         &mut self,
         variable: usize,
@@ -60,9 +85,7 @@ impl Context<'_> {
         map: impl Fn(Element) -> Vec<Element>,
         mut known: Option<(Element, Element)>,
     ) -> Result<Fraction> {
-        // Consume one structural seed, irrespective of the discovered degree.
-        // Later anchors then agree between outputs with different row lengths.
-        let mut sample_rng = StdRng::seed_from_u64(self.rng.random::<u64>() ^ THIELE_SEED_SALT);
+        let mut line = LineSamples::new(self, map);
         self.stats.univariate_interpolations += 1;
         let f = self.field.clone();
         let mut nodes = Vec::new();
@@ -90,21 +113,46 @@ impl Context<'_> {
             .saturating_add(self.settings.verification_points)
             .saturating_add(THIELE_EXTRA_SAMPLES)
             .saturating_mul(THIELE_DRAWS_PER_SAMPLE);
+        // Every draw but the known one reads the next sample of the line.
+        let reads = (samples - usize::from(known.is_some())) as u64;
+        let mut announced = 0;
         for _ in 0..samples {
+            if self.announcing() {
+                // The interpolation ends only after `verification_points`
+                // agreeing samples in a row, after a first node; a race only
+                // after its candidate has agreed as often. The samples it
+                // therefore still reads, besides a known one, are announced.
+                let checks_missing = if nodes.is_empty() {
+                    self.settings.verification_points + 1
+                } else {
+                    self.settings.verification_points - checks
+                };
+                let needed = [&race, &reciprocal_race]
+                    .into_iter()
+                    .flatten()
+                    .map(|race| race.needed(self.settings.verification_points))
+                    .fold(checks_missing, usize::min)
+                    - usize::from(known.is_some());
+                let to = (line.position() + needed as u64).min(reads);
+                if to > announced {
+                    announced = self.announce_line(&line, announced, to, Hook::Thiele);
+                }
+            }
             // An already reconstructed slice supplies its intersection with
             // this row, so the first sample needs no oracle call.
             let sample = known.take();
-            let t = sample.map_or_else(
-                || f.to_element(sample_rng.random_range(1..f.get_prime())),
-                |(t, _)| t,
-            );
+            let t = if let Some((t, _)) = sample {
+                t
+            } else {
+                line.next_t()
+            };
             if !seen.insert(t) {
                 continue;
             }
             let Some(y) = (if let Some((_, y)) = sample {
                 Some(y)
             } else {
-                self.probe(&map(t))?
+                self.probe(&line.point(t))?
             }) else {
                 continue;
             };
@@ -182,10 +230,54 @@ impl Context<'_> {
             nodes.push(t);
             differences.push(b);
             if p.degree() > self.degree_bound as usize || q.degree() > self.degree_bound as usize {
+                // A transformed oracle can exceed the bound because a
+                // hypothesized factor is wrong; only the function's own
+                // slices show that the bound is too small.
+                self.degree_overflow |= self.untransformed();
                 return Err(Error::Unlucky);
             }
         }
         Err(Error::Unlucky)
+    }
+
+    /// How [`Self::degree_row`] samples a row with these arguments: whether
+    /// it tries a sparse row first, and the samples of a dense row. A known
+    /// `denominator` (`known_denominator`) leaves only the numerator to
+    /// interpolate.
+    pub(super) fn row_plan(
+        &self,
+        degrees: (u16, u16),
+        min_degrees: (u16, u16),
+        known_denominator: bool,
+        reciprocal: bool,
+        powers: &[Vec<u16>; 2],
+    ) -> RowPlan {
+        let [numerator, denominator] = if reciprocal {
+            [powers[1].len(), powers[0].len()]
+        } else {
+            [powers[0].len(), powers[1].len()]
+        };
+        let sparse_samples = numerator
+            + if known_denominator {
+                0
+            } else {
+                denominator.saturating_sub(1)
+            };
+        let dense_samples = usize::from(degrees.0 - min_degrees.0)
+            + if known_denominator {
+                0
+            } else {
+                usize::from(degrees.1 - min_degrees.1)
+            }
+            + 1;
+        RowPlan {
+            // A sparse row pays off when it needs less than half the samples
+            // (including its checks) of a dense one.
+            sparse: self.settings.reuse_row_support
+                && 2 * (sparse_samples + self.settings.verification_points) < dense_samples,
+            sparse_samples,
+            dense_samples,
+        }
     }
 
     /// Interpolate the row along `variable` through `point` (whose value is
@@ -199,6 +291,10 @@ impl Context<'_> {
     /// P/Q modulo the product of (x - x_i) with a partial extended Euclidean
     /// algorithm. This costs O((deg P + deg Q)^2) field operations rather than
     /// a dense rational linear solve.
+    ///
+    /// The samples come from the stream of the row's line, whatever step the
+    /// row belongs to. A dense row after a rejected sparse one starts that
+    /// stream again and reuses the sparse row's samples from the cache.
     pub(super) fn degree_row(
         &mut self,
         variable: usize,
@@ -210,68 +306,30 @@ impl Context<'_> {
         reciprocal: bool,
         powers: &[Vec<u16>; 2],
     ) -> Result<Fraction> {
-        // Key sampling to the geometric row rather than its position in the
-        // control flow. Outputs may need different numbers of earlier rows.
-        // Keep the enclosing stream independent for later anchors and checks.
-        let mut key = DefaultHasher::new();
-        (DEGREE_ROW_SEED_SALT, self.settings.seed, variable, point).hash(&mut key);
-        let outer_rng = std::mem::replace(&mut self.rng, StdRng::seed_from_u64(key.finish()));
-        let result = self.degree_row_inner(
-            variable,
-            point,
-            known,
+        self.stats.degree_interpolations += 1;
+        let plan = self.row_plan(
             degrees,
             min_degrees,
-            denominator,
+            denominator.is_some(),
             reciprocal,
             powers,
         );
-        self.rng = outer_rng;
-        result
-    }
-
-    fn degree_row_inner(
-        &mut self,
-        variable: usize,
-        point: &[Element],
-        known: Element,
-        degrees: (u16, u16),
-        min_degrees: (u16, u16),
-        denominator: Option<&Polynomial>,
-        reciprocal: bool,
-        powers: &[Vec<u16>; 2],
-    ) -> Result<Fraction> {
-        self.stats.degree_interpolations += 1;
         let ordered: [&[u16]; 2] = if reciprocal {
             [&powers[1], &powers[0]]
         } else {
             [&powers[0], &powers[1]]
         };
-        let sparse_count = ordered[0].len()
-            + if denominator.is_some() {
-                0
-            } else {
-                ordered[1].len().saturating_sub(1)
-            };
-        let dense_count = usize::from(degrees.0 - min_degrees.0)
-            + if denominator.is_some() {
-                0
-            } else {
-                usize::from(degrees.1 - min_degrees.1)
-            }
-            + 1;
-        // A sparse row pays off when it needs less than half the samples
-        // (including its checks) of a dense one.
-        if self.settings.reuse_row_support
-            && 2 * (sparse_count + self.settings.verification_points) < dense_count
-        {
+        if plan.sparse {
             match self.sparse_row(variable, point, known, ordered, denominator, reciprocal) {
                 Ok(row) => {
                     self.stats.sparse_rows += 1;
                     return Ok(row);
                 }
                 Err(error) if !error.is_retryable() => return Err(error),
-                Err(_) => self.stats.sparse_row_fallbacks += 1,
+                Err(_) => {
+                    self.stats.sparse_row_fallbacks += 1;
+                    self.note_failure();
+                }
             }
         }
         let f = self.field.clone();
@@ -292,36 +350,44 @@ impl Context<'_> {
                 .collect();
             UnivariatePolynomial::from_coefficients(&f, cs, dense.variable.clone())
         });
-        let count = degrees.0 as usize
-            + if denominator.is_some() {
-                0
-            } else {
-                degrees.1 as usize
-            }
-            + 1;
+        let count = plan.dense_samples;
+        let mut line = LineSamples::new(self, along(point, variable));
         let mut samples = Vec::with_capacity(count);
         let mut seen = HashSet::new();
-        for _ in 0..count * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE {
+        let draws = count * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE;
+        // The samples of the line that the row will read: the first sample is
+        // `known`, so the next `count - 1` of the stream, and one more for
+        // each that it skips, within the draws of the loop.
+        let reads = (draws - 1) as u64;
+        let mut announced = 0;
+        for _ in 0..draws {
             let (t, y) = if samples.is_empty() {
                 seen.insert(point[variable]);
                 if reciprocal && f.is_zero(&known) {
                     return Err(Error::Unlucky);
                 }
+                announced = self.announce_line(
+                    &line,
+                    0,
+                    (count as u64).saturating_sub(1).min(reads),
+                    Hook::DegreeRow,
+                );
                 (
                     point[variable],
                     if reciprocal { f.inv(&known) } else { known },
                 )
             } else {
-                let t = self.random_nonzero();
+                let t = line.next_t();
                 if !seen.insert(t) {
+                    announced = self.announce_one_more(&line, announced, reads, Hook::DegreeRow);
                     continue;
                 }
-                let mut p = point.to_vec();
-                p[variable] = t;
-                let Some(y) = self.probe(&p)? else {
+                let Some(y) = self.probe(&line.point(t))? else {
+                    announced = self.announce_one_more(&line, announced, reads, Hook::DegreeRow);
                     continue;
                 };
                 if reciprocal && f.is_zero(&y) {
+                    announced = self.announce_one_more(&line, announced, reads, Hook::DegreeRow);
                     continue;
                 }
                 (t, if reciprocal { f.inv(&y) } else { y })
@@ -415,6 +481,18 @@ impl DegreeRace {
         }
     }
 
+    /// The samples that the race reads at least before it can end with
+    /// `checks` checks: those that its best candidate still lacks, or a new
+    /// candidate, which [`Self::add`] creates after a sample, and its checks.
+    /// A candidate that failed the stored samples can never win.
+    fn needed(&self, checks: usize) -> usize {
+        self.candidates
+            .iter()
+            .filter(|(_, _, good)| *good < checks)
+            .map(|(_, _, good)| checks - good)
+            .fold(checks + 1, usize::min)
+    }
+
     fn add(
         &mut self,
         x: Element,
@@ -475,6 +553,15 @@ impl DegreeRace {
     }
 }
 
+/// The line `t -> point` with `point[variable] = t`.
+pub(super) fn along(point: &[Element], variable: usize) -> impl Fn(Element) -> Vec<Element> + '_ {
+    move |t| {
+        let mut p = point.to_vec();
+        p[variable] = t;
+        p
+    }
+}
+
 /// `dense` as a polynomial in `variable` of the template.
 fn embed(template: &Polynomial, variable: usize, dense: UnivariatePolynomial<Zp64>) -> Polynomial {
     embed_times_power(template, variable, dense, 0)
@@ -499,7 +586,8 @@ fn embed_times_power(
 impl Context<'_> {
     /// Interpolate a row as in [`Self::degree_row`], but only on the exponents
     /// `powers` of an earlier row: one linear system with an unknown per
-    /// exponent, checked at fresh points along the row.
+    /// exponent, checked at fresh points along the row. The checks continue
+    /// the samples of the row's line.
     fn sparse_row(
         &mut self,
         variable: usize,
@@ -509,6 +597,7 @@ impl Context<'_> {
         denominator: Option<&Polynomial>,
         reciprocal: bool,
     ) -> Result<Fraction> {
+        let mut line = LineSamples::new(self, along(point, variable));
         let f = self.field.clone();
         let fixed_degree = powers[1].last().copied().ok_or(Error::Unlucky)?;
         let denominator_powers = if denominator.is_some() {
@@ -523,24 +612,36 @@ impl Context<'_> {
         let mut data = Vec::with_capacity(n * n);
         let mut rhs = Vec::with_capacity(n);
         let mut seen = HashSet::new();
-        for _ in 0..n * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE {
+        let draws = n * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE;
+        // The system reads the `n - 1` samples of the line after the known
+        // point, and the checks the `verification_points` after them, one
+        // more for each sample that either skips.
+        let reads = (draws - 1 + self.verification_samples()) as u64;
+        let mut announced = self.announce_line(
+            &line,
+            0,
+            ((n - 1 + self.settings.verification_points) as u64).min(reads),
+            Hook::SparseRow,
+        );
+        for _ in 0..draws {
             let (t, y) = if seen.is_empty() {
                 (point[variable], known)
             } else {
-                let t = self.random_nonzero();
+                let t = line.next_t();
                 if seen.contains(&t) {
+                    announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                     continue;
                 }
-                let mut p = point.to_vec();
-                p[variable] = t;
-                let Some(y) = self.probe(&p)? else {
+                let Some(y) = self.probe(&line.point(t))? else {
                     seen.insert(t);
+                    announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                     continue;
                 };
                 (t, y)
             };
             seen.insert(t);
             if reciprocal && f.is_zero(&y) {
+                announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                 continue;
             }
             let y = if reciprocal { f.inv(&y) } else { y };
@@ -551,9 +652,7 @@ impl Context<'_> {
                     .map(|d| f.neg(&f.mul(&y, &f.pow(&t, u64::from(*d))))),
             );
             let fixed = if let Some(denominator) = denominator {
-                let mut p = point.to_vec();
-                p[variable] = t;
-                denominator.replace_all(&p)
+                denominator.replace_all(&line.point(t))
             } else {
                 f.pow(&t, u64::from(fixed_degree))
             };
@@ -593,17 +692,19 @@ impl Context<'_> {
         // fresh points along the row before accepting it.
         let mut checked = 0;
         for _ in 0..self.verification_samples() {
-            let t = self.random_nonzero();
-            let mut p = point.to_vec();
-            p[variable] = t;
+            let t = line.next_t();
+            let p = line.point(t);
             if seen.contains(&t) || self.has_cached_probe(&p) {
+                announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                 continue;
             }
             seen.insert(t);
             let Some(y) = self.probe(&p)? else {
+                announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                 continue;
             };
             if reciprocal && f.is_zero(&y) {
+                announced = self.announce_one_more(&line, announced, reads, Hook::SparseRow);
                 continue;
             }
             let y = if reciprocal { f.inv(&y) } else { y };

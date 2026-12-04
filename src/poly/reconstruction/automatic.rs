@@ -16,11 +16,17 @@
 //! The slices are handed on to the selected method, so selection costs few
 //! extra probes. Every prediction is a hypothesis: the final verification
 //! decides, and a failed attempt selects again at new anchors.
+//!
+//! The anchors are keyed by their role and the epoch, in the caller's variable
+//! order. After a swap, selection therefore runs again at the same anchors, and
+//! the slices along the swapped variable come from the cache.
 use super::*;
 use super::{
     balanced::BalancedPilot,
-    context::{Context, evaluate, univariate_coefficient},
+    context::{Context, Hook, LineSamples, evaluate, univariate_coefficient},
     cuyt_lee::{homogeneous_sizes, line_point},
+    keys::Role,
+    univariate::along,
 };
 use crate::domains::{
     Ring, finite_field::FiniteFieldCore, rational_polynomial::FromNumeratorAndDenominator,
@@ -59,7 +65,7 @@ impl Context<'_> {
             return Ok((BalancedZippel, None));
         }
         if nv == 2 {
-            let anchor = self.random_point();
+            let anchor = self.epoch_point(Role::Anchor);
             let slice = self.thiele(0, |t| vec![t, anchor[1]])?;
             // A monic denominator with small integer coefficients after a
             // generic specialization predicts independence from the other
@@ -80,14 +86,24 @@ impl Context<'_> {
                 None,
             ));
         }
-        let anchor = self.random_point();
+        let anchor = self.epoch_point(Role::Anchor);
         let last = nv - 1;
+        let other_anchor = self.epoch_point(Role::OtherAnchor);
+        if self.announcing() {
+            // Selection reads both slices along the last variable, unless the
+            // first fails, so the first samples of the second one can go with
+            // those of the first.
+            let samples = self.min_thiele_samples(false);
+            for point in [&anchor, &other_anchor] {
+                let line = LineSamples::new(self, along(point, last));
+                self.announce_line(&line, 0, samples, Hook::SelectionSlices);
+            }
+        }
         let slice = self.thiele(last, |t| {
             let mut p = anchor.clone();
             p[last] = t;
             p
         })?;
-        let other_anchor = self.random_point();
         let other = self.thiele(last, |t| {
             let mut p = other_anchor.clone();
             p[last] = t;
@@ -188,7 +204,7 @@ impl Context<'_> {
         // If this survey selects balanced reconstruction, its slices are
         // already the first geometric rows at this anchor. Keep them even
         // when a sparse slice ends the survey early. Each is consumed once;
-        // a failed attempt clears them before selecting fresh anchors.
+        // the next attempt clears them before selecting again.
         for variable in 0..nv {
             let row = if variable == last {
                 slice.clone()
@@ -265,7 +281,7 @@ impl Context<'_> {
         }
         // A generic affine line avoids cancellation of a common power of t at
         // the origin. Remove learned monomials while estimating residual degree.
-        let direction = self.random_point();
+        let direction = self.epoch_point(Role::Direction);
         let field = self.field.clone();
         self.monomial_factors = Some(profile.minimum.clone());
         let line = self.thiele(0, |t| line_point(&field, &anchor, &direction, t));
@@ -336,7 +352,10 @@ impl Context<'_> {
         // The two last-variable slices of the selection exposed a nonmonomial
         // factor. Only now pay for a second slice along each other variable.
         let last = self.template.nvars() - 1;
-        let anchor = self.random_point();
+        let anchor = self.epoch_point(Role::FactorAnchor);
+        if self.announcing() {
+            self.announce_factor_rows(&anchor, &profile.minimum);
+        }
         let known = self.probe(&anchor)?.ok_or(Error::Unlucky)?;
         let mut factors = Vec::new();
         for variable in 0..=last {
@@ -352,8 +371,7 @@ impl Context<'_> {
                 // The first survey already supplies degree bounds. Share the
                 // new intersection and interpolate at those bounds instead of
                 // repeating Thiele degree discovery for every second slice.
-                let powers = [&first.numerator, &first.denominator]
-                    .map(|p| p.into_iter().map(|m| m.exponents[variable]).collect());
+                let powers = factor_row_powers(&first, variable);
                 let other = self.degree_row(
                     variable,
                     &anchor,
@@ -456,4 +474,45 @@ impl Context<'_> {
             Ok(result)
         })
     }
+
+    /// Announce what the factored reconstruction reads before its balanced
+    /// Zippel: the value at its `anchor` and the row through it along every
+    /// variable but the last, at the degrees of the first slice along that
+    /// variable and the lowest exponents `minimum`. It reads all of them
+    /// unless one of them fails.
+    fn announce_factor_rows(&mut self, anchor: &[Element], minimum: &[Vec<u16>; 2]) {
+        self.announce(anchor, Priority::Certain, Hook::Factored);
+        let checks = self.settings.verification_points;
+        let lowest = minimum[0].iter().zip(&minimum[1]);
+        for (variable, (&numerator, &denominator)) in lowest.enumerate().take(anchor.len() - 1) {
+            let first = if variable == 0 {
+                self.balanced_initial.as_ref().map(|(_, row)| row)
+            } else {
+                self.balanced_survey.get(variable).and_then(Option::as_ref)
+            };
+            // The reconstruction fails at a missing slice.
+            let Some(first) = first else {
+                break;
+            };
+            let degrees = (
+                first.numerator.degree(variable),
+                first.denominator.degree(variable),
+            );
+            let powers = factor_row_powers(first, variable);
+            let min_degrees = (numerator, denominator);
+            let samples = self
+                .row_plan(degrees, min_degrees, false, false, &powers)
+                .certain_samples(checks);
+            let line = LineSamples::new(self, along(anchor, variable));
+            self.announce_line(&line, 0, samples, Hook::Factored);
+        }
+    }
+}
+
+/// The exponents of `variable` in the numerator and the denominator of the
+/// `first` slice along it, from which the factored reconstruction predicts
+/// the shape of its second slice.
+fn factor_row_powers(first: &Fraction, variable: usize) -> [Vec<u16>; 2] {
+    [&first.numerator, &first.denominator]
+        .map(|p| p.into_iter().map(|m| m.exponents[variable]).collect())
 }

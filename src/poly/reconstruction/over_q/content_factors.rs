@@ -7,9 +7,10 @@
 //! the smaller quotient is lifted.
 use super::*;
 use crate::domains::{
-    finite_field::ToFiniteField,
+    finite_field::{FiniteFieldCore, ToFiniteField},
     integer::{Integer, IntegerRing, Z},
     rational::{Q, Rational, RationalField},
+    rational_polynomial::FromNumeratorAndDenominator,
 };
 
 /// The factor search needs at least this many terms in the image (tuned

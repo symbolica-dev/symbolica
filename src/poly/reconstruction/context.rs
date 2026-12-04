@@ -1,33 +1,268 @@
-//! The state of one reconstruction in a prime field: random sampling, the cache
-//! of oracle values, the transforms that the methods apply to the oracle,
-//! restoring the caller's variable order, and the final verification. Also the
-//! small helpers that evaluate a reconstructed fraction.
+//! The state of one reconstruction in a prime field: the keyed sample points
+//! (see [`super::keys`]), the cache of oracle values, the transforms that the
+//! methods apply to the oracle, restoring the caller's variable order, and the
+//! final verification. Also the small helpers that evaluate a reconstructed
+//! fraction.
 use super::balanced::BalancedPilot;
+use super::keys::{Key, Role};
 use super::*;
 use crate::{
     domains::{Field, Ring, RingOps, finite_field::FiniteFieldCore},
     poly::univariate::UnivariatePolynomial,
-    utils::resources,
 };
-use rand::{Rng, SeedableRng, rngs::StdRng};
-use std::{borrow::Cow, collections::HashMap};
+use std::{borrow::Cow, cell::Cell, mem};
 
 /// Random points drawn per needed sample before a sampling loop gives up;
 /// repeated points and poles are skipped (tuned empirically).
 pub(super) const DRAWS_PER_SAMPLE: usize = 16;
 
+/// The step of a reconstruction that announces a point (see
+/// [`Context::announce`]). Each announces only points that the function will
+/// ask for unless something fails first; in debug builds each counts the
+/// points that it announced and the function then did not use (see
+/// [`Strands`]), so that a hook that announces more than its step reads shows
+/// up in tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hook {
+    /// The points of a check of a candidate ([`Context::check_at`]).
+    Check,
+    /// The samples of a row at known degrees (`Context::degree_row`).
+    DegreeRow,
+    /// The samples of a sparse row and its checks (`Context::sparse_row`).
+    SparseRow,
+    /// The samples of a linear solve on a line (`Context::line_solve`).
+    LineSolve,
+    /// The samples that a Thiele interpolation reads at least before it can
+    /// end (`Context::thiele_seeded`).
+    Thiele,
+    /// The rows after the first of a stage of balanced Zippel.
+    BalancedRows,
+    /// The first samples of the degree slices of Cuyt–Lee.
+    CuytLeeSlices,
+    /// The origin, where Cuyt–Lee starts after its degree slices.
+    Origin,
+    /// The lines of the directions of a step of Zippel interpolation.
+    Zippel,
+    /// The samples of a BMA sequence up to its next possible recovery.
+    BmaHorizon,
+    /// The checks of a slice of the BMA methods (`Context::verify_active`).
+    VerifyActive,
+    /// The rows of Hu–Monagan up to the next possible recovery of every
+    /// coefficient sequence.
+    HuMonaganRows,
+    /// The first samples of the two slices along the last variable with
+    /// which `Automatic` selects a method.
+    SelectionSlices,
+    /// The anchor and the rows of a factored reconstruction.
+    Factored,
+    /// The lines and checks of a reuse of the support over Q.
+    SupportReuse,
+}
+
+impl Hook {
+    /// Every hook, in the order of [`Self::name`] and of the counts of
+    /// [`take_stranded`].
+    const ALL: [Self; 15] = [
+        Self::Check,
+        Self::DegreeRow,
+        Self::SparseRow,
+        Self::LineSolve,
+        Self::Thiele,
+        Self::BalancedRows,
+        Self::CuytLeeSlices,
+        Self::Origin,
+        Self::Zippel,
+        Self::BmaHorizon,
+        Self::VerifyActive,
+        Self::HuMonaganRows,
+        Self::SelectionSlices,
+        Self::Factored,
+        Self::SupportReuse,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::DegreeRow => "degree_row",
+            Self::SparseRow => "sparse_row",
+            Self::LineSolve => "line_solve",
+            Self::Thiele => "thiele",
+            Self::BalancedRows => "balanced_rows",
+            Self::CuytLeeSlices => "cuyt_lee_slices",
+            Self::Origin => "origin",
+            Self::Zippel => "zippel",
+            Self::BmaHorizon => "bma_horizon",
+            Self::VerifyActive => "verify_active",
+            Self::HuMonaganRows => "hu_monagan_rows",
+            Self::SelectionSlices => "selection_slices",
+            Self::Factored => "factored",
+            Self::SupportReuse => "support_reuse",
+        }
+    }
+}
+
+/// What [`STRANDED`] counts for each hook.
+#[derive(Clone, Copy)]
+enum Count {
+    /// The points that the hook announced.
+    Announced,
+    /// The points that the function did not use, in work that succeeded with
+    /// nothing failing after their announcement.
+    StrandedInSuccess,
+    /// The points that the function did not use.
+    Stranded,
+}
+
+thread_local! {
+    /// Debug builds: per hook, the points of each [`Count`] (see
+    /// [`Strands`]). A counter per thread, so that each test sees the
+    /// reconstructions it ran.
+    static STRANDED: Cell<[[usize; 3]; Hook::ALL.len()]> =
+        const { Cell::new([[0; 3]; Hook::ALL.len()]) };
+}
+
+/// Add `count` points of `hook` to the count `which` of [`STRANDED`].
+fn count_points(hook: Hook, which: Count, count: usize) {
+    STRANDED.with(|stranded| {
+        let mut counts = stranded.get();
+        counts[hook as usize][which as usize] += count;
+        stranded.set(counts);
+    });
+}
+
+/// The counts of [`STRANDED`] on one thread.
+pub(super) type StrandedCounts = [[usize; 3]; Hook::ALL.len()];
+
+/// Take the counts of [`STRANDED`] on this thread, and reset them: a lane
+/// of a session hands them to the calling thread when it ends (see
+/// [`add_stranded`]).
+pub(super) fn take_stranded_counts() -> StrandedCounts {
+    STRANDED.with(|stranded| stranded.replace([[0; 3]; Hook::ALL.len()]))
+}
+
+/// Add `counts`, taken on a lane of a session, to the counts of this thread,
+/// so that the reconstruction counts as on one thread.
+pub(super) fn add_stranded(counts: &StrandedCounts) {
+    STRANDED.with(|stranded| {
+        let mut sum = stranded.get();
+        for (sum, counts) in sum.iter_mut().zip(counts) {
+            for (sum, count) in sum.iter_mut().zip(counts) {
+                *sum += count;
+            }
+        }
+        stranded.set(sum);
+    });
+}
+
+/// The points that each hook announced on this thread since the last call
+/// (see `debug_stranded_points`), those that the function did not use in
+/// successful work, and those that it did not use, and reset the counts. All
+/// zero in release builds, which do not count.
+pub(super) fn take_stranded() -> Vec<(&'static str, usize, usize, usize)> {
+    let counts = take_stranded_counts();
+    Hook::ALL
+        .iter()
+        .map(|&hook| {
+            let [announced, success, all] = counts[hook as usize];
+            (hook.name(), announced, success, all)
+        })
+        .collect()
+}
+
+/// Debug builds: the hook that announced each point that the function has
+/// not used yet, and the number of failures before the announcement (see
+/// [`Context::note_failure`]). A point that is announced as certain may stay
+/// unused only when something fails after its announcement: a refuted
+/// candidate, an unlucky point or a limit. When the work of the function
+/// succeeds, a point without a failure after its announcement was announced
+/// in error; [`STRANDED`] counts such points apart from the rest. Release
+/// builds keep nothing, and the map never allocates there.
+#[derive(Default)]
+struct Strands {
+    origin: PointMap<(Hook, u64)>,
+    failures: u64,
+}
+
+impl Strands {
+    fn announced(&mut self, point: &[Element], hook: Hook) {
+        if cfg!(debug_assertions) {
+            count_points(hook, Count::Announced, 1);
+            self.origin.insert(point.into(), (hook, self.failures));
+        }
+    }
+
+    fn used(&mut self, point: &[Element]) {
+        if cfg!(debug_assertions) {
+            self.origin.remove(point);
+        }
+    }
+
+    fn failed(&mut self) {
+        if cfg!(debug_assertions) {
+            self.failures += 1;
+        }
+    }
+
+    /// The function will not use `point`, which it announced.
+    fn abandon(&mut self, point: &[Element]) {
+        if cfg!(debug_assertions)
+            && let Some((hook, _)) = self.origin.remove(point)
+        {
+            count_points(hook, Count::Stranded, 1);
+        }
+    }
+
+    /// The work of the function succeeded: count the points that it did not
+    /// use although nothing failed after their announcement.
+    fn succeeded(&self) {
+        if cfg!(debug_assertions) {
+            for &(hook, failures) in self.origin.values() {
+                if failures == self.failures {
+                    count_points(hook, Count::StrandedInSuccess, 1);
+                }
+            }
+        }
+    }
+
+    /// The work of the function at this prime has ended: it uses none of the
+    /// points it announced and did not use.
+    fn finish(&mut self) {
+        if cfg!(debug_assertions) {
+            for (_, (hook, _)) in self.origin.drain() {
+                count_points(hook, Count::Stranded, 1);
+            }
+        }
+    }
+}
+
+/// Raw oracle values by point, in the caller's variable order. The points are
+/// pseudorandom field elements, so a fast hash serves (see [`PointMap`]).
+pub(super) type Cache = ahash::HashMap<Vec<Element>, Option<Element>>;
+
 pub(super) struct Context<'a> {
     pub(super) field: Zp64,
     /// The zero polynomial in the variables of the reconstruction.
     pub(super) template: Polynomial,
-    pub(super) black_box: &'a mut BlackBox<'a>,
+    pub(super) black_box: &'a mut (dyn BlackBox + 'a),
     pub(super) settings: &'a Settings,
     /// The current bound of the adaptive degree search.
     pub(super) degree_bound: u16,
-    /// The random stream of all anchors and samples, seeded from the settings.
-    pub(super) rng: StdRng,
+    /// Set when a Thiele interpolation of the untransformed oracle exceeded
+    /// the degree bound during the current attempt. A slice of the function
+    /// has no larger degrees than the function, so the bound is too small and
+    /// the attempt is repeated with a larger one.
+    pub(super) degree_overflow: bool,
+    /// The key of every sample point: the seed and the prime.
+    pub(super) root: Key,
+    /// The epoch of the anchors, verification points and lines. A new attempt
+    /// starts a new epoch, and so does balanced Zippel within an attempt when
+    /// it cannot use the anchors of the selection: after a failed forecast
+    /// that left no slices, or after a refuted separated candidate. An attempt
+    /// repeated with a larger degree bound keeps its epoch, so that its lines
+    /// continue from the cache.
+    pub(super) epoch: u64,
     /// Raw oracle values by point, in the caller's variable order.
-    pub(super) cache: HashMap<Vec<Element>, Option<Element>>,
+    pub(super) cache: Cache,
     /// The work of this reconstruction; `selected_methods` stays empty.
     pub(super) stats: ReconstructionStats,
     /// The method of the current attempt; for `Automatic`, the one selected.
@@ -67,24 +302,113 @@ pub(super) struct Context<'a> {
     pub(super) balanced_initial: Option<(Vec<Element>, Fraction)>,
     /// The slices along the other variables at the same anchor, by variable.
     pub(super) balanced_survey: Vec<Option<Fraction>>,
+
+    /// The points announced ahead of their requests; `None` unless the
+    /// settings ask for lookahead, so that the serial entry points never
+    /// announce anything and call the oracle exactly at the requests.
+    ahead: Option<Ahead>,
+    /// The points that earlier phases of this function handed to the session
+    /// and never used (see [`Handover`]).
+    unused_before: usize,
+}
+
+/// The points that one function has announced ahead of its requests (see
+/// [`Announced`]), and what has become of them. Announcements never enter the
+/// cache, which holds only the values that the function has used, so they
+/// change neither its probes nor its limits.
+struct Ahead {
+    /// Announced, not handed to the session yet: they go with the next
+    /// request that the cache cannot answer.
+    queue: Vec<Announced>,
+    /// Announced and not used by this function yet: queued, or handed to the
+    /// session.
+    announced: PointSet,
+    /// Announce [`Priority::Speculative`] points too; otherwise they are
+    /// dropped.
+    speculative: bool,
+    /// Debug builds: the hooks of the points in `announced`.
+    strands: Strands,
+}
+
+impl Ahead {
+    /// The announcement state of a new context with `lookahead`, or `None`
+    /// when nothing is announced.
+    fn new(lookahead: Lookahead) -> Option<Self> {
+        (lookahead != Lookahead::None).then(|| Self {
+            queue: Vec::new(),
+            announced: PointSet::default(),
+            speculative: lookahead == Lookahead::Speculative,
+            strands: Strands::default(),
+        })
+    }
+}
+
+/// What a function keeps between its contexts: the oracle values that it has
+/// used at the current prime, and the points that it has handed to the
+/// session without using them. A context resumes from it and leaves it
+/// behind for the next one: a reconstruction after a refuted reuse of the
+/// support, at the same prime, or the next phase of a lifting.
+///
+/// The points handed over but not used count against `max_probes` (see
+/// [`Context::announce`]), so that the points evaluated for one function stay
+/// within its probe limit. Like the probes, the count depends only on the
+/// work of the function, never on when the session evaluates the points.
+#[derive(Default)]
+pub(super) struct Handover {
+    /// Raw oracle values by point, in the caller's variable order.
+    pub(super) cache: Cache,
+    /// Handed to the session at the current prime and not used yet.
+    announced: PointSet,
+    /// Handed to the session at earlier primes and never used.
+    unused: usize,
+    /// Debug builds: the hooks of the points in `announced`.
+    strands: Strands,
+}
+
+impl Drop for Handover {
+    /// The work of the function at this prime has ended, and the points that
+    /// it announced and did not use stay unused.
+    fn drop(&mut self) {
+        self.strands.finish();
+    }
+}
+
+impl Handover {
+    /// The start of a phase of a function that left `unused` points unused
+    /// in its earlier phases (see [`Self::unused`]).
+    pub(super) fn new(unused: usize) -> Self {
+        let mut handover = Self::default();
+        handover.unused = unused;
+        handover
+    }
+
+    /// The points that the function has handed to the session and not used,
+    /// in all its phases so far. At the end of a phase, all of them stay
+    /// unused: a later phase is at another prime.
+    pub(super) fn unused(&self) -> usize {
+        self.unused + self.announced.len()
+    }
 }
 
 impl<'a> Context<'a> {
     pub(super) fn new(
         field: Zp64,
         template: Polynomial,
-        black_box: &'a mut BlackBox<'a>,
+        black_box: &'a mut (dyn BlackBox + 'a),
         settings: &'a Settings,
         degree_bound: u16,
     ) -> Self {
+        let root = Key::new(settings.seed).with(field.get_prime());
         Self {
             field,
             template,
             black_box,
             settings,
             degree_bound,
-            rng: StdRng::seed_from_u64(settings.seed),
-            cache: HashMap::new(),
+            degree_overflow: false,
+            root,
+            epoch: 0,
+            cache: Cache::default(),
             stats: ReconstructionStats::default(),
             selected_method: None,
             finite_values: 0,
@@ -97,6 +421,50 @@ impl<'a> Context<'a> {
             swapped_variable: None,
             removed_numerator_factor: None,
             fixed_last_variable: None,
+            ahead: Ahead::new(settings.lookahead),
+            unused_before: 0,
+        }
+    }
+
+    /// Continue the work of the function from `handover`, which is left
+    /// empty until [`Self::handover`] fills it again.
+    pub(super) fn resume(&mut self, handover: &mut Handover) {
+        self.cache = mem::take(&mut handover.cache);
+        self.unused_before = handover.unused;
+        if let Some(ahead) = &mut self.ahead {
+            ahead.announced = mem::take(&mut handover.announced);
+            ahead.strands = mem::take(&mut handover.strands);
+        }
+    }
+
+    /// Leave the work of the function in `handover`, for the next context
+    /// at the same prime or the next phase. Points still queued are dropped:
+    /// the session never saw them.
+    pub(super) fn handover(&mut self, handover: &mut Handover) {
+        self.drop_queue();
+        handover.cache = mem::take(&mut self.cache);
+        handover.unused = self.unused_before;
+        if let Some(ahead) = &mut self.ahead {
+            handover.announced = mem::take(&mut ahead.announced);
+            handover.strands = mem::take(&mut ahead.strands);
+        }
+    }
+
+    /// Record that a step of the function failed and the function goes on
+    /// with other work: an attempt, a candidate that did not verify, or an
+    /// optional step that did not succeed. The step may leave points unused
+    /// that it announced (see [`Strands`]).
+    pub(super) fn note_failure(&mut self) {
+        if let Some(ahead) = &mut self.ahead {
+            ahead.strands.failed();
+        }
+    }
+
+    /// Record that the work of the function in this context succeeded (see
+    /// [`Strands`]).
+    pub(super) fn note_success(&self) {
+        if let Some(ahead) = &self.ahead {
+            ahead.strands.succeeded();
         }
     }
 }
@@ -107,6 +475,12 @@ pub(super) fn univariate_coefficient(p: &Polynomial, variable: usize, degree: u1
     p.into_iter()
         .find(|m| m.exponents[variable] == degree)
         .map_or_else(|| p.ring().zero(), |m| *m.coefficient)
+}
+
+/// Element `index` of the stream of `key`: a uniformly random nonzero element
+/// of `field`.
+fn keyed_nonzero(field: &Zp64, key: Key, index: u64) -> Element {
+    field.to_element(key.nonzero(field.get_prime(), index))
 }
 
 /// The value of `r` at `point`, or `None` at a zero of its denominator.
@@ -124,33 +498,76 @@ impl Context<'_> {
             .saturating_mul(DRAWS_PER_SAMPLE)
     }
 
-    /// A uniformly random nonzero field element.
-    pub(super) fn random_nonzero(&mut self) -> Element {
-        self.field
-            .to_element(self.rng.random_range(1..self.field.get_prime()))
+    /// The point of `key`, with uniformly random nonzero coordinates. They are
+    /// drawn in the caller's variable order and then put in the order of this
+    /// attempt, so a variable swap changes which lines through the point are
+    /// used, not the point itself.
+    pub(super) fn keyed_point(&self, key: Key) -> Vec<Element> {
+        let point: Vec<_> = (0..self.template.nvars())
+            .map(|i| keyed_nonzero(&self.field, key, i as u64))
+            .collect();
+        // The swap of two variables is its own inverse.
+        self.original_point(&point).into_owned()
     }
 
-    /// A point with uniformly random nonzero coordinates.
-    pub(super) fn random_point(&mut self) -> Vec<Element> {
-        (0..self.template.nvars())
-            .map(|_| self.random_nonzero())
-            .collect()
+    /// The key `(seed, prime, role, epoch)` of the points with `role` in the
+    /// current epoch, which every key of a sample point starts with (see
+    /// [`super::keys`]).
+    pub(super) fn epoch_key(&self, role: Role) -> Key {
+        self.root.role(role).with(self.epoch)
+    }
+
+    /// The point with `role` in the current epoch: an anchor, a direction, a
+    /// shift, the base of the powers of a sequence or a fixed point.
+    pub(super) fn epoch_point(&self, role: Role) -> Vec<Element> {
+        self.keyed_point(self.epoch_key(role))
+    }
+
+    /// The key of the samples `t` along the line `t -> map(t)` in the current
+    /// epoch: the points of the line at `t = 0` and `t = 1` as the oracle
+    /// sees them (pinned and in the caller's variable order). For a line along
+    /// one variable this is the variable and the other coordinates. Every
+    /// interpolation along one line therefore reads the same samples: a Thiele
+    /// interpolation, a row at known degrees or a sparse row and its checks,
+    /// whatever step it belongs to, and a repeated step finds them cached.
+    /// The epoch gives new samples in every attempt also on lines that do not
+    /// pass through an anchor, such as the only line of a univariate function.
+    fn line_key(&self, map: &impl Fn(Element) -> Vec<Element>) -> Key {
+        let mut key = self.epoch_key(Role::Line);
+        for t in [self.field.zero(), self.field.one()] {
+            let point = map(t);
+            let point = self.pinned(&point);
+            for x in self.original_point(&point).iter() {
+                key = key.with(self.field.from_element(x));
+            }
+        }
+        key
+    }
+
+    /// `point` with its last coordinate pinned to `fixed_last_variable`.
+    fn pinned<'b>(&self, point: &'b [Element]) -> Cow<'b, [Element]> {
+        if let Some(anchor) = self.fixed_last_variable {
+            let mut p = point.to_vec();
+            *p.last_mut().unwrap() = anchor;
+            Cow::Owned(p)
+        } else {
+            Cow::Borrowed(point)
+        }
+    }
+
+    /// Whether the oracle is probed without transforms, so that the degrees
+    /// of its slices are those of the function (see `degree_overflow`).
+    pub(super) fn untransformed(&self) -> bool {
+        self.monomial_factors.is_none()
+            && self.removed_factors.is_empty()
+            && self.removed_numerator_factor.is_none()
     }
 
     /// The value of the transformed oracle at `point`, or `None` where it has
     /// no value. See the transform fields of [`Context`].
     pub(super) fn probe(&mut self, point: &[Element]) -> Result<Option<Element>> {
-        let fixed;
-        let point = if let Some(anchor) = self.fixed_last_variable {
-            fixed = {
-                let mut p = point.to_vec();
-                *p.last_mut().unwrap() = anchor;
-                p
-            };
-            fixed.as_slice()
-        } else {
-            point
-        };
+        let pinned = self.pinned(point);
+        let point = pinned.as_ref();
         let Some(mut value) = self.probe_raw(point)? else {
             return Ok(None);
         };
@@ -225,10 +642,12 @@ impl Context<'_> {
     }
 
     /// The raw oracle value at `point`, from the cache when possible. Every
-    /// oracle call is counted and checked against `max_probes` and the
-    /// `trial_probe_limit`.
+    /// point that is not in the cache is a probe of this output, whether the
+    /// session calls the oracle for it or reads it from the store of another
+    /// output's call, and is checked against `max_probes` and the
+    /// `trial_probe_limit`. The resource budget is checked by the session
+    /// before each oracle call (see `session::Values::value`).
     pub(super) fn probe_raw(&mut self, point: &[Element]) -> Result<Option<Element>> {
-        resources::checkpoint()?;
         let point = self.original_point(point);
         if let Some(v) = self.cache.get(point.as_ref()) {
             self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
@@ -248,34 +667,295 @@ impl Context<'_> {
         {
             return Err(Error::TrialLimit);
         }
-        self.stats.probes = self.stats.probes.saturating_add(1);
-        let v = (self.black_box)(&self.field, &point)?;
-        resources::checkpoint()?;
+        // The points announced since the last request go with this one.
+        // Without lookahead the queue is an empty vector, which costs nothing.
+        let mut queue = self
+            .ahead
+            .as_mut()
+            .map(|ahead| mem::take(&mut ahead.queue))
+            .unwrap_or_default();
+        let v = self.black_box.value(&self.field, &point, &mut queue);
+        // A resource limit, a panic on another thread, or the failure of a
+        // lower output on another lane stops this output before the oracle
+        // is called for it, so the point was not consumed; any other answer,
+        // errors included, consumed it.
+        let consumed = !matches!(v, Err(Error::ResourceLimit(_) | Error::Stopped));
+        if consumed {
+            self.stats.probes = self.stats.probes.saturating_add(1);
+        }
+        if let Some(ahead) = &mut self.ahead {
+            // The session took the queue; keep the allocation.
+            ahead.queue = queue;
+            if consumed {
+                ahead.announced.remove(point.as_ref());
+                ahead.strands.used(&point);
+            }
+        }
+        let v = v?;
         self.stats.poles += usize::from(v.is_none());
         self.finite_values += usize::from(v.is_some());
         self.cache.insert(point.into_owned(), v);
         Ok(v)
     }
 
+    /// The key of the verification points of the current epoch.
+    pub(super) fn verification_key(&self) -> Key {
+        self.epoch_key(Role::Verification)
+    }
+
     /// Whether `r` agrees with the raw oracle at `verification_points` fresh
-    /// random points. Points already probed are skipped.
-    pub(super) fn verify(&mut self, r: &Fraction) -> Result<bool> {
+    /// random points of the stream `key`, skipping points already probed
+    /// (see [`Self::check_at`]).
+    pub(super) fn verify_at(&mut self, r: &Fraction, key: Key) -> Result<bool> {
+        Ok(self.check_at(r, key)? == Verdict::Agrees)
+    }
+
+    /// Check `r` against the raw oracle at the points of the stream `key`:
+    /// point `j` is the point of `key` followed by `j`, for `j` below
+    /// [`Self::verification_samples`]. Points already probed are skipped,
+    /// and so are points without an oracle value.
+    pub(super) fn check_at(&mut self, r: &Fraction, key: Key) -> Result<Verdict> {
+        let samples = self.verification_samples();
+        // The check reads points until `verification_points` of them have
+        // values, unless one refutes `r` first.
+        let mut announced = self.announce_checks(key, 0, self.settings.verification_points);
         let mut good = 0;
-        for _ in 0..self.verification_samples() {
-            let point = self.random_point();
+        for j in 0..samples {
+            let point = self.keyed_point(key.with(j as u64));
             if self.has_cached_probe(&point) {
                 continue;
             }
             if let Some(v) = self.probe_raw(&point)? {
                 if evaluate(r, &point) != Some(v) {
-                    return Ok(false);
+                    return Ok(Verdict::Refuted);
                 }
                 good += 1;
                 if good == self.settings.verification_points {
-                    return Ok(true);
+                    return Ok(Verdict::Agrees);
                 }
+            } else {
+                announced = self.announce_checks(key, announced, 1);
             }
         }
-        Ok(false)
+        Ok(Verdict::Undecided)
     }
+
+    /// Whether the function announces points (see [`Announced`]): only then
+    /// do the hooks below compute the points that they announce.
+    pub(super) fn announcing(&self) -> bool {
+        self.ahead.is_some()
+    }
+
+    /// The samples that a Thiele interpolation along a line reads at least:
+    /// a node and `verification_points` checks, one fewer when its first
+    /// sample is known (see [`Self::thiele_seeded`]).
+    pub(super) fn min_thiele_samples(&self, seeded: bool) -> u64 {
+        (self.settings.verification_points + usize::from(!seeded)) as u64
+    }
+
+    /// Announce that the function will ask for the raw value at `point`, in
+    /// the variable order of this attempt and pinned like a [`Self::probe`].
+    /// `hook` is the step that announces it.
+    pub(super) fn announce(&mut self, point: &[Element], priority: Priority, hook: Hook) {
+        if self.announcing() {
+            let point = self.pinned(point);
+            self.announce_raw(&point, priority, hook);
+        }
+    }
+
+    /// Announce that the function will ask for the raw value at `point`, in
+    /// the variable order of this attempt, like a [`Self::probe_raw`]. Points
+    /// that the function has used or announced already are skipped, and so
+    /// is a point that would take the function's points beyond its probe
+    /// limits: the probes, the points announced and not used, and those of
+    /// earlier phases.
+    pub(super) fn announce_raw(&mut self, point: &[Element], priority: Priority, hook: Hook) {
+        let point = self.original_point(point);
+        let Some(ahead) = &mut self.ahead else {
+            return;
+        };
+        if (priority == Priority::Speculative && !ahead.speculative)
+            || self.cache.contains_key(point.as_ref())
+            || ahead.announced.contains(point.as_ref())
+        {
+            return;
+        }
+        let outstanding = self.stats.probes.saturating_add(ahead.announced.len());
+        if self
+            .settings
+            .max_probes
+            .is_some_and(|max| outstanding.saturating_add(self.unused_before) >= max)
+            || self.trial_probe_limit.is_some_and(|max| outstanding >= max)
+        {
+            return;
+        }
+        let point: Box<[Element]> = point.into();
+        ahead.strands.announced(&point, hook);
+        ahead.announced.insert(point.clone());
+        ahead.queue.push(Announced { point, priority });
+    }
+
+    /// Announce the points `from..` of the stream `key` of a check (see
+    /// [`Self::check_at`]) until `count` of them that the function has not
+    /// used are announced. Returns the next point.
+    fn announce_checks(&mut self, key: Key, from: usize, count: usize) -> usize {
+        self.announce_check_points(from, count, Hook::Check, Self::announce_raw, |ctx, j| {
+            ctx.keyed_point(key.with(j as u64))
+        })
+    }
+
+    /// Announce the points `point(j)` of a check with `announce`, for `j`
+    /// from `from`, until `count` of them that the function has not used are
+    /// announced or the check runs out of points (see
+    /// [`Self::verification_samples`]). A check skips the points that the
+    /// function has used and reads the others in order until enough of them
+    /// have values, so it reads at least these. Returns the next `j`.
+    pub(super) fn announce_check_points(
+        &mut self,
+        from: usize,
+        count: usize,
+        hook: Hook,
+        announce: fn(&mut Self, &[Element], Priority, Hook),
+        point: impl Fn(&Self, usize) -> Vec<Element>,
+    ) -> usize {
+        if !self.announcing() {
+            return from;
+        }
+        let end = self.verification_samples();
+        let mut next = from;
+        let mut announced = 0;
+        while announced < count && next < end {
+            let point = point(self, next);
+            next += 1;
+            if !self.has_cached_probe(&point) {
+                announce(self, &point, Priority::Certain, hook);
+                announced += 1;
+            }
+        }
+        self.flush();
+        next
+    }
+
+    /// Announce the samples `from..to` of `line` as points the function will
+    /// ask for, and return `to`. `hook` is the step that announces them.
+    pub(super) fn announce_line<M: Fn(Element) -> Vec<Element>>(
+        &mut self,
+        line: &LineSamples<M>,
+        from: u64,
+        to: u64,
+        hook: Hook,
+    ) -> u64 {
+        if self.announcing() {
+            for index in from..to {
+                self.announce(&line.point_at(index), Priority::Certain, hook);
+            }
+            self.flush();
+        }
+        to
+    }
+
+    /// Hand the points announced so far to the session now (see
+    /// `session::Values::post`): otherwise they would wait for the next
+    /// request that the cache cannot answer, which may come only after much
+    /// computation, and the threads that evaluate them would idle meanwhile.
+    /// A batched oracle evaluates them with that request all the same, so the
+    /// batches do not change.
+    pub(super) fn flush(&mut self) {
+        if let Some(ahead) = &mut self.ahead
+            && !ahead.queue.is_empty()
+        {
+            let mut queue = mem::take(&mut ahead.queue);
+            self.black_box.post(&self.field, &mut queue);
+            if let Some(ahead) = &mut self.ahead {
+                ahead.queue = queue;
+            }
+        }
+    }
+
+    /// Announce the sample of `line` after the samples `..announced`, unless
+    /// it is sample `reads` or later, and return the new end. A step that
+    /// read a sample without a use for it (a repeated point, a pole) reads
+    /// one more than it announced.
+    pub(super) fn announce_one_more<M: Fn(Element) -> Vec<Element>>(
+        &mut self,
+        line: &LineSamples<M>,
+        announced: u64,
+        reads: u64,
+        hook: Hook,
+    ) -> u64 {
+        self.announce_line(line, announced, (announced + 1).min(reads), hook)
+    }
+
+    /// Forget the points announced and not handed to the session yet, at the
+    /// start of an attempt: they belonged to the work of a failed one.
+    pub(super) fn drop_queue(&mut self) {
+        if let Some(ahead) = &mut self.ahead {
+            for Announced { point, .. } in ahead.queue.drain(..) {
+                ahead.announced.remove(&point);
+                ahead.strands.abandon(&point);
+            }
+        }
+    }
+}
+
+/// The samples along one line `t -> map(t)`, read in order from the stream of
+/// the line (see [`Context::line_key`]). The key and the points both come from
+/// `map`, so they always describe the same line, and the position in the
+/// stream is kept, so that a check of the line can continue at samples that
+/// its interpolation did not read.
+pub(super) struct LineSamples<M> {
+    map: M,
+    key: Key,
+    field: Zp64,
+    /// The number of samples read so far.
+    read: u64,
+}
+
+impl<M: Fn(Element) -> Vec<Element>> LineSamples<M> {
+    /// The samples of the line `t -> map(t)` in the current epoch of `ctx`,
+    /// from the first one.
+    pub(super) fn new(ctx: &Context<'_>, map: M) -> Self {
+        Self {
+            key: ctx.line_key(&map),
+            map,
+            field: ctx.field.clone(),
+            read: 0,
+        }
+    }
+
+    /// The next sample `t`: a uniformly random nonzero field element.
+    pub(super) fn next_t(&mut self) -> Element {
+        let t = keyed_nonzero(&self.field, self.key, self.read);
+        self.read += 1;
+        t
+    }
+
+    /// The point of the line at `t`.
+    pub(super) fn point(&self, t: Element) -> Vec<Element> {
+        (self.map)(t)
+    }
+
+    /// The number of samples read so far: the position of the next one.
+    pub(super) fn position(&self) -> u64 {
+        self.read
+    }
+
+    /// The point of sample `index` of the stream, read or not: what
+    /// [`Self::next_t`] gives at that position, so that the samples a step
+    /// will read can be named before it reads them.
+    pub(super) fn point_at(&self, index: u64) -> Vec<Element> {
+        self.point(keyed_nonzero(&self.field, self.key, index))
+    }
+}
+
+/// The outcome of [`Context::check_at`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    /// The candidate agrees with the oracle at `verification_points` points.
+    Agrees,
+    /// The oracle has a value at a point where the candidate differs from it
+    /// or has a pole.
+    Refuted,
+    /// The points ran out before enough oracle values were found.
+    Undecided,
 }

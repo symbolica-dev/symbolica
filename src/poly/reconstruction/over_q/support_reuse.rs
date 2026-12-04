@@ -7,41 +7,46 @@
 //! interpolated from line solves (as in Cuyt–Lee) along powers of one random
 //! anchor and a transposed Vandermonde solve on the known support. The smallest
 //! components are solved first and moved to the right-hand side of later lines.
+//!
+//! The anchor and the points of the final check have roles of their own, and
+//! the samples of a line come from the stream keyed by the line (see
+//! [`Context::line_key`]). A line's samples therefore do not depend on how many
+//! points the previous lines needed, and different outputs with the same seed
+//! share them. The reconstruction that follows a refuted reuse at the same
+//! prime receives its oracle values: the only line of a univariate function
+//! is the line of both.
 use super::super::{
     balanced::distinct_nonzero,
-    context::{Context, evaluate, univariate_coefficient},
-    cuyt_lee::{homogeneous_line, homogeneous_part},
+    context::{Context, Handover, Hook, LineSamples, evaluate, univariate_coefficient},
+    cuyt_lee::{homogeneous_line, homogeneous_part, line_point},
+    keys::Role,
 };
 use super::*;
 use crate::domains::{
     Ring, RingOps, finite_field::ToFiniteField, rational::Rational,
     rational_polynomial::FromNumeratorAndDenominator,
 };
-use rand::{SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
-
-/// Salt of the per-line sample streams (ASCII "lineruse").
-const LINE_SEED_SALT: u64 = 0x6c696e6572657573;
-/// The 64-bit golden ratio, which spreads the seeds of consecutive lines.
-const LINE_SEED_STRIDE: u64 = 0x9e3779b97f4a7c15;
 
 type Component = ((usize, u16), Vec<Vec<u16>>);
 
-/// Reconstruct the image in `field` on `support`, with the coefficients in
-/// `frozen` known. Returns `None` when no fully known component can fix the
-/// scale, or a frozen coefficient cannot be reduced modulo the prime; fails
-/// with [`Error::Unlucky`] when the image does not verify. The work is added to
-/// `stats`.
+/// Reconstruct the image on `support`, with the coefficients in `frozen`
+/// known, in the field and variables of `template`, a zero polynomial. Returns
+/// `None` when no fully known component can fix the scale, or a frozen
+/// coefficient cannot be reduced modulo the prime; fails with
+/// [`Error::Unlucky`] when the image does not verify. The context resumes
+/// from `handover` and leaves its oracle values and announced points there,
+/// and the work is added to `stats`.
 pub(super) fn reconstruct(
-    field: Zp64,
-    variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut BlackBox<'_>,
+    template: Polynomial,
+    black_box: &mut dyn BlackBox,
     settings: &Settings,
     support: &[(usize, Vec<u16>)],
     frozen: &[Option<Rational>],
+    handover: &mut Handover,
     stats: &mut ReconstructionStats,
 ) -> Option<Result<Fraction>> {
-    let template = Polynomial::new(&field, None, variables);
+    let field = template.ring().clone();
     let mut known = [template.zero(), template.zero()];
     let mut groups = BTreeMap::<(usize, u16), Vec<Vec<u16>>>::new();
     for ((side, ex), c) in support.iter().zip(frozen) {
@@ -74,11 +79,12 @@ pub(super) fn reconstruct(
     // The known support fixes all degrees; the degree bound is unused here.
     let degree_bound = settings.starting_degree_bound();
     let mut ctx = Context::new(field, template, black_box, settings, degree_bound);
+    ctx.resume(handover);
     // A rejected coefficient hypothesis is unlikely to improve with another
     // direction. Fall back immediately; ordinary reconstruction owns retries.
     ctx.stats.attempts = 1;
     let result = reconstruct_components(&mut ctx, &known, &components).and_then(|r| {
-        if ctx.verify(&r)? {
+        if ctx.verify_at(&r, ctx.epoch_key(Role::ReuseCheck))? {
             Ok(Fraction::from_num_den(
                 r.numerator,
                 r.denominator,
@@ -89,8 +95,60 @@ pub(super) fn reconstruct(
             Err(Error::Unlucky)
         }
     });
+    if result.is_ok() {
+        ctx.note_success();
+    } else {
+        // The reconstruction that follows at this prime need not read what
+        // the reuse announced.
+        ctx.note_failure();
+    }
     stats.add_image(&ctx.stats);
+    ctx.handover(handover);
     Some(result)
+}
+
+/// Announce everything that [`reconstruct_components`] and the check after it
+/// read unless something fails: the samples of every line that the
+/// components solve, each where the first component that needs it solves it
+/// with one unknown per remaining component, the check of the first line,
+/// and the points of the final check. They depend only on the support, so
+/// the whole plan goes with the first request.
+fn announce_plan(
+    ctx: &mut Context<'_>,
+    components: &[Component],
+    base: &[Element],
+    check_first_line: bool,
+) {
+    let f = ctx.field.clone();
+    let checks = ctx.settings.verification_points;
+    let shift = vec![f.zero(); base.len()];
+    let lines = components.iter().map(|(_, ex)| ex.len()).max().unwrap_or(0);
+    // The components are sorted by their number of unknowns, so the first
+    // one that needs line `i` only moves forward.
+    let mut first = 0;
+    for i in 0..lines {
+        while components[first].1.len() <= i {
+            first += 1;
+        }
+        let unknowns = components.len() - first;
+        let samples = unknowns
+            + if i == 0 && check_first_line {
+                checks
+            } else {
+                0
+            };
+        let direction: Vec<_> = base.iter().map(|a| f.pow(a, i as u64 + 1)).collect();
+        let line = LineSamples::new(ctx, |t| line_point(&f, &shift, &direction, t));
+        ctx.announce_line(&line, 0, samples as u64, Hook::SupportReuse);
+    }
+    let key = ctx.epoch_key(Role::ReuseCheck);
+    ctx.announce_check_points(
+        0,
+        checks,
+        Hook::SupportReuse,
+        Context::announce_raw,
+        |ctx, j| ctx.keyed_point(key.with(j as u64)),
+    );
 }
 
 fn reconstruct_components(
@@ -104,20 +162,23 @@ fn reconstruct_components(
     for ((side, degree), _) in components {
         powers[*side].push(*degree);
     }
-    let mut anchors = ctx.random_point();
-    anchors[0] = f.one();
-    let shift = vec![f.zero(); anchors.len()];
+    let mut base = ctx.epoch_point(Role::ReuseBase);
+    base[0] = f.one();
+    let shift = vec![f.zero(); base.len()];
     let mut lines = Vec::<Fraction>::new();
     // Check the first line early when substantial interpolation remains. This
     // rejects wrong fully known components before paying for every direction.
     let check_first_line = components.iter().map(|(_, ex)| ex.len()).sum::<usize>()
         > components.len() + ctx.settings.verification_points;
+    if ctx.announcing() {
+        announce_plan(ctx, components, &base, check_first_line);
+    }
     for ((side, degree), exponents) in components {
         let nodes: Vec<_> = exponents
             .iter()
             .map(|ex| {
                 ex.iter()
-                    .zip(&anchors)
+                    .zip(&base)
                     .fold(f.one(), |v, (e, a)| f.mul(&v, &f.pow(a, *e as u64)))
             })
             .collect();
@@ -125,23 +186,16 @@ fn reconstruct_components(
         let correction = homogeneous_part(&known[*side], *degree);
         let mut values = Vec::with_capacity(exponents.len());
         for i in 0..exponents.len() {
-            let direction: Vec<_> = anchors.iter().map(|a| f.pow(a, i as u64 + 1)).collect();
+            let direction: Vec<_> = base.iter().map(|a| f.pow(a, i as u64 + 1)).collect();
             if i == lines.len() {
                 let fixed = [
                     homogeneous_line(&known[0], &direction),
                     homogeneous_line(&known[1], &direction),
                 ];
-                // A line's sample sequence must not depend on how many points
-                // previous lines required. Different outputs with the same
-                // seed can then share prefixes of their vector oracle probes.
-                let seed =
-                    ctx.settings.seed ^ (i as u64).wrapping_mul(LINE_SEED_STRIDE) ^ LINE_SEED_SALT;
-                let previous_rng = std::mem::replace(&mut ctx.rng, StdRng::seed_from_u64(seed));
-                let line = ctx.line_solve(&shift, &direction, &powers[0], &powers[1], Some(&fixed));
-                ctx.rng = previous_rng;
-                let line = line?;
+                let mut samples = LineSamples::new(ctx, |t| line_point(&f, &shift, &direction, t));
+                let line = ctx.line_solve(&mut samples, &powers[0], &powers[1], Some(&fixed))?;
                 if lines.is_empty() && check_first_line {
-                    verify_line(ctx, &direction, &line)?;
+                    verify_line(ctx, &mut samples, &line)?;
                 }
                 lines.push(line);
             }
@@ -171,13 +225,17 @@ fn reconstruct_components(
     })
 }
 
-/// Check a solved line at fresh points before the remaining lines are paid for.
-fn verify_line(ctx: &mut Context<'_>, direction: &[Element], line: &Fraction) -> Result<()> {
-    let f = ctx.field.clone();
+/// Check a solved line at fresh points before the remaining lines are paid
+/// for: the samples of the line after those that the solve read.
+fn verify_line(
+    ctx: &mut Context<'_>,
+    samples: &mut LineSamples<impl Fn(Element) -> Vec<Element>>,
+    line: &Fraction,
+) -> Result<()> {
     let mut checked = 0;
     for _ in 0..ctx.verification_samples() {
-        let t = ctx.random_nonzero();
-        let point: Vec<_> = direction.iter().map(|x| f.mul(x, &t)).collect();
+        let t = samples.next_t();
+        let point = samples.point(t);
         if ctx.has_cached_probe(&point) {
             continue;
         }

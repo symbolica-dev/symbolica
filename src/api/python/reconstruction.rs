@@ -130,10 +130,15 @@ pub struct Settings {
 }
 
 impl Settings {
-    fn reconstructor(self) -> PyResult<Reconstructor> {
+    /// A reconstructor of a `T` in `variables` over `ring` with these settings.
+    fn reconstructor<T: ReconstructionOutput>(
+        self,
+        ring: &T::Ring,
+        variables: Arc<Vec<PolyVariable>>,
+    ) -> PyResult<Reconstructor<T>> {
         let u16_max = u64::from(u16::MAX);
         let usize_max = usize::MAX as u64;
-        let mut r = Reconstructor::new()
+        let mut r = Reconstructor::new(ring, variables)
             .method(parse_method(&self.method)?)
             .verification_points(bounded(
                 "verification_points",
@@ -261,15 +266,15 @@ pub fn reconstruct<T: ReconstructionOutput>(
                 .map_err(|e: String| exceptions::PyValueError::new_err(e))
         })
         .collect::<PyResult<Vec<PolyVariable>>>()?;
-    let mut reconstructor = settings.reconstructor()?;
-    let result = reconstructor.reconstruct::<T, _, _>(ring, Arc::new(variables), |field, point| {
-        evaluate(py, black_box, field, point)
-    });
+    let mut reconstructor = settings.reconstructor::<T>(ring, Arc::new(variables))?;
+    let result =
+        reconstructor.reconstruct_serial(|field, point| evaluate(py, black_box, field, point));
     let stats = reconstructor.stats().clone();
     result.map(|r| (r, stats)).map_err(into_py_error)
 }
 
-/// The statistics as a dict keyed by the fields of [`ReconstructionStats`].
+/// The statistics as a dict keyed by the fields of [`ReconstructionStats`],
+/// except those of batched oracles.
 fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bound<'py, PyDict>> {
     let ReconstructionStats {
         selected_methods,
@@ -277,6 +282,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         poles,
         attempts,
         primes,
+        used_primes,
+        unusable_primes,
         selection_probes,
         sparse_rows,
         sparse_row_fallbacks,
@@ -292,6 +299,10 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         support_fallbacks,
         factor_reductions,
         factor_hypotheses,
+        // A Python black box is called one point at a time, on this thread:
+        // it has no batches and evaluates nothing ahead.
+        unused_probes: _,
+        batches: _,
     } = stats;
     let dict = PyDict::new(py);
     dict.set_item(
@@ -301,11 +312,13 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
             .map(|m| method_name(*m))
             .collect::<Vec<_>>(),
     )?;
+    dict.set_item("used_primes", used_primes)?;
     for (name, value) in [
         ("probes", probes),
         ("poles", poles),
         ("attempts", attempts),
         ("primes", primes),
+        ("unusable_primes", unusable_primes),
         ("selection_probes", selection_probes),
         ("sparse_rows", sparse_rows),
         ("sparse_row_fallbacks", sparse_row_fallbacks),
@@ -476,8 +489,8 @@ verification_points: int
     wrong result less likely, at the cost of more probes.
 initial_degree_bound: int | None
     The starting degree bound of the adaptive degree search (default: 128).
-    It is doubled after four failed attempts. A bound close to the actual
-    degree saves work.
+    It is doubled after four failed attempts, and at once when a univariate
+    slice exceeds it. A bound close to the actual degree saves work.
 max_degree: int | None
     A hard cap on the degree bound (default: none, only the limits of the
     field and of the 16-bit exponents).
@@ -625,8 +638,8 @@ verification_points: int
     wrong result less likely, at the cost of more probes.
 initial_degree_bound: int | None
     The starting degree bound of the adaptive degree search (default: 128).
-    It is doubled after four failed attempts. A bound close to the actual
-    degree saves work.
+    It is doubled after four failed attempts, and at once when a univariate
+    slice exceeds it. A bound close to the actual degree saves work.
 max_degree: int | None
     A hard cap on the degree bound (default: none, only the limits of the
     field and of the 16-bit exponents).
@@ -759,8 +772,8 @@ verification_points: int
     wrong result less likely, at the cost of more probes.
 initial_degree_bound: int | None
     The starting degree bound of the adaptive degree search (default: 128).
-    It is doubled after four failed attempts. A bound close to the actual
-    degree saves work.
+    It is doubled after four failed attempts, and at once when a univariate
+    slice exceeds it. A bound close to the actual degree saves work.
 max_degree: int | None
     A hard cap on the degree bound (default: none, only the limits of the
     field and of the 16-bit exponents).
@@ -891,8 +904,8 @@ verification_points: int
     wrong result less likely, at the cost of more probes.
 initial_degree_bound: int | None
     The starting degree bound of the adaptive degree search (default: 128).
-    It is doubled after four failed attempts. A bound close to the actual
-    degree saves work.
+    It is doubled after four failed attempts, and at once when a univariate
+    slice exceeds it. A bound close to the actual degree saves work.
 max_degree: int | None
     A hard cap on the degree bound (default: none, only the limits of the
     field and of the 16-bit exponents).

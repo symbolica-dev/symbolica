@@ -5,6 +5,8 @@ mod common;
 mod hints;
 mod limits;
 mod methods;
+mod multiple;
 mod outputs;
 mod over_q;
+mod parallel;
 mod strategies;

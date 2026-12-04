@@ -11,10 +11,22 @@
 //! multiplicative group has a known factorization. For a polynomial output,
 //! `Automatic` alternates the BMA sequence with balanced Zippel
 //! ([`Context::automatic_polynomial`]).
+//!
+//! Every sample point is a function of the seed, the prime and the step. The
+//! generator `alpha` of the multiplicative group is fixed by the prime, and the
+//! bases of the sequences by `alpha` and the Kronecker box. The fixed point of
+//! the sequences is the point of the epoch with the role `BmaFixed`, and the
+//! checks of a slice are keyed by the role `SliceCheck`, the epoch and the
+//! number of variables of the slice. The
+//! fixed point does not depend on the box: an attempt that is repeated with a
+//! larger degree bound after a slice exceeded the bound (which also widens a
+//! uniform box) continues its Thiele rows through the point from the cache.
 use super::*;
 use super::{
-    context::{Context, evaluate, univariate_coefficient},
+    context::{Context, Hook, LineSamples, evaluate, univariate_coefficient},
     driver::{FIELD_ELEMENTS_PER_SAMPLE, MAX_DEGREE_BOUND, field_degree_cap},
+    keys::Role,
+    univariate::along,
 };
 use crate::{
     domains::{
@@ -226,6 +238,70 @@ fn recovery_checkpoint(samples: usize) -> bool {
         && (samples <= RECOVERY_AT_EVERY_SAMPLE_UP_TO || samples.is_power_of_two())
 }
 
+/// The first number of samples, at least `lower`, at which a sequence of at
+/// most `limit` samples tries a recovery: a recovery checkpoint, or the
+/// limit. A sequence that cannot end before `lower` samples therefore reads
+/// at least this many.
+fn recovery_horizon(lower: usize, limit: usize) -> usize {
+    let lower = lower.max(MIN_RECOVERY_SAMPLES);
+    let checkpoint = if lower <= RECOVERY_AT_EVERY_SAMPLE_UP_TO {
+        lower
+    } else {
+        lower.checked_next_power_of_two().unwrap_or(usize::MAX)
+    };
+    checkpoint.min(limit)
+}
+
+/// The fewest samples at which a sequence can be recovered, after `samples`
+/// samples that needed more (see [`Recovery::NeedMore`]) with a shortest
+/// recurrence of `terms` terms that predicted the last `stable` of them: one
+/// more sample, `2 * terms + checks` samples, since a recurrence never gets
+/// shorter, and `checks` predicted ones, since each sample adds at most one.
+fn recovery_bound(samples: usize, terms: usize, stable: usize, checks: usize) -> usize {
+    (samples + 1)
+        .max(terms.saturating_mul(2).saturating_add(checks))
+        .max(samples + checks.saturating_sub(stable))
+}
+
+/// The fewest samples at which [`recover`] can find a polynomial from the
+/// sequence that starts with `samples`, with `checks` checks: zero when it
+/// would find one now (or refute one), otherwise its [`recovery_bound`].
+fn sequence_bound(field: &Zp64, samples: &[Element], checks: usize) -> usize {
+    if samples.iter().all(|x| field.is_zero(x)) {
+        return 0;
+    }
+    let (recurrence, stable) = field.find_linear_recurrence_relation(samples);
+    let terms = recurrence.len();
+    if terms == 0 || samples.len() < 2 * terms + checks || stable < checks {
+        recovery_bound(samples.len(), terms, stable, checks)
+    } else {
+        0
+    }
+}
+
+/// The sequence of the coefficients of `variable^power` in the numerators
+/// (`side` 0) or denominators (`side` 1) of the rows of Hu–Monagan.
+fn coefficient_sequence(
+    rows: &[Fraction],
+    side: usize,
+    variable: usize,
+    power: u16,
+) -> Vec<Element> {
+    rows.iter()
+        .map(|row| {
+            univariate_coefficient(
+                if side == 0 {
+                    &row.numerator
+                } else {
+                    &row.denominator
+                },
+                variable,
+                power,
+            )
+        })
+        .collect()
+}
+
 impl Geometry {
     fn new(
         field: &Zp64,
@@ -284,8 +360,15 @@ fn sample_limit(range: u64, field: &Zp64, checks: usize) -> usize {
 /// The outcome of [`recover`].
 enum Recovery {
     Found(Polynomial),
-    /// The recurrence is not stable yet.
-    NeedMore,
+    /// The recurrence is not stable yet: the shortest recurrence of the
+    /// samples has `terms` terms and predicted the last `stable` of them.
+    /// Recovery needs at least `2 * terms + checks` samples, the last
+    /// `checks` of them predicted, so the sequence will read at least that
+    /// many, and those samples can be named before they are read.
+    NeedMore {
+        terms: usize,
+        stable: usize,
+    },
     /// A stable recurrence does not describe a polynomial in the box.
     Refuted,
 }
@@ -307,7 +390,7 @@ fn recover(
     let (recurrence, stable) = f.find_linear_recurrence_relation(samples);
     let terms = recurrence.len();
     if terms == 0 || samples.len() < 2 * terms + checks || stable < checks {
-        return Recovery::NeedMore;
+        return Recovery::NeedMore { terms, stable };
     }
     // A polynomial in the box has at most `range` terms and nonzero roots, so
     // the constant term of the characteristic polynomial, `-recurrence[terms - 1]`,
@@ -317,6 +400,11 @@ fn recover(
     }
     let mut characteristic: Vec<_> = recurrence.iter().rev().map(|x| f.neg(x)).collect();
     characteristic.push(f.one());
+    // The root finder splits factors at unseeded random shifts. They change
+    // only the order of the roots, on which nothing depends, except that the
+    // finder gives up, refuting the sequence, with probability at most 2^-64
+    // per factor; only then do the oracle calls depend on more than the
+    // settings.
     let Some(roots) =
         DenseFiniteFieldRootContext::new(f).find_distinct_nonzero_roots(&characteristic)
     else {
@@ -387,6 +475,15 @@ impl Context<'_> {
         let limit = limit.min(geometry.sample_limit(&field, checks));
         let mut point = fixed.to_vec();
         let mut samples = Vec::new();
+        // The samples announced so far and the point of the next one: up to
+        // the first recovery, which even a sequence of zeros needs.
+        let mut announced = 0;
+        let mut next = Vec::new();
+        if self.announcing() {
+            next = fixed.to_vec();
+            let end = recovery_horizon(1, limit);
+            self.announce_sequence(&geometry, &mut next, &mut announced, end);
+        }
         for _ in 0..limit {
             // A missing value breaks the consecutive sequence; retry a new
             // shift instead of silently feeding a gapped sequence to BMA.
@@ -401,13 +498,40 @@ impl Context<'_> {
                             denominator: self.template.one(),
                         }));
                     }
-                    Recovery::NeedMore => {}
+                    Recovery::NeedMore { terms, stable } => {
+                        // The next recovery that can succeed is the next end
+                        // of the sequence; a refutation also needs a stable
+                        // recurrence, so it cannot come before it either.
+                        if self.announcing() && samples.len() >= announced {
+                            let lower = recovery_bound(samples.len(), terms, stable, checks);
+                            let end = recovery_horizon(lower, limit);
+                            self.announce_sequence(&geometry, &mut next, &mut announced, end);
+                        }
+                    }
                     Recovery::Refuted => return Err(Error::Unlucky),
                 }
             }
             geometry.advance(&field, &mut point);
         }
         Ok(None)
+    }
+
+    /// Announce the samples of the geometric sequence `geometry` from sample
+    /// `announced`, whose point is `next`, up to sample `end`, and advance
+    /// both.
+    fn announce_sequence(
+        &mut self,
+        geometry: &Geometry,
+        next: &mut [Element],
+        announced: &mut usize,
+        end: usize,
+    ) {
+        while *announced < end {
+            self.announce(next, Priority::Certain, Hook::BmaHorizon);
+            geometry.advance(&self.field, next);
+            *announced += 1;
+        }
+        self.flush();
     }
 
     /// Reconstruct a polynomial output under `Automatic` with the anchor
@@ -419,10 +543,10 @@ impl Context<'_> {
     /// about three times the probes of its rational reconstruction by balanced
     /// Zippel, after which its denominator fails the check of the output.
     ///
-    /// Every turn of balanced Zippel restarts from the same random stream, so
-    /// its earlier probes come from the cache; so do those of the BMA
-    /// sequence, which restarts with the larger budget. Once the budget covers
-    /// the whole box, balanced Zippel runs without a budget.
+    /// Every turn of balanced Zippel runs at the anchor of the epoch, so its
+    /// earlier probes come from the cache; so do those of the BMA sequence,
+    /// which restarts with the larger budget. Once the budget covers the whole
+    /// box, balanced Zippel runs without a budget.
     pub(super) fn automatic_polynomial(&mut self, fixed: &[Element]) -> Result<Fraction> {
         let active = self.template.nvars();
         let checks = self.settings.verification_points;
@@ -431,7 +555,6 @@ impl Context<'_> {
             &self.field,
             checks,
         );
-        let random_stream = self.rng.clone();
         let mut budget = automatic_sample_limit(self.degree_bound, checks);
         let mut balanced_probes = 0;
         loop {
@@ -439,8 +562,8 @@ impl Context<'_> {
             if let Some(polynomial) = self.bma_polynomial(active, fixed, budget)? {
                 return Ok(polynomial);
             }
+            self.note_failure();
             self.selected_method = Some(ReconstructionMethod::BalancedZippel);
-            self.rng = random_stream.clone();
             let before = self.stats.probes;
             self.trial_probe_limit =
                 (budget < whole_box).then(|| before + budget.saturating_sub(balanced_probes));
@@ -448,7 +571,10 @@ impl Context<'_> {
             self.trial_probe_limit = None;
             balanced_probes += self.stats.probes - before;
             match result {
-                Err(Error::TrialLimit) => budget = budget.saturating_mul(2),
+                Err(Error::TrialLimit) => {
+                    self.note_failure();
+                    budget = budget.saturating_mul(2);
+                }
                 result => return result,
             }
         }
@@ -456,19 +582,33 @@ impl Context<'_> {
 
     /// Whether `candidate` agrees with the oracle at `verification_points`
     /// fresh points that are random in the first `active` coordinates and equal
-    /// to `fixed` in the others.
+    /// to `fixed` in the others. The random coordinates of check `j` are those
+    /// of the point keyed by the epoch, `active` and `j`, so they do not depend
+    /// on the probes before the check.
     fn verify_active(
         &mut self,
         candidate: &Fraction,
         active: usize,
         fixed: &[Element],
     ) -> Result<bool> {
-        let mut checked = 0;
-        for _ in 0..self.verification_samples() {
+        let key = self.epoch_key(Role::SliceCheck).with(active as u64);
+        let check_point = |ctx: &Self, j: usize| {
             let mut point = fixed.to_vec();
-            for x in &mut point[..active] {
-                *x = self.random_nonzero();
-            }
+            point[..active].copy_from_slice(&ctx.keyed_point(key.with(j as u64))[..active]);
+            point
+        };
+        // Like a check of the output, this reads points until enough of them
+        // have values, unless one refutes the candidate first.
+        let mut announced = self.announce_check_points(
+            0,
+            self.settings.verification_points,
+            Hook::VerifyActive,
+            Self::announce,
+            check_point,
+        );
+        let mut checked = 0;
+        for j in 0..self.verification_samples() {
+            let point = check_point(self, j);
             if self.has_cached_probe(&point) {
                 continue;
             }
@@ -480,6 +620,14 @@ impl Context<'_> {
                 if checked == self.settings.verification_points {
                     return Ok(true);
                 }
+            } else {
+                announced = self.announce_check_points(
+                    announced,
+                    1,
+                    Hook::VerifyActive,
+                    Self::announce,
+                    check_point,
+                );
             }
         }
         Ok(false)
@@ -496,9 +644,12 @@ impl Context<'_> {
                 Ok(Some(candidate)) if self.verify_active(&candidate, active, fixed)? => {
                     return Ok(candidate);
                 }
-                Ok(_) => {}
+                Ok(_) => self.note_failure(),
                 Err(error)
-                    if error.is_retryable() || matches!(error, Error::UnsupportedField(_)) => {}
+                    if error.is_retryable() || matches!(error, Error::UnsupportedField(_)) =>
+                {
+                    self.note_failure();
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -534,7 +685,17 @@ impl Context<'_> {
         let mut powers = [Vec::new(), Vec::new()];
         // Every row is one sample of each coefficient sequence. The limit also
         // ends constant slices, whose rows need no new oracle values.
-        let row_limit = geometry.sample_limit(&field, self.settings.verification_points);
+        let checks = self.settings.verification_points;
+        let row_limit = geometry.sample_limit(&field, checks);
+        // The rows announced so far, the first one included, which is a
+        // Thiele interpolation with its own announcements, and the point of
+        // the next one.
+        let mut announced_rows = 1;
+        let mut next_row = Vec::new();
+        if self.announcing() {
+            next_row = fixed.to_vec();
+            geometry.advance(&field, &mut next_row);
+        }
         for _ in 0..row_limit {
             let known = evaluate(&slice, &point).ok_or(Error::Unlucky)?;
             let mut row = if let Some(degrees) = degrees {
@@ -577,29 +738,11 @@ impl Context<'_> {
                 let mut complete = true;
                 for side in 0..2 {
                     for &power in &powers[side] {
-                        let samples: Vec<_> = rows
-                            .iter()
-                            .map(|row| {
-                                univariate_coefficient(
-                                    if side == 0 {
-                                        &row.numerator
-                                    } else {
-                                        &row.denominator
-                                    },
-                                    main,
-                                    power,
-                                )
-                            })
-                            .collect();
-                        let poly = match recover(
-                            &self.template,
-                            &samples,
-                            &geometry,
-                            &logs,
-                            self.settings.verification_points,
-                        ) {
+                        let samples = coefficient_sequence(&rows, side, main, power);
+                        let poly = match recover(&self.template, &samples, &geometry, &logs, checks)
+                        {
                             Recovery::Found(poly) => poly,
-                            Recovery::NeedMore => {
+                            Recovery::NeedMore { .. } => {
                                 complete = false;
                                 break;
                             }
@@ -628,6 +771,33 @@ impl Context<'_> {
                     // A stable but invalid support/normalization hypothesis
                     // needs a new anchor, not further repetitions of this row.
                     return Err(Error::Unlucky);
+                }
+            }
+            if self.announcing() && rows.len() >= announced_rows {
+                // Every coefficient sequence must be recovered at the same
+                // checkpoint, so the rows reach the first one at which the
+                // slowest sequence can be.
+                let lower = (0..2)
+                    .flat_map(|side| powers[side].iter().map(move |&power| (side, power)))
+                    .map(|(side, power)| {
+                        let samples = coefficient_sequence(&rows, side, main, power);
+                        sequence_bound(&field, &samples, checks)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let end = recovery_horizon(lower, row_limit);
+                if let Some(degrees) = degrees {
+                    let samples = self
+                        .row_plan(degrees, minimum, false, false, &powers)
+                        .certain_samples(checks);
+                    while announced_rows < end {
+                        {
+                            let line = LineSamples::new(self, along(&next_row, main));
+                            self.announce_line(&line, 0, samples, Hook::HuMonaganRows);
+                        }
+                        geometry.advance(&field, &mut next_row);
+                        announced_rows += 1;
+                    }
                 }
             }
             geometry.advance(&field, &mut point);

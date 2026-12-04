@@ -11,7 +11,7 @@ struct TestOracleError(&'static str);
 
 /// Reconstruct a `T` from [`unexpected`], and return the error if any.
 fn outcome<T: ReconstructionOutput>(
-    settings: &Reconstructor,
+    settings: &Settings,
     ring: &T::Ring,
     vars: &Arc<Vec<PolyVariable>>,
 ) -> Result<(), ReconstructionError> {
@@ -164,9 +164,9 @@ fn limits_end_the_search_with_typed_errors() {
     for method in METHODS {
         let settings = settings().method(method);
         // `PolynomialBma` needs a polynomial output.
-        let run = |oracle: &dyn Fn(&Zp64, &[Element]) -> Option<Element>,
-                   settings: &Reconstructor| {
-            let calls = Cell::new(0);
+        let run = |oracle: &(dyn Fn(&Zp64, &[Element]) -> Option<Element> + Sync),
+                   settings: &Settings| {
+            let calls = Calls::new();
             let counted = |f: &Zp64, p: &[Element]| {
                 count(&calls, 100_000);
                 oracle(f, p)
@@ -216,7 +216,7 @@ fn oracles_without_values_end_the_search() {
     // With default settings, a round of attempts without any value ends the
     // search.
     for names in [&["x"][..], &["x", "y"]] {
-        let calls = Cell::new(0);
+        let calls = Calls::new();
         let (result, _) = try_reconstruct::<Fraction, _>(
             &settings(),
             &Zp64::new(1_000_003),
@@ -230,7 +230,7 @@ fn oracles_without_values_end_the_search() {
     }
     // Over Q every prime image fails the same way; four failed images in a row
     // end the lifting.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let mut primes = HashSet::new();
     let (result, _) = try_reconstruct::<QFraction, _>(&settings(), &Z, vars(&["x"]), |field, _| {
         count(&calls, 1_000_000);
@@ -241,7 +241,7 @@ fn oracles_without_values_end_the_search() {
     assert_eq!(primes.len(), 4);
     // The images (primes below 2^62) have values, but the verification primes
     // (above 2^62) have none: four undecided checks in a row end the lifting.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let mut verification_primes = HashSet::new();
     let (result, _) = try_reconstruct::<QFraction, _>(
         &settings().method(BalancedZippel),
@@ -264,7 +264,7 @@ fn oracles_without_values_end_the_search() {
 #[test]
 fn oracles_beyond_the_degree_bound_end_the_search() {
     // A deterministic oracle that is no rational function of low degree.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, _) = try_reconstruct::<Fraction, _>(
         &settings().max_degree(4),
         &Zp64::new(1_000_003),
@@ -285,7 +285,7 @@ fn oracles_beyond_the_degree_bound_end_the_search() {
     let field = field();
     let x = vars(&["x"]);
     let x200 = |f: &Zp64, p: &[Element]| Some(f.pow(&p[0], 200));
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let bma = settings().method(PolynomialBma);
     let (result, _) =
         try_reconstruct::<Poly, _>(&bma.clone().max_degree(16), &field, x.clone(), |f, p| {
@@ -298,7 +298,7 @@ fn oracles_beyond_the_degree_bound_end_the_search() {
     assert_eq!(stats.attempts, 5);
     // An explicit box is never widened: `PolynomialBma` ends after one round of
     // four attempts with at most `2 * 4 + 3` samples each.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, _) =
         try_reconstruct::<Poly, _>(&bma.bma_degree_bounds(vec![3]), &field, x, |f, p| {
             count(&calls, 4 * 11);
@@ -308,7 +308,7 @@ fn oracles_beyond_the_degree_bound_end_the_search() {
     // `HuMonagan` widens only the degree bound of the last variable.
     let xy = vars(&["x", "y"]);
     let (n, d) = (poly(&field, &xy, "x^5+1"), poly(&field, &xy, "y+3"));
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, _) = try_reconstruct::<Fraction, _>(
         &settings()
             .method(HuMonagan)
@@ -328,14 +328,15 @@ fn oracles_beyond_the_degree_bound_end_the_search() {
 fn statistics_describe_the_last_call_also_after_an_error() {
     let field = field();
     let x = vars(&["x"]);
-    let mut reconstructor = settings().method(BalancedZippel).max_degree(2);
+    let settings = settings().method(BalancedZippel).max_degree(2);
+    let mut reconstructor = settings.reconstructor::<Fraction>(&field, x.clone());
     assert_eq!(*reconstructor.stats(), ReconstructionStats::default());
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let x7 = |f: &Zp64, p: &[Element]| {
         count(&calls, 10_000);
         Some(f.add(&f.pow(&p[0], 7), &f.one()))
     };
-    let result: Result<Fraction, _> = reconstructor.reconstruct(&field, x.clone(), x7);
+    let result = reconstructor.reconstruct(x7);
     assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);
     let stats = reconstructor.stats();
     assert!(
@@ -348,26 +349,22 @@ fn statistics_describe_the_last_call_also_after_an_error() {
     );
     // The next call starts from zero.
     let x1 = |f: &Zp64, p: &[Element]| Some(f.add(&p[0], &f.one()));
-    let result: Result<Fraction, _> = reconstructor.reconstruct(&field, x.clone(), x1);
-    assert!(result.is_ok());
-    let (_, fresh) = try_reconstruct::<Fraction, _>(
-        &settings().method(BalancedZippel).max_degree(2),
-        &field,
-        x.clone(),
-        x1,
-    );
+    assert!(reconstructor.reconstruct(x1).is_ok());
+    let (_, fresh) = try_reconstruct::<Fraction, _>(&settings, &field, x.clone(), x1);
     assert_eq!(*reconstructor.stats(), fresh);
     // Also when the settings or the field are rejected before the oracle is
     // called.
     let mut reconstructor = reconstructor.max_probes(0);
-    let result: Result<Fraction, _> = reconstructor.reconstruct(&field, x.clone(), x1);
+    let result = reconstructor.reconstruct(x1);
     assert!(matches!(
         result,
         Err(ReconstructionError::InvalidSettings(_))
     ));
     assert_eq!(*reconstructor.stats(), ReconstructionStats::default());
-    let mut reconstructor = settings().method(HuMonagan);
-    let result: Result<Fraction, _> = reconstructor.reconstruct(&Zp64::new(1_000_003), x, x1);
+    let mut reconstructor = Fraction::reconstructor(&Zp64::new(1_000_003), x)
+        .method(HuMonagan)
+        .resource_limits(safety_net());
+    let result = reconstructor.reconstruct(x1);
     assert!(matches!(
         result,
         Err(ReconstructionError::UnsupportedField(_))
@@ -406,14 +403,14 @@ fn limits_over_q_count_all_primes() {
     let (limited, _) = assert_reconstructs_over_q(&expected, &settings.clone().max_probes(total));
     assert_eq!(limited, stats);
     // One probe less fails, although every prime alone needs far fewer.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let mut oracle = q_oracle(&expected);
     let (result, stats) = try_reconstruct::<QFraction, _>(
         &settings.max_probes(total - 1),
         &Z,
         expected.numerator.variables().clone(),
         |f, p| {
-            calls.set(calls.get() + 1);
+            calls.add();
             oracle(f, p)
         },
     );
@@ -449,6 +446,31 @@ fn the_degree_bound_adapts_and_unreached_limits_change_nothing() {
 }
 
 #[test]
+fn a_slice_beyond_the_degree_bound_widens_it_at_the_same_points() {
+    // A slice of higher degree than the bound doubles the bound at once, and
+    // the attempt is repeated at the same anchors. Its lines continue from the
+    // cached oracle values, so a low initial bound costs no extra probes.
+    let field = field();
+    for (names, num, den) in [
+        (&["x", "y"][..], "x^3*y^150+x+1", "x+y^2+3"),
+        (&["x", "y", "z"][..], "x^2*z^140+y*z+x+1", "x+y+z^2+3"),
+    ] {
+        let vars = vars(names);
+        for method in [Automatic, BalancedZippel, BalancedZippelSeparated] {
+            let settings = settings().method(method);
+            let low = settings.clone().initial_degree_bound(40);
+            let low = assert_reconstructs_ratio(&field, &vars, num, den, &low);
+            let high = settings.initial_degree_bound(160);
+            let high = assert_reconstructs_ratio(&field, &vars, num, den, &high);
+            let case = format!("{num}/{den}, {method:?}: {low:?}, {high:?}");
+            // The bounds 40, 80 and 160.
+            assert_eq!((low.attempts, high.attempts), (3, 1), "{case}");
+            assert_eq!(low.probes, high.probes, "{case}");
+        }
+    }
+}
+
+#[test]
 fn oracles_may_return_options_or_results() {
     let field = field();
     let xy = vars(&["x", "y"]);
@@ -478,13 +500,13 @@ fn oracles_may_return_options_or_results() {
 
 #[test]
 fn oracle_errors_end_the_call() {
-    fn check<E: Clone + std::fmt::Debug + PartialEq>(error: E) {
+    fn check<E: Clone + std::fmt::Debug + PartialEq + Send + Sync>(error: E) {
         let field = Zp64::new(1_000_003);
         let mut calls = 0;
         let (result, stats) =
             try_reconstruct::<Fraction, _>(&settings(), &field, vars(&["x"]), |_, _| {
                 calls += 1;
-                Err(error.clone())
+                Err::<Option<_>, _>(error.clone())
             });
         assert_eq!(
             result.unwrap_err(),
@@ -496,7 +518,7 @@ fn oracle_errors_end_the_call() {
         let (result, stats) =
             try_reconstruct::<QFraction, _>(&settings(), &Z, vars(&["x"]), |_, _| {
                 calls += 1;
-                Err(error.clone())
+                Err::<Option<_>, _>(error.clone())
             });
         assert_eq!(
             result.unwrap_err(),
@@ -617,4 +639,74 @@ fn resource_budgets_stop_the_reconstruction() {
     });
     assert!(exceeded(result.map(|_| ())));
     assert_eq!(primes.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn unusable_primes_are_skipped_over_q_and_fail_over_a_prime_field() {
+    use symbolica::poly::reconstruction::{MAX_CONSECUTIVE_UNUSABLE_PRIMES, OracleValue};
+
+    // Over Q, the first prime is rejected after one call; the reconstruction
+    // continues at the next prime and still finds the function.
+    let xy = vars(&["x", "y"]);
+    let f = q_fraction(&xy, "3*x^2+y/7", "x-2*y+5");
+    let mut oracle = q_oracle(&f);
+    let mut first = None;
+    let mut calls_at_first = 0;
+    let (result, stats) = try_reconstruct::<QFraction, _>(&settings(), &Z, xy, |field, point| {
+        let prime = field.get_prime();
+        if *first.get_or_insert(prime) == prime {
+            calls_at_first += 1;
+            return OracleValue::UnusablePrime;
+        }
+        oracle(field, point).map_or(OracleValue::Unusable, OracleValue::Value)
+    });
+    assert_eq!(result.unwrap(), f);
+    assert_eq!((calls_at_first, stats.unusable_primes), (1, 1));
+
+    // An oracle that rejects every prime ends with `PrimeLimit`.
+    let mut calls = 0;
+    let (result, stats) = try_reconstruct::<QFraction, _>(&settings(), &Z, vars(&["x"]), |_, _| {
+        calls += 1;
+        OracleValue::<Element>::UnusablePrime
+    });
+    assert_eq!(result.unwrap_err(), ReconstructionError::PrimeLimit);
+    assert_eq!(calls, MAX_CONSECUTIVE_UNUSABLE_PRIMES);
+    assert_eq!(stats.unusable_primes, MAX_CONSECUTIVE_UNUSABLE_PRIMES);
+
+    // A candidate whose verification prime is unusable needs another
+    // verification prime only, also when no image prime is left: this box
+    // fits a single smooth prime.
+    let box_size = 5560u64.pow(5);
+    let holding = SMOOTH_PRIMES
+        .iter()
+        .filter(|(p, _, _)| *p < 1 << 63 && *p - 1 > box_size)
+        .count();
+    assert_eq!(holding, 1);
+    let v = numbered_vars(5);
+    let p: QPoly = parse!("v0*v1+3*v2^2+v3*v4+5").to_polynomial(&Q, v.clone());
+    let bma = settings()
+        .method(PolynomialBma)
+        .bma_degree_bounds(vec![5559; 5]);
+    let mut rejected = None;
+    let (result, stats) = try_reconstruct::<QPoly, _>(&bma, &Q, v, |field, point| {
+        let prime = field.get_prime();
+        let smooth = SMOOTH_PRIMES.iter().any(|(s, _, _)| *s == prime);
+        if !smooth && *rejected.get_or_insert(prime) == prime {
+            return OracleValue::UnusablePrime;
+        }
+        let image = p.map_coeff(|c| c.to_finite_field(field), field.clone());
+        OracleValue::Value(image.replace_all(point))
+    });
+    assert_eq!(result.unwrap(), p);
+    assert_eq!((stats.primes, stats.unusable_primes), (3, 1));
+
+    // Over a prime field there is no other prime: the call fails at once.
+    let mut calls = 0;
+    let (result, _) =
+        try_reconstruct::<Fraction, _>(&settings(), &field(), vars(&["x"]), |_, _| {
+            calls += 1;
+            OracleValue::<Element>::UnusablePrime
+        });
+    assert_eq!(result.unwrap_err(), ReconstructionError::UnusablePrime);
+    assert_eq!(calls, 1);
 }

@@ -22,11 +22,7 @@ fn z_poly(vars: &Arc<Vec<PolyVariable>>, expression: &str) -> ZPoly {
 }
 
 /// `settings` with the hints `(factor, power)` in `vars`.
-fn hinted(
-    settings: Reconstructor,
-    vars: &Arc<Vec<PolyVariable>>,
-    hints: &[(&str, usize)],
-) -> Reconstructor {
+fn hinted(settings: Settings, vars: &Arc<Vec<PolyVariable>>, hints: &[(&str, usize)]) -> Settings {
     hints.iter().fold(settings, |settings, (factor, power)| {
         settings.denominator_hint(z_poly(vars, factor), *power)
     })
@@ -187,7 +183,7 @@ fn invalid_hints_fail_before_the_oracle_is_called() {
     let field = Zp64::new(1_000_003);
     let x = vars(&["x"]);
     let other = vars(&["z"]);
-    let check = |label: &str, settings: Reconstructor| {
+    let check = |label: &str, settings: Settings| {
         for result in [
             try_reconstruct::<Fraction, _>(&settings, &field, x.clone(), unexpected)
                 .0
@@ -234,7 +230,7 @@ fn invalid_hints_fail_before_the_oracle_is_called() {
         matches!(result, Err(ReconstructionError::InvalidSettings(_))),
         "{result:?}"
     );
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, stats) = try_reconstruct::<QFraction, _>(&modular, &Z, x.clone(), |f, p| {
         count(&calls, 1000);
         Some(f.inv(&f.add(&p[0], &f.one())))
@@ -277,14 +273,14 @@ fn oracle_errors_and_limits_end_a_hinted_call() {
     let mut calls = 0;
     let (result, stats) = try_reconstruct::<Fraction, _>(&settings, &small, x.clone(), |_, _| {
         calls += 1;
-        Err(Failed)
+        Err::<Option<_>, _>(Failed)
     });
     assert_eq!(result.unwrap_err(), ReconstructionError::Oracle(Failed));
     assert_eq!((calls, stats.probes, stats.primes), (1, 1, 1));
     let mut calls = 0;
     let (result, stats) = try_reconstruct::<QFraction, _>(&settings, &Z, x.clone(), |_, _| {
         calls += 1;
-        Err(Failed)
+        Err::<Option<_>, _>(Failed)
     });
     assert_eq!(result.unwrap_err(), ReconstructionError::Oracle(Failed));
     assert_eq!((calls, stats.probes, stats.primes), (1, 1, 1));
@@ -293,7 +289,7 @@ fn oracle_errors_and_limits_end_a_hinted_call() {
     let field = field();
     let (num, den) = (poly(&field, &x, "1"), poly(&field, &x, "(x+1)^2*(x+2)"));
     let bma = settings.clone().method(PolynomialBma).max_degree(8);
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, stats) = try_reconstruct::<Fraction, _>(&bma, &field, x.clone(), |f, p| {
         count(&calls, 10_000);
         ratio(&num, &den)(f, p)
@@ -301,7 +297,7 @@ fn oracle_errors_and_limits_end_a_hinted_call() {
     assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);
     assert_eq!(stats.probes, calls.get());
     // A probe limit counts the oracle calls.
-    let calls = Cell::new(0);
+    let calls = Calls::new();
     let (result, stats) =
         try_reconstruct::<Fraction, _>(&settings.clone().max_probes(5), &field, x, |f, p| {
             count(&calls, 5);
@@ -441,23 +437,23 @@ fn one_reconstructor_serves_several_calls() {
     let xy = vars(&["x", "y"]);
     let field = field();
     let den = "(x*y-2)*(x+y+1)";
-    let mut reconstructor = hinted(settings(), &xy, &[("x*y-2", 1), ("x+y+1", 1)]);
+    let settings = hinted(settings(), &xy, &[("x*y-2", 1), ("x+y+1", 1)]);
+    let mut modular = settings.reconstructor::<Fraction>(&field, xy.clone());
+    let mut rational = settings.reconstructor::<QFraction>(&Z, xy.clone());
     for num in ["x+1", "y^2-x"] {
         let (n, d) = (poly(&field, &xy, num), poly(&field, &xy, den));
-        let mut calls = 0;
-        let r: Fraction = reconstructor
-            .reconstruct(&field, xy.clone(), |f, p| {
-                calls += 1;
+        let calls = Calls::new();
+        let r = modular
+            .reconstruct(|f, p| {
+                calls.add();
                 ratio(&n, &d)(f, p)
             })
             .unwrap();
         assert_eq!(r, fraction(&n, &d));
-        assert_eq!(reconstructor.stats().probes, calls);
+        assert_eq!(modular.stats().probes, calls.get());
         let expected = q_fraction(&xy, num, den);
-        let r: QFraction = reconstructor
-            .reconstruct(&Z, xy.clone(), q_oracle(&expected))
-            .unwrap();
+        let r = rational.reconstruct(q_oracle(&expected)).unwrap();
         assert_eq!(r, expected);
-        assert!(reconstructor.stats().primes >= 2);
+        assert!(rational.stats().primes >= 2);
     }
 }
