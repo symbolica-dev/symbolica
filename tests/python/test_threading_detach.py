@@ -3,8 +3,32 @@
 import subprocess
 import sys
 import textwrap
+import threading
 
 import pytest
+
+from symbolica import Graph, HalfEdge, S
+
+N_THREADS = 4
+
+
+def run_threads(target):
+    results = [None] * N_THREADS
+    errors = []
+
+    def worker(index):
+        try:
+            results[index] = target(index)
+        except BaseException as error:  # also catch PanicException
+            errors.append(error)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N_THREADS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    return results
 
 
 def run_isolated(source, failure):
@@ -38,3 +62,49 @@ def test_condition_with_parallel_held_transformer_does_not_hang():
         "evaluating a Condition with a parallel held transformer hangs",
     )
     assert "done" in output
+
+
+def test_graph_generation_can_be_interrupted():
+    output = run_isolated(
+        """
+        import os
+        import signal
+        import threading
+        import time
+
+        from symbolica import S, Graph, HalfEdge
+
+        g, q = HalfEdge(S("detach_graph_g")), HalfEdge(S("detach_graph_q"), True)
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        start = time.monotonic()
+        graphs = Graph.generate(
+            external_edges=[(1, g), (2, g)],
+            vertex_signatures=[[g, g, g], [g, g, g, g], [q.flip(), q, g]],
+            max_loops=8,
+        )
+        assert time.monotonic() - start < 30
+        print("done", len(graphs))
+        """,
+        "graph generation cannot be interrupted",
+    )
+    assert "done" in output
+
+
+def test_graph_generation_off_the_main_thread():
+    g, q, gh = (
+        HalfEdge(S("detach_graph_t_g")),
+        HalfEdge(S("detach_graph_t_q"), True),
+        HalfEdge(S("detach_graph_t_gh"), True),
+    )
+
+    def generate():
+        return Graph.generate(
+            external_edges=[(1, g), (2, g)],
+            vertex_signatures=[[g, g, g], [g, g, g, g], [q.flip(), q, g], [gh.flip(), gh, g]],
+            max_loops=3,
+        )
+
+    expected = generate()
+    results = run_threads(lambda _: generate())
+    assert all(r == expected for r in results)
+    assert len(expected) == 465

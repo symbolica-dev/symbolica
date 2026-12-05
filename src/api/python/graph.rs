@@ -348,14 +348,40 @@ mermaid.run({{ querySelector: "#{id_attr}" }}).catch(() => {{}});
             }));
         }
 
+        // Python only handles signals on the main thread, so other threads
+        // need not attach to check for them.
+        let threading = py.import("threading")?;
+        let on_main_thread = threading
+            .call_method0("current_thread")?
+            .is(&threading.call_method0("main_thread")?);
+
+        // Attaching to check for signals is slow, so do it at most every 50 ms.
+        let start = std::time::Instant::now();
+        let last_signal_check = Arc::new(std::sync::atomic::AtomicU64::new(0));
         settings = settings.abort_check(Box::new(move || {
             if abort.load(std::sync::atomic::Ordering::Relaxed) {
-                true
-            } else {
-                Python::attach(|py| py.check_signals())
-                    .map(|_| false)
-                    .unwrap_or(true)
+                return true;
             }
+            if !on_main_thread {
+                return false;
+            }
+
+            let now = start.elapsed().as_millis() as u64;
+            let last = last_signal_check.load(std::sync::atomic::Ordering::Relaxed);
+            if now < last + 50
+                || last_signal_check
+                    .compare_exchange(
+                        last,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
+
+            Python::attach(|py| py.check_signals()).is_err()
         }));
 
         Ok(detach(py, move || {
