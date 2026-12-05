@@ -215,6 +215,18 @@ pub use symbolic_integration::*;
 /// #[pyclass(module = "symbolica.community.NAME")]
 /// struct MyPythonStruct {}
 /// ```
+///
+/// # Free-threaded Python
+///
+/// The Symbolica module declares with `#[pymodule(gil_used = false)]` that it does
+/// not need the GIL, so that free-threaded Python runs it without one. A crate that
+/// builds its own Python module around [create_symbolica_module] must declare
+/// `gil_used` explicitly in its own `#[pymodule]`. Use `gil_used = false` only if all
+/// its functions and classes, including those of the community modules it registers,
+/// are thread safe: they may be called from several threads at the same time, and
+/// Python callbacks may run on Symbolica's worker threads. Otherwise use
+/// `gil_used = true`, so that the interpreter enables the GIL when the module is
+/// imported.
 #[cfg(feature = "python_export")]
 pub trait SymbolicaCommunityModule {
     /// The name of the submodule. Must be used in all defined Python structures, as such:
@@ -1269,7 +1281,7 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 /// >>> a = e.derivative(S('x'))
 /// >>> print("d/dx {} = {}".format(e, a))
 #[cfg(feature = "python_api")]
-#[pymodule]
+#[pymodule(gil_used = false)]
 fn symbolica(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_log::init();
     create_symbolica_module(m).map(|_| ())
