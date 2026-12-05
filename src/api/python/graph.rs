@@ -314,6 +314,9 @@ mermaid.run({{ querySelector: "#{id_attr}" }}).catch(() => {{}});
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         if let Some(filter_fn) = filter_fn {
+            // Capture behind an `Arc`, so that cloning the settings does not require
+            // the thread to be attached.
+            let filter_fn = Arc::new(filter_fn);
             let abort = abort.clone();
             settings = settings.filter_fn(Box::new(move |g, v| {
                 Python::attach(|py| {
@@ -335,6 +338,7 @@ mermaid.run({{ querySelector: "#{id_attr}" }}).catch(() => {{}});
         }
 
         if let Some(progress_fn) = progress_fn {
+            let progress_fn = Arc::new(progress_fn);
             settings = settings.progress_fn(Box::new(move |g| {
                 Python::attach(|py| {
                     match progress_fn.call(py, (Self { graph: g.clone() },), None) {
