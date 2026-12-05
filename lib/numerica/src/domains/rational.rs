@@ -18,7 +18,6 @@ use super::{
         FiniteField, FiniteFieldCore, FiniteFieldWorkspace, PrimeIteratorU64, ToFiniteField, Two,
         Z2, Zp,
     },
-    float::RealScalar,
     integer::{Integer, IntegerRing, Z},
 };
 
@@ -1138,21 +1137,98 @@ impl Rational {
         product
     }
 
+    /// Convert to the nearest `f64`, with ties to even.
+    ///
+    /// The result is rounded once, from the exact quotient, including for
+    /// subnormal results. Values that round beyond `f64::MAX` become infinite
+    /// and values of at most half the smallest subnormal become a signed zero
+    /// (the tie `2^-1075` rounds to even, i.e. to zero).
     pub fn to_f64(&self) -> f64 {
-        fn fixed_to_f64(value: &Integer) -> Option<f64> {
+        /// Round `(q + δ) * 2^e` to the nearest `f64`, ties to even, where
+        /// `0 <= δ < 1` and `sticky` says whether `δ > 0`. `q` must have at
+        /// least one bit below the `f64` grid, so that `δ` only acts as a sticky bit.
+        fn round_to_f64(negative: bool, q: u128, sticky: bool, e: i64) -> f64 {
+            const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+            let sign = u64::from(negative) << 63;
+            // The value lies in [2^(t - 1), 2^t).
+            let t = e + i64::from(128 - q.leading_zeros());
+            if t > 1024 {
+                return f64::from_bits(sign | INFINITY);
+            }
+            // A normal f64 keeps 53 bits; a subnormal one the bits down to 2^-1074.
+            let normal = t > -1022;
+            let dropped = if normal {
+                t - e - i64::from(f64::MANTISSA_DIGITS)
+            } else {
+                -1074 - e
+            };
+            debug_assert!(dropped >= 1);
+
+            let mut m = u32::try_from(dropped)
+                .ok()
+                .and_then(|d| q.checked_shr(d))
+                .unwrap_or(0) as u64;
+            // A value below 2^-1075 has no bit at the half position.
+            if let Some(half) = u32::try_from(dropped - 1)
+                .ok()
+                .and_then(|d| 1u128.checked_shl(d))
+                && q & half != 0
+                && (sticky || q & (half - 1) != 0 || m & 1 == 1)
+            {
+                m += 1;
+            }
+            // A normal `m` includes the leading bit, so adding it to the
+            // exponent field less one carries a round-up into the next binade
+            // (and into infinity from the largest one). A subnormal `m` is the
+            // bit pattern itself, including the carry to the smallest normal.
+            let bits = if normal {
+                (((t + 1021) as u64) << 52) + m
+            } else {
+                m
+            };
+            f64::from_bits(sign | bits)
+        }
+
+        fn fixed_abs(value: &Integer) -> Option<u128> {
             match value {
-                Integer::Single(value) => Some(*value as f64),
-                Integer::Double(value) => Some(value.get() as f64),
+                Integer::Single(value) => Some(u128::from(value.unsigned_abs())),
+                Integer::Double(value) => Some(value.get().unsigned_abs()),
                 Integer::Large(_) => None,
             }
         }
 
-        match (
-            fixed_to_f64(&self.numerator),
-            fixed_to_f64(&self.denominator),
-        ) {
-            (Some(numerator), Some(denominator)) => numerator / denominator,
-            _ => self.to_multi_prec_float(f64::MANTISSA_DIGITS).to_f64(),
+        let negative = self.numerator.is_negative();
+        if self.numerator.is_zero() {
+            return 0.0;
+        }
+
+        match (fixed_abs(&self.numerator), fixed_abs(&self.denominator)) {
+            // Both casts are exact, so the division rounds once.
+            (Some(n), Some(d)) if n <= 1 << 53 && d <= 1 << 53 => {
+                let q = n as f64 / d as f64;
+                if negative { -q } else { q }
+            }
+            // With the numerator scaled to 128 bits, the quotient has at least
+            // 64 bits. The result is normal since it lies in [2^-128, 2^128).
+            (Some(n), Some(d)) if d >> 64 == 0 => {
+                let shift = n.leading_zeros();
+                let n = n << shift;
+                round_to_f64(negative, n / d, n % d != 0, -i64::from(shift))
+            }
+            _ => {
+                // Scale so that the quotient has 54 or 55 bits. A subnormal
+                // result then has at least 2 bits below its grid.
+                let n = self.numerator.abs();
+                let d = &self.denominator;
+                let shift = 54 + d.significant_bits() as i64 - n.significant_bits() as i64;
+                let (q, r) = if shift >= 0 {
+                    (n << shift as u64).quot_rem(d)
+                } else {
+                    n.quot_rem(&(d << shift.unsigned_abs()))
+                };
+                let q = u128::try_from(q).expect("the quotient has at most 55 bits");
+                round_to_f64(negative, q, !r.is_zero(), -shift)
+            }
         }
     }
 
@@ -1709,5 +1785,231 @@ mod test {
         let rational = Rational::from_int_unchecked(&scale * 3, scale * 2);
 
         assert_eq!(rational.to_f64(), 1.5);
+    }
+
+    mod to_f64 {
+        use std::cmp::Ordering;
+
+        use crate::domains::{integer::Integer, rational::Rational};
+
+        fn pow2(k: u64) -> Integer {
+            Integer::one() << k
+        }
+
+        /// The exact value `m * 2^k` of the finite non-negative `f64` with these
+        /// bits; the bits of infinity give `2^1024`, which places the overflow
+        /// threshold halfway between `f64::MAX` and `2^1024`.
+        fn value(bits: u64) -> (Integer, i64) {
+            let (exponent, fraction) = ((bits >> 52) as i64, bits & ((1 << 52) - 1));
+            if exponent == 0 {
+                (fraction.into(), -1074)
+            } else {
+                ((fraction | 1 << 52).into(), exponent - 1075)
+            }
+        }
+
+        /// Compare `n / d` with `(m1 * 2^k1 + m2 * 2^k2) / 2`.
+        fn cmp_midpoint(
+            n: &Integer,
+            d: &Integer,
+            (m1, k1): (Integer, i64),
+            (m2, k2): (Integer, i64),
+        ) -> Ordering {
+            let k = k1.min(k2);
+            let mid = &(m1 << (k1 - k) as u64) + &(m2 << (k2 - k) as u64);
+            // Compare 2n * 2^-k with mid * d.
+            let (lhs, rhs) = (n << 1u64, &mid * d);
+            if k <= 0 {
+                (lhs << k.unsigned_abs()).cmp(&rhs)
+            } else {
+                lhs.cmp(&(rhs << k as u64))
+            }
+        }
+
+        /// Assert that `r.to_f64()` is the nearest `f64` to `r`, ties to even,
+        /// by comparing `r` with the midpoints to the neighbouring doubles.
+        fn check(r: &Rational) {
+            let x = r.to_f64();
+            let bits = x.abs().to_bits();
+            assert!(bits <= f64::INFINITY.to_bits(), "{r} -> {x}");
+            assert_eq!(x.is_sign_negative(), r.is_negative(), "{r} -> {x}");
+            let (n, d) = (r.numerator_ref().abs(), r.denominator_ref().clone());
+            let even = bits & 1 == 0;
+            if bits > 0 {
+                let c = cmp_midpoint(&n, &d, value(bits - 1), value(bits));
+                assert!(c.is_gt() || c.is_eq() && even, "{r} -> {x:e} ({bits:#x})");
+            }
+            if bits < f64::INFINITY.to_bits() {
+                let c = cmp_midpoint(&n, &d, value(bits), value(bits + 1));
+                assert!(c.is_lt() || c.is_eq() && even, "{r} -> {x:e} ({bits:#x})");
+            }
+        }
+
+        fn splitmix(state: &mut u64) -> u64 {
+            *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        /// A random positive integer with exactly `bits` bits and random low bits,
+        /// often with long runs of ones or zeros, which give near-ties.
+        fn random_integer(state: &mut u64, bits: u64) -> Integer {
+            let mut x = Integer::one();
+            let mut left = bits - 1;
+            while left > 0 {
+                let take = left.min(64);
+                let word = match splitmix(state) % 4 {
+                    0 => 0,
+                    1 => u64::MAX,
+                    _ => splitmix(state),
+                };
+                x = &(x << take) + &Integer::from(word >> (64 - take));
+                left -= take;
+            }
+            x
+        }
+
+        #[test]
+        fn fixed_width_parts() {
+            let mut state = 181;
+            for _ in 0..100000 {
+                let nb = 1 + splitmix(&mut state) % 127;
+                let db = 1 + splitmix(&mut state) % 127;
+                let n = random_integer(&mut state, nb);
+                let d = random_integer(&mut state, db);
+                let r = Rational::from((n, d));
+                check(&r);
+                check(&-r);
+            }
+            for (n, d, bits) in [
+                (4611686018431091606i128, 9, 0x439c71c71c71e03a),
+                (4611686018432326173, 11, 0x439745d1745d32ac),
+                (4611686018436029874, 17, 0x438e1e1e1e1e5c2c),
+                (2255803548589272226, 2251909, 0x426d277748a97617),
+                ((1 << 62) + (1 << 9) + 1, 3, 0x43b5555555555556),
+                (
+                    810572757193643899615521238073,
+                    834163312809,
+                    0x43aaf87b793edb96,
+                ),
+            ] {
+                let r = Rational::from((n, d));
+                assert_eq!(r.to_f64().to_bits(), bits, "{r}");
+                assert_eq!((-r).to_f64().to_bits(), bits | 1 << 63);
+            }
+        }
+
+        #[test]
+        fn large_parts() {
+            let mut state = 1181;
+            for _ in 0..20000 {
+                let nb = 1 + splitmix(&mut state) % 1200;
+                let db = match splitmix(&mut state) % 3 {
+                    // a quotient near the subnormal range or the overflow threshold
+                    0 => nb + 1050 + splitmix(&mut state) % 40,
+                    1 => nb.saturating_sub(1005 + splitmix(&mut state) % 30).max(1),
+                    _ => 1 + splitmix(&mut state) % 1200,
+                };
+                let n = random_integer(&mut state, nb);
+                let d = random_integer(&mut state, db);
+                let r = Rational::from((n, d));
+                check(&r);
+                check(&-r);
+            }
+        }
+
+        #[test]
+        fn ties_subnormals_and_overflow() {
+            let mut state = 2181;
+            // Exact ties, at every scale, including the subnormal range.
+            for _ in 0..5000 {
+                let bits = 1 + splitmix(&mut state) % 60;
+                let n = &(random_integer(&mut state, bits) << 1u64) + &Integer::one();
+                let k = splitmix(&mut state) % 1200;
+                let r = Rational::from((n.clone(), pow2(k)));
+                check(&r);
+                check(&-r);
+                if k < 128 {
+                    check(&Rational::from((n << k, Integer::one())));
+                }
+            }
+
+            let cases = [
+                // just below and above 53-bit midpoints of large integers
+                (
+                    &(&(&pow2(200) + &pow2(148)) + &pow2(147)) - &pow2(130),
+                    Integer::one(),
+                    0x4c70000000000001,
+                ),
+                (&pow2(200) + &pow2(147), Integer::one(), 0x4c70000000000000),
+                (
+                    &(&pow2(200) + &pow2(147)) + &Integer::one(),
+                    Integer::one(),
+                    0x4c70000000000001,
+                ),
+                // the overflow threshold 2^1024 - 2^970 is a tie that rounds to infinity
+                (
+                    &(&pow2(1024) - &pow2(970)) - &Integer::one(),
+                    Integer::one(),
+                    f64::MAX.to_bits(),
+                ),
+                (
+                    &pow2(1024) - &pow2(970),
+                    Integer::one(),
+                    f64::INFINITY.to_bits(),
+                ),
+                (
+                    &pow2(1100) * &Integer::from(3),
+                    Integer::from(7),
+                    f64::INFINITY.to_bits(),
+                ),
+                // subnormals that a first rounding to 53 or 64 bits sends to a false tie
+                (
+                    &(&Integer::from(5) * &pow2(59)) + &Integer::one(),
+                    pow2(1134),
+                    0x3,
+                ),
+                (
+                    &(&Integer::from(5) * &pow2(79)) + &Integer::one(),
+                    pow2(1154),
+                    0x3,
+                ),
+                (
+                    &(&Integer::from(7) * &pow2(79)) - &Integer::one(),
+                    pow2(1154),
+                    0x3,
+                ),
+                (&pow2(59) + &Integer::one(), pow2(1134), 0x1),
+                (
+                    &(&Integer::from(3) * &pow2(80)) - &Integer::one(),
+                    pow2(1155),
+                    0x1,
+                ),
+                (
+                    &(&pow2(121) + &pow2(69)) + &Integer::one(),
+                    pow2(1144),
+                    (1 << 51) + 1,
+                ),
+                // the band [2^-1075, 2^-1074): zero only at the tie 2^-1075
+                (Integer::one(), pow2(1075), 0),
+                (Integer::from(5), pow2(1077), 0x1),
+                (Integer::one(), &pow2(1075) - &Integer::one(), 0x1),
+                (Integer::from(3), &pow2(1076) + &Integer::one(), 0x1),
+                (Integer::one(), &pow2(1075) + &Integer::one(), 0),
+                // rounding up from the largest subnormal to the smallest normal
+                (
+                    &pow2(53) - &Integer::one(),
+                    pow2(1075),
+                    f64::MIN_POSITIVE.to_bits(),
+                ),
+            ];
+            for (n, d, bits) in cases {
+                let r = Rational::from((n, d));
+                assert_eq!(r.to_f64().to_bits(), bits, "{r}");
+                assert_eq!((-r).to_f64().to_bits(), bits | 1 << 63);
+            }
+        }
     }
 }

@@ -162,11 +162,8 @@ impl RealScalar for f64 {
 
     #[inline(always)]
     fn round_to_nearest_integer(&self) -> Integer {
-        if *self < 0. {
-            Integer::from_f64(*self - 0.5)
-        } else {
-            Integer::from_f64(*self + 0.5)
-        }
+        // Exact; adding 0.5 before truncating would round (0.5 - 2^-54 + 0.5 == 1).
+        Integer::from_f64(self.round_ties_even())
     }
 }
 

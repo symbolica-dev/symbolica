@@ -31,7 +31,7 @@ use crate::{
         backend::integer::from_lsf_bytes,
         finite_field::{
             FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, ToFiniteField,
-            Zp64,
+            Zp64, Zp64LaneElement, Zp64Lanes,
         },
         float::{
             Complex, ElementaryFunctions, F64, Float, FloatField, Numeric, RealScalar, Scalar,
@@ -1078,10 +1078,15 @@ where
             Coefficient::Infinity(_) => Err("Cannot convert infinity to finite field".to_owned()),
             Coefficient::Complex(r) => {
                 if r.is_real() {
-                    Ok(self.div(
-                        &r.re.numerator().to_finite_field(self),
-                        &r.re.denominator().to_finite_field(self),
-                    ))
+                    let denom = r.re.denominator().to_finite_field(self);
+                    if self.is_zero(&denom) {
+                        return Err(
+                            "Cannot convert rational number with zero denominator to finite field"
+                                .to_owned(),
+                        );
+                    }
+
+                    Ok(self.div(&r.re.numerator().to_finite_field(self), &denom))
                 } else {
                     Err(format!("Cannot convert complex number {r} to finite field"))
                 }
@@ -1158,6 +1163,31 @@ where
                 number.to_owned()
             )),
         }
+    }
+}
+
+/// Coefficients are converted as in [Zp64] and placed in every lane.
+impl<const N: usize> ConvertToRing for Zp64Lanes<N> {
+    #[inline]
+    fn element_from_integer(&self, number: Integer) -> Self::Element {
+        Zp64LaneElement::splat(&self.field().element_from_integer(number))
+    }
+
+    #[inline]
+    fn try_element_from_coefficient(&self, number: Coefficient) -> Result<Self::Element, String> {
+        self.field()
+            .try_element_from_coefficient(number)
+            .map(|x| Zp64LaneElement::splat(&x))
+    }
+
+    #[inline]
+    fn try_element_from_coefficient_view(
+        &self,
+        number: CoefficientView<'_>,
+    ) -> Result<Self::Element, String> {
+        self.field()
+            .try_element_from_coefficient_view(number)
+            .map(|x| Zp64LaneElement::splat(&x))
     }
 }
 
@@ -4168,5 +4198,29 @@ mod test {
             );
             assert!(lowered_high.get_absolute_error() > original_high.get_absolute_error());
         }
+    }
+
+    #[test]
+    fn finite_field_conversion_rejects_denominator_divisible_by_p() {
+        use super::ConvertToRing;
+        use crate::domains::finite_field::{Zp, Zp64};
+
+        let one_over_p = Coefficient::from((1, 65537));
+        assert!(
+            Zp64::new(65537)
+                .try_element_from_coefficient(one_over_p.clone())
+                .is_err()
+        );
+        assert!(
+            Zp::new(65537)
+                .try_element_from_coefficient(one_over_p)
+                .is_err()
+        );
+
+        let evaluator = parse!("x/65537 + 1")
+            .evaluator(&[parse!("x")])
+            .build()
+            .unwrap();
+        assert!(evaluator.map_to_ring(&Zp64::new(65537)).is_err());
     }
 }
