@@ -1897,7 +1897,6 @@ fn symbol_shorthand(
     )
 }
 
-#[derive(Clone)]
 struct PythonEvalSpec {
     tag_count: usize,
     float: Option<Py<PyAny>>,
@@ -1976,7 +1975,10 @@ impl PythonEvalSpec {
 
     fn into_evaluation_info(self) -> EvaluationInfo {
         let tag_count = self.tag_count;
+        // Python callables are captured behind an `Arc`, so that cloning the
+        // evaluation functions does not require the thread to be attached.
         let mut info = if let Some(f) = self.constant {
+            let f = Arc::new(f);
             EvaluationInfo::constant(move |tags, prec| {
                 if tags.len() != tag_count {
                     return Err(format!(
@@ -2000,6 +2002,7 @@ impl PythonEvalSpec {
         };
 
         if let Some(f) = self.float {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[f64]| {
                     match Python::attach(|py| {
@@ -2018,7 +2021,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for f64 failed: {err}");
                             return Box::new(|_: &[f64]| f64::NAN);
@@ -2041,6 +2044,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<f64>]| {
                     match Python::attach(|py| {
@@ -2063,7 +2067,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for complex f64 failed: {err}");
                             return Box::new(|_: &[Complex<f64>]| Complex::new(f64::NAN, f64::NAN));
@@ -2090,6 +2094,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Float]| {
                     match Python::attach(|py| {
@@ -2114,7 +2119,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal failed: {err}");
                             return Box::new(|_: &[Float]| Float::with_val(53, f64::NAN));
@@ -2143,6 +2148,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal_complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<Float>]| {
                     match Python::attach(|py| {
@@ -2170,7 +2176,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal complex failed: {err}");
                             return Box::new(|_: &[Complex<Float>]| {

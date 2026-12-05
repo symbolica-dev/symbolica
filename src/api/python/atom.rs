@@ -382,27 +382,32 @@ impl ConvertibleToReplaceWith {
     pub fn to_replace_with(self) -> PyResult<ReplaceWith<'static>> {
         match self {
             Self::Pattern(p) => Ok(ReplaceWith::Pattern(p.to_pattern()?.expr.into())),
-            Self::Map(m) => Ok(ReplaceWith::Map(Box::new(move |match_stack| {
-                let match_stack: HashMap<PythonExpression, PythonExpression> = match_stack
-                    .get_matches()
-                    .iter()
-                    .map(|x| (Atom::var(x.0).into(), x.1.to_atom().into()))
-                    .collect();
+            Self::Map(m) => {
+                // Capture behind an `Arc`, so that cloning the map does not
+                // require the thread to be attached.
+                let m = Arc::new(m);
+                Ok(ReplaceWith::Map(Box::new(move |match_stack| {
+                    let match_stack: HashMap<PythonExpression, PythonExpression> = match_stack
+                        .get_matches()
+                        .iter()
+                        .map(|x| (Atom::var(x.0).into(), x.1.to_atom().into()))
+                        .collect();
 
-                Python::attach(|py| {
-                    m.call(py, (match_stack,), None)
-                        .map_err(|e| {
-                            error!("Python match map callback failed: {}", e);
-                        })
-                        .and_then(|x| {
-                            x.extract::<PythonExpression>(py).map_err(|e| {
+                    Python::attach(|py| {
+                        m.call(py, (match_stack,), None)
+                            .map_err(|e| {
                                 error!("Python match map callback failed: {}", e);
                             })
-                        })
-                        .map(|x| x.expr)
-                        .unwrap_or_else(|_| Atom::num(Coefficient::Indeterminate))
-                })
-            }))),
+                            .and_then(|x| {
+                                x.extract::<PythonExpression>(py).map_err(|e| {
+                                    error!("Python match map callback failed: {}", e);
+                                })
+                            })
+                            .map(|x| x.expr)
+                            .unwrap_or_else(|_| Atom::num(Coefficient::Indeterminate))
+                    })
+                })))
+            }
         }
     }
 }
