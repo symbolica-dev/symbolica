@@ -889,14 +889,19 @@ impl<T: ElementaryFunctions> PrecisionCache<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Find the evaluator for `prec` and mark it as the most recently used, by moving
+    /// it to the back, so that the least recently used evaluator is evicted first.
     fn find(
-        entries: &[(u32, Arc<PooledEvaluator<T>>)],
+        entries: &mut Vec<(u32, Arc<PooledEvaluator<T>>)>,
         prec: u32,
     ) -> Option<Arc<PooledEvaluator<T>>> {
-        entries
+        let index = entries
             .iter()
-            .find(|(cached_prec, _)| *cached_prec == prec)
-            .map(|(_, evaluator)| evaluator.clone())
+            .position(|(cached_prec, _)| *cached_prec == prec)?;
+        let entry = entries.remove(index);
+        let evaluator = entry.1.clone();
+        entries.push(entry);
+        Some(evaluator)
     }
 
     /// Return the evaluator for `prec`, building it with `build` if it is not cached.
@@ -907,13 +912,13 @@ impl<T: ElementaryFunctions> PrecisionCache<T> {
         prec: u32,
         build: impl FnOnce() -> ExpressionEvaluator<T>,
     ) -> Arc<PooledEvaluator<T>> {
-        if let Some(evaluator) = Self::find(&self.lock(), prec) {
+        if let Some(evaluator) = Self::find(&mut self.lock(), prec) {
             return evaluator;
         }
 
         let built = Arc::new(PooledEvaluator::new(build()));
         let mut entries = self.lock();
-        if let Some(evaluator) = Self::find(&entries, prec) {
+        if let Some(evaluator) = Self::find(&mut entries, prec) {
             return evaluator;
         }
         let evicted = (entries.len() >= MAX_CACHED_PRECISIONS).then(|| entries.remove(0));
