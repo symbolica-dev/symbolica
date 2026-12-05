@@ -310,6 +310,63 @@ def test_matrix_changed_from_its_own_map_callback():
     assert output.strip() == "ok"
 
 
+def test_add_while_callback_uses_the_other_stream():
+    # A thread that adds two term streamers must not hold one while it waits for the
+    # other, as the operation that holds the other may run a callback that uses the
+    # first.
+    output = run_isolated(
+        """
+        import threading
+        import time
+        from symbolica import S, TermStreamer, Transformer
+
+        x = S("wait_pair_x")
+        for add in ["iadd", "add"]:
+            for low_dst in [True, False]:
+                a, b = TermStreamer(n_cores=1), TermStreamer(n_cores=1)
+                src, dst = (a, b) if (id(b) < id(a)) == low_dst else (b, a)
+                for i in range(3):
+                    src.push(x**i)
+
+                started = threading.Event()
+                errors = []
+
+                def callback(t):
+                    started.set()
+                    time.sleep(0.1)
+                    dst.push(t)
+                    return t
+
+                def mapper():
+                    try:
+                        src.map(Transformer().map(callback))
+                    except BaseException as error:
+                        errors.append(error)
+
+                def adder():
+                    try:
+                        started.wait()
+                        if add == "iadd":
+                            dst.__iadd__(src)
+                        else:
+                            dst + src
+                    except BaseException as error:
+                        errors.append(error)
+
+                threads = [threading.Thread(target=mapper), threading.Thread(target=adder)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                assert errors == [], errors
+        print("ok")
+        """,
+        "adding term streamers deadlocks against a callback that uses one of them",
+        timeout=60,
+    )
+    assert output.strip() == "ok"
+
+
 def test_matrix_changed_from_its_own_print_callback():
     # Printing a matrix calls the print functions of symbols, which may change the
     # matrix in place, so printing must not hold the matrix.

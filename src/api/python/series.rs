@@ -713,6 +713,10 @@ fn lock_stream(stream: &Mutex<Stream>) -> MutexGuard<'_, Stream> {
 ///
 /// Calling a method of a term streamer from a callback of one of its own operations,
 /// such as a Python function in the transformer of `map`, raises a `RuntimeError`.
+/// Callbacks may use other term streamers, but callbacks on two threads that each use
+/// the term streamer of the other thread's operation, for example when the
+/// transformer of `s.map` pushes into `t` while that of `t.map` pushes into `s`,
+/// wait for each other forever.
 ///
 /// If an operation fails halfway, for example because a Python callback raised an
 /// exception, the term streamer stays usable but may hold only part of its terms.
@@ -782,20 +786,36 @@ impl PythonTermStreamer {
         Ok(detach(py, || f(&mut lock_stream(&self.stream))))
     }
 
-    /// Lock the streams of `self` and `other`, which must be different objects, in
-    /// a fixed order so that two threads that lock the same two streams in opposite
-    /// roles do not deadlock. Call this without the GIL.
+    /// Lock the streams of `self` and `other`, which must be different objects. Call
+    /// this without the GIL.
+    ///
+    /// Never wait for one lock while holding the other, as the thread that holds the
+    /// other lock may be running a Python callback that uses the first stream, or may
+    /// be locking the same two streams in opposite roles. Instead, wait for one lock,
+    /// try the other, and if that fails release the first and wait for the other.
     fn lock_pair<'a>(
         &'a self,
         other: &'a Self,
     ) -> (MutexGuard<'a, Stream>, MutexGuard<'a, Stream>) {
         debug_assert!(!std::ptr::eq(self, other));
-        if self.address() < other.address() {
-            let a = lock_stream(&self.stream);
-            (a, lock_stream(&other.stream))
-        } else {
-            let b = lock_stream(&other.stream);
-            (lock_stream(&self.stream), b)
+        let (mut first, mut second) = (&self.stream, &other.stream);
+        loop {
+            let a = lock_stream(first);
+            let b = match second.try_lock() {
+                Ok(b) => b,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    drop(a);
+                    std::mem::swap(&mut first, &mut second);
+                    std::thread::yield_now();
+                    continue;
+                }
+            };
+            return if std::ptr::eq(first, &self.stream) {
+                (a, b)
+            } else {
+                (b, a)
+            };
         }
     }
 
