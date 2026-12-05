@@ -280,21 +280,17 @@ impl PythonMatrix {
     }
 
     /// Return the inverse of the matrix, if it exists.
-    pub fn inv(&self) -> PyResult<PythonMatrix> {
+    pub fn inv(&self, py: Python<'_>) -> PyResult<PythonMatrix> {
         Ok(PythonMatrix {
-            matrix: self
-                .matrix
-                .inv()
+            matrix: detach(py, || self.matrix.inv())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
 
     /// Return the determinant of the matrix.
-    pub fn det(&self) -> PyResult<PythonRationalPolynomial> {
+    pub fn det(&self, py: Python<'_>) -> PyResult<PythonRationalPolynomial> {
         Ok(PythonRationalPolynomial {
-            poly: self
-                .matrix
-                .det()
+            poly: detach(py, || self.matrix.det())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -305,12 +301,10 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
+    pub fn solve(&self, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
         let (new_self, new_rhs) = self.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -322,12 +316,10 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve_any(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
+    pub fn solve_any(&self, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
         let (new_self, new_rhs) = self.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve_any(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve_any(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -338,8 +330,9 @@ impl PythonMatrix {
     /// ----------
     /// max_col: int
     ///     The highest column index included in row reduction.
-    pub fn row_reduce(&mut self, max_col: u32) -> usize {
-        self.matrix.row_reduce(max_col)
+    pub fn row_reduce(&mut self, max_col: u32, py: Python<'_>) -> usize {
+        let matrix = &mut self.matrix;
+        detach(py, || matrix.row_reduce(max_col))
     }
 
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.
