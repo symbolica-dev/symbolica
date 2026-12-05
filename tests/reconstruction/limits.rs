@@ -520,9 +520,8 @@ fn oracles_may_return_options_or_results() {
 
     // The associated functions accept both as well.
     with_safety_net(|| {
-        let option: Fraction =
-            RationalPolynomial::reconstruct(&field, xy.clone(), ratio(&n, &d)).unwrap();
-        let result = RationalPolynomial::reconstruct(&field, xy.clone(), |f, p| {
+        let option: Fraction = RationalPolynomial::reconstruct(&field, &xy, ratio(&n, &d)).unwrap();
+        let result = RationalPolynomial::reconstruct(&field, &xy, |f, p| {
             Ok::<_, String>(ratio(&n, &d)(f, p))
         });
         assert_eq!(result, Ok(option));

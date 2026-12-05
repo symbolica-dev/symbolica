@@ -327,19 +327,19 @@ fn associated_functions_use_the_default_settings() {
         poly(&field, &xy, "(x+1)*(x*y+2)"),
     );
     assert_uses_the_default_settings::<Fraction>(
-        |oracle| RationalPolynomial::reconstruct(&field, xy.clone(), oracle),
+        |oracle| RationalPolynomial::reconstruct(&field, &xy, oracle),
         &field,
         &xy,
         ratio(&n, &d),
     );
     assert_uses_the_default_settings::<Factorized>(
-        |oracle| FactorizedRationalPolynomial::reconstruct(&field, xy.clone(), oracle),
+        |oracle| FactorizedRationalPolynomial::reconstruct(&field, &xy, oracle),
         &field,
         &xy,
         ratio(&n, &d),
     );
     assert_uses_the_default_settings::<Poly>(
-        |oracle| MultivariatePolynomial::reconstruct(&field, xy.clone(), oracle),
+        |oracle| MultivariatePolynomial::reconstruct(&field, &xy, oracle),
         &field,
         &xy,
         ratio(&n, &n.one()),
@@ -347,20 +347,20 @@ fn associated_functions_use_the_default_settings() {
 
     let f = q_fraction(&xy, "x^3/7+y", "(x+1)*(x*y+2)");
     assert_uses_the_default_settings::<QFraction>(
-        |oracle| RationalPolynomial::reconstruct(&Z, xy.clone(), oracle),
+        |oracle| RationalPolynomial::reconstruct(&Z, &xy, oracle),
         &Z,
         &xy,
         q_oracle(&f),
     );
     assert_uses_the_default_settings::<QFactorized>(
-        |oracle| FactorizedRationalPolynomial::reconstruct(&Z, xy.clone(), oracle),
+        |oracle| FactorizedRationalPolynomial::reconstruct(&Z, &xy, oracle),
         &Z,
         &xy,
         q_oracle(&f),
     );
     let p = q_fraction(&xy, "x^3/7+y", "3");
     assert_uses_the_default_settings::<QPoly>(
-        |oracle| MultivariatePolynomial::reconstruct(&Q, xy.clone(), oracle),
+        |oracle| MultivariatePolynomial::reconstruct(&Q, &xy, oracle),
         &Q,
         &xy,
         q_oracle(&p),
@@ -377,28 +377,28 @@ fn the_ring_argument_determines_the_coefficient_ring_of_the_output() {
     let f = q_fraction(&x, "1", "x+1");
     let p = q_fraction(&x, "x/3+1", "1");
     with_safety_net(|| {
-        let r: RationalPolynomial<_, u16> = Reconstructor::new(&field, x.clone())
+        let r: RationalPolynomial<_, u16> = Reconstructor::new(&field, &x)
             .reconstruct(ratio(&one, &x1))
             .unwrap();
         assert_eq!(r, fraction(&one, &x1));
-        let r: FactorizedRationalPolynomial<_, u16> = Reconstructor::new(&Z, x.clone())
+        let r: FactorizedRationalPolynomial<_, u16> = Reconstructor::new(&Z, &x)
             .reconstruct(q_oracle(&f))
             .unwrap();
         assert_eq!(r.denominators.len(), 1);
-        let r: MultivariatePolynomial<_, u16> = Reconstructor::new(&Q, x.clone())
+        let r: MultivariatePolynomial<_, u16> = Reconstructor::new(&Q, &x)
             .reconstruct(q_oracle(&p))
             .unwrap();
         assert_eq!(r, q_polynomial(&p));
 
-        let r = RationalPolynomial::<_, u16>::reconstructor(&Z, x.clone())
+        let r = RationalPolynomial::<_, u16>::reconstructor(&Z, &x)
             .reconstruct(q_oracle(&f))
             .unwrap();
         assert_eq!(r, f);
-        let r = FactorizedRationalPolynomial::<_, u16>::reconstructor(&field, x.clone())
+        let r = FactorizedRationalPolynomial::<_, u16>::reconstructor(&field, &x)
             .reconstruct(ratio(&one, &x1))
             .unwrap();
         assert_eq!(r.denominators.len(), 1);
-        let r = MultivariatePolynomial::<_, u16>::reconstructor(&field, x.clone())
+        let r = MultivariatePolynomial::<_, u16>::reconstructor(&field, &x)
             .reconstruct(ratio(&x1, &one))
             .unwrap();
         assert_eq!(r, x1);
@@ -492,4 +492,36 @@ fn narrow_exponent_types_cap_the_degree_bound() {
         try_reconstruct::<RationalPolynomial<IntegerRing, u8>, _>(&settings(), &Z, x, q_oracle(&f));
     assert_eq!(result.unwrap_err(), ReconstructionError::PrimeLimit);
     assert_eq!((stats.primes, stats.successful_images), (4, 0));
+}
+
+#[test]
+fn the_variables_take_the_forms_of_to_polynomial() {
+    let field = field();
+    let xy = vars(&["x", "y"]);
+    let (n, d) = (poly(&field, &xy, "x^2+3*y"), poly(&field, &xy, "x*y+1"));
+    let expected = fraction(&n, &d);
+    let (x, y) = symbol!("x", "y");
+    with_safety_net(|| {
+        let results = [
+            Reconstructor::new(&field, (x, y)).reconstruct(ratio(&n, &d)),
+            Fraction::reconstructor(&field, [x, y]).reconstruct(ratio(&n, &d)),
+            Fraction::reconstruct(&field, vec![parse!("x"), parse!("y")], ratio(&n, &d)),
+            Fraction::reconstruct(&field, &xy, ratio(&n, &d)),
+        ];
+        for result in results {
+            assert_eq!(result, Ok(expected.clone()));
+        }
+    });
+
+    // No variables to discover, and an atom that is not a variable, fail as
+    // invalid settings before the oracle is called.
+    let unexpected = |_: &Zp64, _: &[Element]| -> Option<Element> { panic!("oracle called") };
+    let message = |result: Result<Fraction, ReconstructionError>| match result {
+        Err(ReconstructionError::InvalidSettings(message)) => message,
+        other => panic!("expected InvalidSettings, got {other:?}"),
+    };
+    assert!(message(Fraction::reconstruct(&field, (), unexpected)).contains("discovered"));
+    let mut reconstructor = Fraction::reconstructor(&field, vec![parse!("x"), parse!("x+1")]);
+    assert!(message(reconstructor.reconstruct(unexpected)).contains("Cannot convert 1+x"));
+    assert_eq!(*reconstructor.stats(), ReconstructionStats::default());
 }

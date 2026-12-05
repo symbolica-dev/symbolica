@@ -1103,10 +1103,9 @@ mod tests {
         let _ = take_stranded();
         let (prime, _, _) = SMOOTH_PRIMES.iter().find(|(p, _, _)| *p > 1 << 61).unwrap();
         let field = Zp64::new(*prime);
-        let xyz: Arc<Vec<PolyVariable>> =
-            Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
-        let int = |e: &str| parse!(e).to_polynomial::<_, u16>(&Z, xyz.clone());
-        let modp = |e: &str| parse!(e).to_polynomial::<_, u16>(&field, xyz.clone());
+        let xyz = symbol!("x", "y", "z");
+        let int = |e: &str| parse!(e).to_polynomial::<_, u16>(&Z, xyz);
+        let modp = |e: &str| parse!(e).to_polynomial::<_, u16>(&field, xyz);
 
         let (n, d) = ("x^3*y+3*y*z-1", "(x+y+1)^2*(x*z+5)");
         let expected = Fraction::from_num_den(modp(n), modp(d), &field, true);
@@ -1118,26 +1117,26 @@ mod tests {
             ReconstructionMethod::BalancedZippel,
             ReconstructionMethod::BalancedZippelSeparated,
         ] {
-            let reconstructor = Reconstructor::<Fraction>::new(&field, xyz.clone()).method(method);
+            let reconstructor = Reconstructor::<Fraction>::new(&field, xyz).method(method);
             let (result, _) = in_batches(reconstructor, &int(n), &int(d));
             assert_eq!(result, Ok(expected.clone()), "{method:?}");
         }
         let p = "x^20*y+3*z^7+x*y*z";
-        let reconstructor = Reconstructor::<Polynomial>::new(&field, xyz.clone())
+        let reconstructor = Reconstructor::<Polynomial>::new(&field, xyz)
             .method(ReconstructionMethod::PolynomialBma);
         let (result, _) = in_batches(reconstructor, &int(p), &int("1"));
         assert_eq!(result, Ok(modp(p)));
         // Two slices along `z` share the factor `z^2+z+7`, which `Automatic`
         // divides out of the oracle before balanced Zippel.
         let (n, d) = ("x^2*y+y*z+3", "(z^2+z+7)*(x+2*y+z+1)");
-        let reconstructor = Reconstructor::<Fraction>::new(&field, xyz.clone());
+        let reconstructor = Reconstructor::<Fraction>::new(&field, xyz);
         let (result, _) = in_batches(reconstructor, &int(n), &int(d));
         let expected = Fraction::from_num_den(modp(n), modp(d), &field, true);
         assert_eq!(result, Ok(expected));
         // Over Q, the images after the first reuse the support.
-        let xy: Arc<Vec<PolyVariable>> = Arc::new(["x", "y"].map(|v| symbol!(v).into()).to_vec());
+        let xy = symbol!("x", "y");
         let f = parse!("(123456789012345678901/7*x^3+y)/((x+y+3)*(2*x-5))")
-            .to_rational_polynomial::<_, _, u16>(&Q, &Z, xy.clone());
+            .to_rational_polynomial::<_, _, u16>(&Q, &Z, xy);
         let reconstructor = Reconstructor::<RationalPolynomial<IntegerRing, u16>>::new(&Z, xy);
         let (result, stats) = in_batches(reconstructor, &f.numerator, &f.denominator);
         assert_eq!(result, Ok(f));

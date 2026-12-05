@@ -213,8 +213,8 @@ impl<R: Ring, E: PositiveExponent> RationalPolynomial<R, E> {
     ///
     /// This is [`Reconstructor::new`], with the kind of output named here so
     /// that only the exponent type is left, as in
-    /// `RationalPolynomial::<_, u16>::reconstructor(&Z, variables)`.
-    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    /// `RationalPolynomial::<_, u16>::reconstructor(&Z, symbol!("x", "y"))`.
+    pub fn reconstructor(ring: &R, variables: impl IntoVariableMap) -> Reconstructor<Self>
     where
         Self: ReconstructionOutput<Ring = R>,
     {
@@ -240,7 +240,7 @@ impl<R: Ring, E: PositiveExponent> RationalPolynomial<R, E> {
     /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
-        variables: Arc<Vec<PolyVariable>>,
+        variables: impl IntoVariableMap,
         oracle: F,
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where
@@ -261,8 +261,8 @@ impl<R: Ring, E: PositiveExponent> FactorizedRationalPolynomial<R, E> {
     ///
     /// This is [`Reconstructor::new`], with the kind of output named here so
     /// that only the exponent type is left, as in
-    /// `FactorizedRationalPolynomial::<_, u16>::reconstructor(&Z, variables)`.
-    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    /// `FactorizedRationalPolynomial::<_, u16>::reconstructor(&Z, symbol!("x", "y"))`.
+    pub fn reconstructor(ring: &R, variables: impl IntoVariableMap) -> Reconstructor<Self>
     where
         Self: ReconstructionOutput<Ring = R>,
     {
@@ -289,7 +289,7 @@ impl<R: Ring, E: PositiveExponent> FactorizedRationalPolynomial<R, E> {
     /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
-        variables: Arc<Vec<PolyVariable>>,
+        variables: impl IntoVariableMap,
         oracle: F,
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where
@@ -309,8 +309,8 @@ impl<R: Ring, E: PositiveExponent> MultivariatePolynomial<R, E, LexOrder> {
     ///
     /// This is [`Reconstructor::new`], with the kind of output named here so
     /// that only the exponent type is left, as in
-    /// `MultivariatePolynomial::<_, u16>::reconstructor(&Q, variables)`.
-    pub fn reconstructor(ring: &R, variables: Arc<Vec<PolyVariable>>) -> Reconstructor<Self>
+    /// `MultivariatePolynomial::<_, u16>::reconstructor(&Q, symbol!("x", "y"))`.
+    pub fn reconstructor(ring: &R, variables: impl IntoVariableMap) -> Reconstructor<Self>
     where
         Self: ReconstructionOutput<Ring = R>,
     {
@@ -344,7 +344,7 @@ impl<R: Ring, E: PositiveExponent> MultivariatePolynomial<R, E, LexOrder> {
     /// As [`Reconstructor::reconstruct`]: when the oracle panics.
     pub fn reconstruct<F, O>(
         ring: &R,
-        variables: Arc<Vec<PolyVariable>>,
+        variables: impl IntoVariableMap,
         oracle: F,
     ) -> std::result::Result<Self, ReconstructionError<O::Error>>
     where

@@ -229,7 +229,7 @@ impl Settings {
         }
         let u16_max = u64::from(u16::MAX);
         let usize_max = usize::MAX as u64;
-        let mut r = Reconstructor::new(ring, Arc::new(variables))
+        let mut r = Reconstructor::new(ring, variables)
             .method(parse("reconstruction method", &METHODS, &self.method)?)
             .verification_points(bounded(
                 "verification_points",

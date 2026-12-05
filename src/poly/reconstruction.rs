@@ -32,16 +32,19 @@
 //!
 //! Each of these types has an associated function
 //! `reconstruct(ring, variables, oracle)` that uses the default settings, such
-//! as [`RationalPolynomial::reconstruct`]. Here for
+//! as [`RationalPolynomial::reconstruct`]. The variables are given as for
+//! [`to_polynomial`](crate::atom::AtomCore::to_polynomial): as
+//! `symbol!("x", "y")`, an array such as `[x, y]`, a `Vec`, or an
+//! `Arc<Vec<PolyVariable>>` that is shared with other polynomials (see
+//! [`Reconstructor::new`]). Here for
 //! `f = (x^2/3 + 5y) / (xy - 7)` over Q, from an oracle that evaluates it
 //! modulo whichever prime the reconstruction asks for:
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::prelude::*;
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars.clone(), |field, p| {
+//! let vars = symbol!("x", "y");
+//! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars, |field, p| {
 //!     let x2_3 = field.div(&field.mul(&p[0], &p[0]), &field.to_element(3));
 //!     let num = field.add(&x2_3, &field.mul(&field.to_element(5), &p[1]));
 //!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
@@ -49,7 +52,7 @@
 //!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
 //! })?;
 //! let expected: RationalPolynomial<_, u16> =
-//!     parse!("(x^2/3+5*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, Some(vars));
+//!     parse!("(x^2/3+5*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, vars);
 //! assert_eq!(r, expected);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -200,7 +203,7 @@
 //! mutex:
 //!
 //! ```
-//! use std::sync::{Arc, Mutex};
+//! use std::sync::Mutex;
 //! use symbolica::prelude::*;
 //!
 //! type Element = FiniteFieldElement<u64>;
@@ -221,7 +224,7 @@
 //!     }
 //! }
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let vars = symbol!("x", "y");
 //! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
 //!
 //! // Each thread clones the solver of the closure.
@@ -281,7 +284,6 @@
 //! onto `with_state` directly:
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::{
 //!     domains::finite_field::ToFiniteField, poly::reconstruction::BlackBox, prelude::*,
 //! };
@@ -328,8 +330,8 @@
 //! }
 //!
 //! let system = System { a: Integer::from(12345678901234567890u64), b: Integer::from(3u64) };
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone()).cores(4);
+//! let vars = symbol!("x", "y");
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
 //!
 //! // One point at a time, on four threads that share the system of each prime.
 //! // Each thread clones the closure, and so has rows of its own.
@@ -348,7 +350,7 @@
 //! )?;
 //! assert_eq!(results, in_batches);
 //! let expected: RationalPolynomial<_, u16> = parse!("-1/((x+12345678901234567890)*(y+3)-1)")
-//!     .to_rational_polynomial(&Q, &Z, Some(vars));
+//!     .to_rational_polynomial(&Q, &Z, vars);
 //! assert_eq!(results[1], Ok(expected));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -399,14 +401,13 @@
 //! `reconstruct_multiple` for the memory that takes, and for the details.
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::{poly::reconstruction::ReconstructionError, prelude::*};
 //!
 //! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let vars = symbol!("x", "y");
 //! // The denominator of the third function is known.
-//! let hint: MultivariatePolynomial<IntegerRing, u16> = parse!("x+y+1").to_polynomial(&Z, vars.clone());
-//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars.clone())
+//! let hint: MultivariatePolynomial<IntegerRing, u16> = parse!("x+y+1").to_polynomial(&Z, vars);
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars)
 //!     .max_degree(20)
 //!     .output_denominator_hint(2, hint, 2);
 //! // 1 / (x + y + 1), x^40 / (x + y + 1), whose degree exceeds the cap, and
@@ -421,7 +422,7 @@
 //!     ])
 //! })?;
 //! let expected: RationalPolynomial<_, u16> =
-//!     parse!("y/(x+y+1)^2").to_rational_polynomial(&field, &field, Some(vars));
+//!     parse!("y/(x+y+1)^2").to_rational_polynomial(&field, &field, vars);
 //! assert_eq!(results[2].as_ref(), Ok(&expected));
 //! // The second function fails alone.
 //! assert!(results[0].is_ok());
@@ -486,14 +487,16 @@
 //!   hints, so a wrong hint does not make a call fail with `DegreeLimit`.
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::prelude::*;
 //!
 //! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let num: MultivariatePolynomial<_, u16> = parse!("x^3+2*y").to_polynomial(&field, vars.clone());
+//! let num: MultivariatePolynomial<_, u16> =
+//!     parse!("x^3+2*y").to_polynomial(&field, symbol!("x", "y"));
+//! // The variables of `num`, an `Arc` that the other polynomials and the
+//! // reconstructors share instead of copying the list.
+//! let vars = num.variables().clone();
 //! let den: MultivariatePolynomial<_, u16> =
-//!     parse!("(x+y+1)^6*(x*y+3)").to_polynomial(&field, vars.clone());
+//!     parse!("(x+y+1)^6*(x*y+3)").to_polynomial(&field, &vars);
 //! let oracle = |field: &Zp64, point: &[FiniteFieldElement<u64>]| {
 //!     let d = den.replace_all(point);
 //!     (!field.is_zero(&d)).then(|| field.div(&num.replace_all(point), &d))
@@ -501,9 +504,9 @@
 //!
 //! // A guess with integer coefficients: (x + y + 1)^6 divides the denominator.
 //! let hint: MultivariatePolynomial<IntegerRing, u16> =
-//!     parse!("x+y+1").to_polynomial(&Z, vars.clone());
+//!     parse!("x+y+1").to_polynomial(&Z, &vars);
 //! let mut hinted =
-//!     RationalPolynomial::<_, u16>::reconstructor(&field, vars.clone()).denominator_hint(hint, 6);
+//!     RationalPolynomial::<_, u16>::reconstructor(&field, &vars).denominator_hint(hint, 6);
 //! let r = hinted.reconstruct(oracle)?;
 //!
 //! let mut plain = RationalPolynomial::<_, u16>::reconstructor(&field, vars);
@@ -633,16 +636,13 @@
 //! ```
 //! use std::{
 //!     collections::HashMap,
-//!     sync::{
-//!         Arc,
-//!         atomic::{AtomicUsize, Ordering},
-//!     },
+//!     sync::atomic::{AtomicUsize, Ordering},
 //! };
 //! use symbolica::{domains::finite_field::ToFiniteField, prelude::*};
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let vars = symbol!("x", "y");
 //! let f: RationalPolynomial<_, u16> =
-//!     parse!("(x^3+2*y)/(5*x*y-7)").to_rational_polynomial(&Q, &Z, Some(vars.clone()));
+//!     parse!("(x^3+2*y)/(5*x*y-7)").to_rational_polynomial(&Q, &Z, vars);
 //! let calls = AtomicUsize::new(0);
 //! // The clones count their calls together, and each keeps the numerator and
 //! // the denominator modulo the primes that it has seen.
@@ -659,7 +659,7 @@
 //!     (!field.is_zero(&d)).then(|| field.div(&num.replace_all(point), &d))
 //! };
 //!
-//! let mut one = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
+//! let mut one = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
 //! assert_eq!(one.reconstruct(oracle.clone())?, f);
 //! let mut four = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
 //! assert_eq!(four.reconstruct(oracle)?, f);
@@ -674,12 +674,11 @@
 //! size of each batch:
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::{poly::reconstruction::BlackBox, prelude::*};
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let vars = symbol!("x", "y");
 //! let mut sizes = Vec::new();
-//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
 //! let r = reconstructor.reconstruct(BlackBox::batched(|batch| {
 //!     sizes.push(batch.len());
 //!     let field = batch.field();
@@ -693,7 +692,7 @@
 //!         .collect()
 //! }))?;
 //! let expected: RationalPolynomial<_, u16> =
-//!     parse!("(x^2+y)/(x-3*y+1)").to_rational_polynomial(&Q, &Z, Some(vars));
+//!     parse!("(x^2+y)/(x-3*y+1)").to_rational_polynomial(&Q, &Z, vars);
 //! assert_eq!(r, expected);
 //! assert_eq!(reconstructor.stats().batches, sizes.len());
 //! assert!(sizes.len() < reconstructor.stats().probes);
@@ -841,14 +840,13 @@
 //! Over `Z_p`, with a closure standing in for an expensive computation:
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::prelude::*;
 //!
 //! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let num: MultivariatePolynomial<_, u16> = parse!("3*x+7*y").to_polynomial(&field, vars.clone());
+//! let vars = symbol!("x", "y");
+//! let num: MultivariatePolynomial<_, u16> = parse!("3*x+7*y").to_polynomial(&field, vars);
 //! let den: MultivariatePolynomial<_, u16> =
-//!     parse!("x+y+4*x*y").to_polynomial(&field, vars.clone());
+//!     parse!("x+y+4*x*y").to_polynomial(&field, vars);
 //!
 //! let r: RationalPolynomial<Zp64, u16> = RationalPolynomial::reconstruct(&field, vars, |field, point| {
 //!     let d = den.replace_all(point);
@@ -862,15 +860,15 @@
 //! of its last call:
 //!
 //! ```
-//! use std::{sync::Arc, time::Duration};
+//! use std::time::Duration;
 //! use symbolica::{
 //!     poly::reconstruction::{ReconstructionMethod, Reconstructor},
 //!     prelude::*,
 //!     utils::resources::ResourceLimits,
 //! };
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let mut reconstructor = Reconstructor::new(&Z, vars.clone())
+//! let vars = symbol!("x", "y");
+//! let mut reconstructor = Reconstructor::new(&Z, vars)
 //!     .method(ReconstructionMethod::BalancedZippel)
 //!     .resource_limits(ResourceLimits {
 //!         max_elapsed: Some(Duration::from_secs(60)),
@@ -885,7 +883,7 @@
 //!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
 //! })?;
 //! let expected: RationalPolynomial<_, u16> =
-//!     parse!("(x^3+12345678901234567890*y)/(x+y+1)").to_rational_polynomial(&Q, &Z, Some(vars));
+//!     parse!("(x^3+12345678901234567890*y)/(x+y+1)").to_rational_polynomial(&Q, &Z, vars);
 //! assert_eq!(r, expected);
 //! // At least one prime for the image and one to verify it.
 //! let stats = reconstructor.stats();
@@ -899,18 +897,15 @@
 //! atomic integer, which its clones share:
 //!
 //! ```
-//! use std::sync::{
-//!     Arc,
-//!     atomic::{AtomicUsize, Ordering},
-//! };
+//! use std::sync::atomic::{AtomicUsize, Ordering};
 //! use symbolica::{poly::reconstruction::ReconstructionError, prelude::*};
 //!
 //! #[derive(Debug, PartialEq)]
 //! struct Cancelled;
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+//! let x = symbol!("x");
 //! let calls = AtomicUsize::new(0);
-//! let result = RationalPolynomial::<IntegerRing, u16>::reconstruct(&Z, vars, |field, p| {
+//! let result = RationalPolynomial::<IntegerRing, u16>::reconstruct(&Z, x, |field, p| {
 //!     if calls.fetch_add(1, Ordering::Relaxed) >= 5 {
 //!         return Err(Cancelled);
 //!     }
@@ -923,16 +918,15 @@
 //! with its denominator factored:
 //!
 //! ```
-//! use std::sync::Arc;
 //! use symbolica::prelude::*;
 //!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let vars = symbol!("x", "y");
 //! // f = x^100 y / 7 + 3 y^50 + 1
-//! let p: MultivariatePolynomial<_, u16> = MultivariatePolynomial::reconstruct(&Q, vars.clone(), |field, p| {
+//! let p: MultivariatePolynomial<_, u16> = MultivariatePolynomial::reconstruct(&Q, vars, |field, p| {
 //!     let t = field.div(&field.mul(&field.pow(&p[0], 100), &p[1]), &field.to_element(7));
 //!     Some(field.add(&field.add(&t, &field.mul(&field.to_element(3), &field.pow(&p[1], 50))), &field.one()))
 //! })?;
-//! assert_eq!(p, parse!("x^100*y/7+3*y^50+1").to_polynomial(&Q, vars.clone()));
+//! assert_eq!(p, parse!("x^100*y/7+3*y^50+1").to_polynomial(&Q, vars));
 //!
 //! let field = Zp64::new(1_000_003);
 //! let f: FactorizedRationalPolynomial<Zp64, u16> = FactorizedRationalPolynomial::reconstruct(&field, vars, |field, p| {
@@ -1026,7 +1020,7 @@ use crate::{
         rational_polynomial::RationalPolynomial,
     },
     license::LicenseManager,
-    poly::{PolyVariable, PositiveExponent, polynomial::MultivariatePolynomial},
+    poly::{IntoVariableMap, PolyVariable, PositiveExponent, polynomial::MultivariatePolynomial},
     utils::resources::{self, ResourceLimitError, ResourceLimits},
 };
 use std::{
@@ -1445,11 +1439,10 @@ impl BlackBox {
     /// a batch in parallel threads:
     ///
     /// ```
-    /// use std::sync::Arc;
     /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
     ///
     /// let field = Zp64::new(1_000_003);
-    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+    /// let vars = symbol!("x", "y");
     /// // x + y and 1 / (x y + 1) at one point.
     /// let values = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
     ///     let den = field.add(&field.mul(&p[0], &p[1]), &field.one());
@@ -1550,13 +1543,10 @@ impl BlackBox {
     /// and `batched` need no type annotations:
     ///
     /// ```
-    /// use std::sync::{
-    ///     Arc,
-    ///     atomic::{AtomicUsize, Ordering},
-    /// };
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
     /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
     ///
-    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+    /// let x = symbol!("x");
     /// let setups = AtomicUsize::new(0);
     /// // f = 1 / (x + 12345678901234567890), whose constant the setup reduces
     /// // modulo each prime once.
@@ -1564,7 +1554,7 @@ impl BlackBox {
     ///     setups.fetch_add(1, Ordering::Relaxed);
     ///     Some(field.to_element(12345678901234567890))
     /// };
-    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone()).cores(4);
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, x).cores(4);
     /// let f = reconstructor.reconstruct(BlackBox::with_state(setup).points(|c, field, p| {
     ///     let den = field.add(&p[0], c);
     ///     (!field.is_zero(&den)).then(|| field.inv(&den))
@@ -1587,7 +1577,7 @@ impl BlackBox {
     /// )?;
     /// assert_eq!(f, g);
     /// let expected: RationalPolynomial<_, u16> =
-    ///     parse!("1/(x+12345678901234567890)").to_rational_polynomial(&Q, &Z, Some(vars));
+    ///     parse!("1/(x+12345678901234567890)").to_rational_polynomial(&Q, &Z, x);
     /// assert_eq!(f, expected);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -1646,7 +1636,6 @@ where
     /// which keeps one copy per worker thread alive:
     ///
     /// ```
-    /// use std::sync::Arc;
     /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
     ///
     /// type Element = FiniteFieldElement<u64>;
@@ -1667,8 +1656,8 @@ where
     ///     }
     /// }
     ///
-    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
-    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
+    /// let x = symbol!("x");
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, x).cores(4);
     /// // The copy of this clone, and the prime that it was copied at.
     /// let mut copy: Option<(u64, Evaluator)> = None;
     /// let f = reconstructor.reconstruct(
@@ -2125,7 +2114,6 @@ pub const MAX_CONSECUTIVE_UNUSABLE_PRIMES: usize = 8;
 /// as the determinant of a linear system, can reject that prime:
 ///
 /// ```
-/// use std::sync::Arc;
 /// use symbolica::{poly::reconstruction::OracleValue, prelude::*};
 ///
 /// #[derive(Debug)]
@@ -2134,8 +2122,8 @@ pub const MAX_CONSECUTIVE_UNUSABLE_PRIMES: usize = 8;
 /// // f = 1 / (c x + 1), from an oracle that divides by c. The prime c, which
 /// // is the first image prime of the reconstruction, cannot be used.
 /// let c = 2_305_843_009_213_693_967u64;
-/// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
-/// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
+/// let x = symbol!("x");
+/// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, x);
 /// let r = reconstructor.reconstruct(|field, p| {
 ///     let c = field.to_element(c);
 ///     if field.is_zero(&c) {
@@ -2151,7 +2139,7 @@ pub const MAX_CONSECUTIVE_UNUSABLE_PRIMES: usize = 8;
 ///     Ok::<_, Cancelled>(OracleValue::Value(field.div(&inverse, &den)))
 /// });
 /// let expected: RationalPolynomial<_, u16> =
-///     parse!("1/(2305843009213693967*x+1)").to_rational_polynomial(&Q, &Z, Some(vars));
+///     parse!("1/(2305843009213693967*x+1)").to_rational_polynomial(&Q, &Z, x);
 /// assert_eq!(r.unwrap(), expected);
 /// assert_eq!(reconstructor.stats().unusable_primes, 1);
 /// ```
@@ -2192,18 +2180,17 @@ pub enum OracleValue<V> {
 /// output with the exponent type alone:
 ///
 /// ```
-/// use std::sync::Arc;
 /// use symbolica::{poly::reconstruction::Reconstructor, prelude::*};
 ///
 /// let field = Zp64::new(1_000_003);
-/// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+/// let x = symbol!("x");
 /// // f = 1 / (x^2 + 1)
 /// let oracle = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
 ///     let den = field.add(&field.mul(&p[0], &p[0]), &field.one());
 ///     (!field.is_zero(&den)).then(|| field.inv(&den))
 /// };
 ///
-/// let mut reconstructor = Reconstructor::new(&field, vars.clone())
+/// let mut reconstructor = Reconstructor::new(&field, x)
 ///     .max_degree(500)
 ///     .max_probes(100_000);
 /// let f: RationalPolynomial<_, u16> = reconstructor.reconstruct(oracle)?;
@@ -2211,7 +2198,7 @@ pub enum OracleValue<V> {
 /// assert!(reconstructor.stats().probes > 0);
 ///
 /// // The same reconstruction, with the kind of output in the constructor.
-/// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars)
+/// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, x)
 ///     .max_degree(500)
 ///     .max_probes(100_000);
 /// assert_eq!(reconstructor.reconstruct(oracle)?, f);
@@ -2219,7 +2206,9 @@ pub enum OracleValue<V> {
 /// ```
 pub struct Reconstructor<T: ReconstructionOutput> {
     ring: T::Ring,
-    variables: Arc<Vec<PolyVariable>>,
+    /// The variables, or why the argument of [`Reconstructor::new`] gives
+    /// none: a call fails with this message as `InvalidSettings`.
+    variables: std::result::Result<Arc<Vec<PolyVariable>>, String>,
     settings: Settings,
     /// The work of the last call.
     stats: ReconstructionStats,
@@ -2245,7 +2234,13 @@ impl<T: ReconstructionOutput> fmt::Debug for Reconstructor<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Reconstructor")
             .field("ring", &self.ring)
-            .field("variables", &self.variables)
+            .field(
+                "variables",
+                match &self.variables {
+                    Ok(variables) => variables as &dyn fmt::Debug,
+                    Err(message) => message,
+                },
+            )
             .field("settings", &self.settings)
             .field("stats", &self.stats)
             .field("output_stats", &self.output_stats)
@@ -2267,9 +2262,29 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// The associated functions `reconstructor` of the output types, such as
     /// [`RationalPolynomial::reconstructor`], name the kind of output instead.
     ///
-    /// The reconstructor keeps a copy of `ring` and of the variables for all
-    /// its calls. The order of `variables` affects the cost, not the result.
-    pub fn new(ring: &T::Ring, variables: Arc<Vec<PolyVariable>>) -> Self {
+    /// `variables` takes the forms that
+    /// [`to_polynomial`](crate::atom::AtomCore::to_polynomial) takes, see
+    /// [`IntoVariableMap`]: a symbol, a tuple such as `symbol!("x", "y")`, an
+    /// array, slice or `Vec` of symbols or of atoms that are variables, or an
+    /// `Arc<Vec<PolyVariable>>`, which is shared rather than copied, for
+    /// example with the polynomials of a hint or of a later conversion. The
+    /// order of `variables` affects the cost, not the result. The reconstructor
+    /// keeps a copy of `ring` and the variables (an `Arc` is shared) for all
+    /// its calls.
+    ///
+    /// Like the setters, `new` does not check its arguments: variables that
+    /// cannot be converted, such as the atom `x + 1`, an empty list, and `()`
+    /// or `None`, which leave the variables to be discovered and so give none
+    /// here, make every call fail with [`ReconstructionError::InvalidSettings`]
+    /// before the oracle is called.
+    pub fn new(ring: &T::Ring, variables: impl IntoVariableMap) -> Self {
+        let variables = variables.into_var_map().and_then(|variables| {
+            variables.ok_or_else(|| {
+                "the variables must be given: `()` or `None` leaves them to be discovered, \
+                 which a reconstruction cannot do"
+                    .to_owned()
+            })
+        });
         Self {
             ring: ring.clone(),
             variables,
@@ -2652,11 +2667,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// common, from one oracle:
     ///
     /// ```
-    /// use std::sync::Arc;
     /// use symbolica::prelude::*;
     ///
-    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
+    /// let vars = symbol!("x", "y");
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
     /// let results = reconstructor.reconstruct_multiple(|field, p| {
     ///     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
     ///     if field.is_zero(&den) {
@@ -2673,7 +2687,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// let expected = ["x/(x+y+1)", "y^2/(3*x+3*y+3)"];
     /// for (result, expected) in results.into_iter().zip(expected) {
     ///     let expected: RationalPolynomial<_, u16> =
-    ///         parse!(expected).to_rational_polynomial(&Q, &Z, Some(vars.clone()));
+    ///         parse!(expected).to_rational_polynomial(&Q, &Z, vars);
     ///     assert_eq!(result?, expected);
     /// }
     /// // Each function used these points, most of them shared.
@@ -3372,8 +3386,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         if let Err(error) = resources::checkpoint() {
             return session::Outcome::failed(error.into());
         }
+        let variables = match &self.variables {
+            Ok(variables) => variables.clone(),
+            Err(message) => {
+                return session::Outcome::failed(Error::InvalidSettings(message.clone()));
+            }
+        };
         let session = session::Session {
-            variables: self.variables.clone(),
+            variables,
             settings,
             values,
         };

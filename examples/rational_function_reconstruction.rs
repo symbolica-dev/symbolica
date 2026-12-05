@@ -4,8 +4,6 @@
 //! determinant of the system as a denominator hint, which saves probes, and
 //! finally all unknowns at once from the same solves, also on several cores
 //! and with a black box that solves a whole batch of points per call.
-use std::sync::Arc;
-
 use symbolica::{
     domains::finite_field::ToFiniteField,
     poly::reconstruction::{BlackBox, Reconstructor},
@@ -20,10 +18,10 @@ fn main() {
         ["1", "y^2 - x", "x - 123456789/2"],
     ];
     let b = ["1", "x", "y + 1"];
-    let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+    let vars = symbol!("x", "y");
 
     let to_poly =
-        |s: &&str| -> MultivariatePolynomial<Q, u16> { parse!(s).to_polynomial(&Q, vars.clone()) };
+        |s: &&str| -> MultivariatePolynomial<Q, u16> { parse!(s).to_polynomial(&Q, vars) };
     let a_poly: Vec<_> = a.iter().flatten().map(to_poly).collect();
     let b_poly: Vec<_> = b.iter().map(to_poly).collect();
 
@@ -45,7 +43,7 @@ fn main() {
     // Over Q: the ring `Z` asks for a rational function with integer numerator
     // and denominator, so the annotation of `u0` need not name it.
     // `RationalPolynomial::reconstruct` does the same without the statistics.
-    let mut reconstructor = Reconstructor::new(&Z, vars.clone());
+    let mut reconstructor = Reconstructor::new(&Z, vars);
     let u0: RationalPolynomial<_, u16> = reconstructor
         .reconstruct(oracle)
         .expect("reconstruction failed");
@@ -55,7 +53,7 @@ fn main() {
 
     // The same unknown from a symbolic solve over the rational functions in x, y.
     let to_rat = |s: &&str| -> RationalPolynomial<IntegerRing, u16> {
-        parse!(s).to_rational_polynomial(&Q, &Z, Some(vars.clone()))
+        parse!(s).to_rational_polynomial(&Q, &Z, vars)
     };
     let a_rat: Vec<_> = a.iter().flatten().map(to_rat).collect();
     let b_rat: Vec<_> = b.iter().map(to_rat).collect();
@@ -69,8 +67,8 @@ fn main() {
     // determinant of the system, a cheap polynomial computation. Its numerator,
     // with integer coefficients, is a denominator hint.
     let det = m.det().unwrap();
-    let hinted = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone())
-        .denominator_hint(det.numerator, 1);
+    let hinted =
+        RationalPolynomial::<_, u16>::reconstructor(&Z, vars).denominator_hint(det.numerator, 1);
     let mut first = hinted.clone();
     let u0_hinted = first.reconstruct(oracle).expect("reconstruction failed");
     assert_eq!(u0_hinted, u0);
