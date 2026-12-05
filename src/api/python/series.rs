@@ -792,9 +792,14 @@ impl PythonTermStreamer {
 
     /// Add an expression to the term stream.
     pub fn push(&mut self, expr: PythonExpression, py: Python<'_>) {
-        // pushing may write the in-memory buffer to disk
-        let stream = &mut self.stream;
-        detach(py, move || stream.push(expr.expr));
+        // only release the GIL if the memory buffer may be sorted and written to disk,
+        // as releasing it costs more than pushing a few terms
+        if self.stream.push_may_flush(expr.expr.as_view()) {
+            let stream = &mut self.stream;
+            detach(py, move || stream.push(expr.expr));
+        } else {
+            self.stream.push(expr.expr);
+        }
     }
 
     /// Sort and fuse all terms in the stream.

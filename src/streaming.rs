@@ -300,6 +300,11 @@ impl<W: WriteableNamedStream> TermStreamer<W> {
         }
     }
 
+    /// Returns true if pushing `a` may sort the memory buffer or write it to disk.
+    pub(crate) fn push_may_flush(&self, a: AtomView) -> bool {
+        self.mem_size + a.get_byte_size() >= self.config.max_mem_bytes
+    }
+
     fn push_sorted_impl(&mut self, a: Atom) -> Result<(), std::io::Error> {
         let size = a.as_view().get_byte_size();
         self.mem_buf.push(a);

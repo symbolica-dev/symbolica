@@ -105,6 +105,11 @@ def test_detached_methods_from_threads(tmp_path):
         loaded = TermStreamer()
         loaded.load(str(path), lambda name: name)
         stream = stream.map_single_thread(Transformer().expand())
+        # a small memory buffer makes pushes write to disk
+        on_disk = TermStreamer(path=str(tmp_path), max_mem_bytes=64)
+        for i in range(20):
+            on_disk.push(e + i * x)
+        assert not on_disk.fits_in_memory()
 
         reduced = Matrix.from_linear(2, 2, [x, 1, 2, y])
         rank = reduced.row_reduce(2)
@@ -132,6 +137,7 @@ def test_detached_methods_from_threads(tmp_path):
             pickle.loads(pickle.dumps(e)),
             stream.to_expression(),
             loaded.to_expression(),
+            on_disk.to_expression(),
         ]
 
     expected = compute("main")
