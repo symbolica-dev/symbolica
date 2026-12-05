@@ -5165,8 +5165,16 @@ mod test {
             })
         });
 
-        let v = info.evaluate_constant(&[], 53).unwrap();
-        assert_eq!(v.to_f64().re, 2.);
+        // Evaluate on another thread, so that a deadlock fails the test instead of
+        // hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(info.evaluate_constant(&[], 53).unwrap().to_f64().re);
+        });
+        let v = receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("evaluating the constant deadlocks");
+        assert_eq!(v, 2.);
         assert_eq!(CALLS.load(Ordering::SeqCst), 2);
 
         // The value is cached afterwards.
