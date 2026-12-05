@@ -592,10 +592,16 @@ impl EvaluationInfo {
             && self.tag_count == 0
             && let Some(eval) = &self.constant_eval
         {
-            return self
-                .constant_eval_cache
-                .get_or_init(|| eval(&[], 53))
-                .clone();
+            if let Some(v) = self.constant_eval_cache.get() {
+                return v.clone();
+            }
+
+            // Evaluate outside of the cell, so that a slow or re-entrant evaluator
+            // (e.g. a Python callback that needs the interpreter, or one that refers
+            // to its own constant) cannot block or deadlock other threads.
+            let v = eval(&[], 53);
+            let _ = self.constant_eval_cache.set(v);
+            return self.constant_eval_cache.get().unwrap().clone();
         }
 
         if let Some(eval) = &self.constant_eval {
@@ -5133,5 +5139,38 @@ mod test {
         let imported = Symbol::import(&mut exported.as_slice()).unwrap();
         assert!(imported.is_flat());
         assert_eq!(imported.get_wildcard_level(), 1);
+    }
+
+    #[test]
+    fn constant_evaluator_may_reenter_its_cache() {
+        use super::EvaluationInfo;
+        use numerica::domains::float::Float;
+        use std::sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        static INFO: OnceLock<EvaluationInfo> = OnceLock::new();
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        // The evaluator asks for its own cached value. This used to deadlock,
+        // as it was called while the cache cell was being initialized.
+        let info = INFO.get_or_init(|| {
+            EvaluationInfo::constant(|_, prec| {
+                if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    INFO.get().unwrap().evaluate_constant(&[], prec)
+                } else {
+                    Ok(Float::with_val(prec, 2).into())
+                }
+            })
+        });
+
+        let v = info.evaluate_constant(&[], 53).unwrap();
+        assert_eq!(v.to_f64().re, 2.);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // The value is cached afterwards.
+        assert_eq!(info.evaluate_constant(&[], 53).unwrap().to_f64().re, 2.);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
 }

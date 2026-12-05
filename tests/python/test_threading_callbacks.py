@@ -1,0 +1,54 @@
+"""Python callbacks must keep working when Symbolica releases the GIL.
+
+Callbacks used to be cloned while the thread was detached from the
+interpreter, which raised a PanicException ("Cannot clone pointer into
+Python heap without the thread being attached").
+"""
+
+from symbolica import E, S, T
+
+
+def test_check_zero_with_decimal_complex_eval_symbol():
+    x = S("threading_callbacks_x")
+    f = S(
+        "threading_callbacks_f",
+        eval={"decimal_complex": lambda args: args[0]},
+    )
+    assert (f(x) - x).check_zero() is not False
+
+
+def test_map_collect_with_python_key_map():
+    x, y, z = S("threading_callbacks_x", "threading_callbacks_y", "threading_callbacks_z")
+    e = x * y + x * z + x**2
+    r = e.map(T().collect(x, key_map=T().map(lambda k: k + 1)))
+    # map applies the transformer to every term separately
+    assert r.expand() == (y * (x + 1) + z * (x + 1) + x**2 + 1).expand()
+
+
+def test_transformer_call_with_python_key_and_coeff_map():
+    x, y, z = S("threading_callbacks_x", "threading_callbacks_y", "threading_callbacks_z")
+    e = x * y + x * z
+    t = T().collect(
+        x,
+        key_map=T().map(lambda k: 2 * k),
+        coeff_map=T().map(lambda c: c + 1),
+    )
+    assert t(e).expand() == (2 * x * (y + z + 1)).expand()
+
+
+def test_map_with_python_replacement_and_restriction():
+    x = S("threading_callbacks_x")
+    x_ = S("threading_callbacks_x_")
+    f = S("threading_callbacks_g")
+    e = f(1) + f(2) + f(3)
+    r = e.map(
+        T().replace(
+            f(x_),
+            lambda m: m[x_] * 10,
+            x_.req(lambda v: v != 2),
+        )
+    )
+    assert r == E("10 + 30") + f(2)
+
+    r = e.map(T().map(lambda t: t * x), n_cores=2)
+    assert r.expand() == (e * x).expand()
