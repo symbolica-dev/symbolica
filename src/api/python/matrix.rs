@@ -1,4 +1,48 @@
 use super::*;
+use pyo3::PyRefMut;
+use std::sync::{Condvar, PoisonError};
+use std::time::Duration;
+
+/// The matrices that a thread is changing in place, by the address of their Python object.
+static MATRICES_IN_MUTATION: LazyLock<(Mutex<std::collections::HashSet<usize>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(std::collections::HashSet::new()), Condvar::new()));
+
+/// The exclusive right of a thread to change a matrix in place, from reading the
+/// matrix until storing the result. Released when dropped.
+struct MutationTurn(usize);
+
+impl MutationTurn {
+    fn try_take(matrix: usize) -> Option<Self> {
+        let (busy, _) = &*MATRICES_IN_MUTATION;
+        let taken = busy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(matrix);
+        // construct the turn only when taken, as dropping it releases the matrix
+        taken.then(|| MutationTurn(matrix))
+    }
+
+    /// Wait for the turn to change `matrix`. Call this without the GIL, as the
+    /// thread that has the turn may need the GIL to finish.
+    fn take(matrix: usize) -> Self {
+        let (busy, released) = &*MATRICES_IN_MUTATION;
+        let mut busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while !busy.insert(matrix) {
+            busy = released.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+        MutationTurn(matrix)
+    }
+}
+
+impl Drop for MutationTurn {
+    fn drop(&mut self) {
+        let (busy, released) = &*MATRICES_IN_MUTATION;
+        busy.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        released.notify_all();
+    }
+}
 
 /// A scalar or a matrix.
 #[derive(FromPyObject)]
@@ -11,6 +55,17 @@ pub enum ScalarOrMatrix {
 impl_stub_type!(ScalarOrMatrix = ConvertibleToRationalPolynomial | PythonMatrix);
 
 /// A Symbolica matrix with rational polynomial coefficients.
+///
+/// Threads
+/// -------
+/// A matrix can be shared between threads. The in-place methods `row_reduce`,
+/// `swap_rows` and `swap_cols` wait for each other, without holding the GIL. They
+/// store their result at once: a thread that reads the matrix while another thread
+/// row-reduces it sees the matrix as it was before the reduction.
+///
+/// Under free-threaded Python, a read that coincides with the moment that an in-place
+/// method stores its result can still raise a `RuntimeError` saying that the matrix is
+/// already borrowed.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(from_py_object, name = "Matrix", subclass, module = "symbolica.core")]
 #[derive(Clone)]
@@ -19,6 +74,38 @@ pub struct PythonMatrix {
 }
 
 impl PythonMatrix {
+    /// Take the turn to change `slf` in place, waiting without the GIL while another
+    /// thread changes it.
+    fn mutation_turn(slf: &Bound<'_, Self>) -> MutationTurn {
+        let matrix = slf.as_ptr() as usize;
+        MutationTurn::try_take(matrix)
+            .unwrap_or_else(|| slf.py().detach(|| MutationTurn::take(matrix)))
+    }
+
+    /// Borrow `slf` mutably. Call this only with the turn to change `slf`, so that no
+    /// other thread borrows it mutably. Methods that read the matrix do not hold their
+    /// borrow while the GIL is released, but another thread may still read it while
+    /// the GIL switches threads, so wait without the GIL until it is done.
+    fn borrow_mut_with_turn<'py>(
+        slf: &Bound<'py, Self>,
+        _turn: &MutationTurn,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let mut pause = Duration::from_micros(10);
+        loop {
+            if let Ok(matrix) = slf.try_borrow_mut() {
+                return Ok(matrix);
+            }
+            slf.py().check_signals()?;
+            slf.py().detach(|| std::thread::sleep(pause));
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+    }
+
+    /// Copy the matrix out of `slf`, so that no borrow is held while the GIL is released.
+    fn snapshot(slf: &Bound<'_, Self>) -> PyResult<Self> {
+        Ok(slf.try_borrow()?.clone())
+    }
+
     fn unify(&self, rhs: &PythonMatrix) -> (PythonMatrix, PythonMatrix) {
         let mut self_data = self.matrix.clone().into_vec();
         let n_self = self_data.len();
@@ -254,43 +341,49 @@ impl PythonMatrix {
     }
 
     #[pyo3(signature = (row1, row2, start=0))]
-    pub fn swap_rows(&mut self, row1: u32, row2: u32, start: u32) -> PyResult<()> {
-        if row1 >= self.matrix.nrows() as u32 || row2 >= self.matrix.nrows() as u32 {
+    pub fn swap_rows(slf: &Bound<'_, Self>, row1: u32, row2: u32, start: u32) -> PyResult<()> {
+        let turn = Self::mutation_turn(slf);
+        let mut this = Self::borrow_mut_with_turn(slf, &turn)?;
+        if row1 >= this.matrix.nrows() as u32 || row2 >= this.matrix.nrows() as u32 {
             return Err(exceptions::PyIndexError::new_err("Row index out of bounds"));
         }
-        if start >= self.matrix.ncols() as u32 {
+        if start >= this.matrix.ncols() as u32 {
             return Err(exceptions::PyIndexError::new_err(
                 "Start index out of bounds",
             ));
         }
 
-        self.matrix.swap_rows(row1, row2, start);
+        this.matrix.swap_rows(row1, row2, start);
         Ok(())
     }
 
-    pub fn swap_cols(&mut self, col1: u32, col2: u32) -> PyResult<()> {
-        if col1 >= self.matrix.ncols() as u32 || col2 >= self.matrix.ncols() as u32 {
+    pub fn swap_cols(slf: &Bound<'_, Self>, col1: u32, col2: u32) -> PyResult<()> {
+        let turn = Self::mutation_turn(slf);
+        let mut this = Self::borrow_mut_with_turn(slf, &turn)?;
+        if col1 >= this.matrix.ncols() as u32 || col2 >= this.matrix.ncols() as u32 {
             return Err(exceptions::PyIndexError::new_err(
                 "Column index out of bounds",
             ));
         }
 
-        self.matrix.swap_cols(col1, col2);
+        this.matrix.swap_cols(col1, col2);
         Ok(())
     }
 
     /// Return the inverse of the matrix, if it exists.
-    pub fn inv(&self, py: Python<'_>) -> PyResult<PythonMatrix> {
+    pub fn inv(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonMatrix {
-            matrix: detach(py, || self.matrix.inv())
+            matrix: detach(py, || this.matrix.inv())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
 
     /// Return the determinant of the matrix.
-    pub fn det(&self, py: Python<'_>) -> PyResult<PythonRationalPolynomial> {
+    pub fn det(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonRationalPolynomial> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonRationalPolynomial {
-            poly: detach(py, || self.matrix.det())
+            poly: detach(py, || this.matrix.det())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -301,8 +394,8 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve(&self, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve(slf: &Bound<'_, Self>, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
             matrix: detach(py, || new_self.matrix.solve(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
@@ -316,8 +409,12 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve_any(&self, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve_any(
+        slf: &Bound<'_, Self>,
+        b: PythonMatrix,
+        py: Python<'_>,
+    ) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
             matrix: detach(py, || new_self.matrix.solve_any(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
@@ -326,13 +423,21 @@ impl PythonMatrix {
 
     /// Row-reduce the first `max_col` columns of the matrix in-place using Gaussian elimination and return the rank.
     ///
+    /// The reduction runs on a copy of the matrix without the GIL, and the result is
+    /// stored at the end, so other threads can read the matrix meanwhile. Concurrent
+    /// in-place operations on the same matrix wait for each other.
+    ///
     /// Parameters
     /// ----------
     /// max_col: int
     ///     The highest column index included in row reduction.
-    pub fn row_reduce(&mut self, max_col: u32, py: Python<'_>) -> usize {
-        let matrix = &mut self.matrix;
-        detach(py, || matrix.row_reduce(max_col))
+    pub fn row_reduce(slf: &Bound<'_, Self>, max_col: u32, py: Python<'_>) -> PyResult<usize> {
+        let turn = Self::mutation_turn(slf);
+        let mut matrix = slf.try_borrow()?.matrix.clone();
+        let rank = detach(py, || matrix.row_reduce(max_col));
+        let old = std::mem::replace(&mut Self::borrow_mut_with_turn(slf, &turn)?.matrix, matrix);
+        drop(old);
+        Ok(rank)
     }
 
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.
@@ -390,17 +495,21 @@ impl PythonMatrix {
     /// f: Callable[[RationalPolynomial], RationalPolynomial]
     ///     The callback or function to apply.
     pub fn map(
-        &self,
+        slf: &Bound<'_, Self>,
         #[gen_stub(override_type(
             type_repr = "typing.Callable[[RationalPolynomial], RationalPolynomial]"
         ))]
         f: Py<PyAny>,
     ) -> PyResult<PythonMatrix> {
-        let data = self
-            .matrix
+        // do not hold a borrow while calling Python, which may change this matrix
+        let matrix = Self::snapshot(slf)?.matrix;
+        let (nrows, ncols) = (matrix.nrows() as u32, matrix.ncols() as u32);
+        let field = matrix.field().clone();
+        let data = matrix
+            .into_vec()
             .into_iter()
             .map(|x| {
-                let expr = PythonRationalPolynomial { poly: x.clone() };
+                let expr = PythonRationalPolynomial { poly: x };
 
                 Python::attach(|py| {
                     Ok(f.call1(py, (expr,))?
@@ -413,13 +522,7 @@ impl PythonMatrix {
             .collect::<PyResult<_>>()?;
 
         Ok(PythonMatrix {
-            matrix: Matrix::from_linear(
-                data,
-                self.matrix.nrows() as u32,
-                self.matrix.ncols() as u32,
-                self.matrix.field().clone(),
-            )
-            .unwrap(),
+            matrix: Matrix::from_linear(data, nrows, ncols, field).unwrap(),
         })
     }
 
@@ -732,11 +835,16 @@ impl PythonMatrix {
     }
 
     /// Convert the matrix into a pretty string representation.
-    pub fn _repr_pretty_(&self, pretty: &Bound<'_, PyAny>, cycle: bool) -> PyResult<()> {
+    pub fn _repr_pretty_(
+        slf: &Bound<'_, Self>,
+        pretty: &Bound<'_, PyAny>,
+        cycle: bool,
+    ) -> PyResult<()> {
+        // do not hold a borrow while calling Python
         let text = if cycle {
             "...".to_string()
         } else {
-            self.matrix.format_string(
+            slf.try_borrow()?.matrix.format_string(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
