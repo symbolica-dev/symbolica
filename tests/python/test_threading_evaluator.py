@@ -2,13 +2,15 @@
 
 import copy
 import shutil
-import subprocess
-import sys
-import textwrap
-import threading
 
 import numpy as np
 import pytest
+from threading_helpers import (
+    assert_runs_without_the_gil,
+    requires_license,
+    run_isolated,
+)
+from threading_helpers import run_threads as run_threads_n
 
 from symbolica import E, Expression, S
 
@@ -18,20 +20,7 @@ N_ROWS = 2000
 
 
 def run_threads(target):
-    errors = []
-
-    def worker(index):
-        try:
-            target(index)
-        except BaseException as error:  # also catch PanicException
-            errors.append(error)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N_THREADS)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert errors == []
+    run_threads_n(target, N_THREADS)
 
 
 def real_inputs(index):
@@ -44,6 +33,7 @@ def real_expected(inputs):
     return np.stack([x * y + np.sin(x), x**2 - 3 * y], axis=1)
 
 
+@requires_license
 def test_shared_jit_evaluator_concurrent_evaluate():
     x, y = S("threading_ev_x", "threading_ev_y")
     ev = Expression.evaluator_multiple(
@@ -63,6 +53,7 @@ def test_shared_jit_evaluator_concurrent_evaluate():
     run_threads(target)
 
 
+@requires_license
 def test_shared_jit_evaluator_concurrent_evaluate_complex():
     x, y = S("threading_evc_x", "threading_evc_y")
     ev = Expression.evaluator_multiple([x * y + 2, x - y], [x, y], jit_compile=True)
@@ -83,6 +74,7 @@ def test_shared_jit_evaluator_concurrent_evaluate_complex():
     run_threads(target)
 
 
+@requires_license
 def test_interpreted_evaluator_copy_per_thread():
     x, y = S("threading_evi_x", "threading_evi_y")
     ev = Expression.evaluator_multiple(
@@ -99,6 +91,7 @@ def test_interpreted_evaluator_copy_per_thread():
     run_threads(target)
 
 
+@requires_license
 def test_shared_interpreted_evaluator_concurrent_evaluate():
     # A batch is evaluated on a copy, so that other threads do not find the
     # evaluator borrowed while the GIL is released.
@@ -118,47 +111,85 @@ def test_shared_interpreted_evaluator_concurrent_evaluate():
     run_threads(target)
 
 
+@requires_license
 def test_jit_python_callback_with_threads():
-    x = S("threading_cb_x")
-    f = S("threading_cb_f", eval={"float": lambda args: 2.0 * args[0]})
-    ev = (f(x) + x).evaluator([x], jit_compile=True)
-    inputs = np.linspace(0.0, 1.0, 50).reshape(50, 1)
+    # Isolated, as a regression would deadlock with the GIL held.
+    output = run_isolated(
+        """
+        import threading
 
-    def target(index):
-        for _ in range(5):
-            np.testing.assert_allclose(ev.evaluate(inputs), 3.0 * inputs)
+        import numpy as np
+        from symbolica import S
 
-    run_threads(target)
+        x = S("threading_cb_x")
+        f = S("threading_cb_f", eval={"float": lambda args: 2.0 * args[0]})
+        ev = (f(x) + x).evaluator([x], jit_compile=True)
+        inputs = np.linspace(0.0, 1.0, 50).reshape(50, 1)
+        errors = []
+
+        def target():
+            try:
+                for _ in range(5):
+                    np.testing.assert_allclose(ev.evaluate(inputs), 3.0 * inputs)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=target) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == [], errors
+        print("done")
+        """,
+        "evaluating with a Python callback from several threads hangs",
+    )
+    assert "done" in output
 
 
+@requires_license
 def test_jit_use_threads_with_python_callback_does_not_hang():
     # symjit's worker threads call the Python callback. This used to deadlock
     # because the caller held the GIL while waiting for the workers.
-    source = textwrap.dedent("""
+    output = run_isolated(
+        """
         import numpy as np
         from symbolica import S
 
         x = S("use_threads_x")
         f = S("use_threads_f", eval={"float": lambda args: 2.0 * args[0]})
+        g = S("use_threads_g", eval={"complex": lambda args: 2.0 * args[0]})
         for options in ({"use_threads": "true"}, {}):
             ev = (f(x) + x).evaluator([x], jit_options=options)
             inputs = np.linspace(0.0, 1.0, 64).reshape(64, 1)
             np.testing.assert_allclose(ev.evaluate(inputs), 3.0 * inputs)
+
+            ev = (g(x) + x).evaluator([x], jit_options=options)
+            inputs = inputs + 1j * inputs[::-1]
+            np.testing.assert_allclose(ev.evaluate_complex(inputs), 3.0 * inputs)
         print("done")
-    """)
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", source],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail("evaluation with use_threads and a Python callback hangs")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "done" in result.stdout
+        """,
+        "evaluation with use_threads and a Python callback hangs",
+    )
+    assert "done" in output
 
 
+def test_batch_evaluation_runs_without_the_gil():
+    x, y = S("threading_evg_x", "threading_evg_y")
+    exprs = [x * y + E("sin(threading_evg_x)"), x**2 - 3 * y]
+    jit = Expression.evaluator_multiple(exprs, [x, y], jit_compile=True)
+    interpreted = Expression.evaluator_multiple(exprs, [x, y], jit_compile=False)
+    inputs = np.random.default_rng(0).uniform(-1.0, 1.0, (300000, 2))
+    complex_inputs = inputs.astype(complex)
+    jit.evaluate(inputs[:2])
+    jit.evaluate_complex(complex_inputs[:2])
+    assert_runs_without_the_gil(lambda: jit.evaluate(inputs))
+    assert_runs_without_the_gil(lambda: jit.evaluate_complex(complex_inputs))
+    assert_runs_without_the_gil(lambda: interpreted.evaluate(inputs))
+    assert_runs_without_the_gil(lambda: interpreted.evaluate_complex(complex_inputs))
+
+
+@requires_license
 @pytest.mark.skipif(shutil.which("g++") is None, reason="no C++ compiler available")
 def test_compiled_evaluator_copy_per_thread(tmp_path):
     x, y = S("threading_cc_x", "threading_cc_y")
@@ -191,6 +222,7 @@ def test_compiled_evaluator_copy_per_thread(tmp_path):
     run_threads(target)
 
 
+@requires_license
 @pytest.mark.skipif(shutil.which("g++") is None, reason="no C++ compiler available")
 def test_shared_compiled_evaluator_concurrent_evaluate(tmp_path):
     # Threads that share a compiled evaluator wait for each other instead of
