@@ -1,5 +1,6 @@
 """Helpers for the tests that call Symbolica from several threads."""
 
+import contextlib
 import subprocess
 import sys
 import textwrap
@@ -96,3 +97,34 @@ def assert_runs_without_the_gil(call, min_seconds=0.2):
     # runs Python code, which gives far fewer ticks.
     inside = sum(any(start < t < end for start, end in calls) for t in ticks)
     assert inside > 500 * total, f"{inside} ticks during {len(calls)} calls in {total:.3f} s"
+
+
+@contextlib.contextmanager
+def busy_python_thread():
+    """Run a CPU-bound Python thread, which takes the GIL whenever another thread
+    releases it, until the context exits."""
+    stop = []
+
+    def spin():
+        n = 0
+        while not stop:
+            n += 1
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    try:
+        yield
+    finally:
+        stop.append(True)
+        thread.join()
+
+
+def total_time(call, repeat=5):
+    """Return the time in seconds of `repeat` calls of `call`.
+
+    Not the shortest time, as how long a thread waits for the GIL varies a lot."""
+    start = time.perf_counter()
+    for _ in range(repeat):
+        call()
+    return time.perf_counter() - start

@@ -1,13 +1,13 @@
 """Heavy calls release the GIL, so other Python threads can run meanwhile."""
 
 import pickle
-import sys
 
-import pytest
 from threading_helpers import (
     assert_runs_without_the_gil,
+    busy_python_thread,
     requires_license,
     run_isolated,
+    total_time,
 )
 from threading_helpers import run_threads as run_threads_n
 
@@ -18,6 +18,7 @@ from symbolica import (
     Integer,
     Matrix,
     Polynomial,
+    Replacement,
     S,
     TermStreamer,
     Transformer,
@@ -122,13 +123,9 @@ def test_detached_methods_from_threads(tmp_path):
 
 
 @requires_license
-@pytest.mark.skipif(
-    not getattr(sys, "_is_gil_enabled", lambda: True)(),
-    reason="concurrent use of one object raises on the free-threaded build",
-)
-def test_shared_mutable_objects_wait_with_the_gil(tmp_path):
-    # With the GIL, threads that share an object run one after the other, as
-    # these methods keep the GIL while the object is mutably borrowed.
+def test_shared_mutable_objects_wait(tmp_path):
+    # Threads that share a term streamer or change a matrix in place wait for each
+    # other, with or without the GIL, instead of raising that it is already borrowed.
     x, y = S("detach_shared_x", "detach_shared_y")
     e = ((x + y + 1) ** 6).expand()
     # a small memory buffer makes pushes sort and write to disk
@@ -142,9 +139,9 @@ def test_shared_mutable_objects_wait_with_the_gil(tmp_path):
             stream.push(e)
             stream.normalize()
             m.row_reduce(3)
-            assert m == reduced
 
     run_threads(target)
+    assert m == reduced
     assert stream.to_expression() == (N_THREADS * 5 * e).expand()
 
 
@@ -248,6 +245,29 @@ def test_replace_with_parallel_held_transformer_does_not_hang():
         "replacing with a parallel held transformer hangs",
     )
     assert "done" in output
+
+
+def test_replace_with_python_callbacks_is_fast_while_another_thread_is_busy():
+    # A replacement that released the GIL had to take it back from the busy thread
+    # for every call of a Python callback, which made it about 1000 times slower.
+    x, a_, f = S("detach_busy_x", "detach_busy_a_", "detach_busy_f")
+    e = Expression.num(0)
+    for i in range(1000):
+        e += f(i) * x ** (i % 7)
+    cond = a_.req(lambda m: True)
+    expected = e.replace(f(a_), 2 * a_)
+
+    calls = [
+        lambda: e.replace(f(a_), 2 * a_, cond),
+        lambda: e.replace(f(a_), lambda m: 2 * m[a_]),
+        lambda: e.replace_multiple([Replacement(f(a_), 2 * a_, cond)]),
+    ]
+    for call in calls:
+        assert call() == expected
+
+    with busy_python_thread():
+        times = [total_time(call) for call in calls]
+    assert all(t < 0.5 for t in times), times
 
 
 @requires_license

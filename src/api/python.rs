@@ -125,7 +125,7 @@ use crate::{
 
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::{
-    BatchEvaluator, CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
+    CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
     CompiledCudaRealEvaluator, CompiledNumber, CompiledRealEvaluator, CompiledSimdComplexEvaluator,
     CompiledSimdRealEvaluator, CudaComplexf64, CudaLoadSettings, CudaRealf64, EvaluatorLoader,
     ExportSettings, InlineASM, JITCompilationSettings, JITCompiledEvaluator,
@@ -1206,45 +1206,44 @@ pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T
     })
 }
 
-/// Run `f`, which uses state that is mutably borrowed from a Python object, detached
-/// from the Python interpreter on the free-threaded build only.
-///
-/// With the GIL, other threads that call into the same object wait for the GIL as long
-/// as this thread keeps it. If this thread detached, they would raise a `RuntimeError`
-/// because the object is already borrowed. The free-threaded build raises that error
-/// anyway, and there `f` must not block a stop-the-world pause of the interpreter.
-///
-/// Use [`detach`] instead if `f` may wait for other threads that run Python callbacks.
-pub(crate) fn detach_while_borrowed<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
-    if is_free_threaded_build(py) {
-        detach(py, f)
-    } else {
-        f()
+/// Return whether the interpreter runs with a GIL: always on a default build, and on a
+/// free-threaded build that enabled it.
+pub(crate) fn gil_enabled(py: Python<'_>) -> bool {
+    // A free-threaded build can enable the GIL later on, but never disables it again.
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
     }
+    let enabled = py
+        .import("sys")
+        .and_then(|sys| match sys.getattr("_is_gil_enabled") {
+            Ok(is_enabled) => is_enabled.call0()?.extract::<bool>(),
+            // before Python 3.13
+            Err(_) => Ok(true),
+        })
+        .unwrap_or(true);
+    if enabled {
+        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    enabled
 }
 
-/// Return whether the interpreter is a free-threaded build.
+/// Run `f`, which may call Python callbacks on this thread, without the GIL, unless the
+/// interpreter has a GIL and `keep_gil_for_callbacks` is set.
 ///
-/// A module built for the free-threaded stable ABI (abi3t) is compiled with
-/// `Py_GIL_DISABLED`, but also loads in interpreters with the GIL, so it asks the
-/// interpreter once.
-fn is_free_threaded_build(py: Python<'_>) -> bool {
-    #[cfg(all(Py_GIL_DISABLED, Py_LIMITED_API))]
-    {
-        static FREE_THREADED: PyOnceLock<bool> = PyOnceLock::new();
-        *FREE_THREADED.get_or_init(py, || {
-            py.import("sysconfig")
-                .and_then(|sysconfig| {
-                    sysconfig.call_method1("get_config_var", ("Py_GIL_DISABLED",))
-                })
-                .and_then(|value| value.is_truthy())
-                .unwrap_or(true)
-        })
-    }
-    #[cfg(not(all(Py_GIL_DISABLED, Py_LIMITED_API)))]
-    {
-        let _ = py;
-        cfg!(Py_GIL_DISABLED)
+/// With a GIL, every callback of a detached `f` waits to take the GIL back, which
+/// takes long when another Python thread is busy. Set `keep_gil_for_callbacks` only
+/// if `f` calls Python callbacks and does not wait for other threads that may call
+/// them, as those threads would wait for the GIL forever.
+pub(crate) fn detach_unless_callbacks<T: Send>(
+    py: Python<'_>,
+    keep_gil_for_callbacks: bool,
+    f: impl Send + FnOnce() -> T,
+) -> T {
+    if keep_gil_for_callbacks && gil_enabled(py) {
+        f()
+    } else {
+        detach(py, f)
     }
 }
 
@@ -1332,12 +1331,17 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 ///
 /// Do not modify or resize a NumPy array while a call reads it.
 ///
-/// Do not share objects with mutating methods, such as `TermStreamer`,
-/// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads.
-/// Using one from several threads at the same time can raise a `RuntimeError` saying
-/// that it is already borrowed. Give each thread its own object instead, for example a
-/// copy made with `copy.copy`. Threads can share an `Evaluator` or a compiled evaluator,
-/// but a compiled evaluator evaluates for one thread at a time.
+/// An `Evaluator` and the compiled evaluators can be shared between threads: several
+/// threads can evaluate the same evaluator at the same time, without making copies. A
+/// `TermStreamer` can be shared as well: calls on it wait for each other. So do the
+/// in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+/// classes.
+///
+/// Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+/// `RandomNumberGenerator` and iterators, between threads. Using one from several
+/// threads at the same time can raise a `RuntimeError` saying that it is already
+/// borrowed. Give each thread its own object instead, for example a copy made with
+/// `copy.copy`.
 ///
 /// Examples
 /// --------

@@ -475,6 +475,37 @@ fn replace_with_has_opaque_callback(replacement: &ReplaceWith<'_>) -> bool {
     }
 }
 
+fn pattern_has_transformer(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Literal(_) | Pattern::Wildcard(_, _) => false,
+        Pattern::Fn(_, arguments)
+        | Pattern::Mul(arguments)
+        | Pattern::Add(arguments)
+        | Pattern::Alternative(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Pow(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Transformer(_) => true,
+    }
+}
+
+/// Whether a replacement or match with `rhs` and `condition` should keep the GIL, see
+/// [detach_unless_callbacks]: it has a callback, which runs on the calling thread, and
+/// no held transformer, which may run Python callbacks on worker threads. A callback
+/// may be a Rust closure, such as that of a comparison, which then keeps the GIL too.
+pub(crate) fn replacement_keeps_gil(
+    rhs: Option<&ReplaceWith<'_>>,
+    condition: Option<&Condition<PatternRestriction>>,
+) -> bool {
+    let has_transformer = match rhs {
+        Some(ReplaceWith::Pattern(pattern)) => pattern_has_transformer(pattern),
+        _ => false,
+    };
+    !has_transformer
+        && (rhs.is_some_and(|rhs| matches!(rhs, ReplaceWith::Map(_)))
+            || condition.is_some_and(|condition| {
+                condition_has_opaque_callback(condition, restriction_has_opaque_callback)
+            }))
+}
+
 fn transformer_has_opaque_callback(transformer: &Transformer) -> bool {
     match transformer {
         Transformer::IfElse(condition, if_block, else_block) => {
@@ -8508,7 +8539,8 @@ impl PythonExpression {
 
         // Held transformers in the right-hand side may run Python callbacks on worker
         // threads, which deadlock if this thread keeps the GIL while it waits for them.
-        let out = detach(py, || {
+        let keep_gil = replacement_keeps_gil(Some(rhs), cond.as_ref());
+        let out = detach_unless_callbacks(py, keep_gil, || {
             let mut expr_ref = self.expr.as_view();
             let mut out = RecycledAtom::new();
             let mut out2 = RecycledAtom::new();
@@ -8578,7 +8610,14 @@ impl PythonExpression {
         };
 
         // Held transformers may run Python callbacks on worker threads, see `replace`.
-        let out = detach(py, || {
+        let has_transformer = reps
+            .iter()
+            .any(|r| matches!(&r.rhs, ReplaceWith::Pattern(p) if pattern_has_transformer(p)));
+        let keep_gil = !has_transformer
+            && reps
+                .iter()
+                .any(|r| replacement_keeps_gil(Some(&r.rhs), r.conditions.as_ref()));
+        let out = detach_unless_callbacks(py, keep_gil, || {
             let mut expr_ref = self.expr.as_view();
             let mut out = RecycledAtom::new();
             let mut out2 = RecycledAtom::new();
@@ -9181,22 +9220,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Create an evaluator that can jointly evaluate (nested) expressions in an optimized fashion.
@@ -9352,22 +9382,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Canonize (products of) tensors in the expression by relabeling repeated indices.
