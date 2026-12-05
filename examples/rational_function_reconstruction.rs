@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use symbolica::{
     domains::finite_field::ToFiniteField,
-    poly::reconstruction::{Reconstructor, batched},
+    poly::reconstruction::{BlackBox, Reconstructor},
     prelude::*,
 };
 
@@ -110,7 +110,7 @@ fn main() {
     assert_eq!(threads.output_stats(), all.output_stats());
     let mut batches = hinted;
     let in_batches = batches
-        .reconstruct_multiple(batched(|batch| {
+        .reconstruct_multiple(BlackBox::batched(|batch| {
             batch
                 .points()
                 .map(|point| solution(batch.field(), point))

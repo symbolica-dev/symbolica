@@ -302,7 +302,7 @@ impl Lifting {
     pub(super) fn image_phase(
         &mut self,
         field: &Zp64,
-        black_box: &mut dyn BlackBox,
+        black_box: &mut dyn OutputOracle,
     ) -> Result<ImageOutcome> {
         debug_assert!(self.is_running() && !self.has_candidate());
         let probes = self.stats.probes;
@@ -314,7 +314,7 @@ impl Lifting {
         }
     }
 
-    fn image(&mut self, field: &Zp64, black_box: &mut dyn BlackBox) -> Result<Fraction> {
+    fn image(&mut self, field: &Zp64, black_box: &mut dyn OutputOracle) -> Result<Fraction> {
         let mut settings = self.settings.clone();
         // The probe budget is shared by all primes.
         settings.max_probes = self.remaining_probes();
@@ -346,7 +346,7 @@ impl Lifting {
         &mut self,
         field: &Zp64,
         settings: &mut Settings,
-        oracle: &mut dyn BlackBox,
+        oracle: &mut dyn OutputOracle,
         handover: &mut Handover,
     ) -> Result<Fraction> {
         let reused = settings
@@ -547,7 +547,7 @@ impl Lifting {
     pub(super) fn verification_phase(
         &mut self,
         field: &Zp64,
-        black_box: &mut dyn BlackBox,
+        black_box: &mut dyn OutputOracle,
     ) -> Result<CheckOutcome> {
         let probes = self.stats.probes;
         let verdict = self.check(field, black_box);
@@ -558,7 +558,7 @@ impl Lifting {
         }
     }
 
-    fn check(&mut self, field: &Zp64, black_box: &mut dyn BlackBox) -> Result<Verdict> {
+    fn check(&mut self, field: &Zp64, black_box: &mut dyn OutputOracle) -> Result<Verdict> {
         let candidate = self
             .candidate
             .as_ref()

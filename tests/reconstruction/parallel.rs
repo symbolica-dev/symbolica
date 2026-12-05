@@ -1,4 +1,4 @@
-//! Batched oracles (`batched`): batches that hold the points announced ahead,
+//! Batched oracles (`BlackBox::batched`): batches that hold the points announced ahead,
 //! one prime at a time, with the results, the work and the points used of the
 //! per-point oracle on every path of the reconstruction; errors and limits at
 //! the point at which the per-point oracle meets them; and the errors of a
@@ -13,7 +13,7 @@ use std::{
     thread::{self, ThreadId},
     time::Instant,
 };
-use symbolica::poly::reconstruction::{Batch, OracleValue, Priority, batched};
+use symbolica::poly::reconstruction::{Batch, BlackBox, OracleValue, Priority};
 
 /// The value of a per-point oracle, in the form that takes every answer.
 type Value<E> = Result<OracleValue<Element>, E>;
@@ -107,7 +107,7 @@ fn in_batches<T: ReconstructionOutput, E: Send>(
     value: &(impl Fn(&Zp64, &[Element]) -> Value<E> + Sync),
 ) -> Run<Result<T, ReconstructionError<E>>> {
     let mut batches = Vec::new();
-    let result = reconstructor.reconstruct(batched(|batch| {
+    let result = reconstructor.reconstruct(BlackBox::batched(|batch| {
         batches.push(Record::of(batch));
         batch
             .points()
@@ -142,7 +142,7 @@ fn in_batches_multiple<T: ReconstructionOutput>(
     values: &(impl Fn(&Zp64, &[Element]) -> Vec<Option<Element>> + Sync),
 ) -> Run<Result<Vec<Result<T, ReconstructionError>>, ReconstructionError>> {
     let mut batches = Vec::new();
-    let result = reconstructor.reconstruct_multiple(batched(|batch| {
+    let result = reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
         batches.push(Record::of(batch));
         batch
             .points()
@@ -504,7 +504,7 @@ fn a_batch_must_answer_its_required_points() {
     for extra in [false, true] {
         let mut reconstructor = settings().reconstructor::<Fraction>(&field, xy.clone());
         let mut batches = Vec::new();
-        let result = reconstructor.reconstruct(batched(|batch| {
+        let result = reconstructor.reconstruct(BlackBox::batched(|batch| {
             batches.push(Record::of(batch));
             let mut values: Vec<_> = batch.points().map(|p| value(batch.field(), p)).collect();
             if batches.len() == 3 {
@@ -538,7 +538,9 @@ fn a_batch_must_answer_its_required_points() {
 
     // An error first fails the whole batch, and the vector may be shorter.
     let mut reconstructor = settings().reconstructor::<Fraction>(&field, xy.clone());
-    let result = reconstructor.reconstruct(batched(|_| vec![Err::<OracleValue<_>, _>("down")]));
+    let result = reconstructor.reconstruct(BlackBox::batched(|_| {
+        vec![Err::<OracleValue<_>, _>("down")]
+    }));
     assert_eq!(result.unwrap_err(), ReconstructionError::Oracle("down"));
     assert_eq!(reconstructor.stats().batches, 1);
 }
@@ -1259,7 +1261,7 @@ fn joint<T: ReconstructionOutput, E: Send>(
 ) -> Joint<T, E> {
     if batches {
         let mut records = Vec::new();
-        let result = reconstructor.reconstruct_multiple(batched(|batch| {
+        let result = reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
             records.push(Record::of(batch));
             batch
                 .points()
@@ -1571,7 +1573,7 @@ fn value_vectors_on_lanes_are_checked_at_use() {
         .cores(cores)
         .reconstructor::<Fraction>(&field, xy.clone())
         .output_denominator_hint(3, parse!("x+1").to_polynomial::<_, u16>(&Z, xy.clone()), 1);
-    let result = reconstructor.reconstruct_multiple(batched(|batch| {
+    let result = reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
         batch
             .points()
             .map(|p| values(batch.field(), p))
@@ -1694,7 +1696,7 @@ fn a_panic_with_functions_on_lanes_is_raised_without_a_hang() {
                     values(f, p)
                 };
                 if batches {
-                    let _ = reconstructor.reconstruct_multiple(batched(|batch| {
+                    let _ = reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
                         if calls.add() == fatal {
                             panic!("the oracle broke");
                         }
@@ -1780,7 +1782,7 @@ fn assert_same_work_with_speculation<T: ReconstructionOutput + PartialEq + std::
     // does the same work.
     let mut answered = Vec::new();
     let mut reconstructor = speculative.reconstructor::<T>(ring, vars.clone());
-    let result = reconstructor.reconstruct(batched(|batch| {
+    let result = reconstructor.reconstruct(BlackBox::batched(|batch| {
         let mut record = Record::of(batch);
         record.points.truncate(batch.required());
         record.priorities.truncate(batch.required());
@@ -1820,4 +1822,355 @@ fn speculative_lookahead_evaluates_more_ahead_for_the_same_work() {
     let one = poly(&field, &xyz, "1");
     let bma = settings().method(PolynomialBma);
     assert_same_work_with_speculation::<Poly>(&bma, &field, &xyz, &zp_value(&p, &one));
+}
+
+/// The images of some functions modulo one prime: the state of a black box
+/// of `BlackBox::with_state` in the tests below. Its drop counts it out of
+/// the states alive.
+struct Images<'a> {
+    fractions: Vec<(Poly, Poly)>,
+    setups: &'a Setups,
+}
+
+impl Drop for Images<'_> {
+    fn drop(&mut self) {
+        self.setups.live.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Images<'_> {
+    /// The values of the functions at `point`.
+    fn values(&self, field: &Zp64, point: &[Element]) -> Option<Vec<Option<Element>>> {
+        let values = self
+            .fractions
+            .iter()
+            .map(|(n, d)| ratio(n, d)(field, point));
+        Some(values.collect())
+    }
+}
+
+/// What the setups of one call did.
+#[derive(Default)]
+struct Setups {
+    /// The prime of each setup, in order.
+    primes: Mutex<Vec<u64>>,
+    /// The states alive.
+    live: AtomicUsize,
+    /// The most states alive at a setup, its own included.
+    most_live: AtomicUsize,
+}
+
+impl Setups {
+    /// The images of `functions` modulo the prime of `field`.
+    fn setup<'a>(&'a self, functions: &[QFraction], field: &Zp64) -> Images<'a> {
+        self.primes.lock().unwrap().push(field.get_prime());
+        let live = self.live.fetch_add(1, Relaxed) + 1;
+        self.most_live.fetch_max(live, Relaxed);
+        Images {
+            fractions: functions.iter().map(|f| images_of(f, field)).collect(),
+            setups: self,
+        }
+    }
+
+    /// Check that a call that reported `stats` set up each of its primes
+    /// once, one state at a time, and released every state.
+    #[track_caller]
+    fn assert_once_per_prime(&self, stats: &ReconstructionStats) {
+        let primes = self.primes.lock().unwrap();
+        assert_eq!(primes.len(), stats.primes, "{stats:?}");
+        assert_eq!(*primes, stats.used_primes);
+        assert_eq!(self.most_live.load(Relaxed), 1);
+        assert_eq!(self.live.load(Relaxed), 0);
+    }
+}
+
+/// The numerator and the denominator of `f` modulo the prime of `field`.
+fn images_of(f: &QFraction, field: &Zp64) -> (Poly, Poly) {
+    let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {
+        p.map_coeff(|c| c.to_finite_field(field), field.clone())
+    };
+    (image(&f.numerator), image(&f.denominator))
+}
+
+/// Two functions over Q whose coefficients need two image primes.
+fn state_functions(xy: &Arc<Vec<PolyVariable>>) -> [QFraction; 2] {
+    [
+        q_fraction(xy, "x^2+12345678901234567890123*y", "3*x*y-7"),
+        q_fraction(xy, "x+y", "x-2*y+1"),
+    ]
+}
+
+#[test]
+fn state_is_set_up_once_per_prime_with_the_work_of_a_plain_closure() {
+    let xy = vars(&["x", "y"]);
+    let functions = state_functions(&xy);
+    // The plain closure that sets up the state at every call.
+    let unused = Setups::default();
+    let plain =
+        |field: &Zp64, point: &[Element]| unused.setup(&functions, field).values(field, point);
+    let multiple = |single: bool, results: Vec<Result<QFraction, ReconstructionError>>| {
+        if single {
+            results[..1].to_vec()
+        } else {
+            results
+        }
+    };
+    for (cores, lookahead) in [
+        (1, Lookahead::Certain),
+        (8, Lookahead::None),
+        (8, Lookahead::Certain),
+        (8, Lookahead::Speculative),
+    ] {
+        let settings = settings().cores(cores).lookahead(lookahead);
+        for (single, batched) in [(false, false), (false, true), (true, false), (true, true)] {
+            let label = format!("{cores} {lookahead:?} single {single} batched {batched}");
+            let mut reference = settings.reconstructor::<QFraction>(&Z, xy.clone());
+            let mut stated = settings.reconstructor::<QFraction>(&Z, xy.clone());
+            let setups = Setups::default();
+            let setup = |field: &Zp64| Some(setups.setup(&functions, field));
+            let (expected, results) = match (single, batched) {
+                (false, false) => (
+                    reference.reconstruct_multiple(plain),
+                    stated.reconstruct_multiple(
+                        BlackBox::with_state(setup)
+                            .points(|images, field, p| images.values(field, p)),
+                    ),
+                ),
+                (false, true) => (
+                    reference.reconstruct_multiple(BlackBox::batched(|batch| {
+                        batch
+                            .points()
+                            .map(|p| plain(batch.field(), p))
+                            .collect::<Vec<_>>()
+                    })),
+                    stated.reconstruct_multiple(BlackBox::with_state(setup).batched(
+                        |images, batch| {
+                            let field = batch.field();
+                            batch
+                                .points()
+                                .map(|p| images.values(field, p))
+                                .collect::<Vec<_>>()
+                        },
+                    )),
+                ),
+                (true, false) => (
+                    reference
+                        .reconstruct(|field, p| plain(field, p)?[0])
+                        .map(|r| vec![Ok(r)]),
+                    stated
+                        .reconstruct(
+                            BlackBox::with_state(setup)
+                                .points(|images, field, p| images.values(field, p)?[0]),
+                        )
+                        .map(|r| vec![Ok(r)]),
+                ),
+                (true, true) => (
+                    reference
+                        .reconstruct(BlackBox::batched(|batch| {
+                            let field = batch.field();
+                            batch
+                                .points()
+                                .map(|p| plain(field, p)?[0])
+                                .collect::<Vec<_>>()
+                        }))
+                        .map(|r| vec![Ok(r)]),
+                    stated
+                        .reconstruct(BlackBox::with_state(setup).batched(|images, batch| {
+                            let field = batch.field();
+                            batch
+                                .points()
+                                .map(|p| images.values(field, p)?[0])
+                                .collect::<Vec<_>>()
+                        }))
+                        .map(|r| vec![Ok(r)]),
+                ),
+            };
+            let expected = multiple(single, expected.unwrap());
+            assert_eq!(results.unwrap(), expected, "{label}");
+            let wanted: Vec<_> = functions
+                .iter()
+                .take(expected.len())
+                .cloned()
+                .map(Ok)
+                .collect();
+            assert_eq!(expected, wanted, "{label}");
+            assert_eq!(stated.output_stats(), reference.output_stats(), "{label}");
+            if lookahead != Lookahead::Speculative {
+                assert_eq!(stated.stats(), reference.stats(), "{label}");
+            }
+            setups.assert_once_per_prime(stated.stats());
+            assert!(stated.stats().primes >= 3, "{label}: {:?}", stated.stats());
+        }
+    }
+}
+
+#[test]
+fn setup_declares_primes_unusable() {
+    let xy = vars(&["x", "y"]);
+    let functions = state_functions(&xy);
+    for (cores, batched) in [(1, false), (8, false), (8, true)] {
+        // Over Q the first prime is skipped, without calls of the black box.
+        let setups = Setups::default();
+        let first = Mutex::new(None);
+        let setup = |field: &Zp64| {
+            let state = setups.setup(&functions, field);
+            (*first.lock().unwrap().get_or_insert(field.get_prime()) != field.get_prime())
+                .then_some(state)
+        };
+        let calls = AtomicUsize::new(0);
+        let eval = |images: &Images, field: &Zp64, p: &[Element]| {
+            assert_ne!(Some(field.get_prime()), *first.lock().unwrap());
+            calls.fetch_add(1, Relaxed);
+            images.values(field, p)
+        };
+        let mut reconstructor = settings()
+            .cores(cores)
+            .reconstructor::<QFraction>(&Z, xy.clone());
+        let results = if batched {
+            reconstructor.reconstruct_multiple(BlackBox::with_state(setup).batched(
+                |images, batch| {
+                    batch
+                        .points()
+                        .map(|p| eval(images, batch.field(), p))
+                        .collect::<Vec<_>>()
+                },
+            ))
+        } else {
+            reconstructor.reconstruct_multiple(BlackBox::with_state(setup).points(eval))
+        };
+        let expected: Vec<_> = functions.iter().cloned().map(Ok).collect();
+        assert_eq!(results.unwrap(), expected, "{cores} {batched}");
+        let stats = reconstructor.stats();
+        assert_eq!(stats.unusable_primes, 1);
+        // The points of the unusable prime count, without calls.
+        assert!(calls.load(Relaxed) < stats.probes, "{stats:?}");
+        setups.assert_once_per_prime(stats);
+
+        // Over `Z_p` the call fails, without calls of the black box.
+        let field = field();
+        let mut reconstructor = settings()
+            .cores(cores)
+            .reconstructor::<Fraction>(&field, xy.clone());
+        let result = reconstructor.reconstruct(BlackBox::with_state(|_: &Zp64| None::<()>).points(
+            |_, _, _| -> Option<Element> {
+                panic!("the black box of an unusable prime was called")
+            },
+        ));
+        assert_eq!(result, Err(ReconstructionError::UnusablePrime));
+    }
+}
+
+#[test]
+fn setup_errors_end_the_call() {
+    let xy = vars(&["x", "y"]);
+    let functions = state_functions(&xy);
+    for (cores, batched) in [(1, false), (8, false), (1, true), (8, true)] {
+        // The second prime fails; the first one gave a candidate.
+        let setups = Setups::default();
+        let setup = |field: &Zp64| {
+            let state = setups.setup(&functions, field);
+            if setups.primes.lock().unwrap().len() == 2 {
+                return Err("down");
+            }
+            Ok(Some(state))
+        };
+        let mut reconstructor = settings()
+            .cores(cores)
+            .reconstructor::<QFraction>(&Z, xy.clone());
+        let result = if batched {
+            reconstructor.reconstruct_multiple(BlackBox::with_state(setup).batched(
+                |images, batch| {
+                    let field = batch.field();
+                    batch
+                        .points()
+                        .map(|p| images.values(field, p))
+                        .collect::<Vec<_>>()
+                },
+            ))
+        } else {
+            reconstructor.reconstruct_multiple(
+                BlackBox::with_state(setup).points(|images, field, p| images.values(field, p)),
+            )
+        };
+        assert_eq!(
+            result,
+            Err(ReconstructionError::Oracle("down")),
+            "{cores} {batched}"
+        );
+        setups.assert_once_per_prime(reconstructor.stats());
+        assert_eq!(reconstructor.stats().primes, 2);
+
+        // With a fallible black box, the error of the setup converts into
+        // its error.
+        let mut reconstructor = settings()
+            .cores(cores)
+            .reconstructor::<QFraction>(&Z, xy.clone());
+        let result = reconstructor.reconstruct(
+            BlackBox::with_state(|_: &Zp64| Err::<Option<()>, _>("down"))
+                .points(|_, _, _| Ok::<Option<Element>, String>(None)),
+        );
+        assert_eq!(result, Err(ReconstructionError::Oracle("down".to_string())));
+    }
+}
+
+#[test]
+fn panics_of_the_setup_are_raised() {
+    let xy = vars(&["x", "y"]);
+    for (cores, batched) in [(1, false), (8, false), (8, true)] {
+        let mut reconstructor = settings()
+            .cores(cores)
+            .reconstructor::<QFraction>(&Z, xy.clone());
+        let setup = |_: &Zp64| -> Option<()> { panic!("setup failed") };
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            if batched {
+                let _ = reconstructor.reconstruct(
+                    BlackBox::with_state(setup)
+                        .batched(|_, batch| -> Vec<Option<Element>> { vec![None; batch.len()] }),
+                );
+            } else {
+                let _ = reconstructor.reconstruct(
+                    BlackBox::with_state(setup).points(|_, _, _| -> Option<Element> { None }),
+                );
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"setup failed"),
+            "{cores}"
+        );
+    }
+}
+
+#[test]
+fn calls_without_a_license_for_threads_run_as_on_one_core() {
+    // Only a run without a license can check this (with `SYMBOLICA_LICENSE`
+    // unset): `cores` is then capped to one, also where it sets how far
+    // `Speculative` reads, so a batched call gets the batches of `cores(1)`.
+    if threads_allowed(8) {
+        return;
+    }
+    let field = field();
+    let x = vars(&["x"]);
+    let (n, d) = (
+        poly(&field, &x, "x^40+3*x^7+1"),
+        poly(&field, &x, "x^9+2*x+5"),
+    );
+    let speculative = settings().lookahead(Lookahead::Speculative);
+    let value = zp_value(&n, &d);
+    let one = in_batches(
+        speculative
+            .clone()
+            .reconstructor::<Fraction>(&field, x.clone()),
+        &value,
+    );
+    let eight = in_batches(
+        speculative
+            .cores(8)
+            .reconstructor::<Fraction>(&field, x.clone()),
+        &value,
+    );
+    assert_eq!(eight.result, one.result);
+    assert_eq!(eight.stats, one.stats);
+    assert_eq!(format!("{:?}", eight.batches), format!("{:?}", one.batches));
 }

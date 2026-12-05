@@ -318,7 +318,7 @@ pub(super) fn degree_ceiling(field: &Zp64, variables: usize, settings: &Settings
 pub(super) fn reconstruct_in_field(
     field: &Zp64,
     variables: Arc<Vec<PolyVariable>>,
-    black_box: &mut dyn BlackBox,
+    black_box: &mut dyn OutputOracle,
     settings: &Settings,
     handover: &mut Handover,
     stats: &mut ReconstructionStats,

@@ -39,7 +39,7 @@ type Component = ((usize, u16), Vec<Vec<u16>>);
 /// and the work is added to `stats`.
 pub(super) fn reconstruct(
     template: Polynomial,
-    black_box: &mut dyn BlackBox,
+    black_box: &mut dyn OutputOracle,
     settings: &Settings,
     support: &[(usize, Vec<u16>)],
     frozen: &[Option<Rational>],

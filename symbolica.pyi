@@ -9077,6 +9077,30 @@ class Polynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
@@ -9298,6 +9322,30 @@ class Polynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
@@ -9523,6 +9571,30 @@ class Polynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
         is probabilistic, as for `reconstruct`.
@@ -9711,6 +9783,30 @@ class Polynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
@@ -11466,6 +11562,30 @@ class FiniteFieldPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
@@ -11691,6 +11811,30 @@ class FiniteFieldPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
@@ -11921,6 +12065,30 @@ class FiniteFieldPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
         is probabilistic, as for `reconstruct`.
@@ -12109,6 +12277,30 @@ class FiniteFieldPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
@@ -12675,6 +12867,30 @@ class RationalPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
@@ -12914,6 +13130,30 @@ class RationalPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
@@ -13159,6 +13399,30 @@ class RationalPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
         is probabilistic, as for `reconstruct`.
@@ -13372,6 +13636,30 @@ class RationalPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
@@ -13897,6 +14185,30 @@ class FiniteFieldRationalPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
@@ -14132,6 +14444,30 @@ class FiniteFieldRationalPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
@@ -14373,6 +14709,30 @@ class FiniteFieldRationalPolynomial:
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
 
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
+
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result
         is probabilistic, as for `reconstruct`.
@@ -14578,6 +14938,30 @@ class FiniteFieldRationalPolynomial:
         there ends the call all the same, so return None at a pole
         instead of raising, for example instead of letting `pow(den, -1, prime)`
         raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+        The primes come one at a time, and the black box is never called at an
+        earlier prime again. To prepare data once per prime, such as its inputs
+        reduced modulo the prime, cache a function of the prime with
+        `functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+        only:
+
+            from functools import lru_cache
+
+            @lru_cache(maxsize=1)
+            def setup(prime):
+                ...  # the inputs modulo prime, or None if they do not exist
+
+            def black_box(prime, point):
+                inputs = setup(prime)
+                if inputs is None:
+                    raise UnusablePrime
+                ...
+
+        With `batch=True`, call it with the prime of the batch. The cache knows only
+        the prime: define `setup` next to the call, or call `setup.cache_clear()`
+        before it, so that a call at the same prime as an earlier one does not reuse
+        the data of other inputs. Return None rather than raise in `setup`, since
+        `lru_cache` does not keep an exception and would run `setup` again.
 
         With the same settings and black box, the black box is called at the same
         points and gives the same results, for a given Symbolica version. Each result

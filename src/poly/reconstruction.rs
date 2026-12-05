@@ -110,9 +110,9 @@
 //!
 //! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) takes vectors
 //! of values (see [Several functions at once](#several-functions-at-once)), and
-//! [`batched`] wraps a black box that evaluates whole batches of points (see
-//! [Multi-core evaluation](#multi-core-evaluation)). The reconstruction relies
-//! on these rules:
+//! [`BlackBox::batched`] wraps a black box that evaluates whole batches of
+//! points (see [Multi-core evaluation](#multi-core-evaluation)). The
+//! reconstruction relies on these rules:
 //!
 //! - The value depends only on the prime and the point, never on the points
 //!   evaluated before, the order of the calls or the thread. Over Q the oracle
@@ -124,10 +124,19 @@
 //!   prime, it is never called at an earlier one again, and on several threads
 //!   it sees a point of the next prime only after every call at the previous
 //!   one has returned. So it can prepare data once per prime, such as its
-//!   inputs modulo `p`, and keep only that of the current prime. Over `Z_p`
-//!   there is one prime; over Q the images use primes above 2^61, or smooth
-//!   primes for the BMA methods, and the checks of every method use primes
-//!   above 2^62.
+//!   inputs modulo `p`, and keep only that of the current prime;
+//!   [`BlackBox::with_state`] does this once for all threads (see
+//!   [Black boxes](#black-boxes)). Over `Z_p` there is one prime. Over Q
+//!   the images use the consecutive primes above 2^61, except where they
+//!   come from [`SMOOTH_PRIMES`], largest first: for the BMA methods, and
+//!   for [`Automatic`](ReconstructionMethod::Automatic) when the largest
+//!   smooth prime holds the Kronecker box of the starting degree bound, with a
+//!   polynomial output or with [denominator hints](#denominator-hints) (which
+//!   go on with the primes above 2^61 once the smooth ones are used; with
+//!   [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), rational
+//!   outputs use `BalancedZippel` and so take no smooth primes). The
+//!   checks of every method use primes above 2^62 that are never image
+//!   primes.
 //! - The oracle is called at most once per point and prime. Most coordinates
 //!   are nonzero: powers of random field elements, or geometric sequences for
 //!   the BMA methods. The Cuyt–Lee methods (and
@@ -148,10 +157,20 @@
 //! when the data is `Clone + Send`; the error type of a fallible oracle must be
 //! `Send` as well. State goes where it fits:
 //!
-//! - Scratch space and caches that only make the oracle faster, such as an
-//!   [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator) and its
-//!   buffers, a cache of rows, or the inputs modulo the current prime, belong
-//!   to the closure: each clone then keeps its own.
+//! - Scratch space and caches that only make the oracle faster, such as the
+//!   buffers of an
+//!   [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator) or a cache
+//!   of rows, belong to the closure: each clone then keeps its own.
+//! - Data that depends only on the prime and is only read afterwards, such as
+//!   the inputs modulo the current prime or rules built for it, belongs in
+//!   the state of [`BlackBox::with_state`]: its setup prepares it once per
+//!   prime, and all threads share it (see [Black boxes](#black-boxes)). Kept
+//!   in the closure instead, each clone prepares its own copy, which costs up
+//!   to `cores` times the time and memory. An object that changes while it
+//!   evaluates, such as an
+//!   [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator), whose
+//!   `evaluate` takes `&mut self`, is prepared in the state once and copied
+//!   from it by each clone (see [`WithState::points`]).
 //! - State that all calls share, such as a count of the calls, a log of the
 //!   points or a cache that every clone fills, goes behind a shared reference
 //!   to an atomic integer or a [`Mutex`], not behind a `&mut`, an `Rc` or a
@@ -169,7 +188,8 @@
 //!   on the timing. A black box that fixes the pivots of its elimination at the
 //!   first point of a prime, for example, and rejects later points with other
 //!   pivots, must fix them before the call, or from the prime alone, for
-//!   example from one sample evaluation. Otherwise the points that each
+//!   example from one sample evaluation in the setup of
+//!   [`BlackBox::with_state`]. Otherwise the points that each
 //!   function uses, and even its result, can differ between runs and from
 //!   `cores(1)`: the guarantees of
 //!   [Multi-core evaluation](#multi-core-evaluation) hold only for an oracle
@@ -213,6 +233,123 @@
 //! let borrowed =
 //!     reconstructor.reconstruct_multiple(|field, point| shared.lock().unwrap().solve(field, point))?;
 //! assert_eq!(owned, borrowed);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Black boxes
+//!
+//! A black box takes one of three forms, which the reconstruction tells apart
+//! by the type of the closure's value (see [`BlackBox`]):
+//!
+//! - A plain closure `|field, point| ...`, as above: the default. Use it when
+//!   the work at a point is all there is, or when what the closure prepares
+//!   does not depend on the prime, or is cheap to keep in each clone.
+//! - [`BlackBox::with_state`]`(setup).points(eval)`: a setup that prepares a
+//!   state once per prime, and a closure `|state, field, point| ...` that
+//!   evaluates one point with it. Use it when part of the work depends only
+//!   on the prime and costs time or memory: the inputs reduced modulo `p`, a
+//!   factorization, rules built for `p`, pivots fixed from a sample point, or
+//!   an evaluator built for `p` that each thread copies (see
+//!   [`WithState::points`]). The setup runs once per prime, on one thread,
+//!   before any point of that prime is evaluated, and all threads share its
+//!   state, which is dropped when the next prime starts. The setup can also
+//!   declare a prime unusable (`None`), so that the black box is not called
+//!   at that prime, or fail.
+//! - [`BlackBox::batched`]`(|batch| ...)`, or
+//!   [`BlackBox::with_state`]`(setup).batched(|state, batch| ...)` with a
+//!   state: a black box that evaluates a whole [`Batch`] of points per call,
+//!   on the calling thread. Use it when the black box evaluates many points
+//!   at once better than one at a time: on a GPU, in a process pool or on a
+//!   cluster, or with work shared between the points of a batch (see
+//!   [Multi-core evaluation](#multi-core-evaluation)).
+//!
+//! Pass the closure that `BlackBox::batched`, `points` or `batched` returns
+//! to the reconstruction as it is. The reconstruction calls it only once, with
+//! a placeholder field and an empty point, to take the black box out of its
+//! value, so a closure that wraps it, to log or check the points, never sees
+//! a point: put such code into the setup or the black box. Code that builds a
+//! black box in one place for a call in another can return the [`WithState`],
+//! as in `-> WithState<impl FnMut(&Zp64) -> Option<S> + Send, Option<S>>`,
+//! and call `points` or `batched` at the call, since the type of the closure
+//! that they return cannot be named in a return type.
+//!
+//! All forms give the same results, and every function uses the same points,
+//! whatever the form and the number of cores; a state changes neither, since
+//! it is a function of the prime. A black box of an application that already
+//! splits its work into a part per prime and a part per point, such as
+//! `at_prime(prime) -> Option<PrimeBox>` and `PrimeBox::probe(point)`, maps
+//! onto `with_state` directly:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::{
+//!     domains::finite_field::ToFiniteField, poly::reconstruction::BlackBox, prelude::*,
+//! };
+//!
+//! type Element = FiniteFieldElement<u64>;
+//!
+//! /// The linear system `[[x + a, 1], [1, y + b]] u = (1, 0)`, whose
+//! /// coefficients are large integers.
+//! struct System {
+//!     a: Integer,
+//!     b: Integer,
+//! }
+//!
+//! /// The system modulo one prime.
+//! struct PrimeSystem {
+//!     a: Element,
+//!     b: Element,
+//! }
+//!
+//! impl System {
+//!     /// The system modulo the prime of `field`, or `None` where it cannot be
+//!     /// used, for example where a denominator of its data vanishes.
+//!     fn at_prime(&self, field: &Zp64) -> Option<PrimeSystem> {
+//!         Some(PrimeSystem { a: self.a.to_finite_field(field), b: self.b.to_finite_field(field) })
+//!     }
+//! }
+//!
+//! impl PrimeSystem {
+//!     /// The unknowns at `point`, or `None` where the matrix is singular,
+//!     /// with `rows` as scratch space.
+//!     fn probe(
+//!         &self,
+//!         field: &Zp64,
+//!         point: &[Element],
+//!         rows: &mut Vec<Element>,
+//!     ) -> Option<Vec<Option<Element>>> {
+//!         rows.clear();
+//!         rows.extend([field.add(&point[0], &self.a), field.add(&point[1], &self.b)]);
+//!         let (m00, m11) = (&rows[0], &rows[1]);
+//!         let det = field.sub(&field.mul(m00, m11), &field.one());
+//!         let inverse = (!field.is_zero(&det)).then(|| field.inv(&det))?;
+//!         Some(vec![Some(field.mul(m11, &inverse)), Some(field.neg(&inverse))])
+//!     }
+//! }
+//!
+//! let system = System { a: Integer::from(12345678901234567890u64), b: Integer::from(3u64) };
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone()).cores(4);
+//!
+//! // One point at a time, on four threads that share the system of each prime.
+//! // Each thread clones the closure, and so has rows of its own.
+//! let mut rows = Vec::new();
+//! let results = reconstructor.reconstruct_multiple(
+//!     BlackBox::with_state(|field| system.at_prime(field))
+//!         .points(move |modp, field, point| modp.probe(field, point, &mut rows)),
+//! )?;
+//! // In batches, with the same system per prime.
+//! let mut rows = Vec::new();
+//! let in_batches = reconstructor.reconstruct_multiple(
+//!     BlackBox::with_state(|field| system.at_prime(field)).batched(|modp, batch| {
+//!         let field = batch.field();
+//!         batch.points().map(|point| modp.probe(field, point, &mut rows)).collect::<Vec<_>>()
+//!     }),
+//! )?;
+//! assert_eq!(results, in_batches);
+//! let expected: RationalPolynomial<_, u16> = parse!("-1/((x+12345678901234567890)*(y+3)-1)")
+//!     .to_rational_polynomial(&Q, &Z, Some(vars));
+//! assert_eq!(results[1], Ok(expected));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -391,11 +528,11 @@
 //!   up to `n` functions at once, on *lanes* that take the functions in the
 //!   order of their index. At most `n` threads compute at a time, lanes and
 //!   workers together, and workers start only while points wait for them.
-//! - [`batched`] wraps a black box that evaluates many points at once, on a
-//!   GPU, in a process pool or on a cluster:
-//!   `reconstructor.reconstruct(batched(|batch| ...))`. It receives a [`Batch`]
-//!   of points at one prime and returns one value per point, in any of the
-//!   forms of [`OracleOutput`] (for `reconstruct_multiple`, of
+//! - [`BlackBox::batched`] wraps a black box that evaluates many points at
+//!   once, on a GPU, in a process pool or on a cluster:
+//!   `reconstructor.reconstruct(BlackBox::batched(|batch| ...))`. It receives
+//!   a [`Batch`] of points at one prime and returns one value per point, in
+//!   any of the forms of [`OracleOutput`] (for `reconstruct_multiple`, of
 //!   [`OracleValues`]). It is called on the calling thread, one batch at a
 //!   time, so it need be neither `Clone` nor `Sync`, and may borrow local data
 //!   mutably. It must be `Send`, as every oracle is: it can own its state,
@@ -407,10 +544,16 @@
 //!   be evaluated at that moment; evaluating them in parallel is the black
 //!   box's job.
 //!
+//! A black box with a state per prime ([`BlackBox::with_state`]) takes either
+//! way: `points` on the worker threads, `batched` in batches, with its setup
+//! run once per prime for all of them (see [Black boxes](#black-boxes)).
+//!
 //! The count of `cores` is capped by the threads that the license allows (see
-//! [`LicenseManager::max_threads`](crate::license::LicenseManager::max_threads));
-//! without a license that allows several, the call runs on one thread, exactly
-//! as with `cores(1)`.
+//! [`LicenseManager::max_threads`](crate::license::LicenseManager::max_threads)),
+//! also where it sets the lanes and how far ahead
+//! [`Lookahead::Speculative`] reads: without a license that allows several,
+//! every call, per-point or batched and with any lookahead, runs exactly as
+//! with `cores(1)`.
 //!
 //! Both evaluate points before the reconstruction asks for them, so that many
 //! are evaluated at once. [`lookahead`](Reconstructor::lookahead) sets which:
@@ -532,12 +675,12 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use symbolica::{poly::reconstruction::batched, prelude::*};
+//! use symbolica::{poly::reconstruction::BlackBox, prelude::*};
 //!
 //! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
 //! let mut sizes = Vec::new();
 //! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
-//! let r = reconstructor.reconstruct(batched(|batch| {
+//! let r = reconstructor.reconstruct(BlackBox::batched(|batch| {
 //!     sizes.push(batch.len());
 //!     let field = batch.field();
 //!     batch
@@ -655,7 +798,16 @@
 //! declared unusable. An oracle whose images
 //! at different primes are not reductions of one function over Q never yields a
 //! stable candidate; only [`max_primes`](Reconstructor::max_primes),
-//! `max_probes` or the resource limits stop it.
+//! `max_probes` or the resource limits stop it. One wrong image is enough: a
+//! black box that returns a corrupted value modulo one prime, for example
+//! after a fault in a computation or a process pool, makes the Chinese
+//! remaindering combine it with every later image, and no candidate verifies
+//! again. So over Q, set `max_primes` or a time budget for a call that must
+//! terminate: each image prime adds about 18 decimal digits to the
+//! numerators and denominators of the coefficients that can be recovered,
+//! and each round also takes a verification prime, so twice the number of
+//! image primes that the largest expected coefficient needs, plus a few,
+//! leaves room.
 //!
 //! The reconstruction itself uses `u16` exponents. For a narrower exponent type
 //! `E` the degree bound is capped at the largest exponent of `E`, as by
@@ -829,6 +981,9 @@
 //! - `session.rs`: the oracle as the outputs of one call see it: the store of
 //!   the value vectors of several outputs, the number of outputs and the log
 //!   of oracle calls and primes;
+//! - `black_box.rs`: the black boxes with a state per prime of
+//!   [`BlackBox::with_state`]: the states of a call, set up once per prime,
+//!   on the paths of a per-point and of a batched oracle;
 //! - `store.rs`: the store of the points that the outputs request and
 //!   announce ahead, and the batched oracle, which evaluates the announced
 //!   points together with the ones that its lanes wait for;
@@ -878,11 +1033,13 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     fmt,
+    marker::PhantomData,
     sync::{Arc, Mutex, PoisonError},
 };
 
 mod automatic;
 mod balanced;
+mod black_box;
 mod bma;
 mod context;
 mod cuyt_lee;
@@ -934,6 +1091,58 @@ mod sealed {
     pub trait PointValues: OracleValues {
         /// The values, or the error of the black box.
         fn into_values(self) -> Result<OracleValue<ValueVector>, Self::Error>;
+    }
+
+    /// The value of a black box at one point in any form of
+    /// [`PointOutput`] or [`PointValues`]: `Value` is the value of one
+    /// function or the value vector of several.
+    #[diagnostic::on_unimplemented(
+        message = "the black box of `BlackBox::with_state` returns a value that a per-point oracle may return, such as `Option<FiniteFieldElement<u64>>` for `reconstruct` or `Vec<Option<FiniteFieldElement<u64>>>` for `reconstruct_multiple`, or a `Result` of one, not `{Self}`",
+        note = "wrap a value in `Some`, as in `Ok(Some(value))`"
+    )]
+    pub trait PointForm {
+        /// [`Element`] or [`ValueVector`].
+        type Value;
+        /// The error of a fallible black box, [`Infallible`](std::convert::Infallible) otherwise.
+        type Error;
+        /// The value, or the error of the black box.
+        fn into_form(self) -> Result<OracleValue<Self::Value>, Self::Error>;
+    }
+
+    /// What the setup of [`BlackBox::with_state`](super::BlackBox::with_state)
+    /// returns at a prime: `Option<S>`, with `None` where the prime is
+    /// unusable, or `Result<Option<S>, E>` for a setup that can fail.
+    #[diagnostic::on_unimplemented(
+        message = "the setup of `BlackBox::with_state` returns `Option<S>` or `Result<Option<S>, E>`, not `{Self}`",
+        note = "return `None` at a prime that cannot be used"
+    )]
+    pub trait SetupValue {
+        /// The state `S` that the black box receives.
+        type State;
+        /// The error of a fallible setup, [`Infallible`](std::convert::Infallible) otherwise.
+        type Error;
+        /// The state, `None` for an unusable prime, or the error.
+        fn into_state(self) -> Result<Option<Self::State>, Self::Error>;
+    }
+
+    /// The value at one point of the black box of
+    /// [`BlackBox::with_state`](super::BlackBox::with_state) whose setup
+    /// returns `T`, with the errors of the setup and of the black box joined
+    /// into one type: that of the fallible one, or of the black box when
+    /// both are fallible, into which the error of the setup converts.
+    #[diagnostic::on_unimplemented(
+        message = "the black box of `BlackBox::with_state` returns a value that a black box of `reconstruct` or `reconstruct_multiple` may return, not `{Self}`",
+        note = "when the setup and the black box both return `Result`, the error of the setup must convert into that of the black box with `Into`"
+    )]
+    pub trait StateOutput<T: SetupValue> {
+        /// [`Element`] or [`ValueVector`].
+        type Value;
+        /// The joined error, [`Infallible`](std::convert::Infallible) when neither can fail.
+        type Error;
+        /// The value, or the error of the black box.
+        fn into_joined(self) -> Result<OracleValue<Self::Value>, Self::Error>;
+        /// The error of a failed setup.
+        fn setup_error(error: T::Error) -> Self::Error;
     }
 
     // `ReconstructionOutput` has one implementation per kind of output,
@@ -1052,13 +1261,18 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
 ///   needs the value at that point (see
 ///   [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)
 ///   for points evaluated ahead);
-/// - [`Batched<B>`](Batched), the value of the closure that [`batched`]
-///   makes from a black box `B` that evaluates whole batches of points. It
-///   returns one of the forms above per point, and the reconstruction calls
-///   it with a [`Batch`] of points instead of one point at a time.
+/// - [`Batched<B>`](Batched), the value of the closure that
+///   [`BlackBox::batched`] makes from a black box `B` that evaluates whole
+///   batches of points. It returns one of the forms above per point, and the
+///   reconstruction calls it with a [`Batch`] of points instead of one point
+///   at a time;
+/// - [`StatePoints`] and [`StateBatches`], the values of the closures that
+///   [`BlackBox::with_state`] makes from a setup and a black box of one point
+///   or of batches, which returns one of the forms above per point. The error
+///   type joins those of the setup and the black box.
 ///
 /// The form decides how the oracle is evaluated: one point at a time for a
-/// value, in batches for `Batched`.
+/// value or `StatePoints`, in batches for `Batched` or `StateBatches`.
 ///
 /// A closure that never returns an `Ok` value leaves `V` open between the two
 /// `Result` forms, and the compiler asks for a type annotation. Name the value
@@ -1116,9 +1330,13 @@ pub trait OracleOutput: sealed::Sealed + Sized {
 ///   call then fails with
 ///   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle) once a
 ///   function needs the values at that point;
-/// - [`Batched<B>`](Batched), the value of the closure that [`batched`]
-///   makes from a black box `B` that evaluates whole batches of points. It
-///   returns one of the forms above per point of a [`Batch`].
+/// - [`Batched<B>`](Batched), the value of the closure that
+///   [`BlackBox::batched`] makes from a black box `B` that evaluates whole
+///   batches of points. It returns one of the forms above per point of a
+///   [`Batch`];
+/// - [`StatePoints`] and [`StateBatches`], the values of the closures that
+///   [`BlackBox::with_state`] makes, whose black box returns one of the forms
+///   above per point.
 ///
 /// The first value vector sets the number of functions; every later one must
 /// have the same length. A vector built from an iterator needs its type named,
@@ -1163,83 +1381,387 @@ pub trait OracleValues: sealed::Sealed + Sized {
         Self::Error: Send;
 }
 
-/// Wrap a black box that evaluates whole batches of points as an oracle of
-/// [`Reconstructor::reconstruct`] or [`Reconstructor::reconstruct_multiple`]
-/// (see [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
+/// The special forms of a black box for [`Reconstructor::reconstruct`] and
+/// [`Reconstructor::reconstruct_multiple`] (see
+/// [Black boxes](crate::poly::reconstruction#black-boxes)). A plain closure
+/// `|field, point| ...` needs none of them.
 ///
-/// `black_box` receives a [`Batch`] of points modulo one prime and returns
-/// one value per point, in the order of the batch, in any form that a
-/// per-point oracle may return: [`OracleOutput`] for `reconstruct`, a value
-/// vector of [`OracleValues`] for `reconstruct_multiple`. It must return at
-/// least [`Batch::required`] values and at most [`Batch::len`]; the optional
-/// points at the end may be left out. A value `Err(e)` at a point ends the
-/// call with [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle)
-/// once the reconstruction needs that value, which for a
-/// [`Blocking`](Priority::Blocking) point is at once. To fail a whole batch,
-/// put an `Err` first; the vector may then be shorter. Another length ends
-/// the call with [`ReconstructionError::BatchValues`].
+/// - [`BlackBox::batched`] wraps a black box that evaluates whole batches of
+///   points, on a GPU, in a process pool or on a cluster.
+/// - [`BlackBox::with_state`] adds a state that a setup prepares once per
+///   prime, such as the inputs of a computation reduced modulo the prime,
+///   which every thread shares; its black box evaluates points one at a time
+///   ([`WithState::points`]) or in batches ([`WithState::batched`]).
 ///
-/// The black box is called on the thread that called the reconstruction, one
-/// batch at a time, so it need be neither `Clone` nor `Sync`, and may borrow
-/// local data mutably; the value at a point must depend only on the prime and
-/// the point. It must be `Send`, as every oracle of `reconstruct` is: it can
-/// own its state, borrow it with `&mut`, or share it through atomics or a
-/// [`Mutex`], but not through an `Rc` or a shared reference to a `Cell` or
-/// `RefCell`. It can hand the points of a batch to threads, other processes,
-/// a GPU or a cluster. The resource budget of
-/// [`resource_limits`](Reconstructor::resource_limits) is checked before each
-/// batch; a long batch can call
-/// [`checkpoint`](crate::utils::resources::checkpoint) itself, since it runs
-/// inside the budget.
+/// The functions return closures that the reconstruction recognizes by the
+/// type of their value, so they are passed where a closure goes:
+/// `reconstructor.reconstruct(BlackBox::batched(|batch| ...))`.
+#[derive(Debug)]
+pub enum BlackBox {}
+
+impl BlackBox {
+    /// Wrap a black box that evaluates whole batches of points as an oracle
+    /// of [`Reconstructor::reconstruct`] or
+    /// [`Reconstructor::reconstruct_multiple`] (see
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
+    ///
+    /// `black_box` receives a [`Batch`] of points modulo one prime and returns
+    /// one value per point, in the order of the batch, in any form that a
+    /// per-point oracle may return: [`OracleOutput`] for `reconstruct`, a
+    /// value vector of [`OracleValues`] for `reconstruct_multiple`. It must
+    /// return at least [`Batch::required`] values and at most [`Batch::len`];
+    /// the optional points at the end may be left out. A value `Err(e)` at a
+    /// point ends the call with
+    /// [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle) once
+    /// the reconstruction needs that value, which for a
+    /// [`Blocking`](Priority::Blocking) point is at once. To fail a whole
+    /// batch, put an `Err` first; the vector may then be shorter. Another
+    /// length ends the call with [`ReconstructionError::BatchValues`].
+    ///
+    /// The black box is called on the thread that called the reconstruction,
+    /// one batch at a time, so it need be neither `Clone` nor `Sync`, and may
+    /// borrow local data mutably; the value at a point must depend only on
+    /// the prime and the point. It must be `Send`, as every oracle of
+    /// `reconstruct` is: it can own its state, borrow it with `&mut`, or
+    /// share it through atomics or a [`Mutex`], but not through an `Rc` or a
+    /// shared reference to a `Cell` or `RefCell`. It can hand the points of a
+    /// batch to threads, other processes, a GPU or a cluster. The resource
+    /// budget of [`resource_limits`](Reconstructor::resource_limits) is
+    /// checked before each batch; a long batch can call
+    /// [`checkpoint`](crate::utils::resources::checkpoint) itself, since it
+    /// runs inside the budget. For data that the black box prepares once per
+    /// prime, use [`BlackBox::with_state`] with [`WithState::batched`].
+    ///
+    /// The result is a `Clone + Send` closure whose value, [`Batched`], tells
+    /// the reconstruction to evaluate in batches. Its clones share
+    /// `black_box`: reconstructions that use clones at the same time take
+    /// turns calling it. Pass it to the reconstruction as it is: a closure
+    /// that wraps it is called only once, with a placeholder, and never sees
+    /// a point (see [Black boxes](crate::poly::reconstruction#black-boxes)).
+    ///
+    /// # Examples
+    ///
+    /// Two functions over `Z_p`, from a black box that evaluates the points of
+    /// a batch in parallel threads:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+    ///
+    /// let field = Zp64::new(1_000_003);
+    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+    /// // x + y and 1 / (x y + 1) at one point.
+    /// let values = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
+    ///     let den = field.add(&field.mul(&p[0], &p[1]), &field.one());
+    ///     vec![Some(field.add(&p[0], &p[1])), (!field.is_zero(&den)).then(|| field.inv(&den))]
+    /// };
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars);
+    /// let results = reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
+    ///     let field = batch.field();
+    ///     std::thread::scope(|scope| {
+    ///         let threads: Vec<_> = batch
+    ///             .points()
+    ///             .map(|point| scope.spawn(move || values(field, point)))
+    ///             .collect();
+    ///         threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+    ///     })
+    /// }))?;
+    /// assert_eq!(results.len(), 2);
+    /// assert_eq!(results[1].as_ref().unwrap().denominator.degree(0), 1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn batched<B, O>(
+        black_box: B,
+    ) -> impl FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> Batched<B> + Clone + Send
+    where
+        B: FnMut(&Batch<'_>) -> Vec<O> + Send,
+    {
+        let shared = Arc::new(Mutex::new(black_box));
+        move |_: &Zp64, _: &[FiniteFieldElement<u64>]| Batched(shared.clone())
+    }
+
+    /// Start a black box with a state that `setup` prepares once per prime,
+    /// such as the inputs of a computation reduced modulo the prime or a
+    /// factorization. Finish it with
+    /// [`WithState::points`] for a black box of one point at a time, or with
+    /// [`WithState::batched`] for one of whole batches:
+    ///
+    /// ```text
+    /// reconstructor.reconstruct_multiple(
+    ///     BlackBox::with_state(|field| system.reduce_mod(field))
+    ///         .points(|state, field, point| state.solve(field, point)),
+    /// )?;
+    /// ```
+    ///
+    /// `setup` receives the prime field and returns the state `S` as
+    /// `Some(state)`, `None` when the prime cannot be used (for example
+    /// because a denominator of the inputs vanishes modulo it), or for a setup
+    /// that can fail, `Result<Option<S>, E>`. A setup kept in a variable
+    /// before it is passed here needs its argument typed, as in
+    /// `|field: &Zp64| ...`, as any closure that takes a reference does.
+    ///
+    /// - `None` answers [`OracleValue::UnusablePrime`] at every point of the
+    ///   prime without calling the black box: over Q the prime is skipped, and
+    ///   over `Z_p` the call fails with [`ReconstructionError::UnusablePrime`].
+    /// - `Err(e)` ends the call with
+    ///   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle), as
+    ///   an `Err` of the black box at a point of that prime would, without
+    ///   calling the black box. When the black box can fail too, the error of
+    ///   the call is that of the black box, and `E` must convert into it
+    ///   with [`Into`].
+    ///
+    /// The reconstruction runs `setup` once for every prime at which it calls
+    /// the black box, image and verification primes alike, so the number of
+    /// setups of a call is [`ReconstructionStats::primes`]. It runs lazily,
+    /// when the first point of the prime is evaluated, on one thread, also
+    /// on several [`cores`](Reconstructor::cores): no point of the prime is
+    /// evaluated before `setup` has returned, and the threads that need the
+    /// state wait for it. `setup` may use threads of its own. The time and
+    /// memory that it takes count against the resource budget of the call
+    /// (see [`resource_limits`](Reconstructor::resource_limits)), as part of
+    /// the oracle call at that point, and a panic of `setup` is raised as a
+    /// panic of the black box is.
+    ///
+    /// The black box receives the state by shared reference, on every thread
+    /// that evaluates points, so `S` must be `Send + Sync`. The oracle is
+    /// called for one prime at a time (see
+    /// [The oracle](crate::poly::reconstruction#the-oracle)), so at most one
+    /// state is alive: that of the current prime, which is dropped before the
+    /// setup of the next prime runs, and when the call returns. Each call
+    /// starts without states.
+    ///
+    /// The result of a call, its errors, the points that each function uses
+    /// and [`output_stats`](Reconstructor::output_stats) are those of a plain
+    /// closure that runs `setup` at every point and then the black box, as in
+    /// `|field, point| setup(field).map(|state| eval(&state, field, point))`
+    /// (with `UnusablePrime` for `None`), for every number of cores,
+    /// lookahead and batching. So are [`stats`](Reconstructor::stats), except
+    /// on several cores where they depend on the timing for the plain closure
+    /// too: with [`Speculative`](Lookahead::Speculative), and after an error
+    /// of the whole call (see
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
+    ///
+    /// Pass the closure that `points` or `batched` returns to the
+    /// reconstruction as it is: a closure that wraps it is called only once,
+    /// with a placeholder, and never sees a point (see
+    /// [Black boxes](crate::poly::reconstruction#black-boxes)).
+    ///
+    /// The type of the state is fixed by `setup`, so the closures of `points`
+    /// and `batched` need no type annotations:
+    ///
+    /// ```
+    /// use std::sync::{
+    ///     Arc,
+    ///     atomic::{AtomicUsize, Ordering},
+    /// };
+    /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+    ///
+    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+    /// let setups = AtomicUsize::new(0);
+    /// // f = 1 / (x + 12345678901234567890), whose constant the setup reduces
+    /// // modulo each prime once.
+    /// let setup = |field: &Zp64| {
+    ///     setups.fetch_add(1, Ordering::Relaxed);
+    ///     Some(field.to_element(12345678901234567890))
+    /// };
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone()).cores(4);
+    /// let f = reconstructor.reconstruct(BlackBox::with_state(setup).points(|c, field, p| {
+    ///     let den = field.add(&p[0], c);
+    ///     (!field.is_zero(&den)).then(|| field.inv(&den))
+    /// }))?;
+    /// assert_eq!(setups.load(Ordering::Relaxed), reconstructor.stats().primes);
+    ///
+    /// // The same, in batches; a setup that can fail.
+    /// let g = reconstructor.reconstruct(
+    ///     BlackBox::with_state(|field| Ok::<_, std::io::Error>(Some(field.to_element(12345678901234567890))))
+    ///         .batched(|c, batch| {
+    ///             let field = batch.field();
+    ///             batch
+    ///                 .points()
+    ///                 .map(|p| {
+    ///                     let den = field.add(&p[0], c);
+    ///                     (!field.is_zero(&den)).then(|| field.inv(&den))
+    ///                 })
+    ///                 .collect()
+    ///         }),
+    /// )?;
+    /// assert_eq!(f, g);
+    /// let expected: RationalPolynomial<_, u16> =
+    ///     parse!("1/(x+12345678901234567890)").to_rational_polynomial(&Q, &Z, Some(vars));
+    /// assert_eq!(f, expected);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_state<Setup, T>(setup: Setup) -> WithState<Setup, T>
+    where
+        Setup: FnMut(&Zp64) -> T + Send,
+        T: sealed::SetupValue,
+    {
+        WithState {
+            setup,
+            value: PhantomData,
+        }
+    }
+}
+
+/// A black box with a state per prime, started by [`BlackBox::with_state`]
+/// with its setup; [`points`](Self::points) or [`batched`](Self::batched)
+/// adds the black box that evaluates the points.
 ///
-/// The result is a `Clone + Send` closure whose value, [`Batched`], tells the
-/// reconstruction to evaluate in batches. Its clones share `black_box`:
-/// reconstructions that use clones at the same time take turns calling it.
-///
-/// # Examples
-///
-/// Two functions over `Z_p`, from a black box that evaluates the points of a
-/// batch in parallel threads:
-///
-/// ```
-/// use std::sync::Arc;
-/// use symbolica::{poly::reconstruction::batched, prelude::*};
-///
-/// let field = Zp64::new(1_000_003);
-/// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-/// // x + y and 1 / (x y + 1) at one point.
-/// let values = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
-///     let den = field.add(&field.mul(&p[0], &p[1]), &field.one());
-///     vec![Some(field.add(&p[0], &p[1])), (!field.is_zero(&den)).then(|| field.inv(&den))]
-/// };
-/// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars);
-/// let results = reconstructor.reconstruct_multiple(batched(|batch| {
-///     let field = batch.field();
-///     std::thread::scope(|scope| {
-///         let threads: Vec<_> = batch
-///             .points()
-///             .map(|point| scope.spawn(move || values(field, point)))
-///             .collect();
-///         threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
-///     })
-/// }))?;
-/// assert_eq!(results.len(), 2);
-/// assert_eq!(results[1].as_ref().unwrap().denominator.degree(0), 1);
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-pub fn batched<B, O>(
-    black_box: B,
-) -> impl FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> Batched<B> + Clone + Send
+/// `Setup` is the setup and `T` the type of its value, `Option<S>` or
+/// `Result<Option<S>, E>` for a state `S`.
+pub struct WithState<Setup, T> {
+    setup: Setup,
+    value: PhantomData<fn() -> T>,
+}
+
+impl<Setup, T> fmt::Debug for WithState<Setup, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WithState").finish_non_exhaustive()
+    }
+}
+
+impl<Setup, T> WithState<Setup, T>
 where
-    B: FnMut(&Batch<'_>) -> Vec<O> + Send,
+    Setup: FnMut(&Zp64) -> T + Send,
+    T: sealed::SetupValue<State: Send + Sync>,
 {
-    let shared = Arc::new(Mutex::new(black_box));
-    move |_: &Zp64, _: &[FiniteFieldElement<u64>]| Batched(shared.clone())
+    /// The oracle of [`Reconstructor::reconstruct`] or
+    /// [`Reconstructor::reconstruct_multiple`] that evaluates one point at a
+    /// time with `eval`, which receives the state of the prime (see
+    /// [`BlackBox::with_state`]), the prime field and the point.
+    ///
+    /// `eval` returns a value in any form of a per-point oracle:
+    /// [`OracleOutput`] for `reconstruct`, a value vector of
+    /// [`OracleValues`] for `reconstruct_multiple`. It is `Clone + Send` as a
+    /// plain closure is, and on several [`cores`](Reconstructor::cores) each
+    /// worker thread clones it once, so its scratch space belongs in the
+    /// closure and its prepared data in the state.
+    ///
+    /// The state is shared by reference, so an object that changes while it
+    /// evaluates, such as an
+    /// [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator), whose
+    /// `evaluate` takes `&mut self`, cannot be used in it directly. Either put
+    /// it behind a [`Mutex`] in the state, whose calls then take turns, or let
+    /// each clone of `eval` copy it from the state when the prime changes,
+    /// which keeps one copy per worker thread alive:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+    ///
+    /// type Element = FiniteFieldElement<u64>;
+    ///
+    /// /// Evaluates `c / (x + c)` with a buffer that it reuses.
+    /// #[derive(Clone)]
+    /// struct Evaluator {
+    ///     c: Element,
+    ///     buffer: Vec<Element>,
+    /// }
+    ///
+    /// impl Evaluator {
+    ///     fn evaluate(&mut self, field: &Zp64, x: &Element) -> Option<Element> {
+    ///         self.buffer.clear();
+    ///         self.buffer.push(field.add(x, &self.c));
+    ///         let den = &self.buffer[0];
+    ///         (!field.is_zero(den)).then(|| field.mul(&self.c, &field.inv(den)))
+    ///     }
+    /// }
+    ///
+    /// let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into()]);
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
+    /// // The copy of this clone, and the prime that it was copied at.
+    /// let mut copy: Option<(u64, Evaluator)> = None;
+    /// let f = reconstructor.reconstruct(
+    ///     BlackBox::with_state(|field| Some(Evaluator { c: field.to_element(3), buffer: vec![] }))
+    ///         .points(move |shared, field, point| {
+    ///             if copy.as_ref().map(|(prime, _)| *prime) != Some(field.get_prime()) {
+    ///                 copy = Some((field.get_prime(), shared.clone()));
+    ///             }
+    ///             copy.as_mut().unwrap().1.evaluate(field, &point[0])
+    ///         }),
+    /// )?;
+    /// assert_eq!(f.numerator.degree(0), 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// A black box of [`batched`](Self::batched) is called on one thread and
+    /// can keep a single copy the same way.
+    ///
+    /// The result is a `Clone + Send` closure whose value, [`StatePoints`],
+    /// tells the reconstruction to evaluate with a state; its clones share
+    /// `setup` and `eval`, and each call of the reconstruction sets up its
+    /// own states.
+    pub fn points<Eval, O>(
+        self,
+        eval: Eval,
+    ) -> impl FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> StatePoints<Setup, Eval> + Clone + Send
+    where
+        Eval: FnMut(&T::State, &Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
+    {
+        let shared = Arc::new(black_box::Parts::new(self.setup, eval));
+        move |_: &Zp64, _: &[FiniteFieldElement<u64>]| StatePoints(shared.clone())
+    }
+
+    /// The oracle of [`Reconstructor::reconstruct`] or
+    /// [`Reconstructor::reconstruct_multiple`] that evaluates whole batches of
+    /// points with `eval`, which receives the state of the prime of the batch
+    /// (see [`BlackBox::with_state`]) and the [`Batch`].
+    ///
+    /// `eval` is the batch black box of [`BlackBox::batched`], with the state
+    /// as its first argument, and the rules there apply: it returns one value
+    /// per point and is called on the calling thread, one batch at a time.
+    /// At a prime whose setup returned `None` or an error, the batches are
+    /// answered without calling `eval`.
+    ///
+    /// The result is a `Clone + Send` closure whose value, [`StateBatches`],
+    /// tells the reconstruction to evaluate in batches with a state; its
+    /// clones share `setup` and `eval`, and each call of the reconstruction
+    /// sets up its own states.
+    pub fn batched<Eval, O>(
+        self,
+        eval: Eval,
+    ) -> impl FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> StateBatches<Setup, Eval> + Clone + Send
+    where
+        Eval: FnMut(&T::State, &Batch<'_>) -> Vec<O> + Send,
+    {
+        let shared = Arc::new(black_box::Parts::new(self.setup, eval));
+        move |_: &Zp64, _: &[FiniteFieldElement<u64>]| StateBatches(shared.clone())
+    }
+}
+
+/// A black box with a state per prime that evaluates one point at a time:
+/// the value of the closure that [`WithState::points`] returns, which hands
+/// the reconstruction the setup and the black box (see there). It has no use
+/// of its own.
+///
+/// The reconstruction calls that closure once, with a placeholder field and
+/// an empty point, to take them.
+pub struct StatePoints<Setup, Eval>(Arc<black_box::Parts<Setup, Eval>>);
+
+impl<Setup, Eval> fmt::Debug for StatePoints<Setup, Eval> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatePoints").finish_non_exhaustive()
+    }
+}
+
+/// A black box with a state per prime that evaluates whole batches of
+/// points: the value of the closure that [`WithState::batched`] returns,
+/// which hands the reconstruction the setup and the batch black box (see
+/// there). It has no use of its own.
+///
+/// The reconstruction calls that closure once, with a placeholder field and
+/// an empty point, to take them.
+pub struct StateBatches<Setup, Eval>(Arc<black_box::Parts<Setup, Eval>>);
+
+impl<Setup, Eval> fmt::Debug for StateBatches<Setup, Eval> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateBatches").finish_non_exhaustive()
+    }
 }
 
 /// A black box that evaluates whole batches of points: the value of the
-/// closure that [`batched`] returns, which hands the reconstruction the batch
-/// black box `B` (see there). It has no use of its own.
+/// closure that [`BlackBox::batched`] returns, which hands the reconstruction
+/// the batch black box `B` (see there). It has no use of its own.
 ///
 /// The reconstruction calls that closure once, with a placeholder field and
 /// an empty point, to take the batch black box.
@@ -1252,8 +1774,8 @@ impl<B> fmt::Debug for Batched<B> {
 }
 
 impl<B> Batched<B> {
-    /// The batch black box of the closure `black_box` of [`batched`], which
-    /// ignores its arguments.
+    /// The batch black box of the closure `black_box` of [`BlackBox::batched`],
+    /// which ignores its arguments.
     fn take<F: FnMut(&Zp64, &[Element]) -> Self>(mut black_box: F) -> Arc<Mutex<B>> {
         black_box(&Zp64::new(BATCHED_PLACEHOLDER_PRIME), &[]).0
     }
@@ -1269,8 +1791,8 @@ impl<B> Batched<B> {
     }
 }
 
-/// The prime of the field with which the closure of [`batched`] is called to
-/// take its batch black box: any odd number serves, since that closure
+/// The prime of the field with which the closure of [`BlackBox::batched`] is
+/// called to take its batch black box: any odd number serves, since that closure
 /// ignores it.
 const BATCHED_PLACEHOLDER_PRIME: u64 = 1_000_003;
 
@@ -1324,7 +1846,7 @@ where
     }
 }
 
-/// Points modulo one prime that a batch black box (see [`batched`])
+/// Points modulo one prime that a batch black box (see [`BlackBox::batched`])
 /// evaluates in one call.
 ///
 /// - All points of a batch are modulo one prime. Batches follow the prime
@@ -1461,8 +1983,8 @@ pub enum Priority {
     Speculative,
 }
 
-/// Which points a batched oracle (see [`batched`]), or a per-point oracle on
-/// several [`cores`](Reconstructor::cores), evaluates before the
+/// Which points a batched oracle (see [`BlackBox::batched`]), or a per-point
+/// oracle on several [`cores`](Reconstructor::cores), evaluates before the
 /// reconstruction asks for them (see [`Reconstructor::lookahead`]).
 ///
 /// For an oracle that follows the rules of
@@ -1507,14 +2029,14 @@ pub enum Lookahead {
     ///
     /// On several cores, a thread evaluates a speculative point only when
     /// no other point waits, and those still waiting when the
-    /// reconstruction moves on to the next prime are dropped. A [`batched`]
-    /// oracle gets them after the required points of a batch, and may leave
-    /// out any number of them at the end (see [`Batch::required`]); with
-    /// it, `cores` sets only how far ahead the reconstruction speculates
-    /// (and with several functions the lanes), so it is best set to the
-    /// number of points that the oracle evaluates at once. A batch is formed
-    /// only when the reconstruction waits for a point, so the batches become
-    /// fewer and larger.
+    /// reconstruction moves on to the next prime are dropped. A
+    /// [`BlackBox::batched`] oracle gets them after the required points of a
+    /// batch, and may leave out any number of them at the end (see
+    /// [`Batch::required`]); with it, `cores` sets only how far ahead the
+    /// reconstruction speculates (and with several functions the lanes), so it
+    /// is best set to the number of points that the oracle evaluates at once. A
+    /// batch is formed only when the reconstruction waits for a point, so the
+    /// batches become fewer and larger.
     ///
     /// The cost is the speculative points that are evaluated and never
     /// used, counted in [`ReconstructionStats::unused_probes`]: at most
@@ -1777,9 +2299,11 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// scratch space, such as an owned
     /// [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator), in the
     /// closure; share an oracle that is not `Clone` behind a mutex. An oracle
-    /// wrapped with [`batched`] receives whole batches of points instead, on
-    /// the calling thread (see
-    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
+    /// wrapped with [`BlackBox::batched`] receives whole batches of points
+    /// instead, on the calling thread (see
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)),
+    /// and [`BlackBox::with_state`] adds a state that is prepared once per
+    /// prime (see [Black boxes](crate::poly::reconstruction#black-boxes)).
     /// When the call returns, its result and
     /// [`output_stats`](Self::output_stats) do not depend on how the oracle is
     /// evaluated.
@@ -1804,7 +2328,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   point whose value the reconstruction needed, and
     ///   [`ReconstructionError::UnusablePrime`] over a prime field when it
     ///   answered [`OracleValue::UnusablePrime`] there;
-    /// - [`ReconstructionError::BatchValues`] when a [`batched`] oracle
+    /// - [`ReconstructionError::BatchValues`] when a [`BlackBox::batched`] oracle
     ///   returned too few or too many values for a batch;
     /// - [`ReconstructionError::DegreeLimit`] when no candidate verifies at the
     ///   largest degree bound, and [`ReconstructionError::NoValues`] when a
@@ -1832,9 +2356,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///
     /// When the oracle panics. With [`cores`](Self::cores) above one, a panic
     /// on a worker thread is raised again on this thread, once every worker
-    /// has finished its current call. With cores above one, or a [`batched`]
-    /// oracle, the oracle is also called at points evaluated ahead that no
-    /// function may use (counted in
+    /// has finished its current call. With cores above one, or a
+    /// [`BlackBox::batched`] oracle, the oracle is also called at points
+    /// evaluated ahead that no function may use (counted in
     /// [`unused_probes`](ReconstructionStats::unused_probes)); a panic there
     /// is raised as well, although a per-point oracle on one core would never
     /// have reached that point. Also when a worker thread cannot be started.
@@ -1869,7 +2393,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         if threads < 2 {
             return self.reconstruct_serial(oracle);
         }
-        let settings = self.settings.clone();
+        let settings = self.licensed_settings(threads);
         // The only function runs on the calling thread.
         let (results, mut oracle_error) = self.run_session_on_threads(
             oracle,
@@ -1891,6 +2415,18 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             1
         } else {
             LicenseManager::max_threads(self.settings.cores)
+        }
+    }
+
+    /// The settings of a call on `threads` threads, the value of
+    /// [`threads`](Self::threads): with `cores` capped by the license, since
+    /// it also sets how far ahead [`Lookahead::Speculative`] reads, so that a
+    /// call without a license for several threads does exactly what one with
+    /// `cores(1)` does. A count of zero stays, to be rejected as invalid.
+    fn licensed_settings(&self, threads: usize) -> Settings {
+        Settings {
+            cores: self.settings.cores.min(threads),
+            ..self.settings.clone()
         }
     }
 
@@ -1926,7 +2462,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     }
 
     /// [`reconstruct`](Self::reconstruct) with the batch black box of a
-    /// [`batched`] oracle, called on this thread.
+    /// [`BlackBox::batched`] oracle, called on this thread.
     fn reconstruct_batches<B, O>(
         &mut self,
         black_box: &mut B,
@@ -1935,7 +2471,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         B: FnMut(&Batch<'_>) -> Vec<O>,
         O: sealed::PointOutput,
     {
-        let settings = self.settings.clone();
+        let settings = self.licensed_settings(self.threads());
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
             1,
@@ -1976,8 +2512,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// has one entry per function, in the same order. The oracle is
     /// `Clone + Send` as for `reconstruct`, and runs on several threads with
     /// [`cores`](Self::cores) above one; an oracle wrapped with
-    /// [`batched`] receives whole batches of points, with one value vector
-    /// per point (see
+    /// [`BlackBox::batched`] receives whole batches of points, with one value
+    /// vector per point (see
     /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
     /// Each function is reconstructed as by `reconstruct`, with these
     /// differences:
@@ -2032,10 +2568,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   functions in groups.
     ///
     /// With [`cores`](Self::cores) above one, up to that many functions are
-    /// reconstructed at once, with a per-point or a [`batched`] oracle (see
-    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
-    /// The results, the points of each function and the errors are those of
-    /// one core.
+    /// reconstructed at once, with a per-point or a [`BlackBox::batched`]
+    /// oracle (see [Multi-core
+    /// evaluation](crate::poly::reconstruction#multi-core-evaluation)). The
+    /// results, the points of each function and the errors are those of one core.
     ///
     /// The points that a function uses and its result depend only on the
     /// settings, the primes and its own values, so they do not change when
@@ -2077,7 +2613,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   vector with another length than its first one;
     /// - [`ReconstructionError::UnusablePrime`] over a prime field, when the
     ///   oracle answered [`OracleValue::UnusablePrime`];
-    /// - [`ReconstructionError::BatchValues`] when a [`batched`] oracle
+    /// - [`ReconstructionError::BatchValues`] when a [`BlackBox::batched`] oracle
     ///   returned too few or too many value vectors for a batch;
     /// - [`ReconstructionError::ResourceLimit`] when the resource budget is
     ///   exhausted;
@@ -2182,7 +2718,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         }
         let settings = Settings {
             multiple: true,
-            ..self.settings.clone()
+            ..self.licensed_settings(threads)
         };
         // Up to one function per thread reconstructs at once.
         let (results, mut oracle_error) = self.run_session_on_threads(
@@ -2233,7 +2769,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     }
 
     /// [`reconstruct_multiple`](Self::reconstruct_multiple) with the batch
-    /// black box of a [`batched`] oracle, called on this thread.
+    /// black box of a [`BlackBox::batched`] oracle, called on this thread.
     fn reconstruct_multiple_batches<B, O>(
         &mut self,
         black_box: &mut B,
@@ -2245,12 +2781,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         B: FnMut(&Batch<'_>) -> Vec<O>,
         O: sealed::PointValues,
     {
-        let settings = Settings {
-            multiple: true,
-            ..self.settings.clone()
-        };
         // One lane per licensed core (see `cores`).
         let lanes = self.threads();
+        let settings = Settings {
+            multiple: true,
+            ..self.licensed_settings(lanes)
+        };
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
             lanes,
@@ -2285,7 +2821,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// `probes` counts the oracle calls of the whole call, `primes` and
     /// `used_primes` the primes at which the oracle was called, and
     /// `unusable_primes` those at which it answered
-    /// [`OracleValue::UnusablePrime`]. With a [`batched`] oracle, or on
+    /// [`OracleValue::UnusablePrime`]. With a [`BlackBox::batched`] oracle, or on
     /// several [`cores`](Self::cores), `probes` counts the points evaluated,
     /// including `unused_probes`, those that no function used, and `batches`
     /// the calls of a batched oracle. On several cores, `probes` and
@@ -2434,20 +2970,20 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// including those that another function requested first, and a function
     /// that reaches it fails alone.
     ///
-    /// With a [`batched`] oracle, or on several [`cores`](Self::cores), the
-    /// limit still counts the points that each function uses, so the call
-    /// fails at the same point as with a per-point oracle on one thread. The
-    /// points that a function announces ahead count against the limit until
-    /// it uses them, and those it never uses count for good, so a function
-    /// stops announcing once the limit is reached. The oracle then evaluates
-    /// at most twice the limit for one function: the points it uses, at most
-    /// the limit, and those evaluated for it that it does not use
-    /// ([`unused_probes`](ReconstructionStats::unused_probes), which `probes`
-    /// includes), also at most the limit. With [`Lookahead::Speculative`] the
-    /// speculative points take part of that room, so a tight limit can leave
-    /// fewer points to announce as certain, and a batched oracle then gets
-    /// more, smaller batches. With [`Lookahead::None`] the evaluated points
-    /// are exactly those of a per-point oracle.
+    /// With a [`BlackBox::batched`] oracle, or on several
+    /// [`cores`](Self::cores), the limit still counts the points that each
+    /// function uses, so the call fails at the same point as with a per-point
+    /// oracle on one thread. The points that a function announces ahead count
+    /// against the limit until it uses them, and those it never uses count for
+    /// good, so a function stops announcing once the limit is reached. The
+    /// oracle then evaluates at most twice the limit for one function: the
+    /// points it uses, at most the limit, and those evaluated for it that it
+    /// does not use ([`unused_probes`](ReconstructionStats::unused_probes),
+    /// which `probes` includes), also at most the limit. With
+    /// [`Lookahead::Speculative`] the speculative points take part of that
+    /// room, so a tight limit can leave fewer points to announce as certain,
+    /// and a batched oracle then gets more, smaller batches. With
+    /// [`Lookahead::None`] the evaluated points are exactly those of a per-point oracle.
     pub fn max_probes(mut self, probes: usize) -> Self {
         self.settings.max_probes = Some(probes);
         self
@@ -2493,10 +3029,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`ReconstructionError::ResourceLimit`]. Budgets of enclosing
     /// [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
     /// well. The budget is checked before each oracle call, before each call
-    /// of a [`batched`] oracle and between the steps of the reconstruction,
-    /// so a running oracle call is not interrupted, and a long step, such as
-    /// decoding a long BMA sequence, can overrun it. A batched oracle runs
-    /// inside the budget and may call
+    /// of a [`BlackBox::batched`] oracle and between the steps of the
+    /// reconstruction, so a running oracle call is not interrupted, and a long
+    /// step, such as decoding a long BMA sequence, can overrun it. A batched
+    /// oracle runs inside the budget and may call
     /// [`checkpoint`](crate::utils::resources::checkpoint) itself. So may a
     /// per-point oracle, inside a long computation: the budget is checked
     /// before each of its calls already, on every thread, so a check at its
@@ -2534,10 +3070,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// (lanes). At most `n` threads compute at a time, lanes and workers
     /// together.
     ///
-    /// A [`batched`] oracle is always called on the calling thread, and for
-    /// it `n` is the number of lanes of `reconstruct_multiple`. One function
-    /// runs on one lane, and its batch already holds every point that can be
-    /// evaluated at that moment, since the next batch depends on its values:
+    /// A [`BlackBox::batched`] oracle is always called on the calling thread,
+    /// and for it `n` is the number of lanes of `reconstruct_multiple`. One
+    /// function runs on one lane, and its batch already holds every point that
+    /// can be evaluated at that moment, since the next batch depends on its values:
     /// evaluating the points of a batch in parallel is the black box's job.
     /// So with [`Lookahead::None`] or [`Lookahead::Certain`], `n` has no
     /// effect on [`reconstruct`](Self::reconstruct) with a batched oracle.
@@ -2566,7 +3102,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
-    /// Set which points a [`batched`] oracle, or a per-point oracle on
+    /// Set which points a [`BlackBox::batched`] oracle, or a per-point oracle on
     /// several [`cores`](Self::cores), evaluates before the reconstruction
     /// asks for them (default: [`Lookahead::Certain`]).
     ///
@@ -2787,9 +3323,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     }
 
     /// [`Self::run_session`] with the batch black box `black_box` of a
-    /// [`batched`] oracle, called on this thread for the points of `store`,
-    /// whose values `answer` turns into answers, with the functions of each
-    /// phase on up to `lanes` lanes (see `store.rs`). Also returns the error
+    /// [`BlackBox::batched`] oracle, called on this thread for the points of
+    /// `store`, whose values `answer` turns into answers, with the functions of
+    /// each phase on up to `lanes` lanes (see `store.rs`). Also returns the error
     /// of the oracle that ended the session, if any.
     ///
     /// # Panics
@@ -3121,9 +3657,9 @@ pub struct ReconstructionStats {
     /// select no method and are omitted.
     pub selected_methods: Vec<ReconstructionMethod>,
     /// Distinct oracle calls, including poles, failed attempts and
-    /// verification; over Q, the total over all primes. With a [`batched`]
-    /// oracle or several [cores](Reconstructor::cores), the points evaluated,
-    /// including `unused_probes`. For one
+    /// verification; over Q, the total over all primes. With a
+    /// [`BlackBox::batched`] oracle or several [cores](Reconstructor::cores),
+    /// the points evaluated, including `unused_probes`. For one
     /// function of [`Reconstructor::output_stats`], the distinct points it
     /// used, whether the oracle was called for it or not.
     pub probes: usize,
@@ -3188,7 +3724,7 @@ pub struct ReconstructionStats {
     /// Over Q, univariate factor hypotheses submitted for confirmation at
     /// another prime.
     pub factor_hypotheses: usize,
-    /// Points that a [`batched`] oracle, or the threads of several
+    /// Points that a [`BlackBox::batched`] oracle, or the threads of several
     /// [cores](Reconstructor::cores), evaluated before a function asked for
     /// them and that no function then used, because the attempt that
     /// announced them failed, they were only speculative (see
@@ -3198,7 +3734,7 @@ pub struct ReconstructionStats {
     /// and after an error of the whole call. Zero for a per-point oracle on
     /// one thread and in [`Reconstructor::output_stats`].
     pub unused_probes: usize,
-    /// Calls of a [`batched`] oracle; zero for a per-point oracle and in
+    /// Calls of a [`BlackBox::batched`] oracle; zero for a per-point oracle and in
     /// [`Reconstructor::output_stats`].
     pub batches: usize,
 }
@@ -3211,10 +3747,10 @@ pub struct ReconstructionStats {
 pub enum ReconstructionError<E = Infallible> {
     /// The oracle returned `Err` at a point whose value the reconstruction
     /// needed. Once the reconstruction used that value, no new call started;
-    /// calls that were running on other threads were completed. A [`batched`]
-    /// oracle, or one on several [cores](Reconstructor::cores), may have
-    /// returned the `Err` at a point evaluated ahead, and been called at other
-    /// points after that, until the reconstruction needed the value.
+    /// calls that were running on other threads were completed. A
+    /// [`BlackBox::batched`] oracle, or one on several
+    /// [cores](Reconstructor::cores), may have returned the `Err` at a point
+    /// evaluated ahead, and been called at other points after that, until the reconstruction needed the value.
     Oracle(E),
     /// A RAM or elapsed-time budget was exceeded.
     ResourceLimit(ResourceLimitError),
@@ -3277,8 +3813,8 @@ pub enum ReconstructionError<E = Infallible> {
     /// [`OracleValue::UnusablePrime`]. There is no other prime to continue
     /// with, so the call ends; the oracle is not called again.
     UnusablePrime,
-    /// A [`batched`] oracle returned `values` values for a batch of `points`
-    /// points, of which the first `required` must be answered (see
+    /// A [`BlackBox::batched`] oracle returned `values` values for a batch of
+    /// `points` points, of which the first `required` must be answered (see
     /// [`Batch::required`]), without an `Err` first. The oracle is not called
     /// again.
     BatchValues {
@@ -3355,6 +3891,39 @@ impl<E> From<ResourceLimitError> for ReconstructionError<E> {
     }
 }
 
+impl<E> ReconstructionError<E> {
+    /// The error with the error of the oracle replaced by `map(e)`: the
+    /// black boxes with a state report the error of a failed setup this way
+    /// (see `black_box.rs`).
+    fn map_oracle<F>(self, map: impl FnOnce(E) -> F) -> ReconstructionError<F> {
+        match self {
+            Self::Oracle(error) => ReconstructionError::Oracle(map(error)),
+            Self::ResourceLimit(error) => ReconstructionError::ResourceLimit(error),
+            Self::InvalidSettings(message) => ReconstructionError::InvalidSettings(message),
+            Self::UnsupportedField(message) => ReconstructionError::UnsupportedField(message),
+            Self::ProbeLimit => ReconstructionError::ProbeLimit,
+            Self::AttemptLimit => ReconstructionError::AttemptLimit,
+            Self::PrimeLimit => ReconstructionError::PrimeLimit,
+            Self::DegreeLimit => ReconstructionError::DegreeLimit,
+            Self::NoValues => ReconstructionError::NoValues,
+            Self::NotAPolynomial => ReconstructionError::NotAPolynomial,
+            Self::OutputCount { expected, found } => {
+                ReconstructionError::OutputCount { expected, found }
+            }
+            Self::UnusablePrime => ReconstructionError::UnusablePrime,
+            Self::BatchValues {
+                points,
+                required,
+                values,
+            } => ReconstructionError::BatchValues {
+                points,
+                required,
+                values,
+            },
+        }
+    }
+}
+
 // Internal types shared by the submodules.
 
 type Element = FiniteFieldElement<u64>;
@@ -3374,7 +3943,7 @@ type Fraction = RationalPolynomial<Zp64, u16>;
 /// (`session::OutputValues`); the wrappers that scale its values, such as
 /// the denominator hints, are [`Mapped`] black boxes, which transform
 /// values and pass the points and the announcements on unchanged.
-trait BlackBox {
+trait OutputOracle {
     /// The value at `point` modulo the prime of `field`, `None` where the
     /// function has none. `ahead` holds the points that the function has
     /// announced since its previous request (see [`Announced`]); the
@@ -3391,7 +3960,7 @@ trait BlackBox {
     fn post(&mut self, field: &Zp64, ahead: &mut Vec<Announced>);
 }
 
-impl<B: BlackBox + ?Sized> BlackBox for &mut B {
+impl<B: OutputOracle + ?Sized> OutputOracle for &mut B {
     fn value(
         &mut self,
         field: &Zp64,
@@ -3415,7 +3984,7 @@ struct Mapped<B, M> {
 
 impl<B, M> Mapped<B, M>
 where
-    B: BlackBox,
+    B: OutputOracle,
     M: FnMut(&Zp64, &[Element], Option<Element>) -> Option<Element>,
 {
     fn new(inner: B, map: M) -> Self {
@@ -3423,9 +3992,9 @@ where
     }
 }
 
-impl<B, M> BlackBox for Mapped<B, M>
+impl<B, M> OutputOracle for Mapped<B, M>
 where
-    B: BlackBox,
+    B: OutputOracle,
     M: FnMut(&Zp64, &[Element], Option<Element>) -> Option<Element>,
 {
     fn value(

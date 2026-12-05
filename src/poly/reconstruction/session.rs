@@ -27,9 +27,9 @@
 //!   outputs have announced (see [`Announced`]) and not used yet, and
 //!   evaluates every one of them before the phase ends. Two drivers evaluate
 //!   its points: [`BatchedOracle`](super::store::BatchedOracle) serves a
-//!   [`batched`] oracle, and evaluates a point without an answer in one batch
-//!   with every announced point that waits; the pool of `parallel.rs` serves
-//!   a per-point oracle with [`Reconstructor::cores`] above one, and
+//!   [`BlackBox::batched`] oracle, and evaluates a point without an answer in
+//!   one batch with every announced point that waits; the pool of `parallel.rs`
+//!   serves a per-point oracle with [`Reconstructor::cores`] above one, and
 //!   evaluates the points on worker threads, each with a clone of the
 //!   oracle, while the output that waits for one of them blocks. With
 //!   several outputs and cores, both run the outputs of a phase on lanes of
@@ -177,7 +177,7 @@ impl<'a> OutputValues<'a> {
     }
 }
 
-impl BlackBox for OutputValues<'_> {
+impl OutputOracle for OutputValues<'_> {
     fn value(
         &mut self,
         field: &Zp64,

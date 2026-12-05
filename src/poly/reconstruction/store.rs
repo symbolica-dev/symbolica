@@ -1,9 +1,9 @@
 //! The points of the current prime of a session that evaluates points ahead
 //! of the requests: a [`Store`] of the points that outputs request and
 //! announce and of the answers of the oracle at them, and
-//! [`BatchedOracle`], the driver of the store for a [`batched`] oracle, which
-//! runs the functions of a phase in turn on the calling thread, or with
-//! several cores on lanes of their own while the calling thread evaluates
+//! [`BatchedOracle`], the driver of the store for a [`BlackBox::batched`]
+//! oracle, which runs the functions of a phase in turn on the calling thread,
+//! or with several cores on lanes of their own while the calling thread evaluates
 //! their batches. The pool of threads of `parallel.rs` is the driver for a
 //! per-point oracle on several cores.
 use super::parallel::Inherited;
@@ -584,9 +584,9 @@ fn evaluate(store: &mut Store, oracle: &mut impl FnMut(&Batch<'_>) -> Vec<Answer
     Ok(())
 }
 
-/// The oracle of a call with a [`batched`] oracle, of one output or several:
-/// a [`Store`] of the points of the current prime, whose waiting points the
-/// batched oracle evaluates, always on the calling thread.
+/// The oracle of a call with a [`BlackBox::batched`] oracle, of one output or
+/// several: a [`Store`] of the points of the current prime, whose waiting
+/// points the batched oracle evaluates, always on the calling thread.
 ///
 /// On one lane, the batch for a request holds the requested point, the only
 /// [`Priority::Blocking`] one, and every announced point that waits, in the

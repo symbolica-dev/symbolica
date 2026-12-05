@@ -6,7 +6,7 @@
 //! A per-point black box needs the GIL for every call, so it cannot run on
 //! other threads: it is called on this thread, one point at a time, through
 //! the serial entry points of [`Reconstructor`]. A batch black box
-//! (`batch=True`) is called through [`batched`]: the reconstruction runs
+//! (`batch=True`) is called through [`BlackBox::batched`]: the reconstruction runs
 //! without the GIL and takes it again for each batch, so that other Python
 //! threads, such as those that feed a process pool, run in the meantime.
 
@@ -18,8 +18,8 @@ use super::*;
 use crate::{
     domains::{EuclideanDomain, finite_field::FiniteFieldElement},
     poly::reconstruction::{
-        Batch, Lookahead, OracleValue, ReconstructionError, ReconstructionMethod,
-        ReconstructionOutput, ReconstructionStats, Reconstructor, batched,
+        Batch, BlackBox, Lookahead, OracleValue, ReconstructionError, ReconstructionMethod,
+        ReconstructionOutput, ReconstructionStats, Reconstructor,
     },
     utils::resources::ResourceLimits,
 };
@@ -515,7 +515,7 @@ where
         let black_box = black_box.clone().unbind();
         let mut failure = None;
         let result = py.detach(|| {
-            reconstructor.reconstruct(batched(|batch: &Batch<'_>| {
+            reconstructor.reconstruct(BlackBox::batched(|batch: &Batch<'_>| {
                 Python::attach(|py| {
                     evaluate_batch(
                         py,
@@ -576,7 +576,7 @@ where
         let black_box = black_box.clone().unbind();
         let mut failure = None;
         let result = py.detach(|| {
-            reconstructor.reconstruct_multiple(batched(|batch: &Batch<'_>| {
+            reconstructor.reconstruct_multiple(BlackBox::batched(|batch: &Batch<'_>| {
                 Python::attach(|py| {
                     evaluate_batch(
                         py,
@@ -875,6 +875,30 @@ evaluated ahead that the reconstruction may then not use; an exception
 there ends the call all the same, so return None at a pole
 instead of raising, for example instead of letting `pow(den, -1, prime)`
 raise ValueError. Ctrl-C interrupts the reconstruction between two calls.
+
+The primes come one at a time, and the black box is never called at an
+earlier prime again. To prepare data once per prime, such as its inputs
+reduced modulo the prime, cache a function of the prime with
+`functools.lru_cache(maxsize=1)`, which keeps the data of the current prime
+only:
+
+    from functools import lru_cache
+
+    @lru_cache(maxsize=1)
+    def setup(prime):
+        ...  # the inputs modulo prime, or None if they do not exist
+
+    def black_box(prime, point):
+        inputs = setup(prime)
+        if inputs is None:
+            raise UnusablePrime
+        ...
+
+With `batch=True`, call it with the prime of the batch. The cache knows only
+the prime: define `setup` next to the call, or call `setup.cache_clear()`
+before it, so that a call at the same prime as an earlier one does not reuse
+the data of other inputs. Return None rather than raise in `setup`, since
+`lru_cache` does not keep an exception and would run `setup` again.
 "#
     };
 }

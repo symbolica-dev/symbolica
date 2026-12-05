@@ -245,7 +245,7 @@ pub(super) struct Context<'a> {
     pub(super) field: Zp64,
     /// The zero polynomial in the variables of the reconstruction.
     pub(super) template: Polynomial,
-    pub(super) black_box: &'a mut (dyn BlackBox + 'a),
+    pub(super) black_box: &'a mut (dyn OutputOracle + 'a),
     pub(super) settings: &'a Settings,
     /// The current bound of the adaptive degree search.
     pub(super) degree_bound: u16,
@@ -415,7 +415,7 @@ impl<'a> Context<'a> {
     pub(super) fn new(
         field: Zp64,
         template: Polynomial,
-        black_box: &'a mut (dyn BlackBox + 'a),
+        black_box: &'a mut (dyn OutputOracle + 'a),
         settings: &'a Settings,
         degree_bound: u16,
     ) -> Self {
@@ -1083,7 +1083,7 @@ mod tests {
             ..Default::default()
         };
         reconstructor = reconstructor.resource_limits(limits);
-        let result = reconstructor.reconstruct(batched(|batch| {
+        let result = reconstructor.reconstruct(BlackBox::batched(|batch| {
             let field = batch.field();
             let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {
                 p.map_coeff(|c| c.to_finite_field(field), field.clone())

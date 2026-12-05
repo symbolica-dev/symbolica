@@ -420,7 +420,7 @@ fn collect_phase<T: Send>(
     values: &mut dyn Values,
     new_output: &(dyn Fn(usize) -> Lifting + Sync),
     phase: Phase,
-    step: impl Fn(&mut Lifting, &mut dyn BlackBox) -> Result<T> + Sync,
+    step: impl Fn(&mut Lifting, &mut dyn OutputOracle) -> Result<T> + Sync,
 ) -> Result<Vec<Option<Step<T>>>> {
     let at_points = values.unusable_at_points();
     // The part of each output, and whether it used a point.
