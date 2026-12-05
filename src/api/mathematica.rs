@@ -44,25 +44,24 @@ fn set_options(input_has_rational_numbers: bool, exp_fits_in_u8: bool) {
 
 #[wll::export(name = "SymbolicaSetPolyVariables")]
 fn set_vars(vars: String) {
+    // Create the symbols before locking, so that a failed license check cannot poison the lock.
+    let var_map: Vec<_> = vars.split(',').map(|var| symbol!(var).into()).collect();
+
     let mut symbolica = STATE.write().unwrap();
-
-    let mut var_map = vec![];
-    for var in vars.split(',') {
-        let v = symbol!(var);
-        var_map.push(v.into());
-        symbolica.var_name_map.push(var.into());
-    }
-
+    symbolica
+        .var_name_map
+        .extend(vars.split(',').map(|var| var.into()));
     symbolica.var_map = Arc::new(var_map);
 }
 
 /// Simplify a rational polynomial.
 #[wll::export(name = "SymbolicaSimplify")]
 fn simplify(input: String, prime: i64, explicit_rational_polynomial: bool) -> String {
+    // Parse before locking, so that a failed license check cannot poison the lock.
+    let token = Token::parse(&input, ParseSettings::polynomial()).unwrap();
+
     let mut symbolica = STATE.write().unwrap();
     let symbolica: &mut LocalState = symbolica.borrow_mut();
-
-    let token = Token::parse(&input, ParseSettings::polynomial()).unwrap();
 
     macro_rules! to_rational {
         ($in_field: expr, $exp_size: ty) => {

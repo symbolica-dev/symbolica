@@ -1,7 +1,7 @@
 //! Conventional notation for built-in functions, such as `Γ(z)`, `ψ⁽ⁿ⁾(z)`,
 //! `Liₛ(z)`, `Jₙ(z)`, `|z|` and `z*`, shared by the MathML, LaTeX and Typst
 //! printers. Other symbols keep their names.
-use std::{collections::HashMap, sync::LazyLock};
+use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{atom::Symbol, transcendental};
 
@@ -63,7 +63,11 @@ macro_rules! operator {
     };
 }
 
-static NOTATION: LazyLock<HashMap<Symbol, Notation>> = LazyLock::new(|| {
+// A `OnceLock` rather than a `LazyLock`: if a thread without a Symbolica thread permit
+// builds the table, its panic leaves the table unset instead of poisoning it.
+static NOTATION: OnceLock<HashMap<Symbol, Notation>> = OnceLock::new();
+
+fn build_notation() -> HashMap<Symbol, Notation> {
     use Notation::*;
     use transcendental as t;
     // Uppercase Greek and multi-letter names are upright; single Latin and
@@ -118,9 +122,9 @@ static NOTATION: LazyLock<HashMap<Symbol, Notation>> = LazyLock::new(|| {
         table.insert(dzeta, DerivativeOrder(head("<mi>ζ</mi>", "\\zeta", "zeta")));
     }
     table
-});
+}
 
 /// The conventional notation of a built-in function symbol, if any.
 pub(crate) fn notation(symbol: Symbol) -> Option<Notation> {
-    NOTATION.get(&symbol).copied()
+    NOTATION.get_or_init(build_notation).get(&symbol).copied()
 }
