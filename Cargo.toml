@@ -120,7 +120,7 @@ flint_benchmarks = ["symbolica_benchmarks", "dep:flint3-sys"]
 flint_system_benchmarks = ["flint_benchmarks", "flint3-sys/use-system-libs"]
 
 [dependencies.pyo3]
-features = ["py-clone", "num-complex"]
+features = ["num-complex"]
 optional = true
 version = "0.30"
 

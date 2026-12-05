@@ -65,16 +65,17 @@ def run_isolated(source, failure):
 
 def assert_runs_without_the_gil(call, min_seconds=0.2):
     """Repeat `call` for at least `min_seconds` and check that another Python thread
-    ran during a call, which it can only do if `call` releases the GIL.
+    keeps running during the calls, which it can only do if `call` releases the GIL.
 
-    A call should take a few milliseconds at least, so that the other thread can
-    run several times during it."""
+    A call should take a few milliseconds at least."""
     ticks = []
     done = threading.Event()
 
     def count():
-        while not done.wait(0.0001):
+        # Event.wait has a coarse timeout on the free-threaded build, so sleep.
+        while not done.is_set():
             ticks.append(time.perf_counter())
+            time.sleep(0.0001)
 
     calls = []
     counter = threading.Thread(target=count)
@@ -90,7 +91,8 @@ def assert_runs_without_the_gil(call, min_seconds=0.2):
     finally:
         done.set()
         counter.join()
-    # If a call holds the GIL, the counter can only record a time inside it when
-    # Python switches threads right before or after it, so once or twice.
-    inside = max(sum(start < t < end for t in ticks) for start, end in calls)
-    assert inside > 5, f"at most {inside} ticks during one of {len(calls)} calls"
+    # The counter ticks every 0.1 ms or so while it can run. If the calls hold the
+    # GIL, it only runs when Python switches threads around a call or when a call
+    # runs Python code, which gives far fewer ticks.
+    inside = sum(any(start < t < end for start, end in calls) for t in ticks)
+    assert inside > 500 * total, f"{inside} ticks during {len(calls)} calls in {total:.3f} s"

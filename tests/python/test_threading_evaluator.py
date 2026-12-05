@@ -125,6 +125,8 @@ def test_jit_python_callback_with_threads():
         f = S("threading_cb_f", eval={"float": lambda args: 2.0 * args[0]})
         ev = (f(x) + x).evaluator([x], jit_compile=True)
         inputs = np.linspace(0.0, 1.0, 50).reshape(50, 1)
+        # Compile before sharing, which free-threaded Python requires.
+        np.testing.assert_allclose(ev.evaluate(inputs), 3.0 * inputs)
         errors = []
 
         def target():
