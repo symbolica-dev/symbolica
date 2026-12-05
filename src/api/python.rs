@@ -1216,14 +1216,35 @@ pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T
 ///
 /// Use [`detach`] instead if `f` may wait for other threads that run Python callbacks.
 pub(crate) fn detach_while_borrowed<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
-    #[cfg(Py_GIL_DISABLED)]
-    {
+    if is_free_threaded_build(py) {
         detach(py, f)
+    } else {
+        f()
     }
-    #[cfg(not(Py_GIL_DISABLED))]
+}
+
+/// Return whether the interpreter is a free-threaded build.
+///
+/// A module built for the free-threaded stable ABI (abi3t) is compiled with
+/// `Py_GIL_DISABLED`, but also loads in interpreters with the GIL, so it asks the
+/// interpreter once.
+fn is_free_threaded_build(py: Python<'_>) -> bool {
+    #[cfg(all(Py_GIL_DISABLED, Py_LIMITED_API))]
+    {
+        static FREE_THREADED: PyOnceLock<bool> = PyOnceLock::new();
+        *FREE_THREADED.get_or_init(py, || {
+            py.import("sysconfig")
+                .and_then(|sysconfig| {
+                    sysconfig.call_method1("get_config_var", ("Py_GIL_DISABLED",))
+                })
+                .and_then(|value| value.is_truthy())
+                .unwrap_or(true)
+        })
+    }
+    #[cfg(not(all(Py_GIL_DISABLED, Py_LIMITED_API)))]
     {
         let _ = py;
-        f()
+        cfg!(Py_GIL_DISABLED)
     }
 }
 
