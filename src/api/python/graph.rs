@@ -358,7 +358,7 @@ mermaid.run({{ querySelector: "#{id_attr}" }}).catch(() => {{}});
             }
         }));
 
-        Ok(py.detach(move || {
+        Ok(detach(py, move || {
             Graph::generate(&external_edges, &vertex_signatures, settings)
                 .unwrap_or_else(|e| e)
                 .into_iter()

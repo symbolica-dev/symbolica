@@ -100,7 +100,9 @@ use crate::{
         PatternAtomTreeIterator, PatternRestriction, Relation, ReplaceIterator, ReplaceSettings,
         ReplaceWith, Replacement, WildcardRestriction,
     },
-    license::{LicenseManager, UnlockClaims, bypass_license_check_internal},
+    license::{
+        InheritedLibraryUnlock, LicenseManager, UnlockClaims, bypass_license_check_internal,
+    },
     numerical_integration::{ContinuousGrid, DiscreteGrid, Grid, MonteCarloRng, Probe, Sample},
     parser::{ParseMode, ParseSettings, Token},
     poly::{
@@ -1171,6 +1173,20 @@ pub(crate) fn has_library_unlock_frame() -> bool {
 /// Capture the live license backing an authorized frame on the current Python call stack.
 pub(crate) fn library_unlock_frame_license() -> Option<Arc<AtomicBool>> {
     with_library_unlock_frame(Arc::clone)
+}
+
+/// Run `f` detached from the Python interpreter, so that other Python threads can
+/// run, while keeping the library unlock of the calling Python frames.
+///
+/// The unlock is captured before detaching. Otherwise every license check in `f`
+/// would attach again to walk the Python frames. Python callbacks that `f` reaches
+/// attach again by themselves.
+pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
+    let unlock = InheritedLibraryUnlock::capture();
+    py.detach(move || {
+        let _unlock = unlock.activate();
+        f()
+    })
 }
 
 fn validated_library_unlock_caller_globals<'py>(
@@ -2870,6 +2886,43 @@ mod library_registration_tests {
             py.run(c"exercise_inherited_unlock()", Some(&globals), None)?;
             assert!(!enabled.load(Relaxed));
             assert!(library_unlock_frame_license().is_none());
+            REGISTERED_LIBRARY_UNLOCKS
+                .write()
+                .unwrap()
+                .retain(|r| r.claims.package != package);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn detach_keeps_python_frame_license() {
+        use pyo3::types::PyCFunction;
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let mut claims =
+                crate::license::verify_token(crate::license::TEST_UNLOCK_TOKEN).unwrap();
+            claims.package = "symbolica_detach_registration_test".into();
+            let package = claims.package.clone();
+            let globals = PyDict::new(py);
+            register_library_unlock_module(claims, &globals, Arc::new(AtomicBool::new(true)))?;
+
+            let exercise = PyCFunction::new_closure(
+                py,
+                Some(c"exercise_detach"),
+                None,
+                move |args, _| -> PyResult<()> {
+                    let py = args.py();
+                    // A plain detach leaves the unlock to a frame walk that attaches again.
+                    assert!(!py.detach(crate::license::current_thread_is_unlocked));
+                    assert!(detach(py, crate::license::current_thread_is_unlocked));
+                    assert!(!crate::license::current_thread_is_unlocked());
+                    Ok(())
+                },
+            )?;
+            globals.set_item("exercise_detach", exercise)?;
+            py.run(c"exercise_detach()", Some(&globals), None)?;
             REGISTERED_LIBRARY_UNLOCKS
                 .write()
                 .unwrap()

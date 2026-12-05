@@ -3,7 +3,6 @@ use super::*;
 use crate::evaluate::{CompiledCode, ExportedCode};
 use crate::evaluate::{ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy};
 use crate::state::StateMap;
-use pyo3::marker::Ungil;
 
 // A saved evaluator starts with the magic, a version byte, and a native code generation flag.
 // Version 1 is followed by the state. Version 2 is followed by a flag that says whether the
@@ -1014,8 +1013,8 @@ impl PythonExpressionEvaluator {
 /// row, releasing and reacquiring the GIL costs more than the evaluation.
 ///
 /// Python callbacks that `f` reaches attach again by themselves.
-fn detach_for_batch<T: Ungil>(py: Python<'_>, n_inputs: usize, f: impl Ungil + FnOnce() -> T) -> T {
-    if n_inputs > 1 { py.detach(f) } else { f() }
+fn detach_for_batch<T: Send>(py: Python<'_>, n_inputs: usize, f: impl Send + FnOnce() -> T) -> T {
+    if n_inputs > 1 { detach(py, f) } else { f() }
 }
 
 /// Compile exported code and load the library without the GIL, as compilers can
@@ -1032,7 +1031,7 @@ where
     ExportedCode<T>: Send,
     T::Evaluator: Send,
 {
-    py.detach(move || {
+    detach(py, move || {
         let compiled = code
             .compile(library_name, options)
             .map_err(|e| exceptions::PyValueError::new_err(format!("Compilation error: {}", e)))?;
@@ -1504,7 +1503,7 @@ impl PythonExpressionEvaluator {
                     exceptions::PyValueError::new_err("Failed to convert output to slice")
                 })?;
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                py.detach(|| eval.batch_evaluate(args, out_slice, n_inputs));
+                detach(py, || eval.batch_evaluate(args, out_slice, n_inputs));
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     eval.evaluate(
@@ -1678,7 +1677,7 @@ impl PythonExpressionEvaluator {
                 };
 
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                py.detach(|| eval.batch_evaluate(sc, os, n_inputs));
+                detach(py, || eval.batch_evaluate(sc, os, n_inputs));
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     let sc = unsafe {
@@ -3022,7 +3021,7 @@ impl PythonCompiledCudaRealExpressionEvaluator {
             exceptions::PyValueError::new_err("Failed to convert output to slice")
         })?;
         let eval = &mut self.eval;
-        py.detach(|| eval.evaluate(args, out_slice))
+        detach(py, || eval.evaluate(args, out_slice))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
@@ -3123,7 +3122,7 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         };
 
         let eval = &mut self.eval;
-        py.detach(|| eval.evaluate(sc, os))
+        detach(py, || eval.evaluate(sc, os))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
