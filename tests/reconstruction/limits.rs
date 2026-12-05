@@ -9,6 +9,14 @@ fn unexpected(_: &Zp64, _: &[Element]) -> Option<Element> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TestOracleError(&'static str);
 
+/// `expression` with integer coefficients in `vars`, as a denominator hint.
+fn hint(
+    vars: &Arc<Vec<PolyVariable>>,
+    expression: &str,
+) -> MultivariatePolynomial<IntegerRing, u16> {
+    parse!(expression).to_polynomial(&Z, vars.clone())
+}
+
 /// Reconstruct a `T` from [`unexpected`], and return the error if any.
 fn outcome<T: ReconstructionOutput>(
     settings: &Settings,
@@ -200,6 +208,18 @@ fn limits_end_the_search_with_typed_errors() {
         let error = run(&ratio(&n, &d), &limited).0;
         assert_eq!(error, ReconstructionError::AttemptLimit, "{method:?}");
     }
+    // So does the oracle of a function with denominator hints, which wraps
+    // the caller's.
+    let calls = Calls::new();
+    let hinted = settings()
+        .max_probes(5)
+        .denominator_hint(hint(&x, "x+1"), 2);
+    let (result, stats) = try_reconstruct::<Fraction, _>(&hinted, &field, x.clone(), |f, p| {
+        count(&calls, 5);
+        ratio(&n, &d)(f, p)
+    });
+    assert_eq!(result.unwrap_err(), ReconstructionError::ProbeLimit);
+    assert_eq!((stats.probes, calls.get()), (5, 5));
     // Automatic selection in several variables stops at the probe limit as
     // well: see `strategies::automatic_selects_the_expected_method`.
     // The degree of monomial factors removed by pruned Cuyt–Lee counts.
@@ -296,6 +316,20 @@ fn oracles_beyond_the_degree_bound_end_the_search() {
     // Without a cap, the refuted attempts widen the box until it fits.
     let stats = assert_reconstructs(&poly(&field, &x, "x^200"), x200, &bma);
     assert_eq!(stats.attempts, 5);
+    // A rational output with hints that miss a factor of the denominator is
+    // no polynomial times the hints, and fails in the same way.
+    let (one, den) = (poly(&field, &x, "1"), poly(&field, &x, "(x+1)^2*(x+2)"));
+    let hinted = bma
+        .clone()
+        .max_degree(8)
+        .denominator_hint(hint(&x, "x+1"), 2);
+    let calls = Calls::new();
+    let (result, stats) = try_reconstruct::<Fraction, _>(&hinted, &field, x.clone(), |f, p| {
+        count(&calls, 10_000);
+        ratio(&one, &den)(f, p)
+    });
+    assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);
+    assert_eq!(stats.probes, calls.get());
     // An explicit box is never widened: `PolynomialBma` ends after one round of
     // four attempts with at most `2 * 4 + 3` samples each.
     let calls = Calls::new();
@@ -423,30 +457,6 @@ fn limits_over_q_count_all_primes() {
 
 #[test]
 fn the_degree_bound_adapts_and_unreached_limits_change_nothing() {
-    let field = Zp64::new(1_000_003);
-    let x = vars(&["x"]);
-    let (n, d) = (poly(&field, &x, "x^7+3*x+1"), poly(&field, &x, "x+7"));
-    let expected = fraction(&n, &d);
-    // An initial degree bound below the degree is widened.
-    let low = settings().method(BalancedZippel).initial_degree_bound(1);
-    let stats = assert_reconstructs(&expected, ratio(&n, &d), &low);
-    assert!(stats.attempts > 1);
-    let unreached = low.max_probes(usize::MAX).max_attempts(usize::MAX);
-    assert_eq!(
-        assert_reconstructs(&expected, ratio(&n, &d), &unreached),
-        stats
-    );
-    // A prime too small for the default initial degree bound clamps it, and
-    // `max_primes` is ignored over Z_p.
-    let field = Zp64::new(1009);
-    for method in [Automatic, BalancedZippel] {
-        let settings = settings().method(method).max_primes(1);
-        assert_reconstructs_ratio(&field, &x, "x+1", "x+2", &settings);
-    }
-}
-
-#[test]
-fn a_slice_beyond_the_degree_bound_widens_it_at_the_same_points() {
     // A slice of higher degree than the bound doubles the bound at once, and
     // the attempt is repeated at the same anchors. Its lines continue from the
     // cached oracle values, so a low initial bound costs no extra probes.
@@ -467,6 +477,27 @@ fn a_slice_beyond_the_degree_bound_widens_it_at_the_same_points() {
             assert_eq!((low.attempts, high.attempts), (3, 1), "{case}");
             assert_eq!(low.probes, high.probes, "{case}");
         }
+    }
+    // An initial degree bound far below the degree is widened as well, and
+    // limits that are not reached change nothing.
+    let field = Zp64::new(1_000_003);
+    let x = vars(&["x"]);
+    let (n, d) = (poly(&field, &x, "x^7+3*x+1"), poly(&field, &x, "x+7"));
+    let expected = fraction(&n, &d);
+    let low = settings().method(BalancedZippel).initial_degree_bound(1);
+    let stats = assert_reconstructs(&expected, ratio(&n, &d), &low);
+    assert!(stats.attempts > 1);
+    let unreached = low.max_probes(usize::MAX).max_attempts(usize::MAX);
+    assert_eq!(
+        assert_reconstructs(&expected, ratio(&n, &d), &unreached),
+        stats
+    );
+    // A prime too small for the default initial degree bound clamps it, and
+    // `max_primes` is ignored over Z_p.
+    let field = Zp64::new(1009);
+    for method in [Automatic, BalancedZippel] {
+        let settings = settings().method(method).max_primes(1);
+        assert_reconstructs_ratio(&field, &x, "x+1", "x+2", &settings);
     }
 }
 
@@ -501,31 +532,35 @@ fn oracles_may_return_options_or_results() {
 #[test]
 fn oracle_errors_end_the_call() {
     fn check<E: Clone + std::fmt::Debug + PartialEq + Send + Sync>(error: E) {
-        let field = Zp64::new(1_000_003);
-        let mut calls = 0;
-        let (result, stats) =
-            try_reconstruct::<Fraction, _>(&settings(), &field, vars(&["x"]), |_, _| {
-                calls += 1;
-                Err::<Option<_>, _>(error.clone())
-            });
-        assert_eq!(
-            result.unwrap_err(),
-            ReconstructionError::Oracle(error.clone())
-        );
-        assert_eq!(calls, 1);
-        assert_eq!((stats.probes, stats.primes), (1, 1));
-        let mut calls = 0;
-        let (result, stats) =
-            try_reconstruct::<QFraction, _>(&settings(), &Z, vars(&["x"]), |_, _| {
-                calls += 1;
-                Err::<Option<_>, _>(error.clone())
-            });
-        assert_eq!(
-            result.unwrap_err(),
-            ReconstructionError::Oracle(error.clone())
-        );
-        assert_eq!(calls, 1);
-        assert_eq!((stats.probes, stats.primes), (1, 1));
+        let x = vars(&["x"]);
+        // Also with a denominator hint, whose oracle wraps the caller's.
+        for settings in [settings(), settings().denominator_hint(hint(&x, "x+1"), 2)] {
+            let field = Zp64::new(1_000_003);
+            let mut calls = 0;
+            let (result, stats) =
+                try_reconstruct::<Fraction, _>(&settings, &field, x.clone(), |_, _| {
+                    calls += 1;
+                    Err::<Option<_>, _>(error.clone())
+                });
+            assert_eq!(
+                result.unwrap_err(),
+                ReconstructionError::Oracle(error.clone())
+            );
+            assert_eq!(calls, 1);
+            assert_eq!((stats.probes, stats.primes), (1, 1));
+            let mut calls = 0;
+            let (result, stats) =
+                try_reconstruct::<QFraction, _>(&settings, &Z, x.clone(), |_, _| {
+                    calls += 1;
+                    Err::<Option<_>, _>(error.clone())
+                });
+            assert_eq!(
+                result.unwrap_err(),
+                ReconstructionError::Oracle(error.clone())
+            );
+            assert_eq!(calls, 1);
+            assert_eq!((stats.probes, stats.primes), (1, 1));
+        }
     }
     check(TestOracleError("no value"));
     // Errors that look like internal signals are returned unchanged as well.

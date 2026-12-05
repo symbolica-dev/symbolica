@@ -443,14 +443,18 @@ impl Store {
     /// reports the error of the lowest output that fails, the one that would
     /// fail first if the outputs ran in turn: the lower outputs go on, and
     /// may still fail, while the higher ones stop (see `run_phase`). Their
-    /// requests fail with [`Error::Stopped`] from now on, and the points
-    /// that only they asked for are dropped.
+    /// requests fail with [`Error::Stopped`] from now on, and their pending
+    /// points are dropped.
     pub(super) fn fail_from(&mut self, output: usize) {
         if self.floor.is_some_and(|floor| floor <= output) {
             return;
         }
         self.floor = Some(output);
-        // The key of a point names the lowest output that asked for it.
+        // The key of a point names the output of its most urgent ask, which
+        // need not be the lowest output that asked for it: a point that a
+        // lower output announced and a higher one then waited for is dropped
+        // too. The session ends with an error anyway, and the lower output
+        // queues the point again if it asks for it, so nothing waits forever.
         let entries = &mut self.entries;
         self.pending.retain(|&(_, asked, _), point| {
             let keep = asked < output;
@@ -730,8 +734,16 @@ where
         self.store.forget();
     }
 
+    /// One lane once the oracle has told that there is one output: a lane
+    /// thread would form the same batches, so the phase runs on this thread
+    /// and saves starting one. Before that, the first phase may still need
+    /// all lanes.
     fn lanes(&self) -> usize {
-        self.lanes
+        if self.store.outputs() == Some(1) {
+            1
+        } else {
+            self.lanes
+        }
     }
 
     /// The lanes are threads of their own, also lane 0, and this thread

@@ -565,6 +565,46 @@ fn zero_and_constant_functions_cost_at_most_one_check() {
     }
 }
 
+/// Reconstruct `functions` over Q with `settings` from an oracle that
+/// declares the primes `rejected` unusable: together, in both orders, and
+/// each alone. Check that each function has the result and does the work it
+/// has alone, and return the results.
+#[track_caller]
+fn assert_as_alone_over_q(
+    settings: &Settings,
+    vars: &Arc<Vec<PolyVariable>>,
+    functions: &[QFraction],
+    rejected: &[u64],
+) -> Vec<Result<QFraction, ReconstructionError>> {
+    let call = |order: &[usize]| {
+        let chosen: Vec<QFraction> = order.iter().map(|&i| functions[i].clone()).collect();
+        let mut reconstructor = settings.reconstructor::<QFraction>(&Z, vars.clone());
+        let results = reconstructor
+            .reconstruct_multiple(|field, x| {
+                if rejected.contains(&field.get_prime()) {
+                    return OracleValue::UnusablePrime;
+                }
+                OracleValue::Value(q_values_of(&chosen, field, x))
+            })
+            .unwrap();
+        (results, reconstructor.output_stats().to_vec())
+    };
+    let order: Vec<usize> = (0..functions.len()).collect();
+    let (results, stats) = call(&order);
+    for i in order.iter().copied() {
+        let (single, single_stats) = call(&[i]);
+        assert_eq!(results[i], single[0], "function {i}");
+        assert_eq!(stats[i], single_stats[0], "function {i}");
+    }
+    let reversed: Vec<usize> = order.iter().rev().copied().collect();
+    let (mut results_reversed, mut stats_reversed) = call(&reversed);
+    results_reversed.reverse();
+    stats_reversed.reverse();
+    assert_eq!(results_reversed, results);
+    assert_eq!(stats_reversed, stats);
+    results
+}
+
 #[test]
 fn unusable_primes_are_skipped_for_every_function() {
     let xy = vars(&["x", "y"]);
@@ -686,52 +726,10 @@ fn unusable_primes_are_skipped_for_every_function() {
     });
     assert_eq!(result.as_ref(), Ok(&functions[0]));
     assert_eq!(together.output_stats()[0], *single.stats());
-}
 
-/// Reconstruct `functions` over Q with `settings` from an oracle that
-/// declares the primes `rejected` unusable: together, in both orders, and
-/// each alone. Check that each function has the result and does the work it
-/// has alone, and return the results.
-#[track_caller]
-fn assert_as_alone_over_q(
-    settings: &Settings,
-    vars: &Arc<Vec<PolyVariable>>,
-    functions: &[QFraction],
-    rejected: &[u64],
-) -> Vec<Result<QFraction, ReconstructionError>> {
-    let call = |order: &[usize]| {
-        let chosen: Vec<QFraction> = order.iter().map(|&i| functions[i].clone()).collect();
-        let mut reconstructor = settings.reconstructor::<QFraction>(&Z, vars.clone());
-        let results = reconstructor
-            .reconstruct_multiple(|field, x| {
-                if rejected.contains(&field.get_prime()) {
-                    return OracleValue::UnusablePrime;
-                }
-                OracleValue::Value(q_values_of(&chosen, field, x))
-            })
-            .unwrap();
-        (results, reconstructor.output_stats().to_vec())
-    };
-    let order: Vec<usize> = (0..functions.len()).collect();
-    let (results, stats) = call(&order);
-    for i in order.iter().copied() {
-        let (single, single_stats) = call(&[i]);
-        assert_eq!(results[i], single[0], "function {i}");
-        assert_eq!(stats[i], single_stats[0], "function {i}");
-    }
-    let reversed: Vec<usize> = order.iter().rev().copied().collect();
-    let (mut results_reversed, mut stats_reversed) = call(&reversed);
-    results_reversed.reverse();
-    stats_reversed.reverse();
-    assert_eq!(results_reversed, results);
-    assert_eq!(stats_reversed, stats);
-    results
-}
-
-#[test]
-fn each_function_meets_the_unusable_primes_it_meets_alone() {
+    // Each function meets the unusable primes that it meets alone.
     let xyz = vars(&["x", "y", "z"]);
-    let settings = settings().method(BalancedZippel);
+    let balanced = settings().method(BalancedZippel);
     // The image and verification primes of `BalancedZippel`, in order.
     let images: Vec<u64> = PrimeIteratorU64::new(1 << 61).take(8).collect();
     let checks: Vec<u64> = PrimeIteratorU64::new(1 << 62).take(8).collect();
@@ -746,7 +744,7 @@ fn each_function_meets_the_unusable_primes_it_meets_alone() {
     // also when the other function finds q_2 unusable.
     let undecided = q_fraction(&xyz, &format!("x/{}+y+1", checks[1]), "1");
     let results = assert_as_alone_over_q(
-        &settings,
+        &balanced,
         &xyz,
         &[undecided.clone(), big.clone()],
         &checks[1..2],
@@ -759,7 +757,7 @@ fn each_function_meets_the_unusable_primes_it_meets_alone() {
     // together, when the call meets more in a row.
     let small = q_fraction(&xyz, "x+2*y", "3+z");
     let rejected: Vec<u64> = checks[..7].iter().chain(&images[1..8]).copied().collect();
-    let results = assert_as_alone_over_q(&settings, &xyz, &[small.clone(), big.clone()], &rejected);
+    let results = assert_as_alone_over_q(&balanced, &xyz, &[small.clone(), big.clone()], &rejected);
     assert_eq!(results, [Ok(small), Ok(big)]);
 
     // An unusable first prime, before the first value vector: the functions
@@ -768,7 +766,7 @@ fn each_function_meets_the_unusable_primes_it_meets_alone() {
         q_fraction(&xyz, "3*x^2+y/7", "x-2*y+5"),
         q_fraction(&xyz, "x+1", "y^2+3*z"),
     ];
-    let results = assert_as_alone_over_q(&settings, &xyz, &functions, &images[..1]);
+    let results = assert_as_alone_over_q(&balanced, &xyz, &functions, &images[..1]);
     assert_eq!(results, functions.map(Ok));
 }
 

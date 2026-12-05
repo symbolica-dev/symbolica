@@ -98,6 +98,9 @@ impl Context<'_> {
                 let line = LineSamples::new(self, along(point, last));
                 self.announce_line(&line, 0, samples, Hook::SelectionSlices);
             }
+            // Unless the slices predict a separated function, the survey
+            // below reads a slice along every other variable at the anchor.
+            self.hoist_lines((0..last).map(|v| along(&anchor, v)), Hook::SelectionSlices);
         }
         let slice = self.thiele(last, |t| {
             let mut p = anchor.clone();

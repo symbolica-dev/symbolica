@@ -1,5 +1,6 @@
-//! The output types: factorized denominators, polynomials and exponent types,
-//! and the associated functions `reconstruct` of the output types.
+//! The output types: factorized denominators, also with denominator hints,
+//! polynomials and exponent types, and the associated functions `reconstruct`
+//! of the output types.
 use crate::common::*;
 
 type Factorized = FactorizedRationalPolynomial<Zp64, u16>;
@@ -70,9 +71,19 @@ fn assert_uses_the_default_settings<T: ReconstructionOutput + PartialEq + std::f
 
 #[test]
 fn factorized_outputs_equal_the_rational_ones() {
+    let xy = vars(&["x", "y"]);
+    // Denominator hints that are partial, too high or wrong for each function
+    // change neither the factors nor their multiplicities.
+    let hinted = [("x+1", 3), ("x*y+3", 1), ("y-7", 1)].into_iter().fold(
+        settings(),
+        |settings, (factor, power)| {
+            let factor: MultivariatePolynomial<IntegerRing, u16> =
+                parse!(factor).to_polynomial(&Z, xy.clone());
+            settings.denominator_hint(factor, power)
+        },
+    );
     // Over Z_p.
     let field = field();
-    let xy = vars(&["x", "y"]);
     // (numerator, denominator, multiplicities of the denominator factors)
     for (num, den, powers) in [
         ("x^2+y", "(x+1)^2*(x*y+3)*(y-2)", &[1, 1, 2][..]),
@@ -87,6 +98,8 @@ fn factorized_outputs_equal_the_rational_ones() {
         assert_eq!(factorized.to_rational_polynomial(), rational, "{num}/{den}");
         assert_eq!(multiplicities(&factorized), powers, "{factorized}");
         assert_eq!(factorized_stats, stats);
+        let (with_hints, _) = reconstruct_as::<Factorized>(&field, &xy, ratio(&n, &d), &hinted);
+        assert_eq!(with_hints, factorized, "{num}/{den}");
         if n.is_zero() {
             // The canonical zero.
             assert_eq!(factorized, Factorized::new(&field, xy.clone()));
@@ -96,6 +109,7 @@ fn factorized_outputs_equal_the_rational_ones() {
     // Over Q.
     for (num, den, powers) in [
         ("x/3+y", "(2*x+1)^2*(x*y+3)", &[1, 2][..]),
+        ("x+1", "(x*y+3)*(y-7)", &[1, 1]),
         ("(10^30+7)*x+y/5", "1", &[]),
     ] {
         let expected = q_fraction(&xy, num, den);
@@ -105,6 +119,9 @@ fn factorized_outputs_equal_the_rational_ones() {
         assert_eq!(factorized.to_rational_polynomial(), expected, "{num}/{den}");
         assert_eq!(multiplicities(&factorized), powers, "{factorized}");
         assert_eq!((factorized_stats, factorized_calls), rational);
+        let (with_hints, _, _) =
+            reconstruct_over_q_as::<QFactorized>(&Z, &xy, q_oracle(&expected), &hinted);
+        assert_eq!(with_hints, factorized, "{num}/{den}");
     }
 }
 

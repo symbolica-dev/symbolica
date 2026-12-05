@@ -13,9 +13,7 @@ use std::{
     thread::{self, ThreadId},
     time::Instant,
 };
-use symbolica::poly::reconstruction::{
-    Batch, OracleValue, Priority, batched, debug_stranded_points,
-};
+use symbolica::poly::reconstruction::{Batch, OracleValue, Priority, batched};
 
 /// The value of a per-point oracle, in the form that takes every answer.
 type Value<E> = Result<OracleValue<Element>, E>;
@@ -566,90 +564,6 @@ fn settings_of_threads_are_validated() {
     let one = reconstruct(&field, &x, ratio(&n, &d), &settings());
     let many = reconstruct(&field, &x, ratio(&n, &d), &settings().cores(64));
     assert_eq!(one, many);
-}
-
-#[test]
-fn every_hook_announces_only_points_that_successful_work_reads() {
-    // The counts are per thread and start at the last read.
-    let _ = debug_stranded_points();
-    let field = field();
-    let xyz = vars(&["x", "y", "z"]);
-    let (n, d) = (
-        poly(&field, &xyz, "x^3*y+3*y*z-1"),
-        poly(&field, &xyz, "(x+y+1)^2*(x*z+5)"),
-    );
-    for method in [
-        Automatic,
-        HuMonagan,
-        CuytLee,
-        CuytLeePruned,
-        BalancedZippel,
-        BalancedZippelSeparated,
-    ] {
-        let reconstructor = settings().method(method).reconstructor(&field, xyz.clone());
-        let run = in_batches::<Fraction, _>(reconstructor, &zp_value(&n, &d));
-        assert_eq!(run.result, Ok(fraction(&n, &d)), "{method:?}");
-    }
-    let (p, one) = (
-        poly(&field, &xyz, "x^20*y+3*z^7+x*y*z"),
-        poly(&field, &xyz, "1"),
-    );
-    let reconstructor = settings()
-        .method(PolynomialBma)
-        .reconstructor(&field, xyz.clone());
-    assert_eq!(
-        in_batches(reconstructor, &zp_value(&p, &one)).result,
-        Ok(p.clone())
-    );
-    // Two slices along `z` share the factor `z^2+z+7`, which `Automatic`
-    // divides out of the oracle before balanced Zippel.
-    let (n, d) = (
-        poly(&field, &xyz, "x^2*y+y*z+3"),
-        poly(&field, &xyz, "(z^2+z+7)*(x+2*y+z+1)"),
-    );
-    let reconstructor = settings().reconstructor(&field, xyz.clone());
-    let run = in_batches::<Fraction, _>(reconstructor, &zp_value(&n, &d));
-    assert_eq!(run.result, Ok(fraction(&n, &d)));
-    // Over Q, the images after the first reuse the support.
-    let xy = vars(&["x", "y"]);
-    let f = q_fraction(&xy, "123456789012345678901/7*x^3+y", "(x+y+3)*(2*x-5)");
-    let run = in_batches(
-        settings().reconstructor::<QFraction>(&Z, xy.clone()),
-        &q_value(&f),
-    );
-    assert_eq!(run.result, Ok(f));
-    assert!(run.stats.support_reuses >= 1, "{:?}", run.stats);
-
-    let counts = debug_stranded_points();
-    for (hook, _, in_success, _) in &counts {
-        assert_eq!(*in_success, 0, "{hook}: {counts:?}");
-    }
-    // Release builds do not count. The hooks of the samples of one row or
-    // line come after those that announce the whole step, which have named
-    // the same points already.
-    if cfg!(debug_assertions) {
-        let announcing: HashSet<_> = counts
-            .iter()
-            .filter(|(_, announced, _, _)| *announced > 0)
-            .map(|(hook, _, _, _)| *hook)
-            .collect();
-        for hook in [
-            "check",
-            "thiele",
-            "balanced_rows",
-            "cuyt_lee_slices",
-            "origin",
-            "zippel",
-            "bma_horizon",
-            "verify_active",
-            "hu_monagan_rows",
-            "selection_slices",
-            "factored",
-            "support_reuse",
-        ] {
-            assert!(announcing.contains(hook), "{hook}: {counts:?}");
-        }
-    }
 }
 
 /// Whether `cores` threads evaluate a per-point oracle: without a license
@@ -1837,4 +1751,73 @@ fn a_time_limit_stops_every_lane() {
         );
         assert!(elapsed < limit + Duration::from_secs(2), "{elapsed:?}");
     }
+}
+
+/// Check that `settings` with [`Lookahead::Speculative`] gives the result and
+/// does the work of the per-point oracle, with speculative points after the
+/// required ones in fewer batches than with [`Lookahead::Certain`], also when
+/// the batched oracle leaves them out, and on threads.
+#[track_caller]
+fn assert_same_work_with_speculation<T: ReconstructionOutput + PartialEq + std::fmt::Debug>(
+    settings: &Settings,
+    ring: &T::Ring,
+    vars: &Arc<Vec<PolyVariable>>,
+    value: &(impl Fn(&Zp64, &[Element]) -> Value<Infallible> + Sync),
+) {
+    let serial = per_point(settings.reconstructor::<T>(ring, vars.clone()), value);
+    assert!(serial.result.is_ok());
+    let certain = in_batches(settings.reconstructor::<T>(ring, vars.clone()), value);
+    let speculative = settings.clone().lookahead(Lookahead::Speculative).cores(4);
+    let ahead = in_batches(speculative.reconstructor::<T>(ring, vars.clone()), value);
+    assert_same_work(&serial, &ahead);
+    assert!(ahead.batches.iter().any(|b| b.required < b.points.len()));
+    assert!(
+        ahead.stats.batches < certain.stats.batches,
+        "{:?}",
+        ahead.stats
+    );
+    // The speculative points are optional: an oracle that leaves them out
+    // does the same work.
+    let mut answered = Vec::new();
+    let mut reconstructor = speculative.reconstructor::<T>(ring, vars.clone());
+    let result = reconstructor.reconstruct(batched(|batch| {
+        let mut record = Record::of(batch);
+        record.points.truncate(batch.required());
+        record.priorities.truncate(batch.required());
+        answered.push(record);
+        batch
+            .points()
+            .take(batch.required())
+            .map(|p| value(batch.field(), p))
+            .collect::<Vec<_>>()
+    }));
+    assert_same_work(&serial, &Run::new(&reconstructor, result, answered));
+    // Threads take a speculative point only when no other one waits; the
+    // points used and the result stay those of a call on one thread.
+    let (pooled, threads) = on_threads(speculative.reconstructor::<T>(ring, vars.clone()), value);
+    assert_eq!(pooled.result, serial.result);
+    assert_eq!(pooled.output_stats, serial.output_stats);
+    let stats = &pooled.stats;
+    assert_eq!(stats.probes - stats.unused_probes, serial.stats.probes);
+    assert_eq!(stats.probes, pooled.points.len());
+    assert_one_prime_at_a_time(&pooled, &threads);
+}
+
+#[test]
+fn speculative_lookahead_evaluates_more_ahead_for_the_same_work() {
+    // A slice of high degree reads its samples one after another, and only
+    // speculation names more of them than the checks that it still needs;
+    // a long BMA sequence likewise beyond its next possible recovery.
+    let field = field();
+    let x = vars(&["x"]);
+    let (n, d) = (
+        poly(&field, &x, "x^40+3*x^7+1"),
+        poly(&field, &x, "x^9+2*x+5"),
+    );
+    assert_same_work_with_speculation::<Fraction>(&settings(), &field, &x, &zp_value(&n, &d));
+    let xyz = vars(&["x", "y", "z"]);
+    let p = poly(&field, &xyz, "x^20*y+3*z^7+x*y*z+y^9*z^4+2");
+    let one = poly(&field, &xyz, "1");
+    let bma = settings().method(PolynomialBma);
+    assert_same_work_with_speculation::<Poly>(&bma, &field, &xyz, &zp_value(&p, &one));
 }

@@ -17,11 +17,11 @@ use std::{borrow::Cow, cell::Cell, mem};
 pub(super) const DRAWS_PER_SAMPLE: usize = 16;
 
 /// The step of a reconstruction that announces a point (see
-/// [`Context::announce`]). Each announces only points that the function will
-/// ask for unless something fails first; in debug builds each counts the
-/// points that it announced and the function then did not use (see
-/// [`Strands`]), so that a hook that announces more than its step reads shows
-/// up in tests.
+/// [`Context::announce`]). Each announces as certain only points that the
+/// function will ask for unless something fails first; in debug builds each
+/// counts the points that it announced as certain and the function then did
+/// not use (see [`Strands`]), so that a hook that announces more than its step
+/// reads shows up in tests. Speculative points are not counted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hook {
     /// The points of a check of a candidate ([`Context::check_at`]).
@@ -61,7 +61,7 @@ pub(super) enum Hook {
 
 impl Hook {
     /// Every hook, in the order of [`Self::name`] and of the counts of
-    /// [`take_stranded`].
+    /// `take_stranded`.
     const ALL: [Self; 15] = [
         Self::Check,
         Self::DegreeRow,
@@ -80,6 +80,7 @@ impl Hook {
         Self::SupportReuse,
     ];
 
+    #[cfg(test)]
     fn name(self) -> &'static str {
         match self {
             Self::Check => "check",
@@ -154,11 +155,12 @@ pub(super) fn add_stranded(counts: &StrandedCounts) {
     });
 }
 
-/// The points that each hook announced on this thread since the last call
-/// (see `debug_stranded_points`), those that the function did not use in
+/// For the tests of the lookahead: the points that each hook announced on
+/// this thread since the last call, those that the function did not use in
 /// successful work, and those that it did not use, and reset the counts. All
 /// zero in release builds, which do not count.
-pub(super) fn take_stranded() -> Vec<(&'static str, usize, usize, usize)> {
+#[cfg(test)]
+fn take_stranded() -> Vec<(&'static str, usize, usize, usize)> {
     let counts = take_stranded_counts();
     Hook::ALL
         .iter()
@@ -323,21 +325,35 @@ struct Ahead {
     /// Announced and not used by this function yet: queued, or handed to the
     /// session.
     announced: PointSet,
-    /// Announce [`Priority::Speculative`] points too; otherwise they are
-    /// dropped.
-    speculative: bool,
-    /// Debug builds: the hooks of the points in `announced`.
+    /// The points of `announced` that were announced as
+    /// [`Priority::Speculative`] only. A step that later knows that it will
+    /// read one announces it again as certain (see [`Context::announce_raw`]).
+    speculated: PointSet,
+    /// How many points a step that reads an unknown number of samples
+    /// announces as [`Priority::Speculative`] beyond those that it will
+    /// certainly read (see [`Context::speculative_end`]); zero unless the
+    /// lookahead is [`Lookahead::Speculative`].
+    width: u64,
+    /// Debug builds: the hooks of the points in `announced` that were
+    /// announced as certain.
     strands: Strands,
 }
 
 impl Ahead {
-    /// The announcement state of a new context with `lookahead`, or `None`
+    /// The announcement state of a new context with `settings`, or `None`
     /// when nothing is announced.
-    fn new(lookahead: Lookahead) -> Option<Self> {
-        (lookahead != Lookahead::None).then(|| Self {
+    fn new(settings: &Settings) -> Option<Self> {
+        (settings.lookahead != Lookahead::None).then(|| Self {
             queue: Vec::new(),
             announced: PointSet::default(),
-            speculative: lookahead == Lookahead::Speculative,
+            speculated: PointSet::default(),
+            // As many points as the cores can evaluate while the step reads
+            // the next one (see `Lookahead::Speculative`).
+            width: if settings.lookahead == Lookahead::Speculative {
+                settings.cores.max(1) as u64
+            } else {
+                0
+            },
             strands: Strands::default(),
         })
     }
@@ -350,18 +366,23 @@ impl Ahead {
 /// support, at the same prime, or the next phase of a lifting.
 ///
 /// The points handed over but not used count against `max_probes` (see
-/// [`Context::announce`]), so that the points evaluated for one function stay
-/// within its probe limit. Like the probes, the count depends only on the
-/// work of the function, never on when the session evaluates the points.
+/// [`Context::announce`]), so that a function stops announcing once its
+/// probe limit is reached and the points evaluated for it stay within twice
+/// the limit (see `Reconstructor::max_probes`). Like the probes, the count
+/// depends only on the work of the function, never on when the session
+/// evaluates the points.
 #[derive(Default)]
 pub(super) struct Handover {
     /// Raw oracle values by point, in the caller's variable order.
     pub(super) cache: Cache,
     /// Handed to the session at the current prime and not used yet.
     announced: PointSet,
+    /// The points of `announced` that were announced as speculative only.
+    speculated: PointSet,
     /// Handed to the session at earlier primes and never used.
     unused: usize,
-    /// Debug builds: the hooks of the points in `announced`.
+    /// Debug builds: the hooks of the points in `announced` that were
+    /// announced as certain.
     strands: Strands,
 }
 
@@ -421,7 +442,7 @@ impl<'a> Context<'a> {
             swapped_variable: None,
             removed_numerator_factor: None,
             fixed_last_variable: None,
-            ahead: Ahead::new(settings.lookahead),
+            ahead: Ahead::new(settings),
             unused_before: 0,
         }
     }
@@ -433,6 +454,7 @@ impl<'a> Context<'a> {
         self.unused_before = handover.unused;
         if let Some(ahead) = &mut self.ahead {
             ahead.announced = mem::take(&mut handover.announced);
+            ahead.speculated = mem::take(&mut handover.speculated);
             ahead.strands = mem::take(&mut handover.strands);
         }
     }
@@ -446,6 +468,7 @@ impl<'a> Context<'a> {
         handover.unused = self.unused_before;
         if let Some(ahead) = &mut self.ahead {
             handover.announced = mem::take(&mut ahead.announced);
+            handover.speculated = mem::take(&mut ahead.speculated);
             handover.strands = mem::take(&mut ahead.strands);
         }
     }
@@ -686,8 +709,8 @@ impl Context<'_> {
         if let Some(ahead) = &mut self.ahead {
             // The session took the queue; keep the allocation.
             ahead.queue = queue;
-            if consumed {
-                ahead.announced.remove(point.as_ref());
+            if consumed && ahead.announced.remove(point.as_ref()) {
+                ahead.speculated.remove(point.as_ref());
                 ahead.strands.used(&point);
             }
         }
@@ -765,19 +788,31 @@ impl Context<'_> {
 
     /// Announce that the function will ask for the raw value at `point`, in
     /// the variable order of this attempt, like a [`Self::probe_raw`]. Points
-    /// that the function has used or announced already are skipped, and so
-    /// is a point that would take the function's points beyond its probe
-    /// limits: the probes, the points announced and not used, and those of
-    /// earlier phases.
+    /// that the function has used or announced already are skipped, except
+    /// that a point announced as speculative is announced again when it
+    /// becomes certain, so that it moves ahead of the speculative points and
+    /// is evaluated before the phase ends. A point that would take the
+    /// function's points beyond its probe limits is skipped as well: the
+    /// probes, the points announced and not used, speculative ones included,
+    /// and those of earlier phases.
     pub(super) fn announce_raw(&mut self, point: &[Element], priority: Priority, hook: Hook) {
         let point = self.original_point(point);
         let Some(ahead) = &mut self.ahead else {
             return;
         };
-        if (priority == Priority::Speculative && !ahead.speculative)
+        if (priority == Priority::Speculative && ahead.width == 0)
             || self.cache.contains_key(point.as_ref())
-            || ahead.announced.contains(point.as_ref())
         {
+            return;
+        }
+        if ahead.announced.contains(point.as_ref()) {
+            if priority == Priority::Certain && ahead.speculated.remove(point.as_ref()) {
+                ahead.strands.announced(&point, hook);
+                ahead.queue.push(Announced {
+                    point: point.into(),
+                    priority,
+                });
+            }
             return;
         }
         let outstanding = self.stats.probes.saturating_add(ahead.announced.len());
@@ -790,9 +825,28 @@ impl Context<'_> {
             return;
         }
         let point: Box<[Element]> = point.into();
-        ahead.strands.announced(&point, hook);
+        if priority == Priority::Speculative {
+            // A speculative point may well stay unused, which is no error of
+            // the hook (see `Strands`).
+            ahead.speculated.insert(point.clone());
+        } else {
+            ahead.strands.announced(&point, hook);
+        }
         ahead.announced.insert(point.clone());
         ahead.queue.push(Announced { point, priority });
+    }
+
+    /// The end of the samples that a step announces when it has read `read`
+    /// samples of a sequence of at most `limit` and will certainly read those
+    /// before `certain`: with [`Lookahead::Speculative`], as many more as it
+    /// has read, plus one, and at most the speculation width (`cores`) more,
+    /// so that a step of unknown length keeps the cores busy while wasting at
+    /// most about as many points as it reads; otherwise `certain`. A short
+    /// step speculates little, and a long one a fixed number of points.
+    pub(super) fn speculative_end(&self, read: u64, certain: u64, limit: u64) -> u64 {
+        let width = self.ahead.as_ref().map_or(0, |ahead| ahead.width);
+        let ahead = read.saturating_add(1).min(width);
+        certain.max(read.saturating_add(ahead).min(limit))
     }
 
     /// Announce the points `from..` of the stream `key` of a check (see
@@ -845,9 +899,51 @@ impl Context<'_> {
         to: u64,
         hook: Hook,
     ) -> u64 {
+        self.announce_line_as(line, from, to, Priority::Certain, hook)
+    }
+
+    /// Whether the function announces [`Priority::Speculative`] points (see
+    /// [`Lookahead::Speculative`]).
+    pub(super) fn speculating(&self) -> bool {
+        self.ahead.as_ref().is_some_and(|ahead| ahead.width > 0)
+    }
+
+    /// Announce the first samples of the Thiele interpolations along the
+    /// lines `maps`, which a later step of the function may read, as
+    /// [`Priority::Speculative`], so that each starts with its first round of
+    /// samples evaluated while earlier steps run: those that it reads at
+    /// least and one more, at most the speculation width. More would be
+    /// wasted on short slices, and once an interpolation runs it speculates
+    /// itself. `hook` is the step that announces them.
+    pub(super) fn hoist_lines<M: Fn(Element) -> Vec<Element>>(
+        &mut self,
+        maps: impl IntoIterator<Item = M>,
+        hook: Hook,
+    ) {
+        let width = self.ahead.as_ref().map_or(0, |ahead| ahead.width);
+        let first = width.min(self.min_thiele_samples(true) + 1);
+        if first == 0 {
+            return;
+        }
+        for map in maps {
+            let line = LineSamples::new(self, map);
+            self.announce_line_as(&line, 0, first, Priority::Speculative, hook);
+        }
+    }
+
+    /// Announce the samples `from..to` of `line` with `priority`, and return
+    /// `to`. `hook` is the step that announces them.
+    pub(super) fn announce_line_as<M: Fn(Element) -> Vec<Element>>(
+        &mut self,
+        line: &LineSamples<M>,
+        from: u64,
+        to: u64,
+        priority: Priority,
+        hook: Hook,
+    ) -> u64 {
         if self.announcing() {
             for index in from..to {
-                self.announce(&line.point_at(index), Priority::Certain, hook);
+                self.announce(&line.point_at(index), priority, hook);
             }
             self.flush();
         }
@@ -890,9 +986,12 @@ impl Context<'_> {
     /// start of an attempt: they belonged to the work of a failed one.
     pub(super) fn drop_queue(&mut self) {
         if let Some(ahead) = &mut self.ahead {
-            for Announced { point, .. } in ahead.queue.drain(..) {
+            for Announced { point, priority } in ahead.queue.drain(..) {
                 ahead.announced.remove(&point);
-                ahead.strands.abandon(&point);
+                ahead.speculated.remove(&point);
+                if priority == Priority::Certain {
+                    ahead.strands.abandon(&point);
+                }
             }
         }
     }
@@ -958,4 +1057,110 @@ pub(super) enum Verdict {
     Refuted,
     /// The points ran out before enough oracle values were found.
     Undecided,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domains::{
+            finite_field::{SMOOTH_PRIMES, ToFiniteField},
+            rational_polynomial::FromNumeratorAndDenominator,
+        },
+        prelude::*,
+    };
+    use std::{collections::HashSet, result::Result, time::Duration};
+
+    /// `reconstructor` with a batched oracle that answers every point with
+    /// the value of `num / den` modulo the prime of the batch.
+    fn in_batches<T: ReconstructionOutput>(
+        mut reconstructor: Reconstructor<T>,
+        num: &MultivariatePolynomial<IntegerRing, u16>,
+        den: &MultivariatePolynomial<IntegerRing, u16>,
+    ) -> (Result<T, ReconstructionError>, ReconstructionStats) {
+        let limits = ResourceLimits {
+            max_elapsed: Some(Duration::from_secs(60)),
+            ..Default::default()
+        };
+        reconstructor = reconstructor.resource_limits(limits);
+        let result = reconstructor.reconstruct(batched(|batch| {
+            let field = batch.field();
+            let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {
+                p.map_coeff(|c| c.to_finite_field(field), field.clone())
+            };
+            let f = Fraction::from_num_den(image(num), image(den), field, false);
+            batch.points().map(|p| evaluate(&f, p)).collect::<Vec<_>>()
+        }));
+        (result, reconstructor.stats().clone())
+    }
+
+    /// Every hook announces as certain only points that the work which
+    /// succeeds then reads, on every path that announces: the methods over a
+    /// prime field, the factored path of `Automatic` and the reuse of the
+    /// support over Q.
+    #[test]
+    fn every_hook_announces_only_points_that_successful_work_reads() {
+        let _ = take_stranded();
+        let (prime, _, _) = SMOOTH_PRIMES.iter().find(|(p, _, _)| *p > 1 << 61).unwrap();
+        let field = Zp64::new(*prime);
+        let xyz: Arc<Vec<PolyVariable>> =
+            Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let int = |e: &str| parse!(e).to_polynomial::<_, u16>(&Z, xyz.clone());
+        let modp = |e: &str| parse!(e).to_polynomial::<_, u16>(&field, xyz.clone());
+
+        let (n, d) = ("x^3*y+3*y*z-1", "(x+y+1)^2*(x*z+5)");
+        let expected = Fraction::from_num_den(modp(n), modp(d), &field, true);
+        for method in [
+            ReconstructionMethod::Automatic,
+            ReconstructionMethod::HuMonagan,
+            ReconstructionMethod::CuytLee,
+            ReconstructionMethod::CuytLeePruned,
+            ReconstructionMethod::BalancedZippel,
+            ReconstructionMethod::BalancedZippelSeparated,
+        ] {
+            let reconstructor = Reconstructor::<Fraction>::new(&field, xyz.clone()).method(method);
+            let (result, _) = in_batches(reconstructor, &int(n), &int(d));
+            assert_eq!(result, Ok(expected.clone()), "{method:?}");
+        }
+        let p = "x^20*y+3*z^7+x*y*z";
+        let reconstructor = Reconstructor::<Polynomial>::new(&field, xyz.clone())
+            .method(ReconstructionMethod::PolynomialBma);
+        let (result, _) = in_batches(reconstructor, &int(p), &int("1"));
+        assert_eq!(result, Ok(modp(p)));
+        // Two slices along `z` share the factor `z^2+z+7`, which `Automatic`
+        // divides out of the oracle before balanced Zippel.
+        let (n, d) = ("x^2*y+y*z+3", "(z^2+z+7)*(x+2*y+z+1)");
+        let reconstructor = Reconstructor::<Fraction>::new(&field, xyz.clone());
+        let (result, _) = in_batches(reconstructor, &int(n), &int(d));
+        let expected = Fraction::from_num_den(modp(n), modp(d), &field, true);
+        assert_eq!(result, Ok(expected));
+        // Over Q, the images after the first reuse the support.
+        let xy: Arc<Vec<PolyVariable>> = Arc::new(["x", "y"].map(|v| symbol!(v).into()).to_vec());
+        let f = parse!("(123456789012345678901/7*x^3+y)/((x+y+3)*(2*x-5))")
+            .to_rational_polynomial::<_, _, u16>(&Q, &Z, xy.clone());
+        let reconstructor = Reconstructor::<RationalPolynomial<IntegerRing, u16>>::new(&Z, xy);
+        let (result, stats) = in_batches(reconstructor, &f.numerator, &f.denominator);
+        assert_eq!(result, Ok(f));
+        assert!(stats.support_reuses >= 1, "{stats:?}");
+
+        let counts = take_stranded();
+        for (hook, _, in_success, _) in &counts {
+            assert_eq!(*in_success, 0, "{hook}: {counts:?}");
+        }
+        // Release builds do not count. The hooks of the samples of one row or
+        // line come after those that announce the whole step, which have named
+        // the same points already.
+        if cfg!(debug_assertions) {
+            let announcing: HashSet<_> = counts
+                .iter()
+                .filter(|(_, announced, _, _)| *announced > 0)
+                .map(|(hook, _, _, _)| *hook)
+                .collect();
+            for hook in Hook::ALL {
+                let name = hook.name();
+                let follows = matches!(hook, Hook::DegreeRow | Hook::SparseRow | Hook::LineSolve);
+                assert!(follows || announcing.contains(name), "{name}: {counts:?}");
+            }
+        }
+    }
 }

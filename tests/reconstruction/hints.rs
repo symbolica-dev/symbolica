@@ -249,62 +249,8 @@ fn invalid_hints_fail_before_the_oracle_is_called() {
         matches!(result, Err(ReconstructionError::InvalidSettings(_))),
         "{result:?}"
     );
-    // Without hints, a rational output does not take `PolynomialBma`.
-    let result = try_reconstruct::<Fraction, _>(
-        &settings().method(PolynomialBma),
-        &field,
-        x.clone(),
-        unexpected,
-    )
-    .0;
-    assert!(
-        matches!(result, Err(ReconstructionError::InvalidSettings(_))),
-        "{result:?}"
-    );
-}
-
-#[test]
-fn oracle_errors_and_limits_end_a_hinted_call() {
-    #[derive(Clone, Debug, PartialEq)]
-    struct Failed;
-    let x = vars(&["x"]);
-    let settings = hinted(settings(), &x, &[("x+1", 2)]);
-    let small = Zp64::new(1_000_003);
-    let mut calls = 0;
-    let (result, stats) = try_reconstruct::<Fraction, _>(&settings, &small, x.clone(), |_, _| {
-        calls += 1;
-        Err::<Option<_>, _>(Failed)
-    });
-    assert_eq!(result.unwrap_err(), ReconstructionError::Oracle(Failed));
-    assert_eq!((calls, stats.probes, stats.primes), (1, 1, 1));
-    let mut calls = 0;
-    let (result, stats) = try_reconstruct::<QFraction, _>(&settings, &Z, x.clone(), |_, _| {
-        calls += 1;
-        Err::<Option<_>, _>(Failed)
-    });
-    assert_eq!(result.unwrap_err(), ReconstructionError::Oracle(Failed));
-    assert_eq!((calls, stats.probes, stats.primes), (1, 1, 1));
-    // A hinted function that is not a polynomial fails `PolynomialBma` as any
-    // such oracle does.
-    let field = field();
-    let (num, den) = (poly(&field, &x, "1"), poly(&field, &x, "(x+1)^2*(x+2)"));
-    let bma = settings.clone().method(PolynomialBma).max_degree(8);
-    let calls = Calls::new();
-    let (result, stats) = try_reconstruct::<Fraction, _>(&bma, &field, x.clone(), |f, p| {
-        count(&calls, 10_000);
-        ratio(&num, &den)(f, p)
-    });
-    assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);
-    assert_eq!(stats.probes, calls.get());
-    // A probe limit counts the oracle calls.
-    let calls = Calls::new();
-    let (result, stats) =
-        try_reconstruct::<Fraction, _>(&settings.clone().max_probes(5), &field, x, |f, p| {
-            count(&calls, 5);
-            ratio(&num, &den)(f, p)
-        });
-    assert_eq!(result.unwrap_err(), ReconstructionError::ProbeLimit);
-    assert_eq!((stats.probes, calls.get()), (5, 5));
+    // Without hints, a rational output does not take `PolynomialBma`: see
+    // `limits::invalid_settings_are_rejected_before_the_oracle_is_called`.
 }
 
 #[test]
@@ -359,41 +305,6 @@ fn hint_variables_are_matched_by_name() {
     let zyx = vars(&["z", "y", "x"]);
     let settings = settings().denominator_hint(reordered, 2);
     assert_reconstructs_ratio(&field, &zyx, num, den, &settings);
-}
-
-#[test]
-fn factorized_outputs_with_hints_equal_the_unhinted_ones() {
-    let xy = vars(&["x", "y"]);
-    let hints = [("x+1", 3), ("x*y+3", 1), ("y-7", 1)];
-    // Over Z_p.
-    let field = field();
-    let (n, d) = (
-        poly(&field, &xy, "x^2+y"),
-        poly(&field, &xy, "(x+1)^2*(x*y+3)*(y-2)^2"),
-    );
-    let (plain, _) = reconstruct_as::<Factorized>(&field, &xy, ratio(&n, &d), &settings());
-    let (with, _) =
-        reconstruct_as::<Factorized>(&field, &xy, ratio(&n, &d), &hinted(settings(), &xy, &hints));
-    assert_eq!(with, plain);
-    assert_eq!(plain.denominators.len(), 3);
-    // Over Q.
-    for (num, den) in [
-        ("x/3+y", "(2*x+2)^2*(x*y+3)*(y-2)"),
-        ("x+1", "(x*y+3)*(y-7)"),
-        ("x^2-2", "1"),
-    ] {
-        let expected = q_fraction(&xy, num, den);
-        let (plain, _, _) =
-            reconstruct_over_q_as::<QFactorized>(&Z, &xy, q_oracle(&expected), &settings());
-        let (with, _, _) = reconstruct_over_q_as::<QFactorized>(
-            &Z,
-            &xy,
-            q_oracle(&expected),
-            &hinted(settings(), &xy, &hints),
-        );
-        assert_eq!(with, plain, "{num}/({den})");
-        assert_eq!(plain.to_rational_polynomial(), expected);
-    }
 }
 
 #[test]

@@ -10,6 +10,7 @@ from symbolica import (
     RationalPolynomial,
     ReconstructionError,
     S,
+    UnusablePrime,
 )
 
 x, y = S("x", "y")
@@ -20,7 +21,20 @@ def black_box(prime: int, point: list[int]) -> int | None:
     return (point[0] + 2 * point[1]) % prime
 
 
-Stats = dict[str, int | list[str]]
+def batch_black_box(prime: int, points: list[list[int]]) -> list[int | None]:
+    return [black_box(prime, point) for point in points]
+
+
+def speculative_black_box(prime: int, points: list[list[int]], required: int) -> list[int | None]:
+    return batch_black_box(prime, points[:required])
+
+
+def values(prime: int, point: list[int]) -> list[int | None]:
+    return [black_box(prime, point), None]
+
+
+Stats = dict[str, int | list[int] | list[str]]
+MultipleStats = dict[str, int | list[int] | list[str] | list[Stats]]
 
 assert_type(RationalPolynomial.reconstruct(black_box, [x, y]), RationalPolynomial)
 assert_type(
@@ -71,4 +85,50 @@ assert_type(
     tuple[FiniteFieldPolynomial, Stats],
 )
 
+assert_type(
+    RationalPolynomial.reconstruct(
+        batch_black_box, [x, y], batch=True, n_cores=4, lookahead="none"
+    ),
+    RationalPolynomial,
+)
+assert_type(
+    FiniteFieldPolynomial.reconstruct(
+        speculative_black_box, [x, y], prime, batch=True, n_cores=8, lookahead="speculative"
+    ),
+    FiniteFieldPolynomial,
+)
+assert_type(
+    RationalPolynomial.reconstruct_multiple(values, [x, y]),
+    list[RationalPolynomial | ReconstructionError],
+)
+assert_type(
+    RationalPolynomial.reconstruct_multiple(
+        values,
+        [x, y],
+        denominator_hints=[E("x+1")],
+        output_denominator_hints={0: [(E("x+y"), 2)], 1: [E("y+1").to_polynomial()]},
+        return_stats=True,
+    ),
+    tuple[list[RationalPolynomial | ReconstructionError], MultipleStats],
+)
+assert_type(
+    FiniteFieldRationalPolynomial.reconstruct_multiple(values, [x, y], prime, max_probes=100),
+    list[FiniteFieldRationalPolynomial | ReconstructionError],
+)
+assert_type(
+    Polynomial.reconstruct_multiple(
+        lambda p, points, required: [values(p, point) for point in points[:required]],
+        [x, y],
+        batch=True,
+        lookahead="speculative",
+        return_stats=True,
+    ),
+    tuple[list[Polynomial | ReconstructionError], MultipleStats],
+)
+assert_type(
+    FiniteFieldPolynomial.reconstruct_multiple(values, [x, y], prime, n_cores=1),
+    list[FiniteFieldPolynomial | ReconstructionError],
+)
+
 error: RuntimeError = ReconstructionError("failed")
+unusable: Exception = UnusablePrime()

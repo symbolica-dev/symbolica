@@ -132,7 +132,7 @@ fn spin_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 /// What the threads of a session, workers and lanes, inherit from the
 /// calling thread: its resource budget and library unlock, a stack of at
 /// least [`WORKER_STACK`], and the counts of points announced in vain of
-/// debug builds (see `debug_stranded_points`), which they hand back.
+/// debug builds (see the tests of `context.rs`), which they hand back.
 pub(super) struct Inherited {
     budget: ResourceBudget,
     unlock: InheritedLibraryUnlock,
@@ -923,9 +923,13 @@ where
         }
         if !state.store.holds(field) {
             // Every phase ends its prime (see `end_prime`), so nothing waits
-            // or runs here; draining keeps the prime order regardless.
+            // or runs here; draining keeps the prime order regardless. The
+            // drain may release the lock, so another lane may have begun the
+            // prime meanwhile, and beginning it again would forget its points.
             state = self.drain(state);
-            state.store.begin_prime(field);
+            if !state.store.holds(field) {
+                state.store.begin_prime(field);
+            }
         }
         match state.store.request(output, point, ahead) {
             Ok(false) => {}
@@ -983,8 +987,11 @@ where
             return;
         }
         if !state.store.holds(field) {
+            // As in `value`.
             state = self.drain(state);
-            state.store.begin_prime(field);
+            if !state.store.holds(field) {
+                state.store.begin_prime(field);
+            }
         }
         state.store.post(output, ahead);
         drop(self.wake(state));

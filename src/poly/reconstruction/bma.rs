@@ -37,6 +37,7 @@ use crate::{
     poly::{gcd::HuMonaganKroneckerMap, univariate::DenseFiniteFieldRootContext},
     utils::resources,
 };
+use std::collections::VecDeque;
 
 /// Over Q, the BMA methods use the smooth primes below this bound.
 const MAX_IMAGE_PRIME: u64 = 1 << 63;
@@ -302,6 +303,29 @@ fn coefficient_sequence(
         .collect()
 }
 
+/// The samples of a geometric sequence that a function has announced (see
+/// [`Context::announce_sequence`]).
+struct SequenceAhead {
+    /// The samples announced as certain: those before this one.
+    certain: usize,
+    /// The points of the samples announced as speculative, in order, from
+    /// sample `certain` on.
+    speculated: VecDeque<Vec<Element>>,
+    /// The point of the first sample not announced.
+    next: Vec<Element>,
+}
+
+impl SequenceAhead {
+    /// Nothing announced of the sequence that starts at `fixed`.
+    fn new(fixed: &[Element]) -> Self {
+        Self {
+            certain: 0,
+            speculated: VecDeque::new(),
+            next: fixed.to_vec(),
+        }
+    }
+}
+
 impl Geometry {
     fn new(
         field: &Zp64,
@@ -475,14 +499,12 @@ impl Context<'_> {
         let limit = limit.min(geometry.sample_limit(&field, checks));
         let mut point = fixed.to_vec();
         let mut samples = Vec::new();
-        // The samples announced so far and the point of the next one: up to
-        // the first recovery, which even a sequence of zeros needs.
-        let mut announced = 0;
-        let mut next = Vec::new();
+        // The samples announced so far: up to the first recovery, which even
+        // a sequence of zeros needs.
+        let mut announced = SequenceAhead::new(fixed);
         if self.announcing() {
-            next = fixed.to_vec();
             let end = recovery_horizon(1, limit);
-            self.announce_sequence(&geometry, &mut next, &mut announced, end);
+            self.announce_sequence(&geometry, &mut announced, end, limit);
         }
         for _ in 0..limit {
             // A missing value breaks the consecutive sequence; retry a new
@@ -502,10 +524,10 @@ impl Context<'_> {
                         // The next recovery that can succeed is the next end
                         // of the sequence; a refutation also needs a stable
                         // recurrence, so it cannot come before it either.
-                        if self.announcing() && samples.len() >= announced {
+                        if self.announcing() && samples.len() >= announced.certain {
                             let lower = recovery_bound(samples.len(), terms, stable, checks);
                             let end = recovery_horizon(lower, limit);
-                            self.announce_sequence(&geometry, &mut next, &mut announced, end);
+                            self.announce_sequence(&geometry, &mut announced, end, limit);
                         }
                     }
                     Recovery::Refuted => return Err(Error::Unlucky),
@@ -516,20 +538,34 @@ impl Context<'_> {
         Ok(None)
     }
 
-    /// Announce the samples of the geometric sequence `geometry` from sample
-    /// `announced`, whose point is `next`, up to sample `end`, and advance
-    /// both.
+    /// Announce the samples of the geometric sequence `geometry` of at most
+    /// `limit` samples up to sample `end` as certain, after those in
+    /// `announced`. With [`Lookahead::Speculative`], also announce the
+    /// samples after `end` as speculative, as many as the step would
+    /// speculate after reading `end` samples (see
+    /// [`Context::speculative_end`]): the recovery at `end` may still need
+    /// more samples.
     fn announce_sequence(
         &mut self,
         geometry: &Geometry,
-        next: &mut [Element],
-        announced: &mut usize,
+        announced: &mut SequenceAhead,
         end: usize,
+        limit: usize,
     ) {
-        while *announced < end {
-            self.announce(next, Priority::Certain, Hook::BmaHorizon);
-            geometry.advance(&self.field, next);
-            *announced += 1;
+        while announced.certain < end {
+            if let Some(point) = announced.speculated.pop_front() {
+                self.announce(&point, Priority::Certain, Hook::BmaHorizon);
+            } else {
+                self.announce(&announced.next, Priority::Certain, Hook::BmaHorizon);
+                geometry.advance(&self.field, &mut announced.next);
+            }
+            announced.certain += 1;
+        }
+        let speculative = self.speculative_end(end as u64, end as u64, limit as u64) as usize;
+        while announced.certain + announced.speculated.len() < speculative {
+            self.announce(&announced.next, Priority::Speculative, Hook::BmaHorizon);
+            announced.speculated.push_back(announced.next.clone());
+            geometry.advance(&self.field, &mut announced.next);
         }
         self.flush();
     }

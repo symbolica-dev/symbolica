@@ -4,8 +4,16 @@
 //! Given only a way to evaluate an unknown rational function
 //! `f(x_1, ..., x_n) = N(x) / D(x)` at points modulo a prime (a *black box* or
 //! *oracle*), this module recovers the polynomials `N` and `D`. No degrees or
-//! monomial supports need to be known. The type of the result selects what is
-//! reconstructed, and the ring argument selects the coefficients:
+//! monomial supports need to be known. Use it when `f` is expensive or
+//! impossible to compute symbolically but cheap to evaluate modulo a prime, for
+//! example the solution of a linear system whose entries depend on parameters,
+//! or the coefficients of an integration-by-parts reduction. The cost is
+//! counted in oracle calls (*probes*); it grows with the number of terms and the
+//! degrees of `N` and `D`, not with the size of the intermediate expressions
+//! inside the oracle.
+//!
+//! The type of the result selects what is reconstructed, and the ring argument
+//! selects the coefficients:
 //!
 //! | Output | Ring | Reconstructs |
 //! |---|---|---|
@@ -15,203 +23,284 @@
 //! | [`MultivariatePolynomial<Zp64, E>`](MultivariatePolynomial) | a prime field `Zp64` | a polynomial `f` over `Z_p` |
 //! | [`MultivariatePolynomial<RationalField, E>`](MultivariatePolynomial) | [`Q`](const@crate::domains::rational::Q) | a polynomial `f` over Q |
 //!
-//! Each of these types has an associated function
-//! `reconstruct(ring, variables, oracle)` that uses the default settings, for
-//! example [`RationalPolynomial::reconstruct`]. A [`Reconstructor`] of one of
-//! these types holds the ring, the variables and the settings, such as the
-//! method and limits on the work, and reports the work of its last call in
-//! [`Reconstructor::stats`] (see
-//! [Settings and statistics](#settings-and-statistics)). Over `Z_p` the
-//! function is reconstructed in that field. Over Q it is reconstructed modulo
-//! several primes, the images are combined by Chinese remaindering, and each
-//! coefficient is recovered by rational number reconstruction \[6\].
-//!
-//! The exponent type `E` of the result (`u8`, `u16` or `u32`) is usually given
-//! by a type annotation, as for
+//! Over `Z_p` the function is reconstructed in that field. Over Q it is
+//! reconstructed modulo several primes, the images are combined by Chinese
+//! remaindering, and each coefficient is recovered by rational number
+//! reconstruction \[6\]. The exponent type `E` of the result (`u8`, `u16` or
+//! `u32`) is usually given by a type annotation, as for
 //! [`to_rational_polynomial`](crate::atom::AtomCore::to_rational_polynomial).
-//! The reconstruction itself uses `u16` exponents. For a narrower `E` the degree
-//! bound is capped at the largest exponent of `E`, as by
-//! [`max_degree`](Reconstructor::max_degree) (for the total degree of the
-//! Cuyt–Lee methods, at that exponent times the number of variables). A function
-//! of higher degree fails as with `max_degree`: with
-//! [`DegreeLimit`](ReconstructionError::DegreeLimit) over `Z_p`, while over Q
-//! its prime images fail and the call ends with
-//! [`PrimeLimit`](ReconstructionError::PrimeLimit). A result with an exponent
-//! that `E` cannot hold fails with `DegreeLimit`.
 //!
-//! Use this module when `f` is expensive or impossible to compute symbolically
-//! but cheap to evaluate modulo a prime, for example the solution of a linear
-//! system whose entries depend on parameters, or the coefficients of an
-//! integration-by-parts reduction. The cost is counted in oracle calls
-//! (*probes*); it grows with the number of terms and the degrees of `N` and `D`,
-//! not with the size of the intermediate expressions inside the oracle.
+//! Each of these types has an associated function
+//! `reconstruct(ring, variables, oracle)` that uses the default settings, such
+//! as [`RationalPolynomial::reconstruct`]. Here for
+//! `f = (x^2/3 + 5y) / (xy - 7)` over Q, from an oracle that evaluates it
+//! modulo whichever prime the reconstruction asks for:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::prelude::*;
+//!
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars.clone(), |field, p| {
+//!     let x2_3 = field.div(&field.mul(&p[0], &p[0]), &field.to_element(3));
+//!     let num = field.add(&x2_3, &field.mul(&field.to_element(5), &p[1]));
+//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
+//!     // `None` marks a point where the function has no value.
+//!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
+//! })?;
+//! let expected: RationalPolynomial<_, u16> =
+//!     parse!("(x^2/3+5*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, Some(vars));
+//! assert_eq!(r, expected);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A [`Reconstructor`] holds the ring, the variables and the settings, and
+//! reports the work of its last call (see [Statistics](#statistics)). Its
+//! output type is usually inferred from a type annotation that names only the
+//! kind of output and the exponent type, since the ring argument determines the
+//! coefficients:
+//!
+//! - `let f: RationalPolynomial<_, u16> = Reconstructor::new(&Z, vars).seed(7).reconstruct(oracle)?;`
+//! - `let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);`
+//!   with the associated function `reconstructor` of the output type, see
+//!   [`RationalPolynomial::reconstructor`].
+//!
+//! It starts with the default settings, which suit most inputs; each setter
+//! documents its default. They choose the method
+//! ([`method`](Reconstructor::method), see
+//! [Choosing a method](#choosing-a-method)), the confidence
+//! ([`verification_points`](Reconstructor::verification_points)), the random
+//! samples ([`seed`](Reconstructor::seed)), the degree search
+//! ([`initial_degree_bound`](Reconstructor::initial_degree_bound),
+//! [`max_degree`](Reconstructor::max_degree) and, for the BMA methods,
+//! [`bma_degree_bounds`](Reconstructor::bma_degree_bounds)), limits on the work
+//! (see [Limits and errors](#limits-and-errors)), known factors of the
+//! denominator (see [Denominator hints](#denominator-hints)) and how the oracle
+//! is evaluated (see [Multi-core evaluation](#multi-core-evaluation)).
+//! [`degree_race`](Reconstructor::degree_race) can save probes when numerator
+//! and denominator degrees differ a lot. One reconstructor serves any number of
+//! calls, each with its own oracle.
 //!
 //! # The oracle
 //!
-//! The oracle is a closure `FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O`. It
-//! receives a prime field and a point with one coordinate per entry of
-//! `variables`, in the same order, and returns the value of `f` at that point as
-//! an element of the same field. Convert between integers and field elements
-//! with `Zp64::to_element` and `Zp64::from_element`. The value `O` is an
-//! `Option<FiniteFieldElement<u64>>`, or a
-//! `Result<Option<FiniteFieldElement<u64>>, E>` for an oracle that can fail;
-//! an [`OracleValue`] in place of the `Option` can also reject the whole prime
-//! (see [`OracleOutput`]). A fallible oracle that never returns an `Ok` value
-//! must name its value type, as in `Err::<Option<_>, _>(error)`, since the
-//! `Result` can hold either value form.
+//! The oracle is a closure `FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O` that
+//! is also `Clone + Send`. It receives a prime field and a point with one
+//! coordinate per entry of `variables`, in the same order, and returns the
+//! value of `f` at that point as an element of the same field. Convert between
+//! integers and field elements with
+//! [`Zp64::to_element`](crate::domains::finite_field::FiniteFieldCore::to_element)
+//! and
+//! [`Zp64::from_element`](crate::domains::finite_field::FiniteFieldCore::from_element).
+//! The value `O` takes one of these forms (see
+//! [`OracleOutput`]):
 //!
-//! - It returns `None` (or `Ok(None)`) where `f` has no value, at a pole or
-//!   where the value cannot be computed (for example a singular matrix). Such
-//!   points are skipped, so they must be the exception.
-//! - It must be deterministic: a point must always give the same value, which
-//!   depends only on the prime and the point. With the default single
-//!   [core](Reconstructor::cores) the oracle is called sequentially, one point
-//!   at a time; with more, clones of it are called on several threads at once
-//!   (see [Batches and threads](#batches-and-threads)). Over `Z_p` it is only
-//!   called with that field, and each distinct point is requested at most
-//!   once.
-//! - Over Q it is called with several prime fields and must return `f mod p`
-//!   for the same `f` every time. The images use primes above 2^61, or smooth
-//!   primes for the BMA methods; the checks of every method use primes above
-//!   2^62. At a prime that divides the denominator of a coefficient of `f`,
-//!   `f mod p` does not exist: return `None` at every point, and that prime is
-//!   skipped. An oracle that knows this at once can answer
-//!   [`OracleValue::UnusablePrime`] instead, which skips the prime after one
-//!   call; over `Z_p` it ends the call with
-//!   [`ReconstructionError::UnusablePrime`].
-//! - Most coordinates are nonzero: powers of random field elements, or
-//!   geometric sequences for the BMA methods. The Cuyt–Lee methods (and
+//! - `Option<FiniteFieldElement<u64>>`: the value, or `None` where `f` has no
+//!   value, at a pole or where the value cannot be computed (for example a
+//!   singular matrix). Such points are skipped, so they must be the exception.
+//! - An [`OracleValue`]: `Value`, `Unusable` (the same as `None`), or
+//!   `UnusablePrime` where no point of this prime can be evaluated, for example
+//!   because an input has a pole modulo `p`. Over Q that prime is then skipped;
+//!   over `Z_p` the call fails with [`ReconstructionError::UnusablePrime`].
+//! - `Result<V, E>` with either of these `V`, for an oracle that can fail:
+//!   `Err(e)` ends the call with
+//!   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle). For the
+//!   other forms the error type is [`Infallible`]. A closure that never returns
+//!   an `Ok` value must name its value type, as in `Err::<Option<_>, _>(error)`,
+//!   since the `Result` can hold either value form.
+//!
+//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) takes vectors
+//! of values (see [Several functions at once](#several-functions-at-once)), and
+//! [`batched`] wraps a black box that evaluates whole batches of points (see
+//! [Multi-core evaluation](#multi-core-evaluation)). The reconstruction relies
+//! on these rules:
+//!
+//! - The value depends only on the prime and the point, never on the points
+//!   evaluated before, the order of the calls or the thread. Over Q the oracle
+//!   returns `f mod p` for the same `f` at every prime. At a prime that divides
+//!   the denominator of a coefficient of `f`, `f mod p` does not exist: return
+//!   `None` at every point, or `UnusablePrime`, after which the prime is
+//!   skipped.
+//! - The primes come one at a time. Once the oracle has been called at a new
+//!   prime, it is never called at an earlier one again, and on several threads
+//!   it sees a point of the next prime only after every call at the previous
+//!   one has returned. So it can prepare data once per prime, such as its
+//!   inputs modulo `p`, and keep only that of the current prime. Over `Z_p`
+//!   there is one prime; over Q the images use primes above 2^61, or smooth
+//!   primes for the BMA methods, and the checks of every method use primes
+//!   above 2^62.
+//! - The oracle is called at most once per point and prime. Most coordinates
+//!   are nonzero: powers of random field elements, or geometric sequences for
+//!   the BMA methods. The Cuyt–Lee methods (and
 //!   [`Automatic`](ReconstructionMethod::Automatic), which can select one) also
 //!   evaluate at the origin and at points with zero coordinates; an oracle that
 //!   is undefined there must return `None`.
-//! - An `Err(e)` ends the call with
-//!   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle), and on
-//!   one core the oracle is not called again. With an `Option` oracle the
-//!   error type is [`Infallible`]. A [batched](#batches-and-threads) oracle,
-//!   or one on several [cores](Reconstructor::cores), can also evaluate
-//!   points ahead of the reconstruction; there an `Err` ends the call once
-//!   the reconstruction needs the value at that point, so the call fails
-//!   exactly where the per-point oracle would, and an `Err` at a point that
-//!   it never needs is ignored.
+//! - An `Err` ends the call once the reconstruction needs the value at its
+//!   point, and no oracle call starts after that. With the default single
+//!   [core](Reconstructor::cores) that is at once; an `Err` at a point
+//!   evaluated ahead that is never used is ignored (see
+//!   [Multi-core evaluation](#multi-core-evaluation)).
 //!
-//! The oracle is `Clone + Send`, so that it can run on other threads: a
-//! closure that borrows its data (the polynomials it evaluates, a matrix) is
-//! both when the data is `Sync`, and one that owns its data when the data is
-//! `Clone + Send`. The error type of a fallible oracle must be `Send` as well.
-//! Count calls or log points through a shared reference to an
-//! atomic integer or a [`Mutex`], not through a `&mut`
-//! borrow, an `Rc` or a `RefCell`; [`Reconstructor::stats`] counts the calls
-//! already. An oracle that is not `Clone` can be shared behind a mutex. See
-//! [Batches and threads](#batches-and-threads).
+//! The oracle is `Clone + Send` so that several threads can evaluate it, each
+//! with a clone of its own (see [`cores`](Reconstructor::cores)). On one core
+//! it is called on the calling thread and never cloned, but the bounds apply
+//! all the same. A closure that borrows its data (the polynomials it evaluates,
+//! a matrix) meets them when the data is `Sync`, and one that owns its data
+//! when the data is `Clone + Send`; the error type of a fallible oracle must be
+//! `Send` as well. State goes where it fits:
 //!
-//! Several functions that one computation produces together, such as the
-//! solutions of one linear system or the coefficients of one reduction, are
-//! reconstructed by [`Reconstructor::reconstruct_multiple`]. Its oracle
-//! returns the values of all functions at a point as a vector, with `None` for
-//! a function that has no value there (see [`OracleValues`]); the length of
-//! the first vector is the number of functions. Each oracle call serves every
-//! function that needs the point, and each function gets its own result. The
-//! rules above apply to it as well; the values of one prime are kept for the
-//! other functions until the reconstruction moves on to the next prime, which
-//! takes memory (see `reconstruct_multiple`).
+//! - Scratch space and caches that only make the oracle faster, such as an
+//!   [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator) and its
+//!   buffers, a cache of rows, or the inputs modulo the current prime, belong
+//!   to the closure: each clone then keeps its own.
+//! - State that all calls share, such as a count of the calls, a log of the
+//!   points or a cache that every clone fills, goes behind a shared reference
+//!   to an atomic integer or a [`Mutex`], not behind a `&mut`, an `Rc` or a
+//!   `RefCell`. ([`stats`](Reconstructor::stats) counts the calls already.)
+//! - A black box that is not `Clone`, or that needs `&mut` access to data of
+//!   the caller, is borrowed through a `&Mutex`, as in
+//!   `|field, point| black_box.lock().unwrap().evaluate(field, point)`. Its
+//!   calls then take turns, also on several cores. An oracle passed as
+//!   `&mut f`, or a closure that mutably borrows local state such as a cache,
+//!   is not `Clone` and does not compile, even on one core: move the state
+//!   into the closure (each clone then has its own) or borrow it through a
+//!   `&Mutex`.
+//! - State that decides values must not depend on the points that a clone has
+//!   seen: each clone sees only some of the points, in an order that depends
+//!   on the timing. A black box that fixes the pivots of its elimination at the
+//!   first point of a prime, for example, and rejects later points with other
+//!   pivots, must fix them before the call, or from the prime alone, for
+//!   example from one sample evaluation. Otherwise the points that each
+//!   function uses, and even its result, can differ between runs and from
+//!   `cores(1)`: the guarantees of
+//!   [Multi-core evaluation](#multi-core-evaluation) hold only for an oracle
+//!   that follows these rules.
 //!
-//! # Result and guarantees
+//! A black box that solves a linear system at each point with a buffer that it
+//! reuses through `&mut self`, owned by the closure or borrowed through a
+//! mutex:
 //!
-//! Over `Z_p` the numerator and denominator of a [`RationalPolynomial`] are
-//! coprime and the leading coefficient of the denominator (in Symbolica's term
-//! order) is one. Over Q they have integer coefficients and no common factor,
-//! and the leading coefficient of the denominator is positive. A
-//! [`FactorizedRationalPolynomial`] is the same function with its denominator
-//! factored, as constructed by
-//! [`from_num_den`](crate::domains::factorized_rational_polynomial::FromNumeratorAndFactorizedDenominator::from_num_den)
-//! with factorization.
+//! ```
+//! use std::sync::{Arc, Mutex};
+//! use symbolica::prelude::*;
 //!
-//! A [`MultivariatePolynomial`] result requires `f` to be a polynomial. By
-//! default each attempt interpolates it with
-//! [`PolynomialBma`](ReconstructionMethod::PolynomialBma), whose probes grow
-//! with the number of terms rather than the degree, in turns with
-//! [`BalancedZippel`](ReconstructionMethod::BalancedZippel) where the field and
-//! the degree bound allow it, and with `BalancedZippel` alone otherwise (see
-//! [`Automatic`](ReconstructionMethod::Automatic)). `BalancedZippel` and the
-//! other rational methods reconstruct `f` as a rational function, and a
-//! non-constant denominator fails with
-//! [`NotAPolynomial`](ReconstructionError::NotAPolynomial), over Q already at
-//! the first prime image. So an oracle that is not a polynomial is rejected
-//! after a few times as many probes as its reconstruction as a rational
-//! function takes. An explicitly chosen `PolynomialBma` does not check this: on
-//! such an oracle it ends with `DegreeLimit` (over Q with `PrimeLimit`),
-//! possibly after very many probes.
+//! type Element = FiniteFieldElement<u64>;
 //!
-//! Reconstruction is probabilistic. A candidate is accepted only after it agrees
-//! with the oracle at
-//! [`verification_points`](Reconstructor::verification_points) (default 3)
-//! fresh random points; over Q these checks are made modulo a prime above 2^62
-//! that was not used to build the candidate. Over `Z_p`, a wrong candidate
-//! `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
-//! the larger total degree of `N·D'` and `N'·D`. Over Q the same bound holds at
-//! the verification prime, provided the candidate differs from `f` modulo that
-//! prime; the verification primes are fixed, not random. With primes of 61 bits
-//! or more this is negligible. With a small prime, prefer a larger one or raise
-//! `verification_points`.
+//! /// Solves `(x + y) u_0 = 1` and `u_1 = x u_0 - y`.
+//! #[derive(Clone, Default)]
+//! struct Solver {
+//!     buffer: Vec<Element>,
+//! }
 //!
-//! # Termination and limits
+//! impl Solver {
+//!     fn solve(&mut self, field: &Zp64, point: &[Element]) -> Option<Vec<Option<Element>>> {
+//!         self.buffer.clear();
+//!         self.buffer.push(field.add(&point[0], &point[1]));
+//!         // A singular system: no unknown has a value at this point.
+//!         let u0 = (!field.is_zero(&self.buffer[0])).then(|| field.inv(&self.buffer[0]))?;
+//!         Some(vec![Some(u0), Some(field.sub(&field.mul(&point[0], &u0), &point[1]))])
+//!     }
+//! }
 //!
-//! The degrees are found adaptively. Each attempt assumes a degree bound,
-//! initially
-//! [`initial_degree_bound`](Reconstructor::initial_degree_bound) (default 128).
-//! An attempt after a failed one starts from fresh random points, and after a
-//! round of four failed attempts the bound is doubled. A univariate slice
-//! whose degree exceeds the bound doubles it at once: the attempt is repeated
-//! with the larger bound at the same anchors, where it finds its earlier oracle
-//! values in the cache. A call over `Z_p` ends with the result or with an
-//! error:
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
 //!
-//! - [`DegreeLimit`](ReconstructionError::DegreeLimit) when no candidate
-//!   verifies at the largest degree bound. That is
-//!   [`max_degree`](Reconstructor::max_degree) if set; by default the only caps
-//!   are the field limit `min(32767, p/8 - verification_points - 1)` (for an
-//!   explicitly chosen BMA method also the largest Kronecker box that fits the
-//!   field) and the largest exponent of `E`;
-//! - [`NoValues`](ReconstructionError::NoValues) when a whole round of attempts
-//!   got no value from the oracle;
-//! - [`InvalidSettings`](ReconstructionError::InvalidSettings) or
-//!   [`UnsupportedField`](ReconstructionError::UnsupportedField) before the
-//!   oracle is called, [`NotAPolynomial`](ReconstructionError::NotAPolynomial),
-//!   an oracle error, or a limit from the settings.
+//! // Each thread clones the solver of the closure.
+//! let mut solver = Solver::default();
+//! let owned = reconstructor.reconstruct_multiple(move |field, point| solver.solve(field, point))?;
 //!
-//! So a call terminates with the default settings, but an oracle that is not a
-//! rational function is only rejected once the degree bound has grown to the
-//! field limit, which can take many probes; an explicitly chosen BMA method can
-//! take very long on an oracle that does not fit it. To bound the work, set
+//! // One solver for all threads, which take turns.
+//! let shared = Mutex::new(Solver::default());
+//! let borrowed =
+//!     reconstructor.reconstruct_multiple(|field, point| shared.lock().unwrap().solve(field, point))?;
+//! assert_eq!(owned, borrowed);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
-//! - [`max_degree`](Reconstructor::max_degree), a hard cap on the degree bound;
-//! - [`max_probes`](Reconstructor::max_probes) and
-//!   [`max_attempts`](Reconstructor::max_attempts), caps on oracle calls and
-//!   attempts;
-//! - [`resource_limits`](Reconstructor::resource_limits), a time and memory
-//!   budget for the whole call. Enclosing
-//!   [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
-//!   well. Limits are checked between oracle calls and between the steps of the
-//!   reconstruction, so neither a running oracle call nor a running step is
-//!   interrupted. A long step can overrun the time budget, for example the
-//!   decoding of a BMA sequence of some 10^5 samples, which takes seconds.
+//! # Several functions at once
 //!
-//! Over Q, a prime image that fails with `DegreeLimit`, `NoValues` or
-//! [`AttemptLimit`](ReconstructionError::AttemptLimit) is skipped. After four
-//! consecutive failed images, or four consecutive verification primes at which
-//! the oracle gave too few values to accept or reject a candidate, the call fails
-//! with [`PrimeLimit`](ReconstructionError::PrimeLimit), and so it does after
-//! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] consecutive primes that the oracle
-//! declared unusable. An oracle whose images
-//! at different primes are not reductions of one function over Q never yields a
-//! stable candidate; only [`max_primes`](Reconstructor::max_primes),
-//! `max_probes` or the resource limits stop it.
+//! Functions that one computation produces together, such as the unknowns of
+//! one linear system or the coefficients of one reduction, are reconstructed by
+//! [`Reconstructor::reconstruct_multiple`]. Its oracle returns the values of all
+//! functions at a point as a vector, with `None` for a function that has no
+//! value there, or `None` instead of the vector where none has one (see
+//! [`OracleValues`] for all forms). The length of the first vector is the number
+//! of functions; a later vector of another length ends the call with
+//! [`OutputCount`](ReconstructionError::OutputCount).
+//!
+//! The oracle is called once per point and prime for all the functions that
+//! need the point, so a black box that caches its results to serve separate
+//! calls for each function needs no cache here. Functions reconstructed with
+//! the same settings request largely the same points: for families of rational
+//! functions like the coefficients of an integration-by-parts reduction, a
+//! call typically makes 1 to 1.4 times the oracle calls of its costliest
+//! function alone, a small fraction of those of separate calls. So the method
+//! is the same for all functions: [`Automatic`](ReconstructionMethod::Automatic)
+//! becomes [`BalancedZippel`](ReconstructionMethod::BalancedZippel) for
+//! rational functions, which needed fewer oracle calls than `CuytLee` on every
+//! family measured, while polynomial outputs keep `Automatic`. Over Q the
+//! functions share the primes, in rounds of one image prime and one
+//! verification prime.
+//!
+//! The call returns one result per function, in order. A function that fails
+//! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`,
+//! `NotAPolynomial`, `ProbeLimit` or `AttemptLimit`) has it as its result and
+//! does not stop the others. An error of the whole call ends it for all
+//! functions, such as an oracle `Err` at a point that a function uses, a
+//! vector of another length, `UnusablePrime` over `Z_p` or a resource limit.
+//!
+//! The points that a function uses and its result depend only on the settings,
+//! the primes and its own values, not on the other functions or their order
+//! (except through the limits of the whole call, and the degree bounds that the
+//! hints of other functions raise). [`output_stats`](Reconstructor::output_stats)
+//! therefore reports, for each function, the work of a call of that function
+//! alone, while [`stats`](Reconstructor::stats) reports the whole call.
+//! [`max_probes`](Reconstructor::max_probes) and
+//! [`max_attempts`](Reconstructor::max_attempts) limit each function by itself,
+//! and [`output_denominator_hint`](Reconstructor::output_denominator_hint)
+//! passes known denominator factors of one function. The values of the current
+//! prime are kept until every function has read them; see
+//! `reconstruct_multiple` for the memory that takes, and for the details.
+//!
+//! ```
+//! use std::sync::Arc;
+//! use symbolica::{poly::reconstruction::ReconstructionError, prelude::*};
+//!
+//! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
+//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+//! // The denominator of the third function is known.
+//! let hint: MultivariatePolynomial<IntegerRing, u16> = parse!("x+y+1").to_polynomial(&Z, vars.clone());
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars.clone())
+//!     .max_degree(20)
+//!     .output_denominator_hint(2, hint, 2);
+//! // 1 / (x + y + 1), x^40 / (x + y + 1), whose degree exceeds the cap, and
+//! // y / (x + y + 1)^2, from one evaluation per point.
+//! let results = reconstructor.reconstruct_multiple(|field, p| {
+//!     let d = field.add(&field.add(&p[0], &p[1]), &field.one());
+//!     let inverse = (!field.is_zero(&d)).then(|| field.inv(&d))?;
+//!     Some(vec![
+//!         Some(inverse),
+//!         Some(field.mul(&field.pow(&p[0], 40), &inverse)),
+//!         Some(field.mul(&p[1], &field.mul(&inverse, &inverse))),
+//!     ])
+//! })?;
+//! let expected: RationalPolynomial<_, u16> =
+//!     parse!("y/(x+y+1)^2").to_rational_polynomial(&field, &field, Some(vars));
+//! assert_eq!(results[2].as_ref(), Ok(&expected));
+//! // The second function fails alone.
+//! assert!(results[0].is_ok());
+//! assert!(matches!(results[1], Err(ReconstructionError::DegreeLimit)));
+//! // Each function reports the work of its reconstruction alone; the call
+//! // evaluated the points that they share once.
+//! let alone: usize = reconstructor.output_stats().iter().map(|s| s.probes).sum();
+//! assert!(reconstructor.stats().probes < alone);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! # Choosing a method
 //!
 //! | Method | Prime | Use when |
 //! |---|---|---|
-//! | [`Automatic`](ReconstructionMethod::Automatic) (default) | any | You know nothing about `f`. For a rational function, each attempt probes a few univariate slices and selects `BalancedZippel`, `BalancedZippelSeparated` or `CuytLeePruned`; with [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), rational functions currently use `BalancedZippel`, so that they share their points. For a polynomial, it alternates `PolynomialBma` with `BalancedZippel` where the field and degree bound allow it, and uses `BalancedZippel` otherwise. |
+//! | [`Automatic`](ReconstructionMethod::Automatic) (default) | any | You know nothing about `f`. For a rational function, each attempt probes a few univariate slices and selects `BalancedZippel`, `BalancedZippelSeparated` or `CuytLeePruned`; with [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), rational functions use `BalancedZippel`, so that they share their points. For a polynomial, it alternates `PolynomialBma` with `BalancedZippel` where the field and degree bound allow it, and uses `BalancedZippel` otherwise. |
 //! | [`BalancedZippel`](ReconstructionMethod::BalancedZippel) | any | `f` is sparse with high degrees in individual variables \[3\]. |
 //! | [`BalancedZippelSeparated`](ReconstructionMethod::BalancedZippelSeparated) | any | The denominator factors into a polynomial in the last variable times one in the others, as in Eq. (28) of \[3\]. Otherwise the attempt continues as `BalancedZippel`. |
 //! | [`CuytLee`](ReconstructionMethod::CuytLee) | any | `f` has a low total degree \[1, 2\]. |
@@ -230,46 +319,6 @@
 //! `BalancedZippelSeparated` (with five or more variables, `Automatic` looks for
 //! such a variable itself), and the variable of lowest degree last for
 //! `HuMonagan`, which interpolates it densely.
-//!
-//! # Settings and statistics
-//!
-//! A [`Reconstructor`] reconstructs one output type, in the variables and over
-//! the ring it was created with, from any number of oracles. Its output type is
-//! usually inferred from a type annotation that names only the kind of output
-//! and the exponent type, since the ring argument determines the coefficients:
-//!
-//! - `let f: RationalPolynomial<_, u16> = Reconstructor::new(&Z, vars).seed(7).reconstruct(oracle)?;`
-//! - `let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);`
-//!   with the associated function `reconstructor` of the output type, see
-//!   [`RationalPolynomial::reconstructor`].
-//!
-//! It starts with the default settings, which suit most inputs; each
-//! setter documents its default. The method is chosen with
-//! [`method`](Reconstructor::method), the confidence with
-//! [`verification_points`](Reconstructor::verification_points) and the random
-//! samples with [`seed`](Reconstructor::seed). The degree search is steered by
-//! [`initial_degree_bound`](Reconstructor::initial_degree_bound),
-//! [`max_degree`](Reconstructor::max_degree) and, for the BMA methods,
-//! [`bma_degree_bounds`](Reconstructor::bma_degree_bounds). The work is bounded
-//! by [`max_probes`](Reconstructor::max_probes),
-//! [`max_attempts`](Reconstructor::max_attempts),
-//! [`max_primes`](Reconstructor::max_primes) and
-//! [`resource_limits`](Reconstructor::resource_limits).
-//! [`degree_race`](Reconstructor::degree_race) can save probes when numerator
-//! and denominator degrees differ a lot, and
-//! [`denominator_hint`](Reconstructor::denominator_hint) passes known factors of
-//! the denominator (see below). [`cores`](Reconstructor::cores) and
-//! [`lookahead`](Reconstructor::lookahead) set how the oracle is evaluated
-//! (see [Batches and threads](#batches-and-threads)); they never change the
-//! result of a call that returns.
-//!
-//! After each call, [`Reconstructor::stats`] reports the work done, also when
-//! the call failed, as [`ReconstructionStats`]; `probes` counts the oracle
-//! calls and `used_primes` lists the primes at which the oracle was called.
-//! [`Reconstructor::output_stats`] reports the work of each function, which
-//! differs from the whole call only for
-//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) and when
-//! points are evaluated ahead, by a [`batched`] oracle or on several cores.
 //!
 //! # Denominator hints
 //!
@@ -327,70 +376,116 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # Batches and threads
+//! # Multi-core evaluation
 //!
-//! The oracle is `Clone + Send` so that the reconstruction can evaluate it
-//! away from the calling thread, each thread with a clone of its own. This
-//! asks three things of it:
+//! By default the oracle is called on the calling thread, one point at a time,
+//! at the points and in the order in which the reconstruction asks for them.
+//! Two ways spread the work:
 //!
-//! - The value at a point depends only on the prime and the point, never on
-//!   the points that the oracle, or its clone, has seen before: a clone sees
-//!   only some of the points.
-//! - State shared by the calls, such as a counter or a log of the points,
-//!   goes through a shared reference to an atomic integer or a
-//!   [`Mutex`].
-//! - Scratch space comes with the clone: a closure that owns an
-//!   [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator) and its
-//!   buffers, or data reduced modulo the current prime, works as it is, with
-//!   one copy per thread.
+//! - [`cores(n)`](Reconstructor::cores) with `n` above one lets up to `n`
+//!   worker threads evaluate a per-point oracle at once, each with a clone of
+//!   the oracle that it makes at its first point (see
+//!   [The oracle](#the-oracle) for what that asks of the oracle). The
+//!   reconstruction of one function stays on one thread, but
+//!   [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) reconstructs
+//!   up to `n` functions at once, on *lanes* that take the functions in the
+//!   order of their index. At most `n` threads compute at a time, lanes and
+//!   workers together, and workers start only while points wait for them.
+//! - [`batched`] wraps a black box that evaluates many points at once, on a
+//!   GPU, in a process pool or on a cluster:
+//!   `reconstructor.reconstruct(batched(|batch| ...))`. It receives a [`Batch`]
+//!   of points at one prime and returns one value per point, in any of the
+//!   forms of [`OracleOutput`] (for `reconstruct_multiple`, of
+//!   [`OracleValues`]). It is called on the calling thread, one batch at a
+//!   time, so it need be neither `Clone` nor `Sync`, and may borrow local data
+//!   mutably. It must be `Send`, as every oracle is: it can own its state,
+//!   borrow it with `&mut`, or share it through atomics or a [`Mutex`], but
+//!   not through an `Rc` or a shared reference to a `Cell` or `RefCell`. With
+//!   several functions, `cores(n)` is the number of lanes, and a batch is
+//!   formed once every lane waits, from the points of all of them. One
+//!   function has one lane, whose batch already holds every point that can
+//!   be evaluated at that moment; evaluating them in parallel is the black
+//!   box's job.
 //!
-//! An oracle that cannot be cloned, or that needs `&mut` access to data of
-//! the caller, can be shared as an `Arc<Mutex<_>>` that each call locks, as
-//! in `move |field, point| oracle.lock().unwrap()(field, point)`. It then
-//! works on several cores as well, but its calls run one at a time.
+//! The count of `cores` is capped by the threads that the license allows (see
+//! [`LicenseManager::max_threads`](crate::license::LicenseManager::max_threads));
+//! without a license that allows several, the call runs on one thread, exactly
+//! as with `cores(1)`.
 //!
-//! With [`cores(n)`](Reconstructor::cores) above one, the reconstruction runs
-//! on the calling thread and up to `n` worker threads evaluate a per-point
-//! oracle, each with a clone that it makes at its first point. The workers
-//! evaluate the point that the reconstruction waits for and, with the default
-//! [`Lookahead::Certain`], the points that it will certainly ask for next, so
-//! that several points are evaluated at once; at most `n` threads compute at
-//! a time, the calling thread included. The oracle is called at one prime at
-//! a time: it sees a point of the next prime only after every call at the
-//! previous one has returned. The workers run inside the
-//! [resource budget](Reconstructor::resource_limits) of the call and with the
-//! license of the calling thread. Each has a stack of 8 MiB, or the size that
-//! the environment variable `RUST_MIN_STACK` sets if that is larger; an
-//! oracle that overflows it aborts the process, as on any thread. While it
-//! waits for a value, the calling thread spins for up to a millisecond
-//! before it sleeps, and so does one idle worker for a shorter time, since
-//! waking a thread takes about as long as a fast oracle call.
+//! Both evaluate points before the reconstruction asks for them, so that many
+//! are evaluated at once. [`lookahead`](Reconstructor::lookahead) sets which:
 //!
-//! With several functions,
-//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) on `n` cores
-//! also reconstructs up to `n` of them at once, on *lanes*: in each phase at
-//! a prime, the calling thread and up to `n - 1` threads that it starts for
-//! the phase take the functions one at a time in the order of their index,
-//! and request their points from the workers. A lane holds one of the `n`
-//! permits while it reconstructs and lends it to the workers while it waits
-//! for a value, so at most `n` threads compute at a time, lanes and workers
-//! together. A function sees only the values at its own points, which do not
-//! depend on which thread evaluated them or when, so it uses the same points
-//! and gets the same result as on one thread. When functions fail with an
-//! error of the whole call, such as an oracle `Err` at a point that they
-//! use, the call reports the error of the function with the lowest index,
-//! as on one thread: the lanes of the functions above it stop, while those
-//! below it finish their work at that prime.
+//! - [`Lookahead::None`]: only the points that the reconstruction waits for,
+//!   one at a time per lane. On one lane, a batched oracle then receives the
+//!   calls of the per-point oracle as batches of one point, in the same order.
+//! - [`Lookahead::Certain`] (default): also the points that the reconstruction
+//!   will certainly ask for next, such as the remaining samples of a
+//!   univariate interpolation or the points of a check. Each is evaluated
+//!   before the reconstruction moves on to the next prime. Points that no
+//!   function uses arise only where an attempt fails after announcing its
+//!   points, and [`unused_probes`](ReconstructionStats::unused_probes) counts
+//!   them.
+//! - [`Lookahead::Speculative`]: also points that the reconstruction may ask
+//!   for, such as further samples of an interpolation whose length is not
+//!   known yet. Threads evaluate them only when no other point waits, and in a
+//!   batch they come last, as optional points that the black box may leave
+//!   out. `cores(n)` sets how far ahead the reconstruction reads, also for a
+//!   batched oracle of one function. The ones that turn out unused cost
+//!   extra oracle calls.
 //!
-//! Several cores pay off when an oracle call takes much longer than the work
-//! of the reconstruction per point, which ranges from some microseconds to
-//! some hundred for the BMA methods, or, for many functions, when their
-//! reconstruction takes long next to the oracle: the reconstruction of one
-//! function stays on one thread, and with [`Lookahead::None`] only one point
-//! per lane is evaluated at a time. For an oracle that computes,
+//! For an oracle that follows the rules of [The oracle](#the-oracle), these
+//! settings never change the result of a call that returns, the error of a
+//! call that fails, the points that each function uses,
+//! [`output_stats`](Reconstructor::output_stats) or the primes: they are those
+//! of the per-point oracle on one core with the same settings. On several
+//! lanes, the error of a call is that of the failing function with the lowest
+//! index, as on one. With `None` or `Certain`, the points that are evaluated,
+//! and so [`stats`](Reconstructor::stats) apart from `batches`, are those of a
+//! batched oracle with the same lookahead, whatever the number of threads and
+//! lanes and their timing (a per-point oracle on one core evaluates exactly
+//! the points that the functions use), and a batched oracle receives the same
+//! sequence of batches every time for the same `cores` and lookahead. What
+//! depends on the timing:
+//!
+//! - the order of the calls within a prime, and which clone makes them;
+//! - with `Speculative` on several cores, which speculative points are
+//!   evaluated, and so `probes` and `unused_probes`;
+//! - after an error of the whole call, such as an oracle `Err` at a point that
+//!   a function uses or a resource limit, and after an empty first vector of
+//!   values: the calls that had started on other threads complete and count,
+//!   so `probes` and `unused_probes` can vary between runs.
+//!
+//! An `Err` at a point evaluated ahead ends the call only when a function
+//! needs that value, so the call fails where the per-point oracle on one core
+//! fails; an `Err` at a point that no function uses is ignored, and until a
+//! function uses one, the oracle goes on being called at other points. An
+//! [`OracleValue::UnusablePrime`] answer likewise counts at its point: a
+//! function that asks for another point of that prime gets its own oracle call,
+//! and the points announced at that prime are still evaluated and counted in
+//! `probes`. For an oracle that declares the whole prime unusable, as it must,
+//! this changes no result and no `output_stats`; for one that rejects only some
+//! points of a prime, the outcome does not depend on the timing, but it can
+//! differ from that on one core.
+//!
+//! The workers run with the license of the calling thread and inside the
+//! [resource budget](Reconstructor::resource_limits) of the call, which each
+//! checks before every oracle call: the first that finds it exceeded ends the
+//! call once the calls that run on the other threads have returned. A panic of
+//! the oracle on any thread is raised on the calling thread once every thread
+//! has finished its current call, including a panic at a point evaluated ahead
+//! that the per-point oracle on one core would never reach. Each thread has a
+//! stack of 8 MiB, or the size that the environment variable `RUST_MIN_STACK`
+//! sets if that is larger; an oracle that overflows it aborts the process, as
+//! on any thread.
+//!
+//! Several cores pay off when an oracle call takes much longer than the work of
+//! the reconstruction per point, which ranges from some microseconds to some
+//! hundred for the BMA methods, or, for many functions, when their
+//! reconstruction takes long next to the oracle. For an oracle that computes,
 //! [`available_parallelism`](std::thread::available_parallelism) is a good
-//! count; more threads than cores help only an oracle that waits, for
-//! example for another process.
+//! count; more threads than cores help only an oracle that waits, for example
+//! for another process. A thread that waits for a value spins briefly before it
+//! sleeps, since waking a thread takes about as long as a fast oracle call.
 //!
 //! ```
 //! use std::{
@@ -432,72 +527,14 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! An oracle that evaluates many points at once, on a GPU, in a process pool
-//! or on a cluster, is wrapped with [`batched`]:
-//! `reconstructor.reconstruct(batched(|batch| ...))`. It receives a [`Batch`]
-//! of points at one prime and returns one value per point, in any of the
-//! forms of [`OracleOutput`] (for
-//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), of
-//! [`OracleValues`]). A batch holds the points that the reconstruction waits
-//! for and, with the default [`Lookahead::Certain`], the points that it will
-//! certainly ask for next, such as the remaining samples of a univariate
-//! interpolation or the points of a check. The batch black box is called on
-//! the calling thread, one batch at a time, so it need be neither `Clone` nor
-//! `Sync`, and may borrow local data mutably. With several functions,
-//! [`cores(n)`](Reconstructor::cores) sets the number of lanes alone: up to
-//! `n` functions are reconstructed at once, as above, and the calling thread
-//! forms a batch only once every lane waits for a value, from the points
-//! that all of them wait for and announced. So a batch holds more points and
-//! the black box is called fewer times; the sequence of batches depends on
-//! `n`, but never on the timing of the lanes. It must be `Send`, since every
-//! oracle is: it can own its state, borrow it with `&mut`, or share it
-//! through atomics or a [`Mutex`], but not through an `Rc` or a shared
-//! reference to a `Cell` or `RefCell`.
-//!
-//! The result of a call that returns, the points that each function uses
-//! and [`output_stats`](Reconstructor::output_stats) are those of the
-//! per-point oracle on one thread with the same settings.
-//! [`stats`](Reconstructor::stats) also counts the points evaluated ahead
-//! that no function used ([`unused_probes`](ReconstructionStats::unused_probes),
-//! included in `probes`) and the [`batches`](ReconstructionStats::batches).
-//! The points of one prime are all evaluated before the next prime starts.
-//! With [`Lookahead::None`] on one lane every batch is the one point of a
-//! per-point call, in the same order, and several cores evaluate one point
-//! at a time; on several lanes a batch holds the point that each lane waits
-//! for. The points that several cores evaluate, and so `probes`, are those
-//! of a batched oracle with the same lookahead, whatever the number of
-//! threads and lanes and their timing, with one exception: when the call
-//! ends with an error of the whole call, such as an oracle `Err` at a point
-//! that a function used or a resource limit, or at an empty first value
-//! vector of [`reconstruct_multiple`](Reconstructor::reconstruct_multiple),
-//! the calls that had started on other threads complete and count, so
-//! `probes` and `unused_probes` can vary between runs.
-//!
-//! A batched oracle or several cores take an [`OracleValue::UnusablePrime`]
-//! answer as the answer at its point only: a function that asks for another
-//! point of that prime gets its own oracle call. Once one function of a
-//! phase over Q met the answer, every function that used a value at that
-//! prime in the phase skips it as well. For an oracle that declares the
-//! whole prime unusable, as it must, this changes no result and no
-//! [`output_stats`](Reconstructor::output_stats), but the points announced at
-//! that prime are still evaluated, and `probes` counts them. For one that
-//! declares only some points of a prime unusable, it keeps the outcome
-//! independent of the number of lanes and of their timing, though it can
-//! then differ from that of a per-point oracle on one thread.
-//!
-//! Points evaluated ahead also change what a failing oracle sees. An `Err` at
-//! a point ends the call only when a function needs that value, and is
-//! ignored at a point that no function uses; until then, the oracle goes on
-//! being called at other points. A panic of the oracle, on the other hand, is
-//! raised on the calling thread wherever it happens, also at a point that a
-//! per-point oracle on one thread would never have reached.
+//! A batched oracle, here for `f = (x^2 + y) / (x - 3y + 1)`, which records the
+//! size of each batch:
 //!
 //! ```
 //! use std::sync::Arc;
 //! use symbolica::{poly::reconstruction::batched, prelude::*};
 //!
 //! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! // f = (x^2 + y) / (x - 3 y + 1), one value per point of each batch.
 //! let mut sizes = Vec::new();
 //! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars.clone());
 //! let r = reconstructor.reconstruct(batched(|batch| {
@@ -520,7 +557,134 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! # Examples
+//! # Results and guarantees
+//!
+//! Over `Z_p` the numerator and denominator of a [`RationalPolynomial`] are
+//! coprime and the leading coefficient of the denominator (in Symbolica's term
+//! order) is one. Over Q they have integer coefficients and no common factor,
+//! and the leading coefficient of the denominator is positive. A
+//! [`FactorizedRationalPolynomial`] is the same function with its denominator
+//! factored, as constructed by
+//! [`from_num_den`](crate::domains::factorized_rational_polynomial::FromNumeratorAndFactorizedDenominator::from_num_den)
+//! with factorization.
+//!
+//! A [`MultivariatePolynomial`] result requires `f` to be a polynomial. By
+//! default each attempt interpolates it with
+//! [`PolynomialBma`](ReconstructionMethod::PolynomialBma), whose probes grow
+//! with the number of terms rather than the degree, in turns with
+//! [`BalancedZippel`](ReconstructionMethod::BalancedZippel) where the field and
+//! the degree bound allow it, and with `BalancedZippel` alone otherwise (see
+//! [`Automatic`](ReconstructionMethod::Automatic)). `BalancedZippel` and the
+//! other rational methods reconstruct `f` as a rational function, and a
+//! non-constant denominator fails with
+//! [`NotAPolynomial`](ReconstructionError::NotAPolynomial), over Q already at
+//! the first prime image. So an oracle that is not a polynomial is rejected
+//! after a few times as many probes as its reconstruction as a rational
+//! function takes. An explicitly chosen `PolynomialBma` does not check this: on
+//! such an oracle it ends with `DegreeLimit` (over Q with `PrimeLimit`),
+//! possibly after very many probes.
+//!
+//! Reconstruction is probabilistic. A candidate is accepted only after it agrees
+//! with the oracle at
+//! [`verification_points`](Reconstructor::verification_points) (default 3)
+//! fresh random points; over Q these checks are made modulo a prime above 2^62
+//! that was not used to build the candidate. Over `Z_p`, a wrong candidate
+//! `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
+//! the larger total degree of `N·D'` and `N'·D`. Over Q the same bound holds at
+//! the verification prime, provided the candidate differs from `f` modulo that
+//! prime; the verification primes are fixed, not random. With primes of 61 bits
+//! or more this is negligible. With a small prime, prefer a larger one or raise
+//! `verification_points`.
+//!
+//! The sample points follow from the [`seed`](Reconstructor::seed), the prime
+//! and their role, so equal settings give the same result, and on one core the
+//! same oracle calls, on every platform.
+//!
+//! # Limits and errors
+//!
+//! The degrees are found adaptively. Each attempt assumes a degree bound,
+//! initially
+//! [`initial_degree_bound`](Reconstructor::initial_degree_bound) (default 128).
+//! An attempt after a failed one starts from fresh random points, and after a
+//! round of four failed attempts the bound is doubled. A univariate slice
+//! whose degree exceeds the bound doubles it at once: the attempt is repeated
+//! with the larger bound at the same anchors, where it finds its earlier oracle
+//! values in the cache. A call over `Z_p` ends with the result or with an
+//! error:
+//!
+//! - [`DegreeLimit`](ReconstructionError::DegreeLimit) when no candidate
+//!   verifies at the largest degree bound. That is
+//!   [`max_degree`](Reconstructor::max_degree) if set; by default the only caps
+//!   are the field limit `min(32767, p/8 - verification_points - 1)` (for an
+//!   explicitly chosen BMA method also the largest Kronecker box that fits the
+//!   field) and the largest exponent of `E`;
+//! - [`NoValues`](ReconstructionError::NoValues) when a whole round of attempts
+//!   got no value from the oracle;
+//! - [`InvalidSettings`](ReconstructionError::InvalidSettings) or
+//!   [`UnsupportedField`](ReconstructionError::UnsupportedField) before the
+//!   oracle is called, [`NotAPolynomial`](ReconstructionError::NotAPolynomial),
+//!   an error of the oracle ([`Oracle`](ReconstructionError::Oracle),
+//!   [`UnusablePrime`](ReconstructionError::UnusablePrime),
+//!   [`OutputCount`](ReconstructionError::OutputCount) or, for a batched
+//!   oracle, [`BatchValues`](ReconstructionError::BatchValues)), or a limit
+//!   from the settings.
+//!
+//! So a call terminates with the default settings, but an oracle that is not a
+//! rational function is only rejected once the degree bound has grown to the
+//! field limit, which can take many probes; an explicitly chosen BMA method can
+//! take very long on an oracle that does not fit it. To bound the work, set
+//!
+//! - [`max_degree`](Reconstructor::max_degree), a hard cap on the degree bound;
+//! - [`max_probes`](Reconstructor::max_probes) and
+//!   [`max_attempts`](Reconstructor::max_attempts), caps on oracle calls and
+//!   attempts;
+//! - [`resource_limits`](Reconstructor::resource_limits), a time and memory
+//!   budget for the whole call. Enclosing
+//!   [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
+//!   well. Limits are checked between oracle calls and between the steps of the
+//!   reconstruction, so neither a running oracle call nor a running step is
+//!   interrupted. A long step can overrun the time budget, for example the
+//!   decoding of a BMA sequence of some 10^5 samples, which takes seconds.
+//!
+//! Over Q, a prime image that fails with `DegreeLimit`, `NoValues` or
+//! [`AttemptLimit`](ReconstructionError::AttemptLimit) is skipped. After four
+//! consecutive failed images, or four consecutive verification primes at which
+//! the oracle gave too few values to accept or reject a candidate, the call fails
+//! with [`PrimeLimit`](ReconstructionError::PrimeLimit), and so it does after
+//! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] consecutive primes that the oracle
+//! declared unusable. An oracle whose images
+//! at different primes are not reductions of one function over Q never yields a
+//! stable candidate; only [`max_primes`](Reconstructor::max_primes),
+//! `max_probes` or the resource limits stop it.
+//!
+//! The reconstruction itself uses `u16` exponents. For a narrower exponent type
+//! `E` the degree bound is capped at the largest exponent of `E`, as by
+//! `max_degree` (for the total degree of the Cuyt–Lee methods, at that exponent
+//! times the number of variables). A function of higher degree fails as with
+//! `max_degree`: with `DegreeLimit` over `Z_p`, while over Q its prime images
+//! fail and the call ends with `PrimeLimit`. A result with an exponent that `E`
+//! cannot hold fails with `DegreeLimit`.
+//!
+//! [`Reconstructor::reconstruct`] and [`Reconstructor::reconstruct_multiple`]
+//! list the errors that each can return.
+//!
+//! # Statistics
+//!
+//! After each call, also one that failed, [`Reconstructor::stats`] reports the
+//! work of the whole call as [`ReconstructionStats`]: `probes` counts the oracle
+//! calls, `primes` and `used_primes` the primes at which the oracle was called,
+//! `unusable_primes` those that it declared unusable, `attempts` the attempts
+//! and `selected_methods` the method of each image. With points evaluated
+//! ahead, `unused_probes` counts those that no function used (they are included
+//! in `probes`), and `batches` counts the calls of a batched oracle.
+//! [`Reconstructor::output_stats`] reports the work of each function: the
+//! points that it used, whichever call evaluated them, and so the work of a
+//! reconstruction of that function alone on one core. It differs from `stats`
+//! only for [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) and
+//! when points are evaluated ahead. The other counters describe internal
+//! strategies and may change between versions.
+//!
+//! # More examples
 //!
 //! Over `Z_p`, with a closure standing in for an expensive computation:
 //!
@@ -536,30 +700,9 @@
 //!
 //! let r: RationalPolynomial<Zp64, u16> = RationalPolynomial::reconstruct(&field, vars, |field, point| {
 //!     let d = den.replace_all(point);
-//!     // `None` marks a point where the function has no value.
 //!     (!field.is_zero(&d)).then(|| field.div(&num.replace_all(point), &d))
 //! })?;
 //! assert_eq!(&r.numerator * &den, &r.denominator * &num);
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
-//!
-//! Over Q, for `f = (x^2/3 + 5y) / (xy - 7)` evaluated modulo whichever prime
-//! the reconstruction asks for:
-//!
-//! ```
-//! use std::sync::Arc;
-//! use symbolica::prelude::*;
-//!
-//! let vars: Arc<Vec<PolyVariable>> = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
-//! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars.clone(), |field, p| {
-//!     let x2_3 = field.div(&field.mul(&p[0], &p[0]), &field.to_element(3));
-//!     let num = field.add(&x2_3, &field.mul(&field.to_element(5), &p[1]));
-//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
-//!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
-//! })?;
-//! let expected: RationalPolynomial<_, u16> =
-//!     parse!("(x^2/3+5*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, Some(vars));
-//! assert_eq!(r, expected);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -650,8 +793,10 @@
 //! ```
 //!
 //! The example `examples/rational_function_reconstruction.rs` reconstructs the
-//! solution of a parametric linear system that is solved numerically modulo each
-//! prime, with and without the determinant of the system as a denominator hint.
+//! solution of a parametric linear system that is solved numerically modulo
+//! each prime: one unknown with and without the determinant of the system as a
+//! denominator hint, then all unknowns at once, on several cores and in
+//! batches.
 //!
 //! # References
 //!
@@ -710,11 +855,10 @@
 //!   raised degree bounds and the division of the hints out of the result;
 //! - `over_q.rs`: lifting to Q in rounds of an image prime and a verification
 //!   prime, shared by all outputs; `over_q/lifting.rs` holds the state of one
-//!   output between primes,
-//!   its Chinese remaindering and rational reconstruction \[6\];
-//!   `over_q/support_reuse.rs` reconstructs later images from the learned
-//!   support, and `over_q/content_factors.rs` removes small univariate
-//!   factors.
+//!   output between primes, its Chinese remaindering and rational
+//!   reconstruction \[6\]; `over_q/support_reuse.rs` reconstructs later
+//!   images from the learned support, and `over_q/content_factors.rs` removes
+//!   small univariate factors.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
 
@@ -906,7 +1050,7 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
 ///   reconstruction then fails with
 ///   [`ReconstructionError::Oracle(e)`](ReconstructionError::Oracle) once it
 ///   needs the value at that point (see
-///   [Batches and threads](crate::poly::reconstruction#batches-and-threads)
+///   [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)
 ///   for points evaluated ahead);
 /// - [`Batched<B>`](Batched), the value of the closure that [`batched`]
 ///   makes from a black box `B` that evaluates whole batches of points. It
@@ -931,6 +1075,10 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
 ///     type Error = std::convert::Infallible;
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "an oracle of `reconstruct` returns `Option<FiniteFieldElement<u64>>`, an `OracleValue` or a `Result` of either, not `{Self}`",
+    note = "wrap a value in `Some`; value vectors of several functions are for `reconstruct_multiple`"
+)]
 pub trait OracleOutput: sealed::Sealed + Sized {
     /// The error type of a fallible oracle, [`Infallible`] otherwise.
     type Error;
@@ -989,6 +1137,10 @@ pub trait OracleOutput: sealed::Sealed + Sized {
 ///     type Error = std::convert::Infallible;
 /// }
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "an oracle of `reconstruct_multiple` returns a value vector such as `Vec<Option<FiniteFieldElement<u64>>>`, an `Option` or `OracleValue` of one, or a `Result` of these, not `{Self}`",
+    note = "single values of one function are for `reconstruct`"
+)]
 pub trait OracleValues: sealed::Sealed + Sized {
     /// The error type of a fallible oracle, [`Infallible`] otherwise.
     type Error;
@@ -1013,7 +1165,7 @@ pub trait OracleValues: sealed::Sealed + Sized {
 
 /// Wrap a black box that evaluates whole batches of points as an oracle of
 /// [`Reconstructor::reconstruct`] or [`Reconstructor::reconstruct_multiple`]
-/// (see [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+/// (see [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
 ///
 /// `black_box` receives a [`Batch`] of points modulo one prime and returns
 /// one value per point, in the order of the batch, in any form that a
@@ -1190,7 +1342,7 @@ where
 ///   [`cores`](Reconstructor::cores), which sets how many functions of
 ///   [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) add their
 ///   points to a batch at once (see
-///   [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+///   [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
 #[derive(Clone, Copy, Debug)]
 pub struct Batch<'a> {
     field: &'a Zp64,
@@ -1302,7 +1454,10 @@ pub enum Priority {
     /// reaches a limit.
     Certain,
     /// The reconstruction may ask for this value (only with
-    /// [`Lookahead::Speculative`]).
+    /// [`Lookahead::Speculative`]). Optional: a batched oracle may leave out
+    /// any number of the trailing points of this priority, and on several
+    /// [`cores`](Reconstructor::cores) such points are evaluated only by
+    /// threads that have nothing else to do.
     Speculative,
 }
 
@@ -1310,10 +1465,13 @@ pub enum Priority {
 /// several [`cores`](Reconstructor::cores), evaluates before the
 /// reconstruction asks for them (see [`Reconstructor::lookahead`]).
 ///
-/// The setting never changes the result of a call that returns, or the
-/// points that each function uses ([`Reconstructor::output_stats`]). It
-/// changes how many points a batch holds or several threads can evaluate at
-/// once, and with `Speculative` how many points are evaluated.
+/// For an oracle that follows the rules of
+/// [The oracle](crate::poly::reconstruction#the-oracle), the setting never
+/// changes the result of a call that returns, the error of a call that
+/// fails, or the points that each function uses
+/// ([`Reconstructor::output_stats`]). It changes how many points a batch
+/// holds or several threads can evaluate at once, and with `Speculative` how
+/// many points are evaluated.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Lookahead {
@@ -1331,24 +1489,54 @@ pub enum Lookahead {
     /// [`ReconstructionStats::unused_probes`] counts them.
     #[default]
     Certain,
-    /// Also the points that the reconstruction may ask for. Not yet
-    /// announced by any method: currently the same as `Certain`.
+    /// Also the points that the reconstruction may ask for
+    /// ([`Priority::Speculative`]), for a call on several
+    /// [`cores`](Reconstructor::cores) whose reconstruction is held up by
+    /// steps that read their points one after another:
+    ///
+    /// - A univariate Thiele interpolation, until a candidate agrees with a
+    ///   sample, announces the samples after those that it will certainly
+    ///   read: as many as it has read, plus one, up to `cores` samples ahead
+    ///   in all. It does not know its degrees, and so its length, before its
+    ///   end.
+    /// - A BMA sequence announces up to `cores` samples after its next
+    ///   possible recovery.
+    /// - Before they start, the first few samples of the slices along the
+    ///   other variables that `Automatic` surveys, and those of the first row
+    ///   of every stage of balanced Zippel.
+    ///
+    /// On several cores, a thread evaluates a speculative point only when
+    /// no other point waits, and those still waiting when the
+    /// reconstruction moves on to the next prime are dropped. A [`batched`]
+    /// oracle gets them after the required points of a batch, and may leave
+    /// out any number of them at the end (see [`Batch::required`]); with
+    /// it, `cores` sets only how far ahead the reconstruction speculates
+    /// (and with several functions the lanes), so it is best set to the
+    /// number of points that the oracle evaluates at once. A batch is formed
+    /// only when the reconstruction waits for a point, so the batches become
+    /// fewer and larger.
+    ///
+    /// The cost is the speculative points that are evaluated and never
+    /// used, counted in [`ReconstructionStats::unused_probes`]: at most
+    /// about `cores` per interpolation or sequence, so most for many short
+    /// ones. On 8 cores with an oracle that costs nothing, so that idle
+    /// threads evaluate every speculative point, they were a few percent of
+    /// the points used, at most about a quarter, on reconstructions of
+    /// hundreds of points or more, and up to about two thirds on small ones
+    /// of a few dozen points. Which speculative points are evaluated depends
+    /// on the timing of the threads, so `probes` and `unused_probes` may
+    /// vary between runs; the result, the points that each function uses
+    /// ([`Reconstructor::output_stats`]) and the error of a call that fails
+    /// do not. A point announced ahead also counts against
+    /// [`max_probes`](Reconstructor::max_probes) until it is used.
+    ///
+    /// Use it when an oracle call is expensive enough that idle cores are
+    /// the bottleneck and extra calls cost little: it pays off most for
+    /// functions of high degree in some variable, whose slices are long, at
+    /// eight cores or more. With few cores, or many functions of
+    /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) that
+    /// keep the cores busy already, it gains little.
     Speculative,
-}
-
-/// For tests of the lookahead: the points that each step of the
-/// reconstructions on this thread announced as certain (see
-/// [`Lookahead::Certain`]) since the last call, and those of them that it
-/// then did not use. Each entry is the name of the step, the points that it
-/// announced, the points that it left unused in work that succeeded with
-/// nothing failing after it announced them, which should never happen, and
-/// the points it left unused in all. The counts are reset.
-///
-/// Only debug builds count; in release builds every count is zero. Not part
-/// of the stable API.
-#[doc(hidden)]
-pub fn debug_stranded_points() -> Vec<(&'static str, usize, usize, usize)> {
-    context::take_stranded()
 }
 
 /// The method of [`Reconstructor::reconstruct_multiple`] for rational outputs
@@ -1357,8 +1545,21 @@ pub fn debug_stranded_points() -> Vec<(&'static str, usize, usize, usize)> {
 /// request the same points, and `Automatic` chooses per output from its
 /// slices.
 ///
-/// This choice is provisional. When it changes, also change the docs that
-/// name it (the method table of the module documentation,
+/// Balanced Zippel was measured against Cuyt–Lee, the other method that
+/// needs no structure of the functions, on families of 1 to 256 rational
+/// functions in 2 to 5 variables shaped like the coefficients of an
+/// integration-by-parts reduction (shared linear and quadratic denominator
+/// factors, numerators of 6 to 80 terms, some zero and constant functions),
+/// over `Z_p` and Q, with and without the denominators as hints: 80 pairs of
+/// calls. Cuyt–Lee made more oracle calls in every pair, 1.1 to 2.9 times as
+/// many, and 1.2 to 2.1 times as many in the geometric mean over the numbers
+/// of variables. Its functions also share fewer points: its calls made 1.1 to
+/// 1.6 times the oracle calls of the costliest function alone, against 1.0 to
+/// 1.4 for balanced Zippel (geometric means). And it spent 1.3 to 1.7 times
+/// as much time outside the oracle. So balanced Zippel stays.
+///
+/// When this changes, also change the docs that name it (the method table and
+/// "Several functions at once" in the module documentation,
 /// [`Reconstructor::reconstruct_multiple`] and
 /// [`ReconstructionMethod::Automatic`]) and `MULTIPLE_AUTOMATIC` in
 /// `tests/reconstruction/multiple.rs`.
@@ -1456,7 +1657,7 @@ pub enum OracleValue<V> {
 /// [`ReconstructionError::InvalidSettings`] before the oracle is called. All
 /// limits are optional; with the default settings a call over a prime field
 /// always terminates (see the
-/// [module documentation](crate::poly::reconstruction#termination-and-limits)).
+/// [module documentation](crate::poly::reconstruction#limits-and-errors)).
 /// One reconstructor serves any number of calls, each with its own oracle.
 ///
 /// The associated functions `reconstruct` of the output types, such as
@@ -1578,7 +1779,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// closure; share an oracle that is not `Clone` behind a mutex. An oracle
     /// wrapped with [`batched`] receives whole batches of points instead, on
     /// the calling thread (see
-    /// [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
     /// When the call returns, its result and
     /// [`output_stats`](Self::output_stats) do not depend on how the oracle is
     /// evaluated.
@@ -1777,7 +1978,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`cores`](Self::cores) above one; an oracle wrapped with
     /// [`batched`] receives whole batches of points, with one value vector
     /// per point (see
-    /// [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
     /// Each function is reconstructed as by `reconstruct`, with these
     /// differences:
     ///
@@ -1787,11 +1988,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   so the oracle calls are usually far fewer than the sum of the calls
     ///   of separate reconstructions, and close to the largest of them.
     /// - The method is the same for all functions:
-    ///   [`Automatic`](ReconstructionMethod::Automatic) currently becomes
+    ///   [`Automatic`](ReconstructionMethod::Automatic) becomes
     ///   [`BalancedZippel`](ReconstructionMethod::BalancedZippel) for rational
-    ///   outputs, whatever the number of functions, while a polynomial output
-    ///   keeps `Automatic`. With a single function, the call does the same
-    ///   work as `reconstruct` with this method.
+    ///   outputs, whatever the number of functions, since it needed fewer
+    ///   oracle calls than `CuytLee` on every family of functions measured,
+    ///   while a polynomial output keeps `Automatic`. With a single function,
+    ///   the call does the same work as `reconstruct` with this method.
     /// - Over Q, the functions share the primes: round `k` reconstructs every
     ///   unfinished function modulo the `k`-th image prime, then checks every
     ///   candidate modulo the `k`-th verification prime. The oracle is still
@@ -1803,7 +2005,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   function is checked in the first round too, it costs the first
     ///   verification prime and `verification_points` oracle calls there.
     /// - [`OracleValue::UnusablePrime`] skips the prime for every function
-    ///   that asks for a value there, after one oracle call at it, and
+    ///   that asks for a value there, after one oracle call at it on one core,
+    ///   and
     ///   [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] counts the unusable primes of
     ///   each function by itself.
     /// - [`max_probes`](Self::max_probes) and
@@ -1829,9 +2032,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   functions in groups.
     ///
     /// With [`cores`](Self::cores) above one, up to that many functions are
-    /// reconstructed at once, with a per-point oracle as with a [`batched`]
-    /// one (see
-    /// [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+    /// reconstructed at once, with a per-point or a [`batched`] oracle (see
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
     /// The results, the points of each function and the errors are those of
     /// one core.
     ///
@@ -2087,9 +2289,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// several [`cores`](Self::cores), `probes` counts the points evaluated,
     /// including `unused_probes`, those that no function used, and `batches`
     /// the calls of a batched oracle. On several cores, `probes` and
-    /// `unused_probes` of a call that ended with an error of the whole call,
-    /// or at an empty first value vector, depend on the timing of the threads
-    /// (see [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
+    /// `unused_probes` depend on the timing of the threads with
+    /// [`Lookahead::Speculative`], and after a call that ended with an error of
+    /// the whole call or at an empty first value vector (see
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)).
     /// With several functions, `cache_hits` also counts the values that a
     /// function read from an oracle call that another function had requested,
     /// `selected_methods` lists the methods of the functions one after
@@ -2235,11 +2438,16 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// limit still counts the points that each function uses, so the call
     /// fails at the same point as with a per-point oracle on one thread. The
     /// points that a function announces ahead count against the limit until
-    /// it uses them, so that the oracle evaluates at most twice the limit for
-    /// one function: `probes` plus
-    /// [`unused_probes`](ReconstructionStats::unused_probes), which is at
-    /// most the limit. With [`Lookahead::None`] the evaluated points are
-    /// exactly those of a per-point oracle.
+    /// it uses them, and those it never uses count for good, so a function
+    /// stops announcing once the limit is reached. The oracle then evaluates
+    /// at most twice the limit for one function: the points it uses, at most
+    /// the limit, and those evaluated for it that it does not use
+    /// ([`unused_probes`](ReconstructionStats::unused_probes), which `probes`
+    /// includes), also at most the limit. With [`Lookahead::Speculative`] the
+    /// speculative points take part of that room, so a tight limit can leave
+    /// fewer points to announce as certain, and a batched oracle then gets
+    /// more, smaller batches. With [`Lookahead::None`] the evaluated points
+    /// are exactly those of a per-point oracle.
     pub fn max_probes(mut self, probes: usize) -> Self {
         self.settings.max_probes = Some(probes);
         self
@@ -2289,7 +2497,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// so a running oracle call is not interrupted, and a long step, such as
     /// decoding a long BMA sequence, can overrun it. A batched oracle runs
     /// inside the budget and may call
-    /// [`checkpoint`](crate::utils::resources::checkpoint) itself. A memory
+    /// [`checkpoint`](crate::utils::resources::checkpoint) itself. So may a
+    /// per-point oracle, inside a long computation: the budget is checked
+    /// before each of its calls already, on every thread, so a check at its
+    /// start is redundant, and a [`ResourceLimitError`] that it returns as its
+    /// own `Err` ends the call with [`ReconstructionError::Oracle`], not with
+    /// `ResourceLimit`; match both for one cause, as in
+    /// `Err(ReconstructionError::ResourceLimit(e) | ReconstructionError::Oracle(e))`.
+    /// A memory
     /// budget reads the size of the process at every check, which costs some
     /// microseconds. On several [`cores`](Self::cores), every worker thread
     /// runs inside the budget and checks it before each of its calls; the
@@ -2305,6 +2520,31 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// Set the number of threads that may evaluate the oracle at the same
     /// time (default: 1). Must be positive.
     ///
+    /// With one, a per-point oracle is called on the calling thread, one point
+    /// at a time, at the points and in the order in which the functions ask
+    /// for them, and the functions of
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple) are reconstructed
+    /// one after another. With `n` above one, up to `n` worker threads call the
+    /// oracle, each with a clone that it makes at its first point, at the
+    /// points that the functions wait for and at those that they announce
+    /// ahead (see [`lookahead`](Self::lookahead)); workers start only while
+    /// points wait for them. The reconstruction of one function stays on one
+    /// thread, but `reconstruct_multiple` reconstructs up to `n` functions at
+    /// once, on the calling thread and on threads that it starts for them
+    /// (lanes). At most `n` threads compute at a time, lanes and workers
+    /// together.
+    ///
+    /// A [`batched`] oracle is always called on the calling thread, and for
+    /// it `n` is the number of lanes of `reconstruct_multiple`. One function
+    /// runs on one lane, and its batch already holds every point that can be
+    /// evaluated at that moment, since the next batch depends on its values:
+    /// evaluating the points of a batch in parallel is the black box's job.
+    /// So with [`Lookahead::None`] or [`Lookahead::Certain`], `n` has no
+    /// effect on [`reconstruct`](Self::reconstruct) with a batched oracle.
+    /// With [`Lookahead::Speculative`] it also sets how far ahead the
+    /// reconstruction reads, and so the size of the optional tail of a
+    /// batch, for one function or several.
+    ///
     /// The count is capped by the threads that the license allows (see
     /// [`LicenseManager::max_threads`](crate::license::LicenseManager::max_threads));
     /// without a license that allows several, the call runs on one thread.
@@ -2313,46 +2553,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// good count, and a larger one only oversubscribes the machine, unless
     /// the oracle mostly waits.
     ///
-    /// With one thread, a per-point oracle is called on the calling thread,
-    /// one point at a time, at the points and in the order in which the
-    /// functions ask for them, and the functions of
-    /// [`reconstruct_multiple`](Self::reconstruct_multiple) are reconstructed
-    /// one after another. With more, up to `cores` worker threads call the
-    /// oracle, each with a clone that it makes once per call, at the points
-    /// that the functions wait for and those that they announce ahead (see
-    /// [`lookahead`](Self::lookahead) and
-    /// [Batches and threads](crate::poly::reconstruction#batches-and-threads)).
-    /// The reconstruction of one function stays on one thread, but
-    /// `reconstruct_multiple` reconstructs up to `min(cores, functions)`
-    /// functions at once, on the calling thread and on threads that it
-    /// starts for them (lanes); at most `cores` threads compute at a time,
-    /// lanes and workers together. This pays off when an oracle call takes
-    /// much longer than the work of the reconstruction per point, or, with
-    /// many functions, when their reconstruction takes long next to the
-    /// oracle. Workers start only while points wait for them, so a call with
-    /// few points to evaluate at once starts few threads. Each thread has a
-    /// stack of 8 MiB, or the size that the environment variable
-    /// `RUST_MIN_STACK` sets if that is larger.
-    ///
-    /// A [`batched`] oracle is always called on the calling thread. With
-    /// several functions, the count is then the number of lanes: up to
-    /// `cores` functions are reconstructed at once, and a batch holds the
-    /// points that all lanes wait for and announced, formed once every lane
-    /// waits. The sequence of batches depends on the count, but not on the
-    /// timing of the lanes.
-    ///
-    /// The count never changes the result of a call that returns, the points
-    /// that each function uses ([`output_stats`](Self::output_stats)), or the
-    /// error of a call that fails: on several lanes it is that of the
-    /// function with the lowest index that fails, as on one. The points
-    /// evaluated, and so [`stats`](Self::stats) apart from `batches`, are
-    /// those of a [`batched`] oracle with the same lookahead, whatever the
-    /// count and the timing of the threads, unless the call ends with an
-    /// error of the whole call or at an empty first value vector: then the
-    /// calls that had started on other threads complete and count, so
-    /// `probes` and `unused_probes` can vary between runs. A panic of the
-    /// oracle at a point evaluated ahead, which a call on one thread would not
-    /// reach, is raised as well (see [`reconstruct`](Self::reconstruct)).
+    /// For an oracle that follows the rules of
+    /// [The oracle](crate::poly::reconstruction#the-oracle), the count never
+    /// changes the result of a call that returns, the error of a call that
+    /// fails, or the points that each function uses
+    /// ([`output_stats`](Self::output_stats)). See
+    /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)
+    /// for what it can change, and for errors, panics and the stack of the
+    /// threads.
     pub fn cores(mut self, cores: usize) -> Self {
         self.settings.cores = cores;
         self
@@ -2362,11 +2570,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// several [`cores`](Self::cores), evaluates before the reconstruction
     /// asks for them (default: [`Lookahead::Certain`]).
     ///
-    /// The setting never changes the result of a call that returns, or the
-    /// points that each function uses ([`output_stats`](Self::output_stats)),
-    /// only how the points are grouped into batches, how many threads can
-    /// work at once and, with [`Lookahead::Speculative`], how many are
-    /// evaluated. A per-point oracle on one thread ignores it.
+    /// For an oracle that follows the rules of
+    /// [The oracle](crate::poly::reconstruction#the-oracle), the setting never
+    /// changes the result of a call that returns, the error of a call that
+    /// fails, or the points that each function uses
+    /// ([`output_stats`](Self::output_stats)), only how the points are
+    /// grouped into batches, how many threads can work at once and, with
+    /// [`Lookahead::Speculative`], how many are evaluated. A per-point oracle
+    /// on one thread ignores it.
     pub fn lookahead(mut self, lookahead: Lookahead) -> Self {
         self.settings.lookahead = lookahead;
         self
@@ -2788,8 +2999,10 @@ pub enum ReconstructionMethod {
     ///
     /// With [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), a
     /// choice per function would give the functions different points, so
-    /// rational functions currently use [`BalancedZippel`](Self::BalancedZippel)
-    /// instead, also when there is only one.
+    /// rational functions use [`BalancedZippel`](Self::BalancedZippel)
+    /// instead, also when there is only one: on families of functions like
+    /// the coefficients of an integration-by-parts reduction, it needed fewer
+    /// oracle calls than [`CuytLee`](Self::CuytLee) in every case measured.
     ///
     /// For a polynomial output ([`MultivariatePolynomial`]), every attempt
     /// where [`PolynomialBma`](Self::PolynomialBma) can run, that is, where `p`
@@ -2978,11 +3191,12 @@ pub struct ReconstructionStats {
     /// Points that a [`batched`] oracle, or the threads of several
     /// [cores](Reconstructor::cores), evaluated before a function asked for
     /// them and that no function then used, because the attempt that
-    /// announced them failed, a limit was reached, or the call ended with an
-    /// error; included in `probes`. After an error of the whole call on
-    /// several cores, the count depends on the timing of the threads. Zero
-    /// for a per-point oracle on one thread and in
-    /// [`Reconstructor::output_stats`].
+    /// announced them failed, they were only speculative (see
+    /// [`Lookahead::Speculative`]), a limit was reached, or the call ended
+    /// with an error; included in `probes`. On several cores, the count
+    /// depends on the timing of the threads with `Lookahead::Speculative`
+    /// and after an error of the whole call. Zero for a per-point oracle on
+    /// one thread and in [`Reconstructor::output_stats`].
     pub unused_probes: usize,
     /// Calls of a [`batched`] oracle; zero for a per-point oracle and in
     /// [`Reconstructor::output_stats`].

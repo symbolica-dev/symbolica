@@ -715,6 +715,10 @@ pub fn create_symbolica_module<'a, 'b>(
         m.py()
             .get_type::<reconstruction::errors::ReconstructionError>(),
     )?;
+    m.add(
+        "UnusablePrime",
+        m.py().get_type::<reconstruction::errors::UnusablePrime>(),
+    )?;
     m.add_class::<PythonPrintMode>()?;
     m.add_class::<PythonCondition>()?;
     m.add_class::<PythonReplacement>()?;

@@ -10,6 +10,7 @@ from symbolica import (
     RationalPolynomial,
     ReconstructionError,
     S,
+    UnusablePrime,
 )
 
 x, y, z = S("x", "y", "z")
@@ -21,6 +22,10 @@ STATS_KEYS = {
     "poles",
     "attempts",
     "primes",
+    "used_primes",
+    "unusable_primes",
+    "unused_probes",
+    "batches",
     "selection_probes",
     "sparse_rows",
     "sparse_row_fallbacks",
@@ -217,7 +222,11 @@ def test_return_stats():
     assert stats["primes"] >= 2
     assert stats["selected_methods"]
     assert set(stats["selected_methods"]) <= METHODS
-    assert all(isinstance(stats[key], int) for key in STATS_KEYS - {"selected_methods"})
+    assert all(
+        isinstance(stats[key], int) for key in STATS_KEYS - {"selected_methods", "used_primes"}
+    )
+    assert len(stats["used_primes"]) == stats["primes"]
+    assert stats["batches"] == stats["unused_probes"] == 0
 
     black_box = Recorder()
     _, stats = FiniteFieldRationalPolynomial.reconstruct(
@@ -280,3 +289,287 @@ def test_the_variables_order_is_respected():
     assert p == E("y^2+3*x").to_polynomial(vars=[y, x])
     q = Polynomial.reconstruct(black_box, [x, y])
     assert q == E("x^2+3*y").to_polynomial(vars=[x, y])
+
+
+class BatchRecorder:
+    """A batch black box from a per-point black box, which records its batches."""
+
+    def __init__(self, black_box):
+        self.black_box = black_box
+        self.batches = []
+
+    def __call__(self, prime, points):
+        assert isinstance(points, list) and all(isinstance(p, list) for p in points)
+        self.batches.append((prime, [tuple(p) for p in points]))
+        return [self.black_box(prime, p) for p in points]
+
+    def calls(self):
+        return [(prime, p) for prime, points in self.batches for p in points]
+
+
+@pytest.mark.parametrize("over_q", [True, False])
+def test_batches_without_lookahead_are_the_points_of_single_calls(over_q):
+    def run(black_box, **settings):
+        if over_q:
+            return RationalPolynomial.reconstruct(black_box, [x, y], return_stats=True, **settings)
+        return FiniteFieldRationalPolynomial.reconstruct(
+            black_box, [x, y], P61, return_stats=True, **settings
+        )
+
+    single = Recorder()
+    f, stats = run(single)
+    batched = BatchRecorder(Recorder())
+    g, batch_stats = run(batched, batch=True, lookahead="none")
+    assert f == g
+    assert batched.calls() == single.calls
+    assert batch_stats["probes"] == stats["probes"] == len(single.calls)
+    assert batch_stats["batches"] == len(single.calls)
+    assert batch_stats["unused_probes"] == 0
+
+    batched = BatchRecorder(Recorder())
+    g, batch_stats = run(batched, batch=True)  # lookahead="certain"
+    assert f == g
+    assert batch_stats["batches"] == len(batched.batches) < len(single.calls)
+    assert len(set(batched.calls())) == len(batched.calls()) == batch_stats["probes"]
+    assert batch_stats["probes"] == stats["probes"] + batch_stats["unused_probes"]
+    assert set(single.calls) <= set(batched.calls())
+
+
+def three_functions(prime, point):
+    """f0 = HIDDEN, f1 = x^3 y + 1 and f2 = 1 / (x + y + 3), with poles of f2 alone."""
+    x, y = point
+    den = (x + y + 3) % prime
+    return [
+        Recorder()(prime, point),
+        x**3 * y + 1,
+        None if den == 0 else pow(den, -1, prime),
+    ]
+
+
+THREE = [HIDDEN, "x^3*y+1", "1/(x+y+3)"]
+
+
+def test_reconstruct_multiple_equals_reconstruct_per_function():
+    calls = []
+
+    def black_box(prime, point):
+        calls.append(point)
+        return three_functions(prime, point)
+
+    method = "balanced_zippel"
+    results, stats = RationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], method=method, return_stats=True
+    )
+    assert stats["probes"] == len(calls)
+    assert set(stats) == STATS_KEYS | {"output_stats"}
+    assert len(stats["output_stats"]) == 3
+    assert all(set(s) == STATS_KEYS for s in stats["output_stats"])
+    for i, (result, function) in enumerate(zip(results, THREE)):
+        single, single_stats = RationalPolynomial.reconstruct(
+            lambda prime, point: three_functions(prime, point)[i],
+            [x, y],
+            method=method,
+            return_stats=True,
+        )
+        assert result == single == E(function).to_rational_polynomial([x, y])
+        assert stats["output_stats"][i]["probes"] == single_stats["probes"]
+    # The functions share their points.
+    assert stats["probes"] < sum(s["probes"] for s in stats["output_stats"])
+
+    # Batches with lookahead, on several cores if the license allows them.
+    batched, batch_stats = RationalPolynomial.reconstruct_multiple(
+        BatchRecorder(three_functions), [x, y], method=method, batch=True, n_cores=2,
+        return_stats=True,
+    )
+    assert batched == results
+    assert [s["probes"] for s in batch_stats["output_stats"]] == [
+        s["probes"] for s in stats["output_stats"]
+    ]
+
+    zp = FiniteFieldPolynomial.reconstruct_multiple(
+        lambda prime, point: three_functions(prime, point)[1:2], [x, y], P61
+    )
+    assert zp == [E("x^3*y+1").to_polynomial(modulus=P61, vars=[x, y])]
+
+
+def test_reconstruct_multiple_keeps_the_failures_of_single_functions():
+    def black_box(prime, point):
+        return three_functions(prime, point)[1:]
+
+    polynomial, failure = Polynomial.reconstruct_multiple(black_box, [x, y])
+    assert polynomial == E("x^3*y+1").to_polynomial(vars=[x, y])
+    assert isinstance(failure, ReconstructionError)
+    assert "not a polynomial" in str(failure)
+
+    lengths = iter([2, 2, 1])
+    with pytest.raises(ValueError):
+        RationalPolynomial.reconstruct_multiple(
+            lambda prime, point: black_box(prime, point)[: next(lengths, 2)], [x, y]
+        )
+
+
+def test_output_denominator_hints_apply_to_their_function():
+    def black_box(prime, point):
+        x, y = point
+        den = pow(x + y + 1, 6, prime) * (x * y + 3) % prime
+        return [x + 2 * y, None if den == 0 else (x**3 + 2 * y) * pow(den, -1, prime)]
+
+    expected = [
+        E("x+2*y").to_rational_polynomial([x, y]),
+        E("(x^3+2*y)/((x+y+1)^6*(x*y+3))").to_rational_polynomial([x, y]),
+    ]
+    plain, plain_stats = RationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], return_stats=True
+    )
+    hinted, stats = RationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], output_denominator_hints={1: [(E("x+y+1"), 6)]}, return_stats=True
+    )
+    assert plain == hinted == expected
+    assert stats["output_stats"][1]["probes"] < plain_stats["output_stats"][1]["probes"]
+    hinted = FiniteFieldRationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], P61, output_denominator_hints={1: [(E("x+y+1"), 6)]}
+    )
+    assert hinted == [e.to_finite_field(P61) for e in expected]
+    with pytest.raises(ValueError):
+        RationalPolynomial.reconstruct_multiple(
+            black_box, [x, y], output_denominator_hints={2: [E("x+1")]}
+        )
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_unusable_prime(batch):
+    primes = []
+
+    def black_box(prime, point):
+        # This black box cannot work modulo the first prime that it sees.
+        if not primes:
+            primes.append(prime)
+        if prime == primes[0]:
+            raise UnusablePrime()
+        return Recorder()(prime, point)
+
+    def wrap(black_box):
+        return BatchRecorder(black_box) if batch else black_box
+
+    f, stats = RationalPolynomial.reconstruct(wrap(black_box), [x, y], batch=batch, return_stats=True)
+    assert f == hidden()
+    assert stats["unusable_primes"] == 1 and stats["used_primes"][0] == primes[0]
+    primes.clear()
+    [g], stats = RationalPolynomial.reconstruct_multiple(
+        wrap(lambda prime, point: [black_box(prime, point)]), [x, y], batch=batch,
+        return_stats=True,
+    )
+    assert g == f and stats["unusable_primes"] == 1
+
+    # A finite field has no other prime.
+    primes.clear()
+    with pytest.raises(ReconstructionError, match="UnusablePrime"):
+        FiniteFieldRationalPolynomial.reconstruct(wrap(black_box), [x, y], P61, batch=batch)
+
+
+def test_batch_errors():
+    class Stop(Exception):
+        pass
+
+    error = Stop("stop")
+    black_box = BatchRecorder(Recorder())
+
+    def failing(prime, points):
+        if len(black_box.batches) == 3:
+            raise error
+        return black_box(prime, points)
+
+    with pytest.raises(Stop) as info:
+        RationalPolynomial.reconstruct(failing, [x, y], batch=True)
+    assert info.value is error
+    assert len(black_box.batches) == 3
+
+    def short(prime, points):
+        return black_box(prime, points)[:-1]
+
+    with pytest.raises(ValueError, match="values for a batch"):
+        RationalPolynomial.reconstruct(short, [x, y], batch=True)
+    with pytest.raises(ValueError, match="values for a batch"):
+        RationalPolynomial.reconstruct_multiple(short, [x, y], batch=True)
+    with pytest.raises(TypeError):
+        RationalPolynomial.reconstruct(lambda prime, points: 1, [x, y], batch=True)
+
+
+@pytest.mark.parametrize("n_cores", [1, 4])
+def test_speculative_batches_may_leave_out_the_optional_points(n_cores):
+    certain = BatchRecorder(Recorder())
+    f, stats = RationalPolynomial.reconstruct(certain, [x, y], batch=True, return_stats=True)
+
+    recorder = BatchRecorder(Recorder())
+    optional = []
+
+    def required_only(prime, points, required):
+        assert 1 <= required <= len(points)
+        optional.append(len(points) - required)
+        return recorder(prime, points[:required])
+
+    g, speculative = RationalPolynomial.reconstruct(
+        required_only, [x, y], batch=True, lookahead="speculative", n_cores=n_cores,
+        return_stats=True,
+    )
+    assert g == f
+    # n_cores sets how far ahead the reconstruction reads.
+    assert (sum(optional) > 0) == (n_cores > 1)
+    # The function used the same points.
+    assert speculative["probes"] - speculative["unused_probes"] == (
+        stats["probes"] - stats["unused_probes"]
+    )
+
+    # Several functions, with one value list per answered point.
+    results, stats = RationalPolynomial.reconstruct_multiple(
+        BatchRecorder(three_functions), [x, y], batch=True, return_stats=True
+    )
+    speculative_results, speculative = RationalPolynomial.reconstruct_multiple(
+        lambda prime, points, required: [three_functions(prime, p) for p in points[:required]],
+        [x, y],
+        batch=True,
+        lookahead="speculative",
+        n_cores=n_cores,
+        return_stats=True,
+    )
+    assert speculative_results == results
+    assert [s["probes"] for s in speculative["output_stats"]] == [
+        s["probes"] for s in stats["output_stats"]
+    ]
+
+    def too_short(prime, points, required):
+        return recorder(prime, points[: required - 1])
+
+    with pytest.raises(ValueError, match="required"):
+        RationalPolynomial.reconstruct(too_short, [x, y], batch=True, lookahead="speculative")
+
+
+def test_invalid_batch_settings_raise_value_error():
+    black_box = Recorder()
+    for settings in [dict(n_cores=2), dict(n_cores=0, batch=True), dict(lookahead="all")]:
+        with pytest.raises(ValueError):
+            RationalPolynomial.reconstruct(black_box, [x, y], **settings)
+        with pytest.raises(ValueError):
+            Polynomial.reconstruct_multiple(black_box, [x, y], **settings)
+    with pytest.raises(ValueError, match="batch=True"):
+        FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], P61, n_cores=4)
+    assert black_box.calls == []
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_interrupt_stops_the_call(batch):
+    import _thread
+
+    black_box = Recorder()
+
+    def interrupting(prime, point):
+        if len(black_box.calls) == 5:
+            _thread.interrupt_main()
+        return black_box(prime, point)
+
+    with pytest.raises(KeyboardInterrupt):
+        if batch:
+            RationalPolynomial.reconstruct(BatchRecorder(interrupting), [x, y], batch=True)
+        else:
+            RationalPolynomial.reconstruct(interrupting, [x, y])
+    assert len(black_box.calls) <= 6

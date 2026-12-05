@@ -115,7 +115,9 @@ impl Context<'_> {
             .saturating_mul(THIELE_DRAWS_PER_SAMPLE);
         // Every draw but the known one reads the next sample of the line.
         let reads = (samples - usize::from(known.is_some())) as u64;
+        // The ends of the samples announced as certain and as speculative.
         let mut announced = 0;
+        let mut speculated = 0;
         for _ in 0..samples {
             if self.announcing() {
                 // The interpolation ends only after `verification_points`
@@ -131,11 +133,33 @@ impl Context<'_> {
                     .into_iter()
                     .flatten()
                     .map(|race| race.needed(self.settings.verification_points))
-                    .fold(checks_missing, usize::min)
-                    - usize::from(known.is_some());
-                let to = (line.position() + needed as u64).min(reads);
+                    .fold(checks_missing, usize::min);
+                // A candidate that agrees with a sample is almost surely the
+                // function: a wrong one agrees with a random sample with
+                // probability about its degree over the prime.
+                let agreeing = needed < self.settings.verification_points;
+                let needed = needed - usize::from(known.is_some());
+                let read = line.position();
+                let to = (read + needed as u64).min(reads);
                 if to > announced {
                     announced = self.announce_line(&line, announced, to, Hook::Thiele);
+                }
+                // Otherwise how many samples the interpolation reads depends
+                // on the degrees, which it learns only at its end: the next
+                // ones may be read.
+                let end = if agreeing {
+                    to
+                } else {
+                    self.speculative_end(read, to, reads)
+                };
+                if end > speculated.max(to) {
+                    speculated = self.announce_line_as(
+                        &line,
+                        speculated.max(to),
+                        end,
+                        Priority::Speculative,
+                        Hook::Thiele,
+                    );
                 }
             }
             // An already reconstructed slice supplies its intersection with

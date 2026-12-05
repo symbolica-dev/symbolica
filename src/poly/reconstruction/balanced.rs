@@ -150,6 +150,19 @@ impl Context<'_> {
             // Reuse the survey itself as geometric row one at each stage.
             surveyed_rows = rows;
         }
+        if self.speculating() {
+            // Row one of every stage is the slice through the anchor along
+            // its variable, read by a Thiele interpolation unless the survey
+            // or the pilot supplies it; it is read after the rows of the
+            // stages before, unless the attempt fails first.
+            let nvars = self.template.nvars();
+            let read = (1..nvars).filter(|&variable| {
+                surveyed_rows.get(variable).is_none_or(Option::is_none)
+                    && !(variable + 1 == nvars && pilot.is_some())
+            });
+            let lines: Vec<_> = read.map(|variable| along(&anchors, variable)).collect();
+            self.hoist_lines(lines, Hook::BalancedRows);
+        }
         for variable in 1..self.template.nvars() {
             let last = variable + 1 == self.template.nvars();
             if last
