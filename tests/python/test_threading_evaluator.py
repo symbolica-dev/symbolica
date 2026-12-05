@@ -11,8 +11,10 @@ import numpy as np
 import pytest
 from threading_helpers import (
     assert_runs_without_the_gil,
+    busy_python_thread,
     requires_license,
     run_isolated,
+    total_time,
 )
 from threading_helpers import run_threads as run_threads_n
 
@@ -288,6 +290,30 @@ def test_batch_evaluation_runs_without_the_gil():
     assert_runs_without_the_gil(lambda: jit.evaluate_complex(complex_inputs))
     assert_runs_without_the_gil(lambda: interpreted.evaluate(inputs))
     assert_runs_without_the_gil(lambda: interpreted.evaluate_complex(complex_inputs))
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_callback_batch_is_fast_while_another_thread_is_busy(jit):
+    # A batch that released the GIL had to take it back from the busy thread for
+    # every call of the Python function, which made it about 1000 times slower.
+    x, y = S(f"threading_busy_x_{jit}", f"threading_busy_y_{jit}")
+    f = S(
+        f"threading_busy_f_{jit}",
+        eval={"float": lambda args: 2.0 * args[0], "complex": lambda args: 2.0 * args[0]},
+    )
+    ev = (f(x) * y + x).evaluator([x, y], jit_compile=jit)
+    inputs = np.random.default_rng(0).uniform(-1.0, 1.0, (4000, 2))
+    complex_inputs = inputs + 0.5j
+    expected = 2 * inputs[:, :1] * inputs[:, 1:] + inputs[:, :1]
+    complex_expected = 2 * complex_inputs[:, :1] * complex_inputs[:, 1:] + complex_inputs[:, :1]
+    np.testing.assert_allclose(ev.evaluate(inputs), expected)
+    np.testing.assert_allclose(ev.evaluate_complex(complex_inputs), complex_expected)
+
+    with busy_python_thread():
+        real_time = total_time(lambda: ev.evaluate(inputs))
+        complex_time = total_time(lambda: ev.evaluate_complex(complex_inputs))
+    assert real_time < 0.5, real_time
+    assert complex_time < 0.5, complex_time
 
 
 def has_xsimd():

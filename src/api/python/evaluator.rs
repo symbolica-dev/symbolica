@@ -970,7 +970,9 @@ fn clone_once_lock<T: Clone>(py: Python<'_>, cell: &PyOnceLock<T>) -> PyOnceLock
 /// instructions, the JIT-compiled code and the registered functions are shared.
 /// `evaluate` and `evaluate_complex` release the GIL while they evaluate more than one
 /// input row, so that threads evaluate in parallel. Python functions registered with
-/// `eval` are called with the GIL held.
+/// `eval` are called with the GIL held. If the evaluator calls such functions, a build
+/// of Python with a GIL keeps it during the whole evaluation, as taking it back for
+/// every call is slow, unless the JIT-compiled code evaluates on several threads.
 ///
 /// The first evaluation compiles the evaluator if JIT compilation is enabled (the
 /// default), and the first evaluation with a precision prepares an evaluator for that
@@ -1200,9 +1202,28 @@ impl PythonExpressionEvaluator {
 /// Run `f` without the GIL if there is more than one input row. For a single
 /// row, releasing and reacquiring the GIL costs more than the evaluation.
 ///
-/// Python callbacks that `f` reaches attach again by themselves.
-fn detach_for_batch<T: Send>(py: Python<'_>, n_inputs: usize, f: impl Send + FnOnce() -> T) -> T {
-    if n_inputs > 1 { detach(py, f) } else { f() }
+/// Python callbacks that `f` reaches attach again by themselves. If `f` evaluates on
+/// this thread only and `callbacks` is set, as the evaluator may call registered
+/// functions, keep the GIL, see [detach_unless_callbacks].
+fn detach_for_batch<T: Send>(
+    py: Python<'_>,
+    n_inputs: usize,
+    callbacks: bool,
+    f: impl Send + FnOnce() -> T,
+) -> T {
+    if n_inputs > 1 {
+        detach_unless_callbacks(py, callbacks, f)
+    } else {
+        f()
+    }
+}
+
+/// Whether a batch evaluation with `eval` should keep the GIL, see [detach_for_batch].
+/// SymJIT evaluates a batch on worker threads if it is configured to use threads. The
+/// callbacks on those threads then need the GIL, so the batch must not hold it.
+#[cfg(feature = "native_code_generation")]
+fn jit_batch_keeps_gil<T>(eval: &JITCompiledEvaluator<T>) -> bool {
+    eval.calls_external_implementations() && !eval.batch_uses_threads()
 }
 
 /// Compile exported code and load the library without the GIL, as compilers can
@@ -1645,7 +1666,9 @@ impl PythonExpressionEvaluator {
                     exceptions::PyValueError::new_err("Failed to convert output to slice")
                 })?;
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                detach(py, || eval.batch_evaluate(args, out_slice, n_inputs));
+                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    eval.batch_evaluate(args, out_slice, n_inputs)
+                });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     eval.evaluate(
@@ -1667,7 +1690,8 @@ impl PythonExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
-        detach_for_batch(py, n_inputs, || {
+        let callbacks = eval.evaluator.calls_external_implementations();
+        detach_for_batch(py, n_inputs, callbacks, || {
             eval.with_scratch(|scratch| -> PyResult<()> {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     eval.evaluator
@@ -1812,7 +1836,9 @@ impl PythonExpressionEvaluator {
                 };
 
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                detach(py, || eval.batch_evaluate(sc, os, n_inputs));
+                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    eval.batch_evaluate(sc, os, n_inputs)
+                });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     let sc = unsafe {
@@ -1847,7 +1873,8 @@ impl PythonExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
-        detach_for_batch(py, n_inputs, || {
+        let callbacks = eval.calls_external_implementations();
+        detach_for_batch(py, n_inputs, callbacks, || {
             scratches.with(
                 || eval.new_scratch(),
                 |scratch| -> PyResult<()> {
@@ -2962,7 +2989,7 @@ impl PythonCompiledRealExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
         let eval = &*self.eval;
-        detach_for_batch(py, n_inputs, || {
+        detach_for_batch(py, n_inputs, false, || {
             self.scratches.with(
                 || eval.new_scratch(),
                 |scratch| -> PyResult<()> {
@@ -3080,7 +3107,7 @@ impl PythonCompiledSimdRealExpressionEvaluator {
             exceptions::PyValueError::new_err("Failed to convert output to slice")
         })?;
         let eval = &*self.eval;
-        detach_for_batch(py, n_inputs, || {
+        detach_for_batch(py, n_inputs, false, || {
             self.scratches.with(
                 || eval.new_scratch(),
                 |scratch| eval.evaluate_batch_with(scratch, n_inputs, args, out_slice),
@@ -3440,7 +3467,7 @@ impl PythonCompiledComplexExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
         let eval = &*self.eval;
-        detach_for_batch(py, n_inputs, || {
+        detach_for_batch(py, n_inputs, false, || {
             self.scratches.with(
                 || eval.new_scratch(),
                 |scratch| -> PyResult<()> {
@@ -3572,7 +3599,7 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
         };
 
         let eval = &*self.eval;
-        detach_for_batch(py, n_inputs, || {
+        detach_for_batch(py, n_inputs, false, || {
             self.scratches.with(
                 || eval.new_scratch(),
                 |scratch| eval.evaluate_batch_with(scratch, n_inputs, sc, os),

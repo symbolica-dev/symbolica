@@ -11968,7 +11968,9 @@ class Evaluator:
     instructions, the JIT-compiled code and the registered functions are shared.
     `evaluate` and `evaluate_complex` release the GIL while they evaluate more than one
     input row, so that threads evaluate in parallel. Python functions registered with
-    `eval` are called with the GIL held.
+    `eval` are called with the GIL held. If the evaluator calls such functions, a build
+    of Python with a GIL keeps it during the whole evaluation, as taking it back for
+    every call is slow, unless the JIT-compiled code evaluates on several threads.
 
     The first evaluation compiles the evaluator if JIT compilation is enabled (the
     default), and the first evaluation with a precision prepares an evaluator for that

@@ -1019,6 +1019,12 @@ impl<T: Default> ExpressionEvaluator<T> {
         self.result_indices.len()
     }
 
+    /// Return whether an evaluation may call a registered implementation of an
+    /// external function, such as a callback.
+    pub fn calls_external_implementations(&self) -> bool {
+        self.external_fns.iter().any(|f| f.imp.is_some())
+    }
+
     /// Borrow the numerical constants stored by the evaluator.
     pub fn get_constants(&self) -> &[T] {
         &self.stack[self.param_count..self.reserved_indices]

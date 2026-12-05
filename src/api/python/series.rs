@@ -1204,9 +1204,11 @@ impl PythonMatchIterator {
     /// Return the next match.
     #[gen_stub(override_return_type(type_repr = "builtins.dict[Expression, Expression]"))]
     fn __next__(&mut self, py: Python) -> Option<HashMap<PythonExpression, PythonExpression>> {
-        // Conditions may expand held transformers that run Python callbacks on worker
-        // threads, which deadlock if this thread keeps the GIL while it waits for them.
-        detach(py, || {
+        // A condition has no held transformers, which could run Python callbacks on
+        // worker threads, as a Condition returned by a match callback is evaluated
+        // without the GIL. Keep the GIL for the Python callbacks of the condition.
+        let keep_gil = replacement_keeps_gil(None, Some(&self.borrow_owner().2));
+        detach_unless_callbacks(py, keep_gil, || {
             self.with_dependent_mut(|_, i| {
                 i.next().map(|m| {
                     m.into_iter()
@@ -1256,7 +1258,9 @@ impl PythonReplaceIterator {
     fn __next__(&mut self, py: Python) -> PyResult<Option<PythonExpression>> {
         // Held transformers in the right-hand side may run Python callbacks on worker
         // threads, which deadlock if this thread keeps the GIL while it waits for them.
-        detach(py, || {
+        let (_, _, rhs, condition, _) = self.borrow_owner();
+        let keep_gil = replacement_keeps_gil(Some(rhs), Some(condition));
+        detach_unless_callbacks(py, keep_gil, || {
             self.with_dependent_mut(|_, i| Ok(i.next().map(|x| x.into())))
         })
     }

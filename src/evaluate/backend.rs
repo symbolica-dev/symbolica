@@ -896,6 +896,17 @@ impl<T> JITCompiledEvaluator<T> {
         !self.external_functions.is_empty()
     }
 
+    /// Return whether an evaluation may call a registered implementation of an
+    /// external function, such as a callback.
+    pub fn calls_external_implementations(&self) -> bool {
+        self.external_functions.iter().any(|f| f.imp.is_some())
+    }
+
+    /// Return whether `batch_evaluate` evaluates the rows on several threads.
+    pub fn batch_uses_threads(&self) -> bool {
+        self.code.use_threads
+    }
+
     /// Return whether the external functions refer to symbolic data that depends on the
     /// Symbolica state. See [`ExternalFunctionContainer::uses_symbolic_state`].
     pub fn uses_symbolic_state(&self) -> bool {
