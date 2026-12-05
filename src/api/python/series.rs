@@ -834,7 +834,7 @@ impl PythonTermStreamer {
 
         // release the GIL as Python functions may be called from
         // within the term mapper
-        py.detach(move || {
+        detach(py, move || {
             // map every term in the expression
             let m = self.stream.map(|x| {
                 let mut out = Atom::default();

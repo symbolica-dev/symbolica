@@ -730,26 +730,24 @@ impl Transformer {
                     cur_input.derivative_with_ws_into(x, workspace, out);
                 }
                 Transformer::Collect(x, key_map, coeff_map) => {
-                    let key_map_fn: Option<Box<dyn Fn(AtomView, &mut Settable<'_, Atom>)>> =
+                    // Borrow the chains instead of cloning them: cloning a chain clones
+                    // any captured callbacks, which may not be possible in this context.
+                    let key_map_fn: Option<Box<dyn Fn(AtomView, &mut Settable<'_, Atom>) + '_>> =
                         if key_map.is_empty() {
                             None
                         } else {
-                            let key_map = key_map.clone();
-                            let state = state.clone();
-                            Some(Box::new(move |i, o| {
+                            Some(Box::new(|i, o| {
                                 let _ = Workspace::get_local()
-                                    .with(|ws| Self::execute_chain(i, &key_map, ws, &state, o));
+                                    .with(|ws| Self::execute_chain(i, key_map, ws, state, o));
                             }))
                         };
-                    let coeff_map_fn: Option<Box<dyn Fn(AtomView, &mut Settable<'_, Atom>)>> =
+                    let coeff_map_fn: Option<Box<dyn Fn(AtomView, &mut Settable<'_, Atom>) + '_>> =
                         if coeff_map.is_empty() {
                             None
                         } else {
-                            let coeff_map = coeff_map.clone();
-                            let state = state.clone();
-                            Some(Box::new(move |i, o| {
+                            Some(Box::new(|i, o| {
                                 let _ = Workspace::get_local()
-                                    .with(|ws| Self::execute_chain(i, &coeff_map, ws, &state, o));
+                                    .with(|ws| Self::execute_chain(i, coeff_map, ws, state, o));
                             }))
                         };
                     cur_input.collect_multiple_impl::<i16, _>(
@@ -764,27 +762,22 @@ impl Transformer {
                     if key_map.is_empty() && coeff_map.is_empty() {
                         *out = cur_input.collect_symbol::<i16>(*x);
                     } else {
-                        let key_map_fn: Box<dyn Fn(AtomView, &mut Settable<'_, Atom>)> =
+                        let key_map_fn: Box<dyn Fn(AtomView, &mut Settable<'_, Atom>) + '_> =
                             if key_map.is_empty() {
                                 Box::new(|_, _| {})
                             } else {
-                                let key_map = key_map.clone();
-                                let state = state.clone();
-                                Box::new(move |i, o| {
+                                Box::new(|i, o| {
                                     let _ = Workspace::get_local()
-                                        .with(|ws| Self::execute_chain(i, &key_map, ws, &state, o));
+                                        .with(|ws| Self::execute_chain(i, key_map, ws, state, o));
                                 })
                             };
-                        let coeff_map_fn: Box<dyn Fn(AtomView, &mut Settable<'_, Atom>)> =
+                        let coeff_map_fn: Box<dyn Fn(AtomView, &mut Settable<'_, Atom>) + '_> =
                             if coeff_map.is_empty() {
                                 Box::new(|_, _| {})
                             } else {
-                                let coeff_map = coeff_map.clone();
-                                let state = state.clone();
-                                Box::new(move |i, o| {
-                                    let _ = Workspace::get_local().with(|ws| {
-                                        Self::execute_chain(i, &coeff_map, ws, &state, o)
-                                    });
+                                Box::new(|i, o| {
+                                    let _ = Workspace::get_local()
+                                        .with(|ws| Self::execute_chain(i, coeff_map, ws, state, o));
                                 })
                             };
                         *out = cur_input.collect_symbol_mapped::<i16>(

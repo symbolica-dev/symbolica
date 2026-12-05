@@ -41,7 +41,7 @@ impl PythonHeldExpression {
         let mut out = Atom::default();
 
         // TODO: pass a transformer state?
-        py.detach(|| {
+        detach(py, || {
             Workspace::get_local()
                 .with(|workspace| {
                     self.expr.replace_wildcards_with_matches_impl(
@@ -652,7 +652,7 @@ impl PythonTransformer {
             TransformerState::default()
         };
 
-        let _ = py.detach(|| {
+        let _ = detach(py, || {
             Workspace::get_local()
                 .with(|ws| {
                     Transformer::execute_chain(e.as_view(), &self.chain, ws, &state, &mut out)
@@ -1150,6 +1150,9 @@ impl PythonTransformer {
         ))]
         f: Py<PyAny>,
     ) -> PyResult<PythonTransformer> {
+        // Capture behind an `Arc`, so that cloning the transformer does not require
+        // the thread to be attached.
+        let f = Arc::new(f);
         let transformer = Transformer::Map(Box::new(move |expr, _state, out| {
             let expr = PythonExpression {
                 expr: expr.to_owned(),
@@ -2702,6 +2705,9 @@ impl PythonPatternRestriction {
         ))]
         match_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let match_fn = Arc::new(match_fn);
         Ok(PythonPatternRestriction {
             condition: PatternRestriction::MatchStack(Box::new(move |m| {
                 let matches: HashMap<PythonExpression, PythonExpression> = m
@@ -4022,7 +4028,7 @@ impl PythonExpression {
             .try_iter()?
             .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(py.detach(|| Atom::sum(&terms)).into())
+        Ok(detach(py, || Atom::sum(&terms)).into())
     }
 
     /// Multiply all expressions in `factors` at once.
@@ -4056,7 +4062,7 @@ impl PythonExpression {
             .try_iter()?
             .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(py.detach(|| Atom::product(&factors)).into())
+        Ok(detach(py, || Atom::product(&factors)).into())
     }
 
     /// Euler's number `e`, approximately `2.7182`.
@@ -5390,7 +5396,7 @@ impl PythonExpression {
             .max_precision(max_precision)
             .exact_fallback(exact_fallback)
             .treat_floats_as_exact(treat_floats_as_exact);
-        py.detach(|| self.expr.check_zero_with(&settings)).into()
+        detach(py, || self.expr.check_zero_with(&settings)).into()
     }
 
     /// Check if the expression is a scalar. Symbols must have the scalar attribute.
@@ -6784,6 +6790,9 @@ impl PythonExpression {
         ))]
         filter_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let filter_fn = Arc::new(filter_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
@@ -6963,6 +6972,9 @@ impl PythonExpression {
         ))]
         cmp_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let cmp_fn = Arc::new(cmp_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
@@ -7077,7 +7089,7 @@ impl PythonExpression {
         // within the term mapper
         let failure = Mutex::new(None);
         let failure_ref = &failure;
-        let r = py.detach(move || {
+        let r = detach(py, move || {
             self.expr.as_view().map_terms(
                 |x| {
                     if failure_ref.lock().unwrap().is_some() {
@@ -9119,17 +9131,16 @@ impl PythonExpression {
 
         let params: Vec<_> = params.iter().map(|x| x.expr.clone()).collect();
 
-        let eval = py
-            .detach(move || {
-                self.expr
-                    .evaluator(&params)
-                    .function_map(fn_map)
-                    .optimization_settings(settings)
-                    .build()
-            })
-            .map_err(|e| {
-                exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
-            })?;
+        let eval = detach(py, move || {
+            self.expr
+                .evaluator(&params)
+                .function_map(fn_map)
+                .optimization_settings(settings)
+                .build()
+        })
+        .map_err(|e| {
+            exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
+        })?;
 
         #[cfg(feature = "native_code_generation")]
         let mut jit_settings = JITCompilationSettings::new()
@@ -9292,16 +9303,15 @@ impl PythonExpression {
         let params: Vec<_> = params.into_iter().map(|x| x.expr).collect();
         let exprs: Vec<_> = exprs.into_iter().map(|x| x.expr).collect();
 
-        let eval = py
-            .detach(move || {
-                Atom::evaluator_multiple(&exprs, &params)
-                    .function_map(fn_map)
-                    .optimization_settings(settings)
-                    .build()
-            })
-            .map_err(|e| {
-                exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
-            })?;
+        let eval = detach(py, move || {
+            Atom::evaluator_multiple(&exprs, &params)
+                .function_map(fn_map)
+                .optimization_settings(settings)
+                .build()
+        })
+        .map_err(|e| {
+            exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
+        })?;
 
         #[cfg(feature = "native_code_generation")]
         let mut jit_settings = JITCompilationSettings::new()

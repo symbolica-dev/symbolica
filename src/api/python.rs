@@ -100,7 +100,9 @@ use crate::{
         PatternAtomTreeIterator, PatternRestriction, Relation, ReplaceIterator, ReplaceSettings,
         ReplaceWith, Replacement, WildcardRestriction,
     },
-    license::{LicenseManager, UnlockClaims, bypass_license_check_internal},
+    license::{
+        InheritedLibraryUnlock, LicenseManager, UnlockClaims, bypass_license_check_internal,
+    },
     numerical_integration::{ContinuousGrid, DiscreteGrid, Grid, MonteCarloRng, Probe, Sample},
     parser::{ParseMode, ParseSettings, Token},
     poly::{
@@ -1173,6 +1175,20 @@ pub(crate) fn library_unlock_frame_license() -> Option<Arc<AtomicBool>> {
     with_library_unlock_frame(Arc::clone)
 }
 
+/// Run `f` detached from the Python interpreter, so that other Python threads can
+/// run, while keeping the library unlock of the calling Python frames.
+///
+/// The unlock is captured before detaching. Otherwise every license check in `f`
+/// would attach again to walk the Python frames. Python callbacks that `f` reaches
+/// attach again by themselves.
+pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
+    let unlock = InheritedLibraryUnlock::capture();
+    py.detach(move || {
+        let _unlock = unlock.activate();
+        f()
+    })
+}
+
 fn validated_library_unlock_caller_globals<'py>(
     py: Python<'py>,
     claims: &UnlockClaims,
@@ -1897,7 +1913,6 @@ fn symbol_shorthand(
     )
 }
 
-#[derive(Clone)]
 struct PythonEvalSpec {
     tag_count: usize,
     float: Option<Py<PyAny>>,
@@ -1976,7 +1991,10 @@ impl PythonEvalSpec {
 
     fn into_evaluation_info(self) -> EvaluationInfo {
         let tag_count = self.tag_count;
+        // Python callables are captured behind an `Arc`, so that cloning the
+        // evaluation functions does not require the thread to be attached.
         let mut info = if let Some(f) = self.constant {
+            let f = Arc::new(f);
             EvaluationInfo::constant(move |tags, prec| {
                 if tags.len() != tag_count {
                     return Err(format!(
@@ -2000,6 +2018,7 @@ impl PythonEvalSpec {
         };
 
         if let Some(f) = self.float {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[f64]| {
                     match Python::attach(|py| {
@@ -2018,7 +2037,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for f64 failed: {err}");
                             return Box::new(|_: &[f64]| f64::NAN);
@@ -2041,6 +2060,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<f64>]| {
                     match Python::attach(|py| {
@@ -2063,7 +2083,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for complex f64 failed: {err}");
                             return Box::new(|_: &[Complex<f64>]| Complex::new(f64::NAN, f64::NAN));
@@ -2090,6 +2110,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Float]| {
                     match Python::attach(|py| {
@@ -2114,7 +2135,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal failed: {err}");
                             return Box::new(|_: &[Float]| Float::with_val(53, f64::NAN));
@@ -2143,6 +2164,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal_complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<Float>]| {
                     match Python::attach(|py| {
@@ -2170,7 +2192,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal complex failed: {err}");
                             return Box::new(|_: &[Complex<Float>]| {
@@ -2858,6 +2880,43 @@ mod library_registration_tests {
             py.run(c"exercise_inherited_unlock()", Some(&globals), None)?;
             assert!(!enabled.load(Relaxed));
             assert!(library_unlock_frame_license().is_none());
+            REGISTERED_LIBRARY_UNLOCKS
+                .write()
+                .unwrap()
+                .retain(|r| r.claims.package != package);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn detach_keeps_python_frame_license() {
+        use pyo3::types::PyCFunction;
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let mut claims =
+                crate::license::verify_token(crate::license::TEST_UNLOCK_TOKEN).unwrap();
+            claims.package = "symbolica_detach_registration_test".into();
+            let package = claims.package.clone();
+            let globals = PyDict::new(py);
+            register_library_unlock_module(claims, &globals, Arc::new(AtomicBool::new(true)))?;
+
+            let exercise = PyCFunction::new_closure(
+                py,
+                Some(c"exercise_detach"),
+                None,
+                move |args, _| -> PyResult<()> {
+                    let py = args.py();
+                    // A plain detach leaves the unlock to a frame walk that attaches again.
+                    assert!(!py.detach(crate::license::current_thread_is_unlocked));
+                    assert!(detach(py, crate::license::current_thread_is_unlocked));
+                    assert!(!crate::license::current_thread_is_unlocked());
+                    Ok(())
+                },
+            )?;
+            globals.set_item("exercise_detach", exercise)?;
+            py.run(c"exercise_detach()", Some(&globals), None)?;
             REGISTERED_LIBRARY_UNLOCKS
                 .write()
                 .unwrap()

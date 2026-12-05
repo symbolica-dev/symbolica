@@ -114,7 +114,7 @@ flint_benchmarks = ["symbolica_benchmarks", "dep:flint3-sys"]
 flint_system_benchmarks = ["flint_benchmarks", "flint3-sys/use-system-libs"]
 
 [dependencies.pyo3]
-features = ["abi3", "py-clone", "num-complex"]
+features = ["abi3", "num-complex"]
 optional = true
 version = "0.28"
 

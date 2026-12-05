@@ -490,10 +490,12 @@ impl State {
             return;
         }
 
-        let mut initializing = false;
+        // Check before the initializers run, so that a thread without a permit panics
+        // before it can poison the initializer or the state lock for other threads.
+        LicenseManager::check();
+
         STATE_INITIALIZER.call_once(|| {
             let _guard = ReentryGuard::enter(&RUNNING_STATE_INITIALIZER);
-            initializing = true;
 
             #[cfg(test)]
             {
@@ -578,10 +580,6 @@ impl State {
                 (initializer.init)();
             }
         });
-
-        if !initializing {
-            LicenseManager::check();
-        }
     }
 
     /// Get the global state.
