@@ -2362,6 +2362,25 @@ mod unlock_tests {
         let z = crate::symbol!("z");
         assert_eq!(crate::parse!("z+1"), crate::atom::Atom::var(z) + 1);
         assert!(holds_permit());
+
+        // A built-in function with its own notation, which is not printed yet.
+        let tan = crate::parse!("tan(y)");
+        let latex = || {
+            use crate::atom::AtomCore;
+            format!("{}", tan.printer(crate::printer::PrintOptions::latex()))
+        };
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // Building the notation table looks up symbols, which panics. That
+                    // must not poison the table for the thread that holds the permit.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(latex));
+                    assert!(result.is_err());
+                })
+                .join()
+                .unwrap();
+        });
+        assert!(latex().contains("\\tan"), "{}", latex());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
