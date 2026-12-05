@@ -84,7 +84,6 @@ python_api = [
     "tracing/log",
     "pyo3-stub-gen-derive",
     "numerica/python",
-    "dep:pyo3-build-config",
 ]
 # export the Python API
 python_export = [
@@ -94,7 +93,6 @@ python_export = [
     "bincode",
     "pyo3-stub-gen-derive",
     "numerica/python",
-    "dep:pyo3-build-config",
 ]
 # Generate stubs for Python API
 python_stubgen = ["python_export", "pyo3-stub-gen", "numerica/python_stubgen"]
@@ -189,10 +187,6 @@ required-features = ["symbolica_benchmarks"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 directories = "6.0"
-
-[build-dependencies]
-# Emit PyO3's cfgs, such as `Py_GIL_DISABLED` for the free-threaded interpreter.
-pyo3-build-config = { version = "0.28", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0"

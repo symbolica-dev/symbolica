@@ -77,8 +77,4 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=build.rs");
-
-    // Mark code for the free-threaded interpreter with `Py_GIL_DISABLED`, as in PyO3.
-    #[cfg(any(feature = "python_api", feature = "python_export"))]
-    pyo3_build_config::use_pyo3_cfgs();
 }

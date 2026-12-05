@@ -1201,27 +1201,6 @@ pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T
     })
 }
 
-/// Run `f`, which uses state that is mutably borrowed from a Python object, detached
-/// from the Python interpreter on the free-threaded build only.
-///
-/// With the GIL, other threads that call into the same object wait for the GIL as long
-/// as this thread keeps it. If this thread detached, they would raise a `RuntimeError`
-/// because the object is already borrowed. The free-threaded build raises that error
-/// anyway, and there `f` must not block a stop-the-world pause of the interpreter.
-///
-/// Use [`detach`] instead if `f` may wait for other threads that run Python callbacks.
-pub(crate) fn detach_while_borrowed<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
-    #[cfg(Py_GIL_DISABLED)]
-    {
-        detach(py, f)
-    }
-    #[cfg(not(Py_GIL_DISABLED))]
-    {
-        let _ = py;
-        f()
-    }
-}
-
 fn validated_library_unlock_caller_globals<'py>(
     py: Python<'py>,
     claims: &UnlockClaims,
@@ -1307,13 +1286,16 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 /// Do not modify or resize a NumPy array while a call reads it.
 ///
 /// An `Evaluator` and the compiled evaluators can be shared between threads: several
-/// threads can evaluate the same evaluator at the same time, without making copies.
+/// threads can evaluate the same evaluator at the same time, without making copies. A
+/// `TermStreamer` can be shared as well: calls on it wait for each other. So do the
+/// in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+/// classes.
 ///
-/// Do not share other objects with mutating methods, such as `TermStreamer`,
-/// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads. Using
-/// one from several threads at the same time can raise a `RuntimeError` saying that it
-/// is already borrowed. Give each thread its own object instead, for example a copy
-/// made with `copy.copy`.
+/// Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+/// `RandomNumberGenerator` and iterators, between threads. Using one from several
+/// threads at the same time can raise a `RuntimeError` saying that it is already
+/// borrowed. Give each thread its own object instead, for example a copy made with
+/// `copy.copy`.
 ///
 /// Examples
 /// --------
