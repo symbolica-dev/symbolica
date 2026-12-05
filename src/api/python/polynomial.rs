@@ -1284,7 +1284,7 @@ impl PythonPolynomial {
     /// inputs: npt.ArrayLike
     ///     The input value.
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -1321,7 +1321,7 @@ impl PythonPolynomial {
     /// inputs: npt.ArrayLike
     ///     The input value.
     fn evaluate_complex<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),

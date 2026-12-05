@@ -1320,8 +1320,8 @@ fn set_license_key(key: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
-    LicenseManager::request_hobbyist_license(&name, &email)
+fn request_hobbyist_license(py: Python<'_>, name: String, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_hobbyist_license(&name, &email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1341,8 +1341,13 @@ fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_trial_license(name: String, email: String, company: String) -> PyResult<()> {
-    LicenseManager::request_trial_license(&name, &email, &company)
+fn request_trial_license(
+    py: Python<'_>,
+    name: String,
+    email: String,
+    company: String,
+) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_trial_license(&name, &email, &company))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1366,12 +1371,13 @@ fn request_trial_license(name: String, email: String, company: String) -> PyResu
 )]
 #[pyfunction]
 fn request_sublicense(
+    py: Python<'_>,
     name: String,
     email: String,
     company: String,
     super_license: String,
 ) -> PyResult<()> {
-    LicenseManager::request_sublicense(&name, &email, &company, &super_license)
+    py.detach(|| LicenseManager::request_sublicense(&name, &email, &company, &super_license))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1387,8 +1393,8 @@ fn request_sublicense(
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn get_license_key(email: String) -> PyResult<()> {
-    LicenseManager::get_license_key(&email)
+fn get_license_key(py: Python<'_>, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::get_license_key(&email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
