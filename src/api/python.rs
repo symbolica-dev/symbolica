@@ -1201,6 +1201,27 @@ pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T
     })
 }
 
+/// Run `f`, which uses state that is mutably borrowed from a Python object, detached
+/// from the Python interpreter on the free-threaded build only.
+///
+/// With the GIL, other threads that call into the same object wait for the GIL as long
+/// as this thread keeps it. If this thread detached, they would raise a `RuntimeError`
+/// because the object is already borrowed. The free-threaded build raises that error
+/// anyway, and there `f` must not block a stop-the-world pause of the interpreter.
+///
+/// Use [`detach`] instead if `f` may wait for other threads that run Python callbacks.
+pub(crate) fn detach_while_borrowed<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
+    #[cfg(Py_GIL_DISABLED)]
+    {
+        detach(py, f)
+    }
+    #[cfg(not(Py_GIL_DISABLED))]
+    {
+        let _ = py;
+        f()
+    }
+}
+
 fn validated_library_unlock_caller_globals<'py>(
     py: Python<'py>,
     claims: &UnlockClaims,
@@ -1285,11 +1306,12 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 ///
 /// Do not modify a NumPy array while a call reads it.
 ///
-/// Do not share objects with mutating methods, such as `Evaluator`, the compiled
-/// evaluators, `TermStreamer`, `NumericalIntegrator`, `RandomNumberGenerator` and
-/// iterators, between threads. Using one from several threads at the same time can
-/// raise a `RuntimeError` saying that it is already borrowed. Give each thread its own
-/// object instead, for example a copy made with `copy.copy`.
+/// Do not share objects with mutating methods, such as `TermStreamer`,
+/// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads.
+/// Using one from several threads at the same time can raise a `RuntimeError` saying
+/// that it is already borrowed. Give each thread its own object instead, for example a
+/// copy made with `copy.copy`. Threads can share an `Evaluator` or a compiled evaluator,
+/// but a compiled evaluator evaluates for one thread at a time.
 ///
 /// Examples
 /// --------

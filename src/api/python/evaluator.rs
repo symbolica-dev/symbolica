@@ -804,10 +804,13 @@ impl PythonEvaluatorFunction {
 /// the same evaluator concurrently. The first call compiles the evaluator; on free-threaded
 /// Python, make that call before sharing the evaluator between threads.
 ///
-/// The interpreted evaluation (JIT compilation disabled), `evaluate_with_prec` and
-/// `evaluate_complex_with_prec` use buffers owned by the evaluator. Calling them on one
-/// evaluator from several threads at the same time raises a `RuntimeError` saying that
-/// the evaluator is already borrowed. Give each thread its own copy instead:
+/// Without JIT compilation, a batch of rows is evaluated on a temporary copy of the
+/// evaluator, so several threads can call them on the same evaluator as well. Single
+/// rows, `evaluate_with_prec` and `evaluate_complex_with_prec` use buffers owned by the
+/// evaluator. With the GIL, threads that call them on one evaluator run one after the
+/// other. On free-threaded Python, calling them from several threads at the same time
+/// raises a `RuntimeError` saying that the evaluator is already borrowed. Give each
+/// thread its own copy instead:
 ///
 /// >>> import copy
 /// >>> from symbolica import *
@@ -1015,6 +1018,27 @@ impl PythonExpressionEvaluator {
 /// Python callbacks that `f` reaches attach again by themselves.
 fn detach_for_batch<T: Send>(py: Python<'_>, n_inputs: usize, f: impl Send + FnOnce() -> T) -> T {
     if n_inputs > 1 { detach(py, f) } else { f() }
+}
+
+/// Borrow `slf` mutably. While another thread holds a borrow, wait for it without the
+/// GIL instead of raising a `RuntimeError` saying that `slf` is already borrowed.
+///
+/// Only for objects whose borrows are never held while Python code runs, such as the
+/// compiled evaluators, which do not call back into Python. Otherwise a callback that
+/// uses `slf` again on the thread that holds the borrow would wait forever.
+#[cfg(feature = "native_code_generation")]
+fn borrow_mut_waiting<'py, T: pyo3::PyClass<Frozen = pyo3::pyclass::boolean_struct::False>>(
+    slf: &Bound<'py, T>,
+) -> PyResult<pyo3::PyRefMut<'py, T>> {
+    let mut wait = std::time::Duration::from_micros(10);
+    loop {
+        if let Ok(this) = slf.try_borrow_mut() {
+            return Ok(this);
+        }
+        slf.py().detach(|| std::thread::sleep(wait));
+        slf.py().check_signals()?;
+        wait = (wait * 2).min(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Compile exported code and load the library without the GIL, as compilers can
@@ -1463,6 +1487,7 @@ impl PythonExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.float64]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
         slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
@@ -1519,12 +1544,15 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        let mut this = slf.try_borrow_mut()?;
-        let this = &mut *this;
-        if this.eval_real.is_none() {
-            this.eval_real = Some(this.eval_complex.clone().map_coeff(&|x| x.re));
+        if slf.try_borrow()?.eval_real.is_none() {
+            let mut this = slf.try_borrow_mut()?;
+            let this = &mut *this;
+            if this.eval_real.is_none() {
+                this.eval_real = Some(this.eval_complex.clone().map_coeff(&|x| x.re));
+            }
         }
 
+        let this = slf.try_borrow()?;
         let arr = reshape_evaluator_inputs(
             CowArray::from(inputs.as_array()),
             this.eval_complex.get_input_len(),
@@ -1533,7 +1561,20 @@ impl PythonExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, this.eval_complex.get_output_len()][..]);
 
-        let eval = this.eval_real.as_mut().unwrap();
+        // Evaluate a batch, which runs detached, on a copy and do not keep the evaluator
+        // borrowed: with the GIL, other threads that use it meanwhile would raise that it
+        // is already borrowed instead of waiting for the GIL.
+        let mut copy;
+        let mut this_mut;
+        let eval = if n_inputs > 1 {
+            copy = this.eval_real.clone().unwrap();
+            drop(this);
+            &mut copy
+        } else {
+            drop(this);
+            this_mut = slf.try_borrow_mut()?;
+            this_mut.eval_real.as_mut().unwrap()
+        };
         detach_for_batch(py, n_inputs, || -> PyResult<()> {
             for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                 eval.try_evaluate(
@@ -1639,6 +1680,7 @@ impl PythonExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.complex128]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate_complex<'py>(
         slf: &Bound<'py, Self>,
         py: Python<'py>,
@@ -1705,15 +1747,27 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        let mut this = slf.try_borrow_mut()?;
-        let eval = &mut this.eval_complex;
-
-        let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), eval.get_input_len())?;
+        let this = slf.try_borrow()?;
+        let arr = reshape_evaluator_inputs(
+            CowArray::from(inputs.as_array()),
+            this.eval_complex.get_input_len(),
+        )?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval_complex.get_output_len()][..]);
 
+        // Evaluate a batch on a copy, see `evaluate`.
+        let mut copy;
+        let mut this_mut;
+        let eval = if n_inputs > 1 {
+            copy = this.eval_complex.clone();
+            drop(this);
+            &mut copy
+        } else {
+            drop(this);
+            this_mut = slf.try_borrow_mut()?;
+            &mut this_mut.eval_complex
+        };
         detach_for_batch(py, n_inputs, || -> PyResult<()> {
             for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                 let sc = unsafe {
@@ -2772,9 +2826,9 @@ cuda_block_size: int | None
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2820,8 +2874,9 @@ impl PythonCompiledRealExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.float64]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2829,12 +2884,13 @@ impl PythonCompiledRealExpressionEvaluator {
         inputs: EvaluationInput<'py, f64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        let eval = &mut self.eval;
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
+        let eval = &mut this.eval;
         detach_for_batch(py, n_inputs, || -> PyResult<()> {
             for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                 eval.evaluate(
@@ -2855,9 +2911,9 @@ impl PythonCompiledRealExpressionEvaluator {
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2903,8 +2959,9 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.float64]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2912,11 +2969,12 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         inputs: EvaluationInput<'py, f64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
 
         let args = arr
             .as_slice()
@@ -2924,7 +2982,7 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         let out_slice = out.as_slice_mut().ok_or_else(|| {
             exceptions::PyValueError::new_err("Failed to convert output to slice")
         })?;
-        let eval = &mut self.eval;
+        let eval = &mut this.eval;
         detach_for_batch(py, n_inputs, || {
             eval.evaluate_batch(n_inputs, args, out_slice)
         })
@@ -2936,9 +2994,9 @@ impl PythonCompiledSimdRealExpressionEvaluator {
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2999,8 +3057,9 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.float64]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3008,11 +3067,12 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         inputs: EvaluationInput<'py, f64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
 
         let args = arr
             .as_slice()
@@ -3020,7 +3080,7 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         let out_slice = out.as_slice_mut().ok_or_else(|| {
             exceptions::PyValueError::new_err("Failed to convert output to slice")
         })?;
-        let eval = &mut self.eval;
+        let eval = &mut this.eval;
         detach(py, || eval.evaluate(args, out_slice))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
@@ -3030,9 +3090,9 @@ impl PythonCompiledCudaRealExpressionEvaluator {
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3093,8 +3153,9 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.complex128]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3102,11 +3163,12 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
 
         let sc = unsafe {
             std::mem::transmute::<&[Complex64], &[Complex<f64>]>(arr.as_slice().ok_or_else(
@@ -3121,7 +3183,7 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
             )
         };
 
-        let eval = &mut self.eval;
+        let eval = &mut this.eval;
         detach(py, || eval.evaluate(sc, os))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
@@ -3131,9 +3193,9 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3179,8 +3241,9 @@ impl PythonCompiledComplexExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.complex128]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3188,12 +3251,13 @@ impl PythonCompiledComplexExpressionEvaluator {
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        let eval = &mut self.eval;
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
+        let eval = &mut this.eval;
         detach_for_batch(py, n_inputs, || -> PyResult<()> {
             for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                 let sc = unsafe {
@@ -3220,9 +3284,9 @@ impl PythonCompiledComplexExpressionEvaluator {
 
 /// A compiled and optimized evaluator for expressions.
 ///
-/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
-/// several threads at the same time, so give each thread its own copy made with
-/// `copy.copy`.
+/// `evaluate` releases the GIL while it evaluates a batch. Threads that share an evaluator
+/// evaluate one after the other, so give each thread its own copy, made with `copy.copy`,
+/// to evaluate in parallel.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3268,8 +3332,9 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
         type_repr = "numpy.typing.NDArray[numpy.complex128]",
         imports = ("numpy.typing", "numpy")
     ))]
+    #[pyo3(signature = (inputs))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3277,11 +3342,12 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let mut this = borrow_mut_waiting(slf)?;
         let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), this.eval.get_input_len())?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval.get_output_len()][..]);
 
         let sc = unsafe {
             std::mem::transmute::<&[Complex64], &[Complex<f64>]>(arr.as_slice().ok_or_else(
@@ -3296,7 +3362,7 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
             )
         };
 
-        let eval = &mut self.eval;
+        let eval = &mut this.eval;
         detach_for_batch(py, n_inputs, || eval.evaluate_batch(n_inputs, sc, os))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
 

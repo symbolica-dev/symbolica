@@ -99,6 +99,25 @@ def test_interpreted_evaluator_copy_per_thread():
     run_threads(target)
 
 
+def test_shared_interpreted_evaluator_concurrent_evaluate():
+    # A batch is evaluated on a copy, so that other threads do not find the
+    # evaluator borrowed while the GIL is released.
+    x, y = S("threading_evs_x", "threading_evs_y")
+    ev = Expression.evaluator_multiple(
+        [x * y + E("sin(threading_evs_x)"), x**2 - 3 * y], [x, y], jit_compile=False
+    )
+    np.testing.assert_allclose(ev.evaluate(real_inputs(0)), real_expected(real_inputs(0)))
+
+    def target(index):
+        inputs = real_inputs(index)
+        expected = real_expected(inputs)
+        for _ in range(N_CALLS):
+            np.testing.assert_allclose(ev.evaluate(inputs), expected)
+            np.testing.assert_allclose(ev.evaluate_complex(inputs.astype(complex)), expected)
+
+    run_threads(target)
+
+
 def test_jit_python_callback_with_threads():
     x = S("threading_cb_x")
     f = S("threading_cb_f", eval={"float": lambda args: 2.0 * args[0]})
@@ -168,5 +187,30 @@ def test_compiled_evaluator_copy_per_thread(tmp_path):
         expected = real_expected(inputs)
         for _ in range(N_CALLS):
             np.testing.assert_allclose(local.evaluate(inputs), expected)
+
+    run_threads(target)
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="no C++ compiler available")
+def test_shared_compiled_evaluator_concurrent_evaluate(tmp_path):
+    # Threads that share a compiled evaluator wait for each other instead of
+    # raising that it is already borrowed.
+    x, y = S("threading_ccs_x", "threading_ccs_y")
+    ev = Expression.evaluator_multiple(
+        [x * y + E("sin(threading_ccs_x)"), x**2 - 3 * y], [x, y], jit_compile=False
+    )
+    compiled = ev.compile(
+        "threading_ccs",
+        str(tmp_path / "threading_ccs.cpp"),
+        str(tmp_path / "threading_ccs.so"),
+        "real",
+        native=False,
+    )
+
+    def target(index):
+        inputs = real_inputs(index)
+        expected = real_expected(inputs)
+        for _ in range(N_CALLS):
+            np.testing.assert_allclose(compiled.evaluate(inputs), expected)
 
     run_threads(target)

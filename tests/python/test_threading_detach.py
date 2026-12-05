@@ -146,6 +146,32 @@ def test_detached_methods_from_threads(tmp_path):
         assert [str(item) for item in result] == [str(item) for item in expected]
 
 
+@pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(),
+    reason="concurrent use of one object raises on the free-threaded build",
+)
+def test_shared_mutable_objects_wait_with_the_gil(tmp_path):
+    # With the GIL, threads that share an object run one after the other, as
+    # these methods keep the GIL while the object is mutably borrowed.
+    x, y = S("detach_shared_x", "detach_shared_y")
+    e = ((x + y + 1) ** 6).expand()
+    # a small memory buffer makes pushes sort and write to disk
+    stream = TermStreamer(path=str(tmp_path), max_mem_bytes=64)
+    m = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced.row_reduce(3)
+
+    def target(index):
+        for _ in range(5):
+            stream.push(e)
+            stream.normalize()
+            m.row_reduce(3)
+            assert m == reduced
+
+    run_threads(target)
+    assert stream.to_expression() == (N_THREADS * 5 * e).expand()
+
+
 def test_load_calls_conflict_function_without_the_gil(tmp_path):
     f, x = S("detach_conflict_f", "detach_conflict_x")
     path = tmp_path / "conflict.dat"

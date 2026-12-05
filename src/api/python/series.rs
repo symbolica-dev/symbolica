@@ -669,9 +669,11 @@ impl PythonSeries {
 ///
 /// Threads
 /// -------
-/// Do not share a term streamer between threads: using it from several threads at
-/// the same time can raise a `RuntimeError` saying that it is already borrowed. Give
-/// each thread its own term streamer and combine them with `+=`.
+/// Do not share a term streamer between threads. With the GIL, calls from several
+/// threads run one after the other, except while `map` or `map_single_thread` runs:
+/// other calls on the same term streamer then raise a `RuntimeError` saying that it is
+/// already borrowed. On the free-threaded build, any concurrent call can raise that
+/// error. Give each thread its own term streamer and combine them with `+=`.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(name = "TermStreamer", subclass, module = "symbolica.core")]
 pub struct PythonTermStreamer {
@@ -741,7 +743,7 @@ impl PythonTermStreamer {
         let stream = &mut self.stream;
 
         // the conflict function attaches again when it is called
-        detach(py, move || {
+        detach_while_borrowed(py, move || {
             let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
             stream.import(
                 &mut reader,
@@ -768,7 +770,7 @@ impl PythonTermStreamer {
         let f = File::create(filename)
             .map_err(|e| exceptions::PyIOError::new_err(format!("Could not create file: {e}")))?;
         let stream = &mut self.stream;
-        detach(py, move || {
+        detach_while_borrowed(py, move || {
             let mut writer = CompressorWriter::new(BufWriter::new(f), 4096, compression_level, 22);
             stream.export(&mut writer)
         })
@@ -792,11 +794,11 @@ impl PythonTermStreamer {
 
     /// Add an expression to the term stream.
     pub fn push(&mut self, expr: PythonExpression, py: Python<'_>) {
-        // only release the GIL if the memory buffer may be sorted and written to disk,
-        // as releasing it costs more than pushing a few terms
+        // only detach if the memory buffer may be sorted and written to disk,
+        // as detaching costs more than pushing a few terms
         if self.stream.push_may_flush(expr.expr.as_view()) {
             let stream = &mut self.stream;
-            detach(py, move || stream.push(expr.expr));
+            detach_while_borrowed(py, move || stream.push(expr.expr));
         } else {
             self.stream.push(expr.expr);
         }
@@ -805,7 +807,7 @@ impl PythonTermStreamer {
     /// Sort and fuse all terms in the stream.
     pub fn normalize(&mut self, py: Python<'_>) {
         let stream = &mut self.stream;
-        detach(py, || stream.normalize());
+        detach_while_borrowed(py, || stream.normalize());
     }
 
     /// Create a new term streamer with a given path for its files,
@@ -821,7 +823,7 @@ impl PythonTermStreamer {
     ///     The number of CPU cores used for streaming operations.
     pub fn to_expression(&mut self, py: Python<'_>) -> PythonExpression {
         let stream = &mut self.stream;
-        detach(py, || stream.to_expression()).into()
+        detach_while_borrowed(py, || stream.to_expression()).into()
     }
 
     /// Apply a transformer to all terms in the stream.
