@@ -332,7 +332,7 @@ impl PythonMatrix {
     ///     The highest column index included in row reduction.
     pub fn row_reduce(&mut self, max_col: u32, py: Python<'_>) -> usize {
         let matrix = &mut self.matrix;
-        detach(py, || matrix.row_reduce(max_col))
+        detach_while_borrowed(py, || matrix.row_reduce(max_col))
     }
 
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.

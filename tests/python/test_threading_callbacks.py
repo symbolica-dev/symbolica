@@ -5,6 +5,8 @@ interpreter, which raised a PanicException ("Cannot clone pointer into
 Python heap without the thread being attached").
 """
 
+from threading_helpers import requires_license, run_isolated
+
 from symbolica import E, S, T
 
 
@@ -50,5 +52,40 @@ def test_map_with_python_replacement_and_restriction():
     )
     assert r == E("10 + 30") + f(2)
 
-    r = e.map(T().map(lambda t: t * x), n_cores=2)
-    assert r.expand() == (e * x).expand()
+
+@requires_license
+def test_map_with_python_callback_on_worker_threads():
+    # Isolated, as a regression would deadlock with the GIL held.
+    output = run_isolated(
+        """
+        from symbolica import S, T
+
+        x, f = S("threading_callbacks_x", "threading_callbacks_g")
+        e = f(1) + f(2) + f(3)
+        r = e.map(T().map(lambda t: t * x), n_cores=2)
+        assert r.expand() == (e * x).expand()
+        print("done")
+        """,
+        "map with a Python callback on worker threads hangs",
+    )
+    assert "done" in output
+
+
+def test_collect_coeff_map_with_python_replacement_and_restrictions():
+    # Expression.map runs without the GIL and collect clones its coefficient
+    # map there, which clones the Python callbacks of the replacements.
+    x, y = S("threading_callbacks_cx", "threading_callbacks_cy")
+    x_, y_ = S("threading_callbacks_cx_", "threading_callbacks_cy_")
+    f = S("threading_callbacks_cf")
+
+    e = x * f(3) + y
+    r = e.map(T().collect(x, coeff_map=T().replace(f(x_), lambda m: m[x_] * 10)))
+    assert r == 30 * x + y
+
+    r = e.map(T().collect(x, coeff_map=T().replace(f(x_), x_ * 2, x_.req(lambda v: v != 2))))
+    assert r == 6 * x + y
+
+    e = x * f(1, 2) + y
+    cond = x_.req_cmp(y_, lambda a, b: a < b)
+    r = e.map(T().collect(x, coeff_map=T().replace(f(x_, y_), x_ + y_, cond)))
+    assert r == 3 * x + y

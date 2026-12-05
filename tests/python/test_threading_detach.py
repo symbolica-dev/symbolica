@@ -1,13 +1,15 @@
 """Heavy calls release the GIL, so other Python threads can run meanwhile."""
 
 import pickle
-import subprocess
 import sys
-import textwrap
-import threading
-import time
 
 import pytest
+from threading_helpers import (
+    assert_runs_without_the_gil,
+    requires_license,
+    run_isolated,
+)
+from threading_helpers import run_threads as run_threads_n
 
 from symbolica import (
     Expression,
@@ -25,38 +27,10 @@ N_THREADS = 4
 
 
 def run_threads(target):
-    results = [None] * N_THREADS
-    errors = []
-
-    def worker(index):
-        try:
-            results[index] = target(index)
-        except BaseException as error:  # also catch PanicException
-            errors.append(error)
-
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N_THREADS)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert errors == []
-    return results
+    return run_threads_n(target, N_THREADS)
 
 
-def run_isolated(source, failure):
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", textwrap.dedent(source)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-    except subprocess.TimeoutExpired:
-        pytest.fail(failure)
-    assert result.returncode == 0, result.stdout + result.stderr
-    return result.stdout
-
-
+@requires_license
 def test_concurrent_factor_gcd_expand():
     x, y = S("detach_x", "detach_y")
     a = (x + y + 1) ** 4 * (x - 2 * y) ** 3 * (x * y + 3)
@@ -87,6 +61,7 @@ def test_concurrent_factor_gcd_expand():
     run_threads(target)
 
 
+@requires_license
 def test_detached_methods_from_threads(tmp_path):
     x, y = S("detach_m_x", "detach_m_y")
     p = ((x + 1) ** 2 * (x - 3)).expand().to_polynomial()
@@ -146,6 +121,34 @@ def test_detached_methods_from_threads(tmp_path):
         assert [str(item) for item in result] == [str(item) for item in expected]
 
 
+@requires_license
+@pytest.mark.skipif(
+    not getattr(sys, "_is_gil_enabled", lambda: True)(),
+    reason="concurrent use of one object raises on the free-threaded build",
+)
+def test_shared_mutable_objects_wait_with_the_gil(tmp_path):
+    # With the GIL, threads that share an object run one after the other, as
+    # these methods keep the GIL while the object is mutably borrowed.
+    x, y = S("detach_shared_x", "detach_shared_y")
+    e = ((x + y + 1) ** 6).expand()
+    # a small memory buffer makes pushes sort and write to disk
+    stream = TermStreamer(path=str(tmp_path), max_mem_bytes=64)
+    m = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced.row_reduce(3)
+
+    def target(index):
+        for _ in range(5):
+            stream.push(e)
+            stream.normalize()
+            m.row_reduce(3)
+            assert m == reduced
+
+    run_threads(target)
+    assert stream.to_expression() == (N_THREADS * 5 * e).expand()
+
+
+@requires_license
 def test_load_calls_conflict_function_without_the_gil(tmp_path):
     f, x = S("detach_conflict_f", "detach_conflict_x")
     path = tmp_path / "conflict.dat"
@@ -179,30 +182,25 @@ def test_load_calls_conflict_function_without_the_gil(tmp_path):
 
 
 def test_other_threads_run_during_factorization():
-    # The counter can only record a time between the start and the end of the
-    # factorization if the factorization does not hold the GIL.
     n = (10**15 + 37) * (10**15 + 91)
-    ticks = []
-    done = threading.Event()
-
-    def count():
-        while not done.wait(0.001):
-            ticks.append(time.perf_counter())
-
-    counter = threading.Thread(target=count)
-    counter.start()
-    try:
-        start = time.perf_counter()
-        result = Integer.factor(n)
-        end = time.perf_counter()
-    finally:
-        done.set()
-        counter.join()
-    assert result == [(10**15 + 37, 1), (10**15 + 91, 1)]
-    # A thread switch right after start or right before end gives a tick or two.
-    assert sum(start < t < end for t in ticks) > 5
+    assert Integer.factor(n) == [(10**15 + 37, 1), (10**15 + 91, 1)]
+    assert_runs_without_the_gil(lambda: Integer.factor(n))
 
 
+def test_heavy_calls_run_without_the_gil():
+    x, y, z = S("detach_gil_x", "detach_gil_y", "detach_gil_z")
+    e = ((x + y + z + 1) ** 12 * (x - y + 2) ** 10 * (x * y * z + 3) ** 4).expand()
+    p = e.to_polynomial()
+    q = ((x + y + z + 1) ** 12 * (x + z + 5) ** 12).expand().to_polynomial()
+    m = Matrix.from_linear(
+        7, 7, [x + (i * 7 + j * 3) % 11 * y + (i * i + j) % 5 * z for i in range(7) for j in range(7)]
+    )
+    assert_runs_without_the_gil(e.factor)
+    assert_runs_without_the_gil(lambda: p.gcd(q))
+    assert_runs_without_the_gil(m.inv)
+
+
+@requires_license
 def test_condition_with_parallel_held_transformer_does_not_hang():
     # map_terms runs the Python callback on worker threads. This used to
     # deadlock because Condition.eval kept the GIL while it waited for them.
@@ -222,6 +220,37 @@ def test_condition_with_parallel_held_transformer_does_not_hang():
     assert "done" in output
 
 
+@requires_license
+def test_replace_with_parallel_held_transformer_does_not_hang():
+    # The held right-hand sides run the Python callback on worker threads. This
+    # used to deadlock because replace kept the GIL while it waited for them.
+    output = run_isolated(
+        """
+        from symbolica import Replacement, S, T
+
+        x, y, x_, f = S("detach_rep_x", "detach_rep_y", "detach_rep_x_", "detach_rep_f")
+        held = x_.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2))
+        e = f(x + y + 1)
+        expected = 2 * x + 2 * y + 2
+        assert e.replace(f(x_), held) == expected
+        assert e.replace_multiple([Replacement(f(x_), held)]) == expected
+        assert list(e.replace_iter(f(x_), held)) == [expected]
+
+        # a restriction that returns a Condition with a parallel held transformer
+        def doubles(m):
+            return m.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2)).eq(expected)
+
+        cond = x_.req(doubles)
+        assert e.replace(f(x_), x_, cond) == x + y + 1
+        assert len(list(e.match(f(x_), cond))) == 1
+        print("done")
+        """,
+        "replacing with a parallel held transformer hangs",
+    )
+    assert "done" in output
+
+
+@requires_license
 def test_graph_generation_can_be_interrupted():
     output = run_isolated(
         """
@@ -248,6 +277,7 @@ def test_graph_generation_can_be_interrupted():
     assert "done" in output
 
 
+@requires_license
 def test_graph_generation_off_the_main_thread():
     g, q, gh = (
         HalfEdge(S("detach_graph_t_g")),
