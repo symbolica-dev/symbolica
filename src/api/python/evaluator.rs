@@ -2772,6 +2772,10 @@ cuda_block_size: int | None
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2798,6 +2802,18 @@ impl PythonCompiledRealExpressionEvaluator {
         })
     }
 
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     /// Evaluate the expression for multiple inputs and return the results.
     /// For best performance, use NumPy arrays for input; results are returned as
     /// NumPy arrays when NumPy is installed and as nested Python lists otherwise.
@@ -2819,22 +2835,30 @@ impl PythonCompiledRealExpressionEvaluator {
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            self.eval.evaluate(
-                i.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                o.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            );
-        }
+        let eval = &mut self.eval;
+        detach_for_batch(py, n_inputs, || -> PyResult<()> {
+            for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                eval.evaluate(
+                    i.as_slice().ok_or_else(|| {
+                        exceptions::PyValueError::new_err("Failed to convert input to slice")
+                    })?,
+                    o.as_slice_mut().ok_or_else(|| {
+                        exceptions::PyValueError::new_err("Failed to convert output to slice")
+                    })?,
+                );
+            }
+            Ok(())
+        })?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2861,6 +2885,18 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         })
     }
 
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     /// Evaluate the expression for multiple inputs and return the results.
     /// For best performance, use NumPy arrays for input; results are returned as
     /// NumPy arrays when NumPy is installed and as nested Python lists otherwise.
@@ -2883,23 +2919,27 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
 
-        self.eval
-            .evaluate_batch(
-                n_inputs,
-                arr.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                out.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            )
-            .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
+        let args = arr
+            .as_slice()
+            .ok_or_else(|| exceptions::PyValueError::new_err("Failed to convert input to slice"))?;
+        let out_slice = out.as_slice_mut().ok_or_else(|| {
+            exceptions::PyValueError::new_err("Failed to convert output to slice")
+        })?;
+        let eval = &mut self.eval;
+        detach_for_batch(py, n_inputs, || {
+            eval.evaluate_batch(n_inputs, args, out_slice)
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2941,6 +2981,18 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         })
     }
 
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     /// Evaluate the expression for multiple inputs and return the results.
     /// For best performance, use NumPy arrays for input; results are returned as
     /// NumPy arrays when NumPy is installed and as nested Python lists otherwise.
@@ -2963,15 +3015,14 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
 
-        self.eval
-            .evaluate(
-                arr.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                out.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            )
+        let args = arr
+            .as_slice()
+            .ok_or_else(|| exceptions::PyValueError::new_err("Failed to convert input to slice"))?;
+        let out_slice = out.as_slice_mut().ok_or_else(|| {
+            exceptions::PyValueError::new_err("Failed to convert output to slice")
+        })?;
+        let eval = &mut self.eval;
+        py.detach(|| eval.evaluate(args, out_slice))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
@@ -2979,6 +3030,10 @@ impl PythonCompiledCudaRealExpressionEvaluator {
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3020,6 +3075,18 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         })
     }
 
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     /// Evaluate the expression for multiple inputs and return the results.
     /// For best performance, use NumPy arrays for input; results are returned as
     /// NumPy arrays when NumPy is installed and as nested Python lists otherwise.
@@ -3055,8 +3122,8 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
             )
         };
 
-        self.eval
-            .evaluate(sc, os)
+        let eval = &mut self.eval;
+        py.detach(|| eval.evaluate(sc, os))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
@@ -3064,6 +3131,10 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3090,6 +3161,18 @@ impl PythonCompiledComplexExpressionEvaluator {
         })
     }
 
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
     /// Evaluate the expression for multiple inputs and return the results.
     /// For best performance, use NumPy arrays for input; results are returned as
     /// NumPy arrays when NumPy is installed and as nested Python lists otherwise.
@@ -3111,28 +3194,36 @@ impl PythonCompiledComplexExpressionEvaluator {
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            let sc = unsafe {
-                std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
-                    || exceptions::PyValueError::new_err("Failed to convert input to slice"),
-                )?)
-            };
-            let os = unsafe {
-                std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
-                    o.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                )
-            };
+        let eval = &mut self.eval;
+        detach_for_batch(py, n_inputs, || -> PyResult<()> {
+            for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                let sc = unsafe {
+                    std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
+                        || exceptions::PyValueError::new_err("Failed to convert input to slice"),
+                    )?)
+                };
+                let os = unsafe {
+                    std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
+                        o.as_slice_mut().ok_or_else(|| {
+                            exceptions::PyValueError::new_err("Failed to convert output to slice")
+                        })?,
+                    )
+                };
 
-            self.eval.evaluate(sc, os);
-        }
+                eval.evaluate(sc, os);
+            }
+            Ok(())
+        })?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// `evaluate` releases the GIL while it evaluates a batch. An evaluator cannot be used by
+/// several threads at the same time, so give each thread its own copy made with
+/// `copy.copy`.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3157,6 +3248,18 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
             eval: CompiledSimdComplexEvaluator::load(filename, function_name)
                 .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
         })
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers, so that each thread can evaluate its own copy.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own
+    /// evaluation buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -3194,8 +3297,8 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
             )
         };
 
-        self.eval
-            .evaluate_batch(n_inputs, sc, os)
+        let eval = &mut self.eval;
+        detach_for_batch(py, n_inputs, || eval.evaluate_batch(n_inputs, sc, os))
             .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
 
         inputs.output(out, py)

@@ -1,6 +1,7 @@
 """Evaluators can be used from several Python threads."""
 
 import copy
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -137,3 +138,35 @@ def test_jit_use_threads_with_python_callback_does_not_hang():
         pytest.fail("evaluation with use_threads and a Python callback hangs")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "done" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("g++") is None, reason="no C++ compiler available")
+def test_compiled_evaluator_copy_per_thread(tmp_path):
+    x, y = S("threading_cc_x", "threading_cc_y")
+    ev = Expression.evaluator_multiple(
+        [x * y + E("sin(threading_cc_x)"), x**2 - 3 * y], [x, y], jit_compile=False
+    )
+    compiled = ev.compile(
+        "threading_cc",
+        str(tmp_path / "threading_cc.cpp"),
+        str(tmp_path / "threading_cc.so"),
+        "real",
+        native=False,
+    )
+    inputs = real_inputs(0)
+    np.testing.assert_allclose(compiled.evaluate(inputs), real_expected(inputs))
+
+    copied = copy.copy(compiled)
+    assert type(copied) is type(compiled)
+    assert copied is not compiled
+    deep = copy.deepcopy(compiled)
+    np.testing.assert_allclose(deep.evaluate(inputs), real_expected(inputs))
+
+    def target(index):
+        local = copy.copy(compiled)
+        inputs = real_inputs(index)
+        expected = real_expected(inputs)
+        for _ in range(N_CALLS):
+            np.testing.assert_allclose(local.evaluate(inputs), expected)
+
+    run_threads(target)
