@@ -720,7 +720,7 @@ pub trait JITCompiledNumber: Sized {
 
     /// Evaluate one set of input values. The input and output slices must
     /// match the evaluator's dimensions and numerical representation.
-    fn evaluate(eval: &mut JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]);
+    fn evaluate(eval: &JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]);
 
     #[doc(hidden)]
     fn into_external_function(eval: JITCompiledEvaluator<Self>) -> Box<dyn ExternalFunction<Self>>;
@@ -729,7 +729,7 @@ pub trait JITCompiledNumber: Sized {
     /// input and output matrices; SIMD values must already use the backend's
     /// packed layout. The buffers must match the evaluator's dimensions.
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -848,7 +848,7 @@ impl JITCompiledNumber for f64 {
     }
 
     #[inline(always)]
-    fn evaluate(eval: &mut JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]) {
+    fn evaluate(eval: &JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]) {
         eval.code.evaluate(args, out);
     }
 
@@ -858,7 +858,7 @@ impl JITCompiledNumber for f64 {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -894,6 +894,17 @@ impl<T> JITCompiledEvaluator<T> {
     /// Return whether this evaluator depends on external function definitions.
     pub fn has_external_functions(&self) -> bool {
         !self.external_functions.is_empty()
+    }
+
+    /// Return whether an evaluation may call a registered implementation of an
+    /// external function, such as a callback.
+    pub fn calls_external_implementations(&self) -> bool {
+        self.external_functions.iter().any(|f| f.imp.is_some())
+    }
+
+    /// Return whether `batch_evaluate` evaluates the rows on several threads.
+    pub fn batch_uses_threads(&self) -> bool {
+        self.code.use_threads
     }
 
     /// Return whether the external functions refer to symbolic data that depends on the
@@ -972,7 +983,7 @@ impl<'de, Context, T: JITCompiledNumber + EvaluationDomain + Clone + bincode::De
 impl<T: JITCompiledNumber> JITCompiledEvaluator<T> {
     /// Evaluate the JIT-compiled code.
     #[inline(always)]
-    pub fn evaluate(&mut self, args: &[T], out: &mut [T]) {
+    pub fn evaluate(&self, args: &[T], out: &mut [T]) {
         T::evaluate(self, args, out);
     }
 
@@ -980,7 +991,7 @@ impl<T: JITCompiledNumber> JITCompiledEvaluator<T> {
     /// Evaluate `rows` scalar evaluations in a batch. Scalar inputs and outputs
     /// are row-major matrices; SIMD types require prepacked buffers.
     /// Use [`BatchEvaluator::evaluate_batch`] to pack scalar buffers automatically.
-    pub fn batch_evaluate(&mut self, args: &[T], out: &mut [T], rows: usize) {
+    pub fn batch_evaluate(&self, args: &[T], out: &mut [T], rows: usize) {
         T::batch_evaluate(self, args, out, rows);
     }
 }
@@ -1121,7 +1132,7 @@ impl JITCompiledNumber for wide::f64x4 {
 
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<wide::f64x4>,
+        eval: &JITCompiledEvaluator<wide::f64x4>,
         args: &[wide::f64x4],
         out: &mut [wide::f64x4],
     ) {
@@ -1134,7 +1145,7 @@ impl JITCompiledNumber for wide::f64x4 {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -1315,7 +1326,7 @@ impl JITCompiledNumber for Complex<f64> {
     /// Evaluate the compiled code with double-precision floating point numbers.
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<Complex<f64>>,
+        eval: &JITCompiledEvaluator<Complex<f64>>,
         args: &[Complex<f64>],
         out: &mut [Complex<f64>],
     ) {
@@ -1334,7 +1345,7 @@ impl JITCompiledNumber for Complex<f64> {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -1465,7 +1476,7 @@ impl JITCompiledNumber for Complex<wide::f64x4> {
 
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Complex<wide::f64x4>],
         out: &mut [Complex<wide::f64x4>],
     ) {
@@ -1484,7 +1495,7 @@ impl JITCompiledNumber for Complex<wide::f64x4> {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -1784,12 +1795,98 @@ impl BatchEvaluator<Complex<f64>> for CompiledComplexEvaluator {
     }
 }
 
+/// Working memory for evaluating a compiled evaluator through a shared reference, with
+/// for example [CompiledRealEvaluator::evaluate_with]. Threads that each own a scratch
+/// can evaluate the same compiled evaluator, and so the same loaded library, at the
+/// same time.
+///
+/// An empty scratch is sized on first use, so a scratch can be used with any compiled
+/// evaluator of the same number type.
+pub struct CompiledEvaluatorScratch<T> {
+    buffer: Vec<T>,
+    batch_input: Vec<T>,
+    batch_output: Vec<T>,
+}
+
+impl<T> CompiledEvaluatorScratch<T> {
+    /// Create an empty scratch, which is sized on its first evaluation.
+    pub const fn new() -> Self {
+        Self {
+            buffer: Vec::new(),
+            batch_input: Vec::new(),
+            batch_output: Vec::new(),
+        }
+    }
+}
+
+impl<T: Default + Clone> CompiledEvaluatorScratch<T> {
+    fn with_buffer_len(len: usize) -> Self {
+        Self {
+            buffer: vec![T::default(); len],
+            batch_input: Vec::new(),
+            batch_output: Vec::new(),
+        }
+    }
+
+    /// Return the work buffer, grown to at least `len` entries, as the generated code
+    /// writes to it without bounds checks.
+    #[inline(always)]
+    fn buffer(&mut self, len: usize) -> *mut T {
+        if self.buffer.len() < len {
+            self.buffer.resize(len, T::default());
+        }
+        self.buffer.as_mut_ptr()
+    }
+}
+
+impl<T> Default for CompiledEvaluatorScratch<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for CompiledEvaluatorScratch<T> {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.clone(),
+            batch_input: Vec::new(),
+            batch_output: Vec::new(),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for CompiledEvaluatorScratch<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledEvaluatorScratch")
+            .field("buffer_len", &self.buffer.len())
+            .finish()
+    }
+}
+
+impl CompiledDimensions {
+    #[inline(always)]
+    fn check_single(&self, input_len: usize, output_len: usize) {
+        assert_eq!(
+            input_len, self.input_len,
+            "Incorrect compiled evaluator input length"
+        );
+        assert_eq!(
+            output_len, self.output_len,
+            "Incorrect compiled evaluator output length"
+        );
+    }
+}
+
 /// Efficient evaluator for compiled real-valued functions.
+///
+/// [Self::evaluate_with] evaluates through a shared reference, so that several threads
+/// can share one evaluator, each with its own [CompiledEvaluatorScratch].
 pub struct CompiledRealEvaluator {
     library: LibraryRealf64,
     path: PathBuf,
     fn_name: String,
-    buffer_double: Vec<f64>,
+    buffer_len: usize,
+    scratch: CompiledEvaluatorScratch<f64>,
 }
 
 impl EvaluatorLoader<f64> for CompiledRealEvaluator {
@@ -1826,7 +1923,8 @@ impl CompiledRealEvaluator {
         Ok(CompiledRealEvaluator {
             path: self.path.clone(),
             fn_name: function_name.to_string(),
-            buffer_double: vec![0.; len],
+            buffer_len: len,
+            scratch: CompiledEvaluatorScratch::with_buffer_len(len),
             library,
         })
     }
@@ -1854,7 +1952,8 @@ impl CompiledRealEvaluator {
             Ok(CompiledRealEvaluator {
                 fn_name: function_name.to_string(),
                 path: path.as_ref().to_path_buf(),
-                buffer_double: vec![0.; len],
+                buffer_len: len,
+                scratch: CompiledEvaluatorScratch::with_buffer_len(len),
                 library,
             })
         }
@@ -1865,23 +1964,42 @@ impl CompiledRealEvaluator {
     /// Panics if either slice length differs from the compiled input/output dimension.
     #[inline(always)]
     pub fn evaluate(&mut self, args: &[f64], out: &mut [f64]) {
-        assert_eq!(
-            args.len(),
-            self.get_input_len(),
-            "Incorrect compiled evaluator input length"
-        );
-        assert_eq!(
-            out.len(),
-            self.get_output_len(),
-            "Incorrect compiled evaluator output length"
-        );
-        unsafe {
-            (self.library.borrow_dependent().eval)(
-                args.as_ptr(),
-                self.buffer_double.as_mut_ptr(),
-                out.as_mut_ptr(),
-            )
-        }
+        Self::evaluate_parts(&self.library, self.buffer_len, &mut self.scratch, args, out);
+    }
+
+    /// Create working memory for [Self::evaluate_with].
+    pub fn new_scratch(&self) -> CompiledEvaluatorScratch<f64> {
+        CompiledEvaluatorScratch::with_buffer_len(self.buffer_len)
+    }
+
+    /// Evaluate the compiled code through a shared reference, using the working memory
+    /// in `scratch`. Several threads can evaluate the same evaluator at the same time,
+    /// each with its own scratch.
+    ///
+    /// # Panics
+    /// Panics if either slice length differs from the compiled input/output dimension.
+    #[inline(always)]
+    pub fn evaluate_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<f64>,
+        args: &[f64],
+        out: &mut [f64],
+    ) {
+        Self::evaluate_parts(&self.library, self.buffer_len, scratch, args, out);
+    }
+
+    #[inline(always)]
+    fn evaluate_parts(
+        library: &LibraryRealf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<f64>,
+        args: &[f64],
+        out: &mut [f64],
+    ) {
+        let functions = library.borrow_dependent();
+        functions.dimensions.check_single(args.len(), out.len());
+        let buffer = scratch.buffer(buffer_len);
+        unsafe { (functions.eval)(args.as_ptr(), buffer, out.as_mut_ptr()) }
     }
 }
 
@@ -1940,11 +2058,15 @@ impl<Context> bincode::Decode<Context> for CompiledRealEvaluator {
 }
 
 /// Efficient evaluator for compiled complex-valued functions.
+///
+/// [Self::evaluate_with] evaluates through a shared reference, so that several threads
+/// can share one evaluator, each with its own [CompiledEvaluatorScratch].
 pub struct CompiledComplexEvaluator {
     path: PathBuf,
     fn_name: String,
     library: LibraryComplexf64,
-    buffer_complex: Vec<Complex<f64>>,
+    buffer_len: usize,
+    scratch: CompiledEvaluatorScratch<Complex<f64>>,
 }
 
 impl EvaluatorLoader<Complex<f64>> for CompiledComplexEvaluator {
@@ -2022,7 +2144,8 @@ impl CompiledComplexEvaluator {
         Ok(CompiledComplexEvaluator {
             path: self.path.clone(),
             fn_name: function_name.to_string(),
-            buffer_complex: vec![Complex::new_zero(); len],
+            buffer_len: len,
+            scratch: CompiledEvaluatorScratch::with_buffer_len(len),
             library,
         })
     }
@@ -2049,7 +2172,8 @@ impl CompiledComplexEvaluator {
             Ok(CompiledComplexEvaluator {
                 path: path.as_ref().to_path_buf(),
                 fn_name: function_name.to_string(),
-                buffer_complex: vec![Complex::default(); len],
+                buffer_len: len,
+                scratch: CompiledEvaluatorScratch::with_buffer_len(len),
                 library,
             })
         }
@@ -2060,23 +2184,42 @@ impl CompiledComplexEvaluator {
     /// Panics if either slice length differs from the compiled input/output dimension.
     #[inline(always)]
     pub fn evaluate(&mut self, args: &[Complex<f64>], out: &mut [Complex<f64>]) {
-        assert_eq!(
-            args.len(),
-            self.get_input_len(),
-            "Incorrect compiled evaluator input length"
-        );
-        assert_eq!(
-            out.len(),
-            self.get_output_len(),
-            "Incorrect compiled evaluator output length"
-        );
-        unsafe {
-            (self.library.borrow_dependent().eval)(
-                args.as_ptr(),
-                self.buffer_complex.as_mut_ptr(),
-                out.as_mut_ptr(),
-            )
-        }
+        Self::evaluate_parts(&self.library, self.buffer_len, &mut self.scratch, args, out);
+    }
+
+    /// Create working memory for [Self::evaluate_with].
+    pub fn new_scratch(&self) -> CompiledEvaluatorScratch<Complex<f64>> {
+        CompiledEvaluatorScratch::with_buffer_len(self.buffer_len)
+    }
+
+    /// Evaluate the compiled code through a shared reference, using the working memory
+    /// in `scratch`. Several threads can evaluate the same evaluator at the same time,
+    /// each with its own scratch.
+    ///
+    /// # Panics
+    /// Panics if either slice length differs from the compiled input/output dimension.
+    #[inline(always)]
+    pub fn evaluate_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<Complex<f64>>,
+        args: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+    ) {
+        Self::evaluate_parts(&self.library, self.buffer_len, scratch, args, out);
+    }
+
+    #[inline(always)]
+    fn evaluate_parts(
+        library: &LibraryComplexf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<Complex<f64>>,
+        args: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+    ) {
+        let functions = library.borrow_dependent();
+        functions.dimensions.check_single(args.len(), out.len());
+        let buffer = scratch.buffer(buffer_len);
+        unsafe { (functions.eval)(args.as_ptr(), buffer, out.as_mut_ptr()) }
     }
 }
 
@@ -2140,19 +2283,60 @@ impl BatchEvaluator<f64> for CompiledSimdRealEvaluator {
         params: &[f64],
         out: &mut [f64],
     ) -> Result<(), String> {
-        self.library.borrow_dependent().dimensions.check_batch(
+        Self::evaluate_batch_parts(
+            &self.library,
+            self.buffer_len,
+            &mut self.scratch,
             batch_size,
-            params.len(),
-            out.len(),
-        )?;
-        let n_params = self.get_input_len();
-        let n_out = self.get_output_len();
+            params,
+            out,
+        )
+    }
+}
 
-        self.batch_input_buffer
+impl CompiledSimdRealEvaluator {
+    /// Evaluate a batch of `batch_size` rows through a shared reference, using the
+    /// working memory in `scratch`, see [BatchEvaluator::evaluate_batch]. Several
+    /// threads can evaluate the same evaluator at the same time, each with its own
+    /// scratch.
+    pub fn evaluate_batch_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<wide::f64x4>,
+        batch_size: usize,
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), String> {
+        Self::evaluate_batch_parts(
+            &self.library,
+            self.buffer_len,
+            scratch,
+            batch_size,
+            params,
+            out,
+        )
+    }
+
+    fn evaluate_batch_parts(
+        library: &LibrarySimdRealf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<wide::f64x4>,
+        batch_size: usize,
+        params: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), String> {
+        library
+            .borrow_dependent()
+            .dimensions
+            .check_batch(batch_size, params.len(), out.len())?;
+        let n_params = library.borrow_dependent().dimensions.input_len;
+        let n_out = library.borrow_dependent().dimensions.output_len;
+
+        scratch
+            .batch_input
             .resize(batch_size.div_ceil(4) * n_params, wide::f64x4::ZERO);
 
         for batch in 0..batch_size.div_ceil(4) {
-            let dest = &mut self.batch_input_buffer[batch * n_params..(batch + 1) * n_params];
+            let dest = &mut scratch.batch_input[batch * n_params..(batch + 1) * n_params];
             let i = &params[batch * 4 * n_params..((batch + 1) * 4).min(batch_size) * n_params];
             if n_params == 0 {
                 continue;
@@ -2190,14 +2374,18 @@ impl BatchEvaluator<f64> for CompiledSimdRealEvaluator {
             }
         }
 
-        self.batch_output_buffer
+        scratch
+            .batch_output
             .resize(batch_size.div_ceil(4) * n_out, wide::f64x4::ZERO);
 
-        let param_buffer = std::mem::take(&mut self.batch_input_buffer);
-        let mut output_buffer = std::mem::take(&mut self.batch_output_buffer);
+        let param_buffer = std::mem::take(&mut scratch.batch_input);
+        let mut output_buffer = std::mem::take(&mut scratch.batch_output);
 
         for batch in 0..batch_size.div_ceil(4) {
-            self.evaluate(
+            Self::evaluate_parts(
+                library,
+                buffer_len,
+                scratch,
                 &param_buffer[batch * n_params..(batch + 1) * n_params],
                 &mut output_buffer[batch * n_out..(batch + 1) * n_out],
             );
@@ -2210,8 +2398,8 @@ impl BatchEvaluator<f64> for CompiledSimdRealEvaluator {
             }
         }
 
-        self.batch_input_buffer = param_buffer;
-        self.batch_output_buffer = output_buffer;
+        scratch.batch_input = param_buffer;
+        scratch.batch_output = output_buffer;
 
         Ok(())
     }
@@ -2222,9 +2410,8 @@ pub struct CompiledSimdRealEvaluator {
     path: PathBuf,
     fn_name: String,
     library: LibrarySimdRealf64,
-    buffer: Vec<wide::f64x4>,
-    batch_input_buffer: Vec<wide::f64x4>,
-    batch_output_buffer: Vec<wide::f64x4>,
+    buffer_len: usize,
+    scratch: CompiledEvaluatorScratch<wide::f64x4>,
 }
 
 impl EvaluatorLoader<wide::f64x4> for CompiledSimdRealEvaluator {
@@ -2265,12 +2452,8 @@ impl CompiledSimdRealEvaluator {
         Ok(CompiledSimdRealEvaluator {
             path: self.path.clone(),
             fn_name: function_name.to_string(),
-            buffer: vec![
-                wide::f64x4::ZERO;
-                unsafe { (library.borrow_dependent().get_buffer_len)() } as usize
-            ],
-            batch_input_buffer: Vec::new(),
-            batch_output_buffer: Vec::new(),
+            buffer_len: unsafe { (library.borrow_dependent().get_buffer_len)() } as usize,
+            scratch: CompiledEvaluatorScratch::new(),
             library,
         })
     }
@@ -2297,12 +2480,8 @@ impl CompiledSimdRealEvaluator {
             Ok(CompiledSimdRealEvaluator {
                 path: path.as_ref().to_path_buf(),
                 fn_name: function_name.to_string(),
-                buffer: vec![
-                    wide::f64x4::ZERO;
-                    (library.borrow_dependent().get_buffer_len)() as usize
-                ],
-                batch_input_buffer: Vec::new(),
-                batch_output_buffer: Vec::new(),
+                buffer_len: (library.borrow_dependent().get_buffer_len)() as usize,
+                scratch: CompiledEvaluatorScratch::new(),
                 library,
             })
         }
@@ -2316,23 +2495,42 @@ impl CompiledSimdRealEvaluator {
     /// Panics if either slice length differs from the compiled input/output dimension.
     #[inline(always)]
     pub fn evaluate(&mut self, args: &[wide::f64x4], out: &mut [wide::f64x4]) {
-        assert_eq!(
-            args.len(),
-            self.get_input_len(),
-            "Incorrect compiled evaluator input length"
-        );
-        assert_eq!(
-            out.len(),
-            self.get_output_len(),
-            "Incorrect compiled evaluator output length"
-        );
-        unsafe {
-            (self.library.borrow_dependent().eval)(
-                args.as_ptr(),
-                self.buffer.as_mut_ptr(),
-                out.as_mut_ptr(),
-            )
-        }
+        Self::evaluate_parts(&self.library, self.buffer_len, &mut self.scratch, args, out);
+    }
+
+    /// Create working memory for [Self::evaluate_with] and [Self::evaluate_batch_with].
+    pub fn new_scratch(&self) -> CompiledEvaluatorScratch<wide::f64x4> {
+        CompiledEvaluatorScratch::with_buffer_len(self.buffer_len)
+    }
+
+    /// Evaluate the compiled code through a shared reference, using the working memory
+    /// in `scratch`. Several threads can evaluate the same evaluator at the same time,
+    /// each with its own scratch.
+    ///
+    /// # Panics
+    /// Panics if either slice length differs from the compiled input/output dimension.
+    #[inline(always)]
+    pub fn evaluate_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<wide::f64x4>,
+        args: &[wide::f64x4],
+        out: &mut [wide::f64x4],
+    ) {
+        Self::evaluate_parts(&self.library, self.buffer_len, scratch, args, out);
+    }
+
+    #[inline(always)]
+    fn evaluate_parts(
+        library: &LibrarySimdRealf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<wide::f64x4>,
+        args: &[wide::f64x4],
+        out: &mut [wide::f64x4],
+    ) {
+        let functions = library.borrow_dependent();
+        functions.dimensions.check_single(args.len(), out.len());
+        let buffer = scratch.buffer(buffer_len);
+        unsafe { (functions.eval)(args.as_ptr(), buffer, out.as_mut_ptr()) }
     }
 }
 
@@ -2430,21 +2628,61 @@ impl BatchEvaluator<Complex<f64>> for CompiledSimdComplexEvaluator {
         params: &[Complex<f64>],
         out: &mut [Complex<f64>],
     ) -> Result<(), String> {
-        self.library.borrow_dependent().dimensions.check_batch(
+        Self::evaluate_batch_parts(
+            &self.library,
+            self.buffer_len,
+            &mut self.scratch,
             batch_size,
-            params.len(),
-            out.len(),
-        )?;
-        let n_params = self.get_input_len();
-        let n_out = self.get_output_len();
+            params,
+            out,
+        )
+    }
+}
 
-        self.batch_input_buffer.resize(
+impl CompiledSimdComplexEvaluator {
+    /// Evaluate a batch of `batch_size` rows through a shared reference, using the
+    /// working memory in `scratch`, see [BatchEvaluator::evaluate_batch]. Several
+    /// threads can evaluate the same evaluator at the same time, each with its own
+    /// scratch.
+    pub fn evaluate_batch_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<Complex<wide::f64x4>>,
+        batch_size: usize,
+        params: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+    ) -> Result<(), String> {
+        Self::evaluate_batch_parts(
+            &self.library,
+            self.buffer_len,
+            scratch,
+            batch_size,
+            params,
+            out,
+        )
+    }
+
+    fn evaluate_batch_parts(
+        library: &LibrarySimdComplexf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<Complex<wide::f64x4>>,
+        batch_size: usize,
+        params: &[Complex<f64>],
+        out: &mut [Complex<f64>],
+    ) -> Result<(), String> {
+        library
+            .borrow_dependent()
+            .dimensions
+            .check_batch(batch_size, params.len(), out.len())?;
+        let n_params = library.borrow_dependent().dimensions.input_len;
+        let n_out = library.borrow_dependent().dimensions.output_len;
+
+        scratch.batch_input.resize(
             batch_size.div_ceil(4) * n_params,
             Complex::new(wide::f64x4::ZERO, wide::f64x4::ZERO),
         );
 
         for batch in 0..batch_size.div_ceil(4) {
-            let dest = &mut self.batch_input_buffer[batch * n_params..(batch + 1) * n_params];
+            let dest = &mut scratch.batch_input[batch * n_params..(batch + 1) * n_params];
             let i = &params[batch * 4 * n_params..((batch + 1) * 4).min(batch_size) * n_params];
             if n_params == 0 {
                 continue;
@@ -2506,16 +2744,19 @@ impl BatchEvaluator<Complex<f64>> for CompiledSimdComplexEvaluator {
             }
         }
 
-        self.batch_output_buffer.resize(
+        scratch.batch_output.resize(
             batch_size.div_ceil(4) * n_out,
             Complex::new(wide::f64x4::ZERO, wide::f64x4::ZERO),
         );
 
-        let param_buffer = std::mem::take(&mut self.batch_input_buffer);
-        let mut output_buffer = std::mem::take(&mut self.batch_output_buffer);
+        let param_buffer = std::mem::take(&mut scratch.batch_input);
+        let mut output_buffer = std::mem::take(&mut scratch.batch_output);
 
         for batch in 0..batch_size.div_ceil(4) {
-            self.evaluate(
+            Self::evaluate_parts(
+                library,
+                buffer_len,
+                scratch,
                 &param_buffer[batch * n_params..(batch + 1) * n_params],
                 &mut output_buffer[batch * n_out..(batch + 1) * n_out],
             );
@@ -2529,8 +2770,8 @@ impl BatchEvaluator<Complex<f64>> for CompiledSimdComplexEvaluator {
             }
         }
 
-        self.batch_input_buffer = param_buffer;
-        self.batch_output_buffer = output_buffer;
+        scratch.batch_input = param_buffer;
+        scratch.batch_output = output_buffer;
 
         Ok(())
     }
@@ -2541,9 +2782,8 @@ pub struct CompiledSimdComplexEvaluator {
     path: PathBuf,
     fn_name: String,
     library: LibrarySimdComplexf64,
-    buffer: Vec<Complex<wide::f64x4>>,
-    batch_input_buffer: Vec<Complex<wide::f64x4>>,
-    batch_output_buffer: Vec<Complex<wide::f64x4>>,
+    buffer_len: usize,
+    scratch: CompiledEvaluatorScratch<Complex<wide::f64x4>>,
 }
 
 impl EvaluatorLoader<Complex<wide::f64x4>> for CompiledSimdComplexEvaluator {
@@ -2584,12 +2824,8 @@ impl CompiledSimdComplexEvaluator {
         Ok(CompiledSimdComplexEvaluator {
             path: self.path.clone(),
             fn_name: function_name.to_string(),
-            buffer: vec![
-                Complex::new(wide::f64x4::ZERO, wide::f64x4::ZERO);
-                unsafe { (library.borrow_dependent().get_buffer_len)() } as usize
-            ],
-            batch_input_buffer: Vec::new(),
-            batch_output_buffer: Vec::new(),
+            buffer_len: unsafe { (library.borrow_dependent().get_buffer_len)() } as usize,
+            scratch: CompiledEvaluatorScratch::new(),
             library,
         })
     }
@@ -2616,12 +2852,8 @@ impl CompiledSimdComplexEvaluator {
             Ok(CompiledSimdComplexEvaluator {
                 path: path.as_ref().to_path_buf(),
                 fn_name: function_name.to_string(),
-                buffer: vec![
-                    Complex::new(wide::f64x4::ZERO, wide::f64x4::ZERO);
-                    (library.borrow_dependent().get_buffer_len)() as usize
-                ],
-                batch_input_buffer: Vec::new(),
-                batch_output_buffer: Vec::new(),
+                buffer_len: (library.borrow_dependent().get_buffer_len)() as usize,
+                scratch: CompiledEvaluatorScratch::new(),
                 library,
             })
         }
@@ -2635,23 +2867,42 @@ impl CompiledSimdComplexEvaluator {
     /// Panics if either slice length differs from the compiled input/output dimension.
     #[inline(always)]
     pub fn evaluate(&mut self, args: &[Complex<wide::f64x4>], out: &mut [Complex<wide::f64x4>]) {
-        assert_eq!(
-            args.len(),
-            self.get_input_len(),
-            "Incorrect compiled evaluator input length"
-        );
-        assert_eq!(
-            out.len(),
-            self.get_output_len(),
-            "Incorrect compiled evaluator output length"
-        );
-        unsafe {
-            (self.library.borrow_dependent().eval)(
-                args.as_ptr(),
-                self.buffer.as_mut_ptr(),
-                out.as_mut_ptr(),
-            )
-        }
+        Self::evaluate_parts(&self.library, self.buffer_len, &mut self.scratch, args, out);
+    }
+
+    /// Create working memory for [Self::evaluate_with] and [Self::evaluate_batch_with].
+    pub fn new_scratch(&self) -> CompiledEvaluatorScratch<Complex<wide::f64x4>> {
+        CompiledEvaluatorScratch::with_buffer_len(self.buffer_len)
+    }
+
+    /// Evaluate the compiled code through a shared reference, using the working memory
+    /// in `scratch`. Several threads can evaluate the same evaluator at the same time,
+    /// each with its own scratch.
+    ///
+    /// # Panics
+    /// Panics if either slice length differs from the compiled input/output dimension.
+    #[inline(always)]
+    pub fn evaluate_with(
+        &self,
+        scratch: &mut CompiledEvaluatorScratch<Complex<wide::f64x4>>,
+        args: &[Complex<wide::f64x4>],
+        out: &mut [Complex<wide::f64x4>],
+    ) {
+        Self::evaluate_parts(&self.library, self.buffer_len, scratch, args, out);
+    }
+
+    #[inline(always)]
+    fn evaluate_parts(
+        library: &LibrarySimdComplexf64,
+        buffer_len: usize,
+        scratch: &mut CompiledEvaluatorScratch<Complex<wide::f64x4>>,
+        args: &[Complex<wide::f64x4>],
+        out: &mut [Complex<wide::f64x4>],
+    ) {
+        let functions = library.borrow_dependent();
+        functions.dimensions.check_single(args.len(), out.len());
+        let buffer = scratch.buffer(buffer_len);
+        unsafe { (functions.eval)(args.as_ptr(), buffer, out.as_mut_ptr()) }
     }
 }
 
