@@ -1,6 +1,6 @@
 [build-system]
 build-backend = "maturin"
-requires = ["maturin>=1.0,<2.0"]
+requires = ["maturin>=1.14.1,<2.0"]
 
 [project]
 authors = [{ email = "ben@symbolica.io" }, { name = "Ben Ruijl" }]
@@ -14,6 +14,7 @@ version = "3.0.2"
 
 classifiers = [
     "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
     "Programming Language :: Rust",
     "Topic :: Scientific/Engineering :: Mathematics",
 ]

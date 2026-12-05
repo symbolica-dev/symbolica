@@ -13,6 +13,11 @@ jobs:
       fail-fast: false
       matrix:
         runner: [[ubuntu-latest, x86_64]]
+        # abi3: one wheel for regular CPython 3.9+.
+        # abi3t: one wheel for free-threaded (and regular) CPython 3.15+.
+        abi:
+          - { name: abi3, args: "" }
+          - { name: abi3t, args: "-i python3.15t -F python_abi3t" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,13 +27,13 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.runner[1] }}
-          args: --release --out dist
+          args: --release --out dist ${{ matrix.abi.args }}
           sccache: "true"
           manylinux: auto
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-linux-${{ matrix.runner[1] }}
+          name: wheels-linux-${{ matrix.runner[1] }}-${{ matrix.abi.name }}
           path: dist
   macos:
     runs-on: ${{ matrix.runner[0] }}
@@ -36,22 +41,28 @@ jobs:
       fail-fast: false
       matrix:
         runner: [[macos-15-intel, x86_64], [macos-14, aarch64]]
+        abi:
+          - { name: abi3, python: "3.9", args: "" }
+          - { name: abi3t, python: "3.15t", args: "-i python3.15t -F python_abi3t" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.9"
+          python-version: ${{ matrix.abi.python }}
       - name: Build wheels
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.runner[1] }}
-          args: --release --out dist
+          args: --release --out dist ${{ matrix.abi.args }}
           sccache: "true"
       - name: Upload wheels
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-macos-${{ matrix.runner[1] }}
+          name: wheels-macos-${{ matrix.runner[1] }}-${{ matrix.abi.name }}
           path: dist
+  # abi3 only: MSYS2/MinGW has no free-threaded Python, so it cannot build
+  # abi3t wheels. An MSVC build could, but GMP/MPFR (rug) does not build with
+  # MSVC, so it would need the integer-malachite and float-astro backends.
   windows:
     runs-on: windows-latest
     steps:
