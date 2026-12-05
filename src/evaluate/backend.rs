@@ -720,7 +720,7 @@ pub trait JITCompiledNumber: Sized {
 
     /// Evaluate one set of input values. The input and output slices must
     /// match the evaluator's dimensions and numerical representation.
-    fn evaluate(eval: &mut JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]);
+    fn evaluate(eval: &JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]);
 
     #[doc(hidden)]
     fn into_external_function(eval: JITCompiledEvaluator<Self>) -> Box<dyn ExternalFunction<Self>>;
@@ -729,7 +729,7 @@ pub trait JITCompiledNumber: Sized {
     /// input and output matrices; SIMD values must already use the backend's
     /// packed layout. The buffers must match the evaluator's dimensions.
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -848,7 +848,7 @@ impl JITCompiledNumber for f64 {
     }
 
     #[inline(always)]
-    fn evaluate(eval: &mut JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]) {
+    fn evaluate(eval: &JITCompiledEvaluator<Self>, args: &[Self], out: &mut [Self]) {
         eval.code.evaluate(args, out);
     }
 
@@ -858,7 +858,7 @@ impl JITCompiledNumber for f64 {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -972,7 +972,7 @@ impl<'de, Context, T: JITCompiledNumber + EvaluationDomain + Clone + bincode::De
 impl<T: JITCompiledNumber> JITCompiledEvaluator<T> {
     /// Evaluate the JIT-compiled code.
     #[inline(always)]
-    pub fn evaluate(&mut self, args: &[T], out: &mut [T]) {
+    pub fn evaluate(&self, args: &[T], out: &mut [T]) {
         T::evaluate(self, args, out);
     }
 
@@ -980,7 +980,7 @@ impl<T: JITCompiledNumber> JITCompiledEvaluator<T> {
     /// Evaluate `rows` scalar evaluations in a batch. Scalar inputs and outputs
     /// are row-major matrices; SIMD types require prepacked buffers.
     /// Use [`BatchEvaluator::evaluate_batch`] to pack scalar buffers automatically.
-    pub fn batch_evaluate(&mut self, args: &[T], out: &mut [T], rows: usize) {
+    pub fn batch_evaluate(&self, args: &[T], out: &mut [T], rows: usize) {
         T::batch_evaluate(self, args, out, rows);
     }
 }
@@ -1121,7 +1121,7 @@ impl JITCompiledNumber for wide::f64x4 {
 
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<wide::f64x4>,
+        eval: &JITCompiledEvaluator<wide::f64x4>,
         args: &[wide::f64x4],
         out: &mut [wide::f64x4],
     ) {
@@ -1134,7 +1134,7 @@ impl JITCompiledNumber for wide::f64x4 {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -1315,7 +1315,7 @@ impl JITCompiledNumber for Complex<f64> {
     /// Evaluate the compiled code with double-precision floating point numbers.
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<Complex<f64>>,
+        eval: &JITCompiledEvaluator<Complex<f64>>,
         args: &[Complex<f64>],
         out: &mut [Complex<f64>],
     ) {
@@ -1334,7 +1334,7 @@ impl JITCompiledNumber for Complex<f64> {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
@@ -1465,7 +1465,7 @@ impl JITCompiledNumber for Complex<wide::f64x4> {
 
     #[inline(always)]
     fn evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Complex<wide::f64x4>],
         out: &mut [Complex<wide::f64x4>],
     ) {
@@ -1484,7 +1484,7 @@ impl JITCompiledNumber for Complex<wide::f64x4> {
 
     #[inline(always)]
     fn batch_evaluate(
-        eval: &mut JITCompiledEvaluator<Self>,
+        eval: &JITCompiledEvaluator<Self>,
         args: &[Self],
         out: &mut [Self],
         rows: usize,
