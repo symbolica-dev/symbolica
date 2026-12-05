@@ -13,6 +13,8 @@ from threading_helpers import run_threads as run_threads_n
 
 from symbolica import (
     Expression,
+    Graph,
+    HalfEdge,
     Integer,
     Matrix,
     Polynomial,
@@ -266,3 +268,51 @@ def test_replace_with_python_callbacks_is_fast_while_another_thread_is_busy():
     with busy_python_thread():
         times = [total_time(call) for call in calls]
     assert all(t < 0.5 for t in times), times
+
+
+@requires_license
+def test_graph_generation_can_be_interrupted():
+    output = run_isolated(
+        """
+        import os
+        import signal
+        import threading
+        import time
+
+        from symbolica import S, Graph, HalfEdge
+
+        g, q = HalfEdge(S("detach_graph_g")), HalfEdge(S("detach_graph_q"), True)
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start()
+        start = time.monotonic()
+        graphs = Graph.generate(
+            external_edges=[(1, g), (2, g)],
+            vertex_signatures=[[g, g, g], [g, g, g, g], [q.flip(), q, g]],
+            max_loops=8,
+        )
+        assert time.monotonic() - start < 30
+        print("done", len(graphs))
+        """,
+        "graph generation cannot be interrupted",
+    )
+    assert "done" in output
+
+
+@requires_license
+def test_graph_generation_off_the_main_thread():
+    g, q, gh = (
+        HalfEdge(S("detach_graph_t_g")),
+        HalfEdge(S("detach_graph_t_q"), True),
+        HalfEdge(S("detach_graph_t_gh"), True),
+    )
+
+    def generate():
+        return Graph.generate(
+            external_edges=[(1, g), (2, g)],
+            vertex_signatures=[[g, g, g], [g, g, g, g], [q.flip(), q, g], [gh.flip(), gh, g]],
+            max_loops=3,
+        )
+
+    expected = generate()
+    results = run_threads(lambda _: generate())
+    assert all(r == expected for r in results)
+    assert len(expected) == 465
