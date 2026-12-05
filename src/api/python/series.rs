@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::{MutexGuard, PoisonError, TryLockError};
 
 /// A series expansion class.
 ///
@@ -664,16 +665,186 @@ impl PythonSeries {
     }
 }
 
-/// A term streamer that can handle large expressions, by
-/// streaming terms to and from disk.
-#[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(name = "TermStreamer", subclass, module = "symbolica.core")]
-pub struct PythonTermStreamer {
-    pub stream: TermStreamer<CompressorWriter<BufWriter<File>>>,
+type Stream = TermStreamer<CompressorWriter<BufWriter<File>>>;
+
+thread_local! {
+    /// The addresses of the term streamers that an operation which waits for the code
+    /// running on this thread uses: the term streamers whose operation runs a Python
+    /// callback on this thread, and those that this thread holds the lock of. The
+    /// latter matters on a Rayon worker thread, which runs unrelated jobs while it
+    /// waits for parallel work, so that a callback of another operation can run on
+    /// the thread that holds a term streamer. Using such a term streamer would wait for
+    /// the operation that holds it, so it raises an error instead.
+    static STREAMS_IN_USE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(feature = "python_stubgen")]
-impl_stub_type!(&mut PythonTermStreamer = PythonTermStreamer);
+/// Marks term streamers as in use on the current thread until dropped.
+struct InUseScope {
+    len: usize,
+}
+
+impl InUseScope {
+    fn enter(streams: &[usize]) -> Self {
+        STREAMS_IN_USE.with_borrow_mut(|s| {
+            let len = s.len();
+            s.extend_from_slice(streams);
+            InUseScope { len }
+        })
+    }
+}
+
+impl Drop for InUseScope {
+    fn drop(&mut self) {
+        STREAMS_IN_USE.with_borrow_mut(|s| s.truncate(self.len));
+    }
+}
+
+/// Lock `stream`. A panic in an earlier operation, for example because a Python
+/// callback raised an exception, poisons the lock. Keep using the stream in that
+/// case, as a `RefCell` would.
+fn lock_stream(stream: &Mutex<Stream>) -> MutexGuard<'_, Stream> {
+    stream.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A term streamer that can handle large expressions, by
+/// streaming terms to and from disk.
+///
+/// Threads
+/// -------
+/// A term streamer can be shared between threads. Calls on the same term streamer
+/// wait for each other, without holding the GIL, so for example several threads can
+/// push terms into one term streamer.
+///
+/// Calling a method of a term streamer from a callback of one of its own operations,
+/// such as a Python function in the transformer of `map`, raises a `RuntimeError`.
+/// Callbacks may use other term streamers, but callbacks on two threads that each use
+/// the term streamer of the other thread's operation, for example when the
+/// transformer of `s.map` pushes into `t` while that of `t.map` pushes into `s`,
+/// wait for each other forever.
+///
+/// If an operation fails halfway, for example because a Python callback raised an
+/// exception, the term streamer stays usable but may hold only part of its terms.
+#[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
+#[pyclass(name = "TermStreamer", subclass, frozen, module = "symbolica.core")]
+pub struct PythonTermStreamer {
+    /// The stream. Wait for its lock only without holding the GIL, as a Python
+    /// callback of the operation that holds the lock attaches to Python.
+    pub stream: Mutex<Stream>,
+}
+
+impl From<Stream> for PythonTermStreamer {
+    fn from(stream: Stream) -> Self {
+        PythonTermStreamer {
+            stream: Mutex::new(stream),
+        }
+    }
+}
+
+impl PythonTermStreamer {
+    fn address(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    /// Raise an error if the current thread runs a callback of an operation on this
+    /// term streamer, or holds its lock, as waiting for the lock would then never end.
+    fn check_not_in_use(&self) -> PyResult<()> {
+        if STREAMS_IN_USE.with_borrow(|s| s.contains(&self.address())) {
+            Err(exceptions::PyRuntimeError::new_err(
+                "The term streamer cannot be used from a callback of one of its own operations, \
+                 or from other work that runs on a thread while that thread waits in such an \
+                 operation",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The term streamers to mark as in use in the callbacks of an operation on this
+    /// one: this one, and those in use on the thread that starts the operation.
+    fn callback_scope(&self) -> Vec<usize> {
+        let mut streams = STREAMS_IN_USE.with_borrow(|s| s.clone());
+        streams.push(self.address());
+        streams
+    }
+
+    /// Run the short operation `f` on the stream. If another thread holds the lock,
+    /// wait for it without the GIL.
+    fn with_stream<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Stream) -> R + Send,
+    ) -> PyResult<R> {
+        self.check_not_in_use()?;
+        Ok(match self.stream.try_lock() {
+            Ok(mut stream) => f(&mut stream),
+            Err(TryLockError::Poisoned(e)) => f(&mut e.into_inner()),
+            Err(TryLockError::WouldBlock) => detach(py, || f(&mut lock_stream(&self.stream))),
+        })
+    }
+
+    /// Lock the stream and run `f` on it without the GIL.
+    fn with_stream_detached<R: Send>(
+        &self,
+        py: Python<'_>,
+        f: impl FnOnce(&mut Stream) -> R + Send,
+    ) -> PyResult<R> {
+        self.check_not_in_use()?;
+        Ok(detach(py, || {
+            let mut stream = lock_stream(&self.stream);
+            let _held = InUseScope::enter(&[self.address()]);
+            f(&mut stream)
+        }))
+    }
+
+    /// Lock the streams of `self` and `other`, which must be different objects. Call
+    /// this without the GIL.
+    ///
+    /// Never wait for one lock while holding the other, as the thread that holds the
+    /// other lock may be running a Python callback that uses the first stream, or may
+    /// be locking the same two streams in opposite roles. Instead, wait for one lock,
+    /// try the other, and if that fails release the first and wait for the other.
+    fn lock_pair<'a>(
+        &'a self,
+        other: &'a Self,
+    ) -> (MutexGuard<'a, Stream>, MutexGuard<'a, Stream>) {
+        debug_assert!(!std::ptr::eq(self, other));
+        let (mut first, mut second) = (&self.stream, &other.stream);
+        loop {
+            let a = lock_stream(first);
+            let b = match second.try_lock() {
+                Ok(b) => b,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    drop(a);
+                    std::mem::swap(&mut first, &mut second);
+                    std::thread::yield_now();
+                    continue;
+                }
+            };
+            return if std::ptr::eq(first, &self.stream) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+        }
+    }
+
+    fn transformer_state(stats_to_file: Option<String>) -> PyResult<TransformerState> {
+        Ok(if let Some(stats_to_file) = stats_to_file {
+            let file = File::create(stats_to_file).map_err(|e| {
+                exceptions::PyIOError::new_err(format!(
+                    "Could not create file for transformer statistics: {e}",
+                ))
+            })?;
+            TransformerState {
+                stats_export: Some(Arc::new(Mutex::new(BufWriter::new(file)))),
+                ..Default::default()
+            }
+        } else {
+            TransformerState::default()
+        })
+    }
+}
 
 #[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
@@ -690,30 +861,59 @@ impl PythonTermStreamer {
     ) -> PyResult<Self> {
         let d = TermStreamerConfig::default();
 
-        Ok(PythonTermStreamer {
-            stream: TermStreamer::new(TermStreamerConfig {
-                n_cores: n_cores.unwrap_or(d.n_cores),
-                max_mem_bytes: max_mem_bytes.unwrap_or(d.max_mem_bytes),
-                path: path.map(|x| x.into()).unwrap_or(d.path),
-            }),
+        Ok(TermStreamer::new(TermStreamerConfig {
+            n_cores: n_cores.unwrap_or(d.n_cores),
+            max_mem_bytes: max_mem_bytes.unwrap_or(d.max_mem_bytes),
+            path: path.map(|x| x.into()).unwrap_or(d.path),
         })
+        .into())
     }
 
     /// Add this expression to `other`, returning the result.
     ///
-    pub fn __add__(&mut self, rhs: &mut Self) -> PyResult<Self> {
-        Ok(Self {
-            stream: &mut self.stream + &mut rhs.stream,
+    pub fn __add__(&self, rhs: &Self, py: Python<'_>) -> PyResult<Self> {
+        self.check_not_in_use()?;
+        rhs.check_not_in_use()?;
+
+        Ok(detach(py, || {
+            if std::ptr::eq(self, rhs) {
+                let mut stream = lock_stream(&self.stream);
+                let _held = InUseScope::enter(&[self.address()]);
+                let mut sum = stream.map_single_thread(|x| x);
+                sum += &mut *stream;
+                sum
+            } else {
+                let (mut a, mut b) = self.lock_pair(rhs);
+                let _held = InUseScope::enter(&[self.address(), rhs.address()]);
+                &mut *a + &mut *b
+            }
         })
+        .into())
     }
 
-    pub fn __iadd__(&mut self, rhs: &mut Self) {
-        self.stream += &mut rhs.stream;
+    pub fn __iadd__(&self, rhs: &Self, py: Python<'_>) -> PyResult<()> {
+        self.check_not_in_use()?;
+        rhs.check_not_in_use()?;
+
+        detach(py, || {
+            if std::ptr::eq(self, rhs) {
+                let mut stream = lock_stream(&self.stream);
+                let _held = InUseScope::enter(&[self.address()]);
+                let mut sum = stream.map_single_thread(|x| x);
+                sum += &mut *stream;
+                *stream = sum;
+            } else {
+                let (mut a, mut b) = self.lock_pair(rhs);
+                let _held = InUseScope::enter(&[self.address(), rhs.address()]);
+                *a += &mut *b;
+            }
+        });
+        Ok(())
     }
 
     /// Clear all terms from the term streamer.
-    pub fn clear(&mut self) {
-        self.stream.clear()
+    pub fn clear(&self, py: Python<'_>) -> PyResult<()> {
+        self.with_stream(py, |stream| stream.clear())
     }
 
     /// Load terms and their state from a binary stream into the term streamer.
@@ -724,17 +924,21 @@ impl PythonTermStreamer {
 
     #[pyo3(signature = (filename, conflict_fn=None))]
     pub fn load(
-        &mut self,
+        &self,
         filename: &str,
         #[gen_stub(override_type(type_repr = "typing.Optional[typing.Callable[[str], str]]"))]
         conflict_fn: Option<Py<PyAny>>,
+        py: Python<'_>,
     ) -> PyResult<u64> {
         let f = File::open(filename)
             .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))?;
-        let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
+        let scope = self.callback_scope();
 
-        self.stream
-            .import(
+        // the conflict function attaches again when it is called
+        self.with_stream_detached(py, move |stream| {
+            let _scope = InUseScope::enter(&scope);
+            let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
+            stream.import(
                 &mut reader,
                 match conflict_fn {
                     Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
@@ -746,7 +950,8 @@ impl PythonTermStreamer {
                     None => None,
                 },
             )
-            .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))
+        })?
+        .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))
     }
 
     /// Export terms and their state to a binary stream.
@@ -754,38 +959,66 @@ impl PythonTermStreamer {
     /// by using `Expression.load`. In the latter case, the whole term stream will be read into memory
     /// as a single expression.
     #[pyo3(signature = (filename, compression_level=9))]
-    pub fn save(&mut self, filename: &str, compression_level: u32) -> PyResult<()> {
+    pub fn save(&self, filename: &str, compression_level: u32, py: Python<'_>) -> PyResult<()> {
         let f = File::create(filename)
             .map_err(|e| exceptions::PyIOError::new_err(format!("Could not create file: {e}")))?;
-        let mut writer = CompressorWriter::new(BufWriter::new(f), 4096, compression_level, 22);
-        self.stream
-            .export(&mut writer)
-            .map_err(exceptions::PyIOError::new_err)
+        self.with_stream_detached(py, move |stream| {
+            let mut writer = CompressorWriter::new(BufWriter::new(f), 4096, compression_level, 22);
+            stream.export(&mut writer)
+        })?
+        .map_err(exceptions::PyIOError::new_err)
     }
 
     /// Get the total number of bytes of the stream.
-    pub fn get_byte_size(&self) -> usize {
-        self.stream.get_byte_size()
+    pub fn get_byte_size(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_stream(py, |stream| stream.get_byte_size())
     }
 
     /// Return true iff the stream fits in memory.
-    pub fn fits_in_memory(&self) -> bool {
-        self.stream.fits_in_memory()
+    pub fn fits_in_memory(&self, py: Python<'_>) -> PyResult<bool> {
+        self.with_stream(py, |stream| stream.fits_in_memory())
     }
 
     /// Get the number of terms in the stream.
-    pub fn get_num_terms(&self) -> usize {
-        self.stream.get_num_terms()
+    pub fn get_num_terms(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with_stream(py, |stream| stream.get_num_terms())
     }
 
     /// Add an expression to the term stream.
-    pub fn push(&mut self, expr: PythonExpression) {
-        self.stream.push(expr.expr.clone());
+    pub fn push(&self, expr: PythonExpression, py: Python<'_>) -> PyResult<()> {
+        self.check_not_in_use()?;
+        let expr = expr.expr;
+
+        let mut stream = match self.stream.try_lock() {
+            Ok(stream) => stream,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                detach(py, move || {
+                    let mut stream = lock_stream(&self.stream);
+                    let _held = InUseScope::enter(&[self.address()]);
+                    stream.push(expr)
+                });
+                return Ok(());
+            }
+        };
+
+        // only release the GIL if the memory buffer may be sorted and written to disk,
+        // as releasing it costs more than pushing a few terms
+        if stream.push_may_flush(expr.as_view()) {
+            let stream = &mut *stream;
+            detach(py, move || {
+                let _held = InUseScope::enter(&[self.address()]);
+                stream.push(expr)
+            });
+        } else {
+            stream.push(expr);
+        }
+        Ok(())
     }
 
     /// Sort and fuse all terms in the stream.
-    pub fn normalize(&mut self) {
-        self.stream.normalize();
+    pub fn normalize(&self, py: Python<'_>) -> PyResult<()> {
+        self.with_stream_detached(py, |stream| stream.normalize())
     }
 
     /// Create a new term streamer with a given path for its files,
@@ -799,8 +1032,10 @@ impl PythonTermStreamer {
     ///     The maximum in-memory buffer size in bytes.
     /// n_cores: int | None
     ///     The number of CPU cores used for streaming operations.
-    pub fn to_expression(&mut self) -> PythonExpression {
-        self.stream.to_expression().into()
+    pub fn to_expression(&self, py: Python<'_>) -> PyResult<PythonExpression> {
+        Ok(self
+            .with_stream_detached(py, |stream| stream.to_expression())?
+            .into())
     }
 
     /// Apply a transformer to all terms in the stream.
@@ -813,44 +1048,39 @@ impl PythonTermStreamer {
     ///     If set, the output of the `stats` transformer will be written to a file in JSON format.
     #[pyo3(signature = (op, stats_to_file=None))]
     pub fn map(
-        &mut self,
+        &self,
         op: PythonTransformer,
         stats_to_file: Option<String>,
         py: Python,
     ) -> PyResult<Self> {
-        let state = if let Some(stats_to_file) = stats_to_file {
-            let file = File::create(stats_to_file).map_err(|e| {
-                exceptions::PyIOError::new_err(format!(
-                    "Could not create file for transformer statistics: {e}",
-                ))
-            })?;
-            TransformerState {
-                stats_export: Some(Arc::new(Mutex::new(BufWriter::new(file)))),
-                ..Default::default()
-            }
-        } else {
-            TransformerState::default()
-        };
+        let state = Self::transformer_state(stats_to_file)?;
+        let scope = self.callback_scope();
 
         // release the GIL as Python functions may be called from
         // within the term mapper
-        detach(py, move || {
+        self.with_stream_detached(py, move |stream| {
             // map every term in the expression
-            let m = self.stream.map(|x| {
-                let mut out = Atom::default();
-                let _ = Workspace::get_local().with(|ws| {
-                    let _ =
-                        Transformer::execute_chain(x.as_view(), &op.chain, ws, &state, &mut out)
-                            .unwrap_or_else(|e| {
-                                // TODO: capture and abort the parallel run
-                                panic!("Transformer failed during parallel execution: {e:?}")
-                            });
-                });
-                out
-            });
-            Ok::<_, PyErr>(m)
+            stream
+                .map(|x| {
+                    let _scope = InUseScope::enter(&scope);
+                    let mut out = Atom::default();
+                    let _ = Workspace::get_local().with(|ws| {
+                        let _ = Transformer::execute_chain(
+                            x.as_view(),
+                            &op.chain,
+                            ws,
+                            &state,
+                            &mut out,
+                        )
+                        .unwrap_or_else(|e| {
+                            // TODO: capture and abort the parallel run
+                            panic!("Transformer failed during parallel execution: {e:?}")
+                        });
+                    });
+                    out
+                })
+                .into()
         })
-        .map(|x| PythonTermStreamer { stream: x })
     }
 
     /// Apply a transformer to all terms in the stream using a single thread.
@@ -863,35 +1093,36 @@ impl PythonTermStreamer {
     ///     If set, the output of the `stats` transformer will be written to a file in JSON format.
     #[pyo3(signature = (op, stats_to_file=None))]
     pub fn map_single_thread(
-        &mut self,
+        &self,
         op: PythonTransformer,
         stats_to_file: Option<String>,
+        py: Python,
     ) -> PyResult<Self> {
-        let state = if let Some(stats_to_file) = stats_to_file {
-            let file = File::create(stats_to_file).map_err(|e| {
-                exceptions::PyIOError::new_err(format!(
-                    "Could not create file for transformer statistics: {e}",
-                ))
-            })?;
-            TransformerState {
-                stats_export: Some(Arc::new(Mutex::new(BufWriter::new(file)))),
-                ..Default::default()
-            }
-        } else {
-            TransformerState::default()
-        };
+        let state = Self::transformer_state(stats_to_file)?;
+        let scope = self.callback_scope();
 
-        // map every term in the expression
-        let s = self.stream.map_single_thread(|x| {
-            let mut out = Atom::default();
-            Workspace::get_local().with(|ws| {
-                let _ = Transformer::execute_chain(x.as_view(), &op.chain, ws, &state, &mut out)
-                    .unwrap_or_else(|e| panic!("Transformer failed during execution: {e:?}"));
-            });
-            out
-        });
-
-        Ok(PythonTermStreamer { stream: s })
+        // release the GIL as Python functions may be called from
+        // within the term mapper
+        self.with_stream_detached(py, move |stream| {
+            let _scope = InUseScope::enter(&scope);
+            // map every term in the expression
+            stream
+                .map_single_thread(|x| {
+                    let mut out = Atom::default();
+                    Workspace::get_local().with(|ws| {
+                        let _ = Transformer::execute_chain(
+                            x.as_view(),
+                            &op.chain,
+                            ws,
+                            &state,
+                            &mut out,
+                        )
+                        .unwrap_or_else(|e| panic!("Transformer failed during execution: {e:?}"));
+                    });
+                    out
+                })
+                .into()
+        })
     }
 }
 

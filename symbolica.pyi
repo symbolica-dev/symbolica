@@ -5,6 +5,30 @@ It can be used to perform mathematical operations,
 such as symbolic differentiation, integration, simplification,
 pattern matching and solving equations.
 
+Threads
+-------
+Heavy computations, such as factorization, expansion, solving and the evaluation
+of batches, release the GIL, so that other Python threads can run meanwhile.
+
+Python callbacks, such as pattern conditions, `map` functions and the `eval`,
+`print`, `normalize` and `derivative` functions of symbols, can run concurrently
+on several OS threads, such as Symbolica's worker threads. They must be thread
+safe.
+
+Do not modify or resize a NumPy array while a call reads it.
+
+An `Evaluator` and the compiled evaluators can be shared between threads: several
+threads can evaluate the same evaluator at the same time, without making copies. A
+`TermStreamer` can be shared as well: calls on it wait for each other. So do the
+in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+classes.
+
+Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+`RandomNumberGenerator` and iterators, between threads. Using one from several
+threads at the same time can raise a `RuntimeError` saying that it is already
+borrowed. Give each thread its own object instead, for example a copy made with
+`copy.copy`.
+
 Examples
 --------
 
@@ -7904,6 +7928,22 @@ class TermStreamer:
     """
     A term streamer that can handle large expressions, by
     streaming terms to and from disk.
+
+    Threads
+    -------
+    A term streamer can be shared between threads. Calls on the same term streamer
+    wait for each other, without holding the GIL, so for example several threads can
+    push terms into one term streamer.
+
+    Calling a method of a term streamer from a callback of one of its own operations,
+    such as a Python function in the transformer of `map`, raises a `RuntimeError`.
+    Callbacks may use other term streamers, but callbacks on two threads that each use
+    the term streamer of the other thread's operation, for example when the
+    transformer of `s.map` pushes into `t` while that of `t.map` pushes into `s`,
+    wait for each other forever.
+
+    If an operation fails halfway, for example because a Python callback raised an
+    exception, the term streamer stays usable but may hold only part of its terms.
     """
 
     def __new__(
@@ -11277,7 +11317,17 @@ class FiniteFieldRationalPolynomial:
         """
 
 class Matrix:
-    """A matrix with rational polynomial coefficients."""
+    """A matrix with rational polynomial coefficients.
+
+    Threads
+    -------
+    A matrix can be shared between threads. The in-place methods `row_reduce`,
+    `swap_rows` and `swap_cols` wait for each other, without holding the GIL. They
+    store their result at once: a thread that reads the matrix while another thread
+    row-reduces it sees the matrix as it was before the reduction. Printing and `map`
+    work on a copy of the matrix, so their callbacks, such as the `print` function of a
+    symbol, can change the matrix in place.
+    """
 
     def __new__(cls, nrows: int, ncols: int) -> Matrix:
         """
@@ -11447,6 +11497,10 @@ class Matrix:
     def row_reduce(self, max_col: int) -> int:
         """
         Row-reduce the first `max_col` columns of the matrix in-place using Gaussian elimination and return the rank.
+
+        The reduction runs on a copy of the matrix without the GIL, and the result is
+        stored at the end, so other threads can read the matrix meanwhile. Concurrent
+        in-place operations on the same matrix wait for each other.
 
         Parameters
         ----------
@@ -12862,7 +12916,15 @@ class CompiledCudaComplexEvaluator:
         """
 
 class NumericalIntegrator:
-    """A numerical integrator for high-dimensional integrals."""
+    """A numerical integrator for high-dimensional integrals.
+
+    Threads
+    -------
+    Do not share an integrator between threads: using it from several threads at the
+    same time can raise a `RuntimeError` saying that it is already borrowed. Give each
+    thread its own copy, made with `copy.copy`, and combine their training samples
+    with `merge`.
+    """
 
     def __copy__(self) -> NumericalIntegrator:
         """
@@ -13237,7 +13299,12 @@ class RandomNumberGenerator:
     A `seed` has to be set, which can be any `u64` number (small numbers work just as well as large numbers).
 
     Each thread or instance generating samples should use the same `seed` but a different `stream_id`,
-    which is an instance counter starting at 0."""
+    which is an instance counter starting at 0.
+
+    Threads
+    -------
+    Do not share a generator between threads: using it from several threads at the same
+    time can raise a `RuntimeError` saying that it is already borrowed."""
 
     def __new__(_cls, seed: int, stream_id: int):
         """

@@ -178,6 +178,11 @@ impl PythonProbe {
 ///
 /// Each thread or instance generating samples should use the same `seed` but a different `stream_id`,
 /// which is an instance counter starting at 0.
+///
+/// Threads
+/// -------
+/// Do not share a generator between threads: using it from several threads at the same
+/// time can raise a `RuntimeError` saying that it is already borrowed.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
     from_py_object,
@@ -241,6 +246,14 @@ impl PythonRandomNumberGenerator {
     }
 }
 
+/// A numerical integrator with an adaptive grid for Monte Carlo integration.
+///
+/// Threads
+/// -------
+/// Do not share an integrator between threads: using it from several threads at the
+/// same time can raise a `RuntimeError` saying that it is already borrowed. Give each
+/// thread its own copy, made with `copy.copy`, and combine their training samples
+/// with `merge`.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
     from_py_object,
