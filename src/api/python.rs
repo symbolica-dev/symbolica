@@ -1304,7 +1304,7 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 /// on several OS threads: on Symbolica's worker threads and, under free-threaded
 /// Python, on several Python threads. They must be thread safe.
 ///
-/// Do not modify a NumPy array while a call reads it.
+/// Do not modify or resize a NumPy array while a call reads it.
 ///
 /// Do not share objects with mutating methods, such as `TermStreamer`,
 /// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads.
