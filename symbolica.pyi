@@ -7904,6 +7904,22 @@ class TermStreamer:
     """
     A term streamer that can handle large expressions, by
     streaming terms to and from disk.
+
+    Threads
+    -------
+    A term streamer can be shared between threads. Calls on the same term streamer
+    wait for each other, without holding the GIL, so for example several threads can
+    push terms into one term streamer.
+
+    Calling a method of a term streamer from a callback of one of its own operations,
+    such as a Python function in the transformer of `map`, raises a `RuntimeError`.
+    Callbacks may use other term streamers, but callbacks on two threads that each use
+    the term streamer of the other thread's operation, for example when the
+    transformer of `s.map` pushes into `t` while that of `t.map` pushes into `s`,
+    wait for each other forever.
+
+    If an operation fails halfway, for example because a Python callback raised an
+    exception, the term streamer stays usable but may hold only part of its terms.
     """
 
     def __new__(
