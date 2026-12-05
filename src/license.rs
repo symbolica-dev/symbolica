@@ -95,7 +95,27 @@ pub struct LicenseManager {
 #[cfg(not(target_arch = "wasm32"))]
 struct RestrictedThreadPermit {
     pid: u32,
+    thread: std::thread::ThreadId,
     _lock: File,
+}
+
+/// The process and thread that hold the restricted thread permit in this process.
+///
+/// The file lock alone is not enough, as changing `SYMBOLICA_LOCK_DIR` or replacing the lock
+/// file would let a second thread of the same process take another lock.
+#[cfg(not(target_arch = "wasm32"))]
+static RESTRICTED_THREAD_HOLDER: Mutex<Option<(u32, std::thread::ThreadId)>> = Mutex::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RestrictedThreadPermit {
+    fn drop(&mut self) {
+        let mut holder = RESTRICTED_THREAD_HOLDER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *holder == Some((self.pid, self.thread)) {
+            *holder = None;
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -309,6 +329,13 @@ impl LicenseManager {
         LicenseManager { has_license: false }
     }
 
+    /// Give the calling thread the user's single restricted thread permit, or panic.
+    ///
+    /// A panic is enough to stop the thread: a caller that catches it holds no permit, so its
+    /// next Symbolica call panics again. The checks run before the global state is
+    /// initialized or locked, so the unwinding thread does not poison it for the thread that
+    /// holds the permit. Code called through the C API aborts instead, as panics cannot
+    /// unwind out of it.
     #[cfg(not(target_arch = "wasm32"))]
     fn acquire_restricted_thread_permit() {
         let pid = std::process::id();
@@ -320,19 +347,34 @@ impl LicenseManager {
 
             // A forked child must not share its parent's inherited lock description.
             *permit = None;
-            match try_acquire_lock("symbolica-restricted-thread-0.lock") {
-                Ok(Some(lock)) => {
-                    *permit = Some(RestrictedThreadPermit { pid, _lock: lock });
-                }
-                Ok(None) => {
-                    println!("{RESTRICTED_THREAD_WARNING}");
-                    abort();
-                }
-                Err(error) => {
-                    eprintln!("Could not acquire Symbolica thread permit: {error}");
-                    println!("{RESTRICTED_THREAD_WARNING}");
-                    abort();
-                }
+
+            let thread = std::thread::current().id();
+            let mut holder = RESTRICTED_THREAD_HOLDER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let result = match *holder {
+                // Another thread of this process holds the permit. A holder with another
+                // process id was inherited through a fork and is ignored.
+                Some((holder_pid, _)) if holder_pid == pid => Ok(None),
+                _ => try_acquire_lock("symbolica-restricted-thread-0.lock"),
+            };
+            if let Ok(Some(lock)) = result {
+                *holder = Some((pid, thread));
+                drop(holder);
+                *permit = Some(RestrictedThreadPermit {
+                    pid,
+                    thread,
+                    _lock: lock,
+                });
+                return;
+            }
+            drop(holder);
+
+            match result {
+                Ok(_) => panic!("{RESTRICTED_THREAD_WARNING}"),
+                Err(error) => panic!(
+                    "Could not acquire Symbolica thread permit: {error}\n{RESTRICTED_THREAD_WARNING}"
+                ),
             }
         });
     }
@@ -2229,6 +2271,86 @@ mod unlock_tests {
             4,
         );
         assert_eq!(result, expression);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn second_restricted_thread_panics_without_running() {
+        let directory = test_lock_directory("restricted-thread");
+        let other_directory = test_lock_directory("restricted-thread-other");
+        for d in [&directory, &other_directory] {
+            let _ = std::fs::remove_dir_all(d);
+            prepare_lock_directory(d, true).unwrap();
+        }
+
+        // The permit is per user, so use private lock directories in a separate process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "license::unlock_tests::second_restricted_thread_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("SYMBOLICA_LOCK_DIR", &directory)
+            .env("SYMBOLICA_TEST_OTHER_LOCK_DIR", &other_directory)
+            .env_remove("SYMBOLICA_LICENSE")
+            .env("SYMBOLICA_HIDE_BANNER", "1")
+            .output()
+            .unwrap();
+        for d in [&directory, &other_directory] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success()
+                && stdout.contains("second_restricted_thread_child ... ok"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore = "run in a child process by second_restricted_thread_panics_without_running"]
+    fn second_restricted_thread_child() {
+        let other_directory = std::env::var_os("SYMBOLICA_TEST_OTHER_LOCK_DIR").unwrap();
+
+        // Run restricted without contacting the license server.
+        assert!(
+            LICENSE_MANAGER
+                .set(LicenseManager { has_license: false })
+                .is_ok()
+        );
+        let holds_permit = || RESTRICTED_THREAD_PERMIT.with(|permit| permit.borrow().is_some());
+
+        // Take the permit without initializing the global state.
+        let _ = crate::state::Workspace::get_local();
+        assert!(holds_permit());
+
+        // Another lock directory does not give a second thread of this process a permit.
+        unsafe { std::env::set_var("SYMBOLICA_LOCK_DIR", other_directory) };
+
+        std::thread::spawn(move || {
+            // Catching the panic does not let the thread in: every retry panics again. The
+            // first attempt would also initialize the global state.
+            for _ in 0..2 {
+                let error = std::panic::catch_unwind(|| crate::symbol!("z")).unwrap_err();
+                assert_eq!(
+                    error.downcast_ref::<String>().map(String::as_str),
+                    Some(RESTRICTED_THREAD_WARNING)
+                );
+                assert!(std::panic::catch_unwind(|| crate::parse!("a+b")).is_err());
+                assert!(!holds_permit());
+            }
+        })
+        .join()
+        .unwrap();
+
+        // The global state was not poisoned, so the first thread can continue.
+        let z = crate::symbol!("z");
+        assert_eq!(crate::parse!("z+1"), crate::atom::Atom::var(z) + 1);
+        assert!(holds_permit());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
