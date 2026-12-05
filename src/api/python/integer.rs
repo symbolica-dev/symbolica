@@ -29,13 +29,13 @@ impl PythonInteger {
     /// Factor the number `n` into primes.
     #[classmethod]
     fn factor(_cls: &Bound<'_, PyType>, n: Integer) -> Vec<(Integer, Integer)> {
-        n.factor()
+        detach(_cls.py(), || n.factor())
     }
 
     /// Compute the Euler totient function for the number `n`.
     #[classmethod]
     fn totient(_cls: &Bound<'_, PyType>, n: Integer) -> Integer {
-        n.totient()
+        detach(_cls.py(), || n.totient())
     }
 
     /// Compute the greatest common divisor of the numbers `a` and `b`.
@@ -98,13 +98,15 @@ impl PythonInteger {
     ) -> PyResult<Vec<Bound<'py, PyInt>>> {
         let x: Vec<_> = x.into_iter().map(|x| x.0).collect();
 
-        let res = Integer::solve_integer_relation(
-            &x,
-            tolerance.0,
-            max_iter,
-            max_coeff,
-            gamma.map(|x| x.0),
-        )
+        let res = detach(py, || {
+            Integer::solve_integer_relation(
+                &x,
+                tolerance.0,
+                max_iter,
+                max_coeff,
+                gamma.map(|x| x.0),
+            )
+        })
         .map_err(|e| match e {
             IntegerRelationError::CoefficientLimit => {
                 exceptions::PyValueError::new_err("Coefficient limit exceeded")

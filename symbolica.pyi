@@ -5,6 +5,30 @@ It can be used to perform mathematical operations,
 such as symbolic differentiation, integration, simplification,
 pattern matching and solving equations.
 
+Threads
+-------
+Heavy computations, such as factorization, expansion, solving and the evaluation
+of batches, release the GIL, so that other Python threads can run meanwhile.
+
+Python callbacks, such as pattern conditions, `map` functions and the `eval`,
+`print`, `normalize` and `derivative` functions of symbols, can run concurrently
+on several OS threads, such as Symbolica's worker threads. They must be thread
+safe.
+
+Do not modify or resize a NumPy array while a call reads it.
+
+An `Evaluator` and the compiled evaluators can be shared between threads: several
+threads can evaluate the same evaluator at the same time, without making copies. A
+`TermStreamer` can be shared as well: calls on it wait for each other. So do the
+in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+classes.
+
+Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+`RandomNumberGenerator` and iterators, between threads. Using one from several
+threads at the same time can raise a `RuntimeError` saying that it is already
+borrowed. Give each thread its own object instead, for example a copy made with
+`copy.copy`.
+
 Examples
 --------
 
@@ -7910,6 +7934,22 @@ class TermStreamer:
     """
     A term streamer that can handle large expressions, by
     streaming terms to and from disk.
+
+    Threads
+    -------
+    A term streamer can be shared between threads. Calls on the same term streamer
+    wait for each other, without holding the GIL, so for example several threads can
+    push terms into one term streamer.
+
+    Calling a method of a term streamer from a callback of one of its own operations,
+    such as a Python function in the transformer of `map`, raises a `RuntimeError`.
+    Callbacks may use other term streamers, but callbacks on two threads that each use
+    the term streamer of the other thread's operation, for example when the
+    transformer of `s.map` pushes into `t` while that of `t.map` pushes into `s`,
+    wait for each other forever.
+
+    If an operation fails halfway, for example because a Python callback raised an
+    exception, the term streamer stays usable but may hold only part of its terms.
     """
 
     def __new__(
@@ -15111,7 +15151,17 @@ class FiniteFieldRationalPolynomial:
         """
 
 class Matrix:
-    """A matrix with rational polynomial coefficients."""
+    """A matrix with rational polynomial coefficients.
+
+    Threads
+    -------
+    A matrix can be shared between threads. The in-place methods `row_reduce`,
+    `swap_rows` and `swap_cols` wait for each other, without holding the GIL. They
+    store their result at once: a thread that reads the matrix while another thread
+    row-reduces it sees the matrix as it was before the reduction. Printing and `map`
+    work on a copy of the matrix, so their callbacks, such as the `print` function of a
+    symbol, can change the matrix in place.
+    """
 
     def __new__(cls, nrows: int, ncols: int) -> Matrix:
         """
@@ -15281,6 +15331,10 @@ class Matrix:
     def row_reduce(self, max_col: int) -> int:
         """
         Row-reduce the first `max_col` columns of the matrix in-place using Gaussian elimination and return the rank.
+
+        The reduction runs on a copy of the matrix without the GIL, and the result is
+        stored at the end, so other threads can read the matrix meanwhile. Concurrent
+        in-place operations on the same matrix wait for each other.
 
         Parameters
         ----------
@@ -15733,7 +15787,29 @@ class EvaluatorFunction:
     def __repr__(self) -> str: ...
 
 class Evaluator:
-    """An optimized evaluator of an expression."""
+    """An optimized evaluator of an expression.
+
+    Notes
+    -----
+    An evaluator can be shared between threads: several threads can call its evaluation
+    methods on the same evaluator at the same time, without making copies. Each call
+    takes its own working memory from a small pool that the evaluator keeps, while the
+    instructions, the JIT-compiled code and the registered functions are shared.
+    `evaluate` and `evaluate_complex` release the GIL while they evaluate more than one
+    input row, so that threads evaluate in parallel. Python functions registered with
+    `eval` are called with the GIL held. If the evaluator calls such functions, a build
+    of Python with a GIL keeps it during the whole evaluation, as taking it back for
+    every call is slow, unless the JIT-compiled code evaluates on several threads.
+
+    The first evaluation compiles the evaluator if JIT compilation is enabled (the
+    default), and the first evaluation with a precision prepares an evaluator for that
+    precision; threads that evaluate in the meantime wait for the compilation. Methods
+    that change the evaluator, such as `merge`, `dualize`, `set_real_params` and
+    `jit_compile`, raise a `RuntimeError` saying that the evaluator is already borrowed
+    when another thread is evaluating it at that moment.
+
+    Do not modify a NumPy input array while it is being evaluated.
+    """
 
     @classmethod
     def from_instructions(cls, instructions: EvaluatorInstructions) -> Evaluator:
@@ -15746,12 +15822,13 @@ class Evaluator:
 
     def __copy__(self) -> Evaluator:
         """
-        Copy the evaluator.
+        Copy the evaluator. The copy shares the JIT-compiled code. Copies are not needed
+        to evaluate from several threads, as an evaluator can be shared between threads.
         """
 
     def __deepcopy__(self, memo: Any) -> Evaluator:
         """
-        Deep copy this object.
+        Deep copy the evaluator without serializing it.
         """
 
     @classmethod
@@ -16353,7 +16430,24 @@ class Evaluator:
         """
 
 class CompiledRealEvaluator:
-    """A compiled evaluator of an expression."""
+    """A compiled evaluator of an expression.
+
+    An evaluator can be shared between threads: several threads can call `evaluate` on
+    the same evaluator at the same time, without making copies. Each call takes its own
+    evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+    is shared. `evaluate` releases the GIL while it evaluates a batch.
+    """
+
+    def __copy__(self) -> CompiledRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library. Copies are not needed
+        to evaluate from several threads, as an evaluator can be shared between threads.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library.
+        """
 
     @classmethod
     def load(
@@ -16387,7 +16481,24 @@ class CompiledRealEvaluator:
         """
 
 class CompiledComplexEvaluator:
-    """A compiled evaluator of an expression."""
+    """A compiled evaluator of an expression.
+
+    An evaluator can be shared between threads: several threads can call `evaluate` on
+    the same evaluator at the same time, without making copies. Each call takes its own
+    evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+    is shared. `evaluate` releases the GIL while it evaluates a batch.
+    """
+
+    def __copy__(self) -> CompiledComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library. Copies are not needed
+        to evaluate from several threads, as an evaluator can be shared between threads.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library.
+        """
 
     @classmethod
     def load(
@@ -16421,7 +16532,24 @@ class CompiledComplexEvaluator:
         """
 
 class CompiledSimdRealEvaluator:
-    """A compiled evaluator of an expression that packs 4 double using SIMD."""
+    """A compiled evaluator of an expression that packs 4 double using SIMD.
+
+    An evaluator can be shared between threads: several threads can call `evaluate` on
+    the same evaluator at the same time, without making copies. Each call takes its own
+    evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+    is shared. `evaluate` releases the GIL while it evaluates a batch.
+    """
+
+    def __copy__(self) -> CompiledSimdRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library. Copies are not needed
+        to evaluate from several threads, as an evaluator can be shared between threads.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledSimdRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library.
+        """
 
     @classmethod
     def load(
@@ -16455,7 +16583,24 @@ class CompiledSimdRealEvaluator:
         """
 
 class CompiledSimdComplexEvaluator:
-    """A compiled evaluator of an expression that packs 4 double using SIMD."""
+    """A compiled evaluator of an expression that packs 4 double using SIMD.
+
+    An evaluator can be shared between threads: several threads can call `evaluate` on
+    the same evaluator at the same time, without making copies. Each call takes its own
+    evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+    is shared. `evaluate` releases the GIL while it evaluates a batch.
+    """
+
+    def __copy__(self) -> CompiledSimdComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library. Copies are not needed
+        to evaluate from several threads, as an evaluator can be shared between threads.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledSimdComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library.
+        """
 
     @classmethod
     def load(
@@ -16489,7 +16634,25 @@ class CompiledSimdComplexEvaluator:
         """
 
 class CompiledCudaRealEvaluator:
-    """A compiled evaluator of an expression that uses CUDA for GPU acceleration."""
+    """A compiled evaluator of an expression that uses CUDA for GPU acceleration.
+
+    An evaluator can be shared between threads. `evaluate` releases the GIL while it
+    evaluates, but calls on the same evaluator run one at a time, as they use the device
+    buffers of the evaluator. A copy made with `copy.copy` has its own device buffers, so
+    that threads with their own copy can launch evaluations concurrently.
+    """
+
+    def __copy__(self) -> CompiledCudaRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library but has its own device
+        buffers, so that threads with their own copy can evaluate concurrently.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledCudaRealEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library but has its own device
+        buffers.
+        """
 
     @classmethod
     def load(
@@ -16529,7 +16692,25 @@ class CompiledCudaRealEvaluator:
         """
 
 class CompiledCudaComplexEvaluator:
-    """A compiled evaluator of an expression that uses CUDA for GPU acceleration."""
+    """A compiled evaluator of an expression that uses CUDA for GPU acceleration.
+
+    An evaluator can be shared between threads. `evaluate` releases the GIL while it
+    evaluates, but calls on the same evaluator run one at a time, as they use the device
+    buffers of the evaluator. A copy made with `copy.copy` has its own device buffers, so
+    that threads with their own copy can launch evaluations concurrently.
+    """
+
+    def __copy__(self) -> CompiledCudaComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library but has its own device
+        buffers, so that threads with their own copy can evaluate concurrently.
+        """
+
+    def __deepcopy__(self, memo: Any) -> CompiledCudaComplexEvaluator:
+        """
+        Copy the evaluator. The copy shares the loaded library but has its own device
+        buffers.
+        """
 
     @classmethod
     def load(
@@ -16569,7 +16750,15 @@ class CompiledCudaComplexEvaluator:
         """
 
 class NumericalIntegrator:
-    """A numerical integrator for high-dimensional integrals."""
+    """A numerical integrator for high-dimensional integrals.
+
+    Threads
+    -------
+    Do not share an integrator between threads: using it from several threads at the
+    same time can raise a `RuntimeError` saying that it is already borrowed. Give each
+    thread its own copy, made with `copy.copy`, and combine their training samples
+    with `merge`.
+    """
 
     def __copy__(self) -> NumericalIntegrator:
         """
@@ -16944,7 +17133,12 @@ class RandomNumberGenerator:
     A `seed` has to be set, which can be any `u64` number (small numbers work just as well as large numbers).
 
     Each thread or instance generating samples should use the same `seed` but a different `stream_id`,
-    which is an instance counter starting at 0."""
+    which is an instance counter starting at 0.
+
+    Threads
+    -------
+    Do not share a generator between threads: using it from several threads at the same
+    time can raise a `RuntimeError` saying that it is already borrowed."""
 
     def __new__(_cls, seed: int, stream_id: int):
         """

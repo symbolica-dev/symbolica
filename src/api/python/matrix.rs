@@ -1,4 +1,67 @@
 use super::*;
+use pyo3::PyRefMut;
+use std::collections::hash_map::Entry;
+use std::sync::{Condvar, PoisonError};
+use std::thread::ThreadId;
+use std::time::{Duration, Instant};
+
+/// The matrices that are changed in place, by the address of their Python object, and
+/// the thread that changes each.
+static MATRICES_IN_MUTATION: LazyLock<(Mutex<HashMap<usize, ThreadId>>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(HashMap::default()), Condvar::new()));
+
+/// How long an in-place method waits for reads of the matrix on other threads to end,
+/// before it raises an error.
+const MAX_BORROW_WAIT: Duration = Duration::from_secs(1);
+
+/// The exclusive right of a thread to change a matrix in place, from reading the
+/// matrix until storing the result. Released when dropped.
+struct MutationTurn(usize);
+
+impl MutationTurn {
+    /// Take the turn to change `matrix` if no thread has it. Raise an error if the
+    /// current thread has it, as waiting for it would never end.
+    fn try_take(matrix: usize) -> PyResult<Option<Self>> {
+        let (busy, _) = &*MATRICES_IN_MUTATION;
+        let mut busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let thread = std::thread::current().id();
+        match busy.entry(matrix) {
+            Entry::Vacant(e) => {
+                e.insert(thread);
+                Ok(Some(MutationTurn(matrix)))
+            }
+            Entry::Occupied(e) if *e.get() == thread => Err(exceptions::PyRuntimeError::new_err(
+                "Already borrowed: the matrix is changed in place while it is changed in place on the same thread",
+            )),
+            Entry::Occupied(_) => Ok(None),
+        }
+    }
+
+    /// Wait for the turn to change `matrix`, which another thread has. Call this
+    /// without the GIL, as the thread that has the turn may need the GIL to finish.
+    fn take(matrix: usize) -> Self {
+        let (busy, released) = &*MATRICES_IN_MUTATION;
+        let mut busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
+        let thread = std::thread::current().id();
+        loop {
+            if let Entry::Vacant(e) = busy.entry(matrix) {
+                e.insert(thread);
+                return MutationTurn(matrix);
+            }
+            busy = released.wait(busy).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for MutationTurn {
+    fn drop(&mut self) {
+        let (busy, released) = &*MATRICES_IN_MUTATION;
+        busy.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
+        released.notify_all();
+    }
+}
 
 /// A scalar or a matrix.
 #[derive(FromPyObject)]
@@ -11,6 +74,15 @@ pub enum ScalarOrMatrix {
 impl_stub_type!(ScalarOrMatrix = ConvertibleToRationalPolynomial | PythonMatrix);
 
 /// A Symbolica matrix with rational polynomial coefficients.
+///
+/// Threads
+/// -------
+/// A matrix can be shared between threads. The in-place methods `row_reduce`,
+/// `swap_rows` and `swap_cols` wait for each other, without holding the GIL. They
+/// store their result at once: a thread that reads the matrix while another thread
+/// row-reduces it sees the matrix as it was before the reduction. Printing and `map`
+/// work on a copy of the matrix, so their callbacks, such as the `print` function of a
+/// symbol, can change the matrix in place.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(from_py_object, name = "Matrix", subclass, module = "symbolica.core")]
 #[derive(Clone)]
@@ -19,6 +91,46 @@ pub struct PythonMatrix {
 }
 
 impl PythonMatrix {
+    /// Take the turn to change `slf` in place, waiting without the GIL while another
+    /// thread changes it.
+    fn mutation_turn(slf: &Bound<'_, Self>) -> PyResult<MutationTurn> {
+        let matrix = slf.as_ptr() as usize;
+        Ok(match MutationTurn::try_take(matrix)? {
+            Some(turn) => turn,
+            None => slf.py().detach(|| MutationTurn::take(matrix)),
+        })
+    }
+
+    /// Borrow `slf` mutably. Call this only with the turn to change `slf`, so that no
+    /// other thread borrows it mutably. Methods that read the matrix neither release
+    /// the GIL nor run Python code while they borrow it, but another thread may still
+    /// read it while the GIL switches threads, so wait without the GIL until it is
+    /// done. Raise an error if a read takes longer than `MAX_BORROW_WAIT`, for example
+    /// because it runs on this thread.
+    fn borrow_mut_with_turn<'py>(
+        slf: &Bound<'py, Self>,
+        _turn: &MutationTurn,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let start = Instant::now();
+        let mut pause = Duration::from_micros(10);
+        loop {
+            match slf.try_borrow_mut() {
+                Ok(matrix) => return Ok(matrix),
+                Err(e) if start.elapsed() >= MAX_BORROW_WAIT => return Err(e.into()),
+                Err(_) => {}
+            }
+            slf.py().check_signals()?;
+            slf.py().detach(|| std::thread::sleep(pause));
+            pause = (pause * 2).min(Duration::from_millis(10));
+        }
+    }
+
+    /// Copy the matrix out of `slf`, so that no borrow is held while the GIL is released
+    /// or Python code runs, for example a print function of a symbol.
+    fn snapshot(slf: &Bound<'_, Self>) -> PyResult<Self> {
+        Ok(slf.try_borrow()?.clone())
+    }
+
     fn unify(&self, rhs: &PythonMatrix) -> (PythonMatrix, PythonMatrix) {
         let mut self_data = self.matrix.clone().into_vec();
         let n_self = self_data.len();
@@ -254,47 +366,49 @@ impl PythonMatrix {
     }
 
     #[pyo3(signature = (row1, row2, start=0))]
-    pub fn swap_rows(&mut self, row1: u32, row2: u32, start: u32) -> PyResult<()> {
-        if row1 >= self.matrix.nrows() as u32 || row2 >= self.matrix.nrows() as u32 {
+    pub fn swap_rows(slf: &Bound<'_, Self>, row1: u32, row2: u32, start: u32) -> PyResult<()> {
+        let turn = Self::mutation_turn(slf)?;
+        let mut this = Self::borrow_mut_with_turn(slf, &turn)?;
+        if row1 >= this.matrix.nrows() as u32 || row2 >= this.matrix.nrows() as u32 {
             return Err(exceptions::PyIndexError::new_err("Row index out of bounds"));
         }
-        if start >= self.matrix.ncols() as u32 {
+        if start >= this.matrix.ncols() as u32 {
             return Err(exceptions::PyIndexError::new_err(
                 "Start index out of bounds",
             ));
         }
 
-        self.matrix.swap_rows(row1, row2, start);
+        this.matrix.swap_rows(row1, row2, start);
         Ok(())
     }
 
-    pub fn swap_cols(&mut self, col1: u32, col2: u32) -> PyResult<()> {
-        if col1 >= self.matrix.ncols() as u32 || col2 >= self.matrix.ncols() as u32 {
+    pub fn swap_cols(slf: &Bound<'_, Self>, col1: u32, col2: u32) -> PyResult<()> {
+        let turn = Self::mutation_turn(slf)?;
+        let mut this = Self::borrow_mut_with_turn(slf, &turn)?;
+        if col1 >= this.matrix.ncols() as u32 || col2 >= this.matrix.ncols() as u32 {
             return Err(exceptions::PyIndexError::new_err(
                 "Column index out of bounds",
             ));
         }
 
-        self.matrix.swap_cols(col1, col2);
+        this.matrix.swap_cols(col1, col2);
         Ok(())
     }
 
     /// Return the inverse of the matrix, if it exists.
-    pub fn inv(&self) -> PyResult<PythonMatrix> {
+    pub fn inv(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonMatrix {
-            matrix: self
-                .matrix
-                .inv()
+            matrix: detach(py, || this.matrix.inv())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
 
     /// Return the determinant of the matrix.
-    pub fn det(&self) -> PyResult<PythonRationalPolynomial> {
+    pub fn det(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonRationalPolynomial> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonRationalPolynomial {
-            poly: self
-                .matrix
-                .det()
+            poly: detach(py, || this.matrix.det())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -305,12 +419,10 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve(slf: &Bound<'_, Self>, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -322,24 +434,35 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve_any(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve_any(
+        slf: &Bound<'_, Self>,
+        b: PythonMatrix,
+        py: Python<'_>,
+    ) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve_any(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve_any(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
 
     /// Row-reduce the first `max_col` columns of the matrix in-place using Gaussian elimination and return the rank.
     ///
+    /// The reduction runs on a copy of the matrix without the GIL, and the result is
+    /// stored at the end, so other threads can read the matrix meanwhile. Concurrent
+    /// in-place operations on the same matrix wait for each other.
+    ///
     /// Parameters
     /// ----------
     /// max_col: int
     ///     The highest column index included in row reduction.
-    pub fn row_reduce(&mut self, max_col: u32) -> usize {
-        self.matrix.row_reduce(max_col)
+    pub fn row_reduce(slf: &Bound<'_, Self>, max_col: u32, py: Python<'_>) -> PyResult<usize> {
+        let turn = Self::mutation_turn(slf)?;
+        let mut matrix = slf.try_borrow()?.matrix.clone();
+        let rank = detach(py, || matrix.row_reduce(max_col));
+        let old = std::mem::replace(&mut Self::borrow_mut_with_turn(slf, &turn)?.matrix, matrix);
+        drop(old);
+        Ok(rank)
     }
 
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.
@@ -397,17 +520,21 @@ impl PythonMatrix {
     /// f: Callable[[RationalPolynomial], RationalPolynomial]
     ///     The callback or function to apply.
     pub fn map(
-        &self,
+        slf: &Bound<'_, Self>,
         #[gen_stub(override_type(
             type_repr = "typing.Callable[[RationalPolynomial], RationalPolynomial]"
         ))]
         f: Py<PyAny>,
     ) -> PyResult<PythonMatrix> {
-        let data = self
-            .matrix
+        // do not hold a borrow while calling Python, which may change this matrix
+        let matrix = Self::snapshot(slf)?.matrix;
+        let (nrows, ncols) = (matrix.nrows() as u32, matrix.ncols() as u32);
+        let field = matrix.field().clone();
+        let data = matrix
+            .into_vec()
             .into_iter()
             .map(|x| {
-                let expr = PythonRationalPolynomial { poly: x.clone() };
+                let expr = PythonRationalPolynomial { poly: x };
 
                 Python::attach(|py| {
                     Ok(f.call1(py, (expr,))?
@@ -420,13 +547,7 @@ impl PythonMatrix {
             .collect::<PyResult<_>>()?;
 
         Ok(PythonMatrix {
-            matrix: Matrix::from_linear(
-                data,
-                self.matrix.nrows() as u32,
-                self.matrix.ncols() as u32,
-                self.matrix.field().clone(),
-            )
-            .unwrap(),
+            matrix: Matrix::from_linear(data, nrows, ncols, field).unwrap(),
         })
     }
 
@@ -502,7 +623,7 @@ impl PythonMatrix {
             custom_print_mode = None)
         )]
     pub fn format(
-        &self,
+        slf: &Bound<'_, Self>,
         mode: PythonPrintMode,
         max_line_length: Option<usize>,
         indentation: usize,
@@ -520,7 +641,9 @@ impl PythonMatrix {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.matrix.format_string(
+        // do not hold a borrow while printing, as print functions of symbols may change
+        // this matrix
+        Ok(Self::snapshot(slf)?.matrix.format_string(
             &PrintOptions {
                 max_line_length,
                 indentation,
@@ -587,7 +710,7 @@ impl PythonMatrix {
             custom_print_mode = None, *, mathml = true, page_size = None, font_size = None)
         )]
     pub fn formatted(
-        &self,
+        slf: &Bound<'_, Self>,
         mode: PythonPrintMode,
         max_line_length: Option<usize>,
         indentation: usize,
@@ -635,25 +758,27 @@ impl PythonMatrix {
                 custom_print_mode,
             )
         };
+        let this = Self::snapshot(slf)?;
         if display::uses_mathml(&options, mathml) {
             let options = PrintOptions {
                 mode: PrintMode::MathML,
                 ..options
             };
-            return display::matrix::formatted(self.clone(), options, page_size, font_size);
+            return display::matrix::formatted(this, options, page_size, font_size);
         }
         display::page_size(page_size)?;
         display::font_size(font_size)?;
         Ok(display::text_output(&options, |options| {
-            self.matrix.format_string(options, PrintState::new())
+            this.matrix.format_string(options, PrintState::new())
         }))
     }
 
     /// Convert the matrix into a LaTeX string.
-    pub fn to_latex(&self) -> PyResult<String> {
+    pub fn to_latex(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.matrix
+            Self::snapshot(slf)?
+                .matrix
                 .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
         ))
     }
@@ -682,68 +807,78 @@ impl PythonMatrix {
     }
 
     /// Convert the matrix into a portable string.
-    pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
+    pub fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(Self::snapshot(slf)?
             .matrix
             .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
     }
 
     /// Convert the matrix into a human-readable string.
-    pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
+    pub fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(Self::snapshot(slf)?
             .matrix
             .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
     }
 
     /// Convert the matrix into a plain string, useful for importing and exporting.
-    pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
+    pub fn format_plain(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Ok(Self::snapshot(slf)?
             .matrix
             .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
     }
 
     /// Render bounded native MathML cells in a matrix layout.
-    pub fn _repr_html_(&self) -> PyResult<String> {
-        display::matrix::static_html(self).map(|html| display::sized_html(html, None))
+    pub fn _repr_html_(slf: &Bound<'_, Self>) -> PyResult<String> {
+        display::matrix::static_html(&Self::snapshot(slf)?)
+            .map(|html| display::sized_html(html, None))
     }
 
     /// Deprecated and undocumented: use `formatted(...).mathml_viewer()`, which
     /// also accepts print options and `font_size`. Kept for compatibility.
     #[pyo3(signature = (page_size=25))]
     #[gen_stub(override_return_type(type_repr = "MathMLViewer"))]
-    pub fn mathml_viewer(&self, py: Python<'_>, page_size: usize) -> PyResult<Py<PyAny>> {
-        display::matrix::viewer(py, self.clone(), page_size)
+    pub fn mathml_viewer(
+        slf: &Bound<'_, Self>,
+        py: Python<'_>,
+        page_size: usize,
+    ) -> PyResult<Py<PyAny>> {
+        display::matrix::viewer(py, Self::snapshot(slf)?, page_size)
     }
 
     /// Prefer the shared MathML pager in notebooks.
     #[pyo3(signature = (include=None, exclude=None))]
     pub fn _repr_mimebundle_(
-        &self,
+        slf: &Bound<'_, Self>,
         py: Python<'_>,
         include: Option<Vec<String>>,
         exclude: Option<Vec<String>>,
     ) -> PyResult<Py<PyAny>> {
-        display::matrix::formatted(self.clone(), display::default_options(), None, None)?
+        display::matrix::formatted(Self::snapshot(slf)?, display::default_options(), None, None)?
             ._repr_mimebundle_(py, include, exclude)
     }
 
     /// Display a matrix with the shared pager in marimo.
-    pub fn _display_(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        display::matrix::formatted(self.clone(), display::default_options(), None, None)?
+    pub fn _display_(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        display::matrix::formatted(Self::snapshot(slf)?, display::default_options(), None, None)?
             ._display_(py)
     }
 
     /// Convert the matrix into a LaTeX representation.
-    pub fn _repr_latex_(&self) -> PyResult<String> {
-        self.to_latex()
+    pub fn _repr_latex_(slf: &Bound<'_, Self>) -> PyResult<String> {
+        Self::to_latex(slf)
     }
 
     /// Convert the matrix into a pretty string representation.
-    pub fn _repr_pretty_(&self, pretty: &Bound<'_, PyAny>, cycle: bool) -> PyResult<()> {
+    pub fn _repr_pretty_(
+        slf: &Bound<'_, Self>,
+        pretty: &Bound<'_, PyAny>,
+        cycle: bool,
+    ) -> PyResult<()> {
+        // do not hold a borrow while calling Python or printing
         let text = if cycle {
             "...".to_string()
         } else {
-            self.matrix.format_string(
+            Self::snapshot(slf)?.matrix.format_string(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')

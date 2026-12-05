@@ -100,7 +100,9 @@ use crate::{
         PatternAtomTreeIterator, PatternRestriction, Relation, ReplaceIterator, ReplaceSettings,
         ReplaceWith, Replacement, WildcardRestriction,
     },
-    license::{LicenseManager, UnlockClaims, bypass_license_check_internal},
+    license::{
+        InheritedLibraryUnlock, LicenseManager, UnlockClaims, bypass_license_check_internal,
+    },
     numerical_integration::{ContinuousGrid, DiscreteGrid, Grid, MonteCarloRng, Probe, Sample},
     parser::{ParseMode, ParseSettings, Token},
     poly::{
@@ -123,7 +125,7 @@ use crate::{
 
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::{
-    BatchEvaluator, CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
+    CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
     CompiledCudaRealEvaluator, CompiledNumber, CompiledRealEvaluator, CompiledSimdComplexEvaluator,
     CompiledSimdRealEvaluator, CudaComplexf64, CudaLoadSettings, CudaRealf64, EvaluatorLoader,
     ExportSettings, InlineASM, JITCompilationSettings, JITCompiledEvaluator,
@@ -1183,6 +1185,61 @@ pub(crate) fn library_unlock_frame_license() -> Option<Arc<AtomicBool>> {
     with_library_unlock_frame(Arc::clone)
 }
 
+/// Run `f` detached from the Python interpreter, so that other Python threads can
+/// run, while keeping the library unlock of the calling Python frames.
+///
+/// The unlock is captured before detaching. Otherwise every license check in `f`
+/// would attach again to walk the Python frames. Python callbacks that `f` reaches
+/// attach again by themselves.
+pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T {
+    let unlock = InheritedLibraryUnlock::capture();
+    py.detach(move || {
+        let _unlock = unlock.activate();
+        f()
+    })
+}
+
+/// Return whether the interpreter runs with a GIL: always on a default build, and on a
+/// free-threaded build that enabled it.
+pub(crate) fn gil_enabled(py: Python<'_>) -> bool {
+    // A free-threaded build can enable the GIL later on, but never disables it again.
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let enabled = py
+        .import("sys")
+        .and_then(|sys| match sys.getattr("_is_gil_enabled") {
+            Ok(is_enabled) => is_enabled.call0()?.extract::<bool>(),
+            // before Python 3.13
+            Err(_) => Ok(true),
+        })
+        .unwrap_or(true);
+    if enabled {
+        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    enabled
+}
+
+/// Run `f`, which may call Python callbacks on this thread, without the GIL, unless the
+/// interpreter has a GIL and `keep_gil_for_callbacks` is set.
+///
+/// With a GIL, every callback of a detached `f` waits to take the GIL back, which
+/// takes long when another Python thread is busy. Set `keep_gil_for_callbacks` only
+/// if `f` calls Python callbacks and does not wait for other threads that may call
+/// them, as those threads would wait for the GIL forever.
+pub(crate) fn detach_unless_callbacks<T: Send>(
+    py: Python<'_>,
+    keep_gil_for_callbacks: bool,
+    f: impl Send + FnOnce() -> T,
+) -> T {
+    if keep_gil_for_callbacks && gil_enabled(py) {
+        f()
+    } else {
+        detach(py, f)
+    }
+}
+
 fn validated_library_unlock_caller_globals<'py>(
     py: Python<'py>,
     claims: &UnlockClaims,
@@ -1254,6 +1311,30 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 /// It can be used to perform mathematical operations,
 /// such as symbolic differentiation, integration, simplification,
 /// pattern matching and solving equations.
+///
+/// Threads
+/// -------
+/// Heavy computations, such as factorization, expansion, solving and the evaluation
+/// of batches, release the GIL, so that other Python threads can run meanwhile.
+///
+/// Python callbacks, such as pattern conditions, `map` functions and the `eval`,
+/// `print`, `normalize` and `derivative` functions of symbols, can run concurrently
+/// on several OS threads, such as Symbolica's worker threads. They must be thread
+/// safe.
+///
+/// Do not modify or resize a NumPy array while a call reads it.
+///
+/// An `Evaluator` and the compiled evaluators can be shared between threads: several
+/// threads can evaluate the same evaluator at the same time, without making copies. A
+/// `TermStreamer` can be shared as well: calls on it wait for each other. So do the
+/// in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+/// classes.
+///
+/// Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+/// `RandomNumberGenerator` and iterators, between threads. Using one from several
+/// threads at the same time can raise a `RuntimeError` saying that it is already
+/// borrowed. Give each thread its own object instead, for example a copy made with
+/// `copy.copy`.
 ///
 /// Examples
 /// --------
@@ -1330,8 +1411,8 @@ fn set_license_key(key: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
-    LicenseManager::request_hobbyist_license(&name, &email)
+fn request_hobbyist_license(py: Python<'_>, name: String, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_hobbyist_license(&name, &email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1351,8 +1432,13 @@ fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_trial_license(name: String, email: String, company: String) -> PyResult<()> {
-    LicenseManager::request_trial_license(&name, &email, &company)
+fn request_trial_license(
+    py: Python<'_>,
+    name: String,
+    email: String,
+    company: String,
+) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_trial_license(&name, &email, &company))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1376,12 +1462,13 @@ fn request_trial_license(name: String, email: String, company: String) -> PyResu
 )]
 #[pyfunction]
 fn request_sublicense(
+    py: Python<'_>,
     name: String,
     email: String,
     company: String,
     super_license: String,
 ) -> PyResult<()> {
-    LicenseManager::request_sublicense(&name, &email, &company, &super_license)
+    py.detach(|| LicenseManager::request_sublicense(&name, &email, &company, &super_license))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1397,8 +1484,8 @@ fn request_sublicense(
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn get_license_key(email: String) -> PyResult<()> {
-    LicenseManager::get_license_key(&email)
+fn get_license_key(py: Python<'_>, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::get_license_key(&email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1907,7 +1994,6 @@ fn symbol_shorthand(
     )
 }
 
-#[derive(Clone)]
 struct PythonEvalSpec {
     tag_count: usize,
     float: Option<Py<PyAny>>,
@@ -1986,7 +2072,10 @@ impl PythonEvalSpec {
 
     fn into_evaluation_info(self) -> EvaluationInfo {
         let tag_count = self.tag_count;
+        // Python callables are captured behind an `Arc`, so that cloning the
+        // evaluation functions does not require the thread to be attached.
         let mut info = if let Some(f) = self.constant {
+            let f = Arc::new(f);
             EvaluationInfo::constant(move |tags, prec| {
                 if tags.len() != tag_count {
                     return Err(format!(
@@ -2010,6 +2099,7 @@ impl PythonEvalSpec {
         };
 
         if let Some(f) = self.float {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[f64]| {
                     match Python::attach(|py| {
@@ -2028,7 +2118,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for f64 failed: {err}");
                             return Box::new(|_: &[f64]| f64::NAN);
@@ -2051,6 +2141,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<f64>]| {
                     match Python::attach(|py| {
@@ -2073,7 +2164,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for complex f64 failed: {err}");
                             return Box::new(|_: &[Complex<f64>]| Complex::new(f64::NAN, f64::NAN));
@@ -2100,6 +2191,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Float]| {
                     match Python::attach(|py| {
@@ -2124,7 +2216,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal failed: {err}");
                             return Box::new(|_: &[Float]| Float::with_val(53, f64::NAN));
@@ -2153,6 +2245,7 @@ impl PythonEvalSpec {
         }
 
         if let Some(f) = self.decimal_complex {
+            let f = Arc::new(f);
             if tag_count == 0 {
                 info = info.register(move |args: &[Complex<Float>]| {
                     match Python::attach(|py| {
@@ -2180,7 +2273,7 @@ impl PythonEvalSpec {
                     let f = match Python::attach(|py| {
                         Self::python_eval_callable(py, &f, tags, tag_count)
                     }) {
-                        Ok(f) => f,
+                        Ok(f) => Arc::new(f),
                         Err(err) => {
                             error!("Python tagged eval callback for decimal complex failed: {err}");
                             return Box::new(|_: &[Complex<Float>]| {
@@ -2868,6 +2961,43 @@ mod library_registration_tests {
             py.run(c"exercise_inherited_unlock()", Some(&globals), None)?;
             assert!(!enabled.load(Relaxed));
             assert!(library_unlock_frame_license().is_none());
+            REGISTERED_LIBRARY_UNLOCKS
+                .write()
+                .unwrap()
+                .retain(|r| r.claims.package != package);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn detach_keeps_python_frame_license() {
+        use pyo3::types::PyCFunction;
+
+        Python::initialize();
+        Python::attach(|py| -> PyResult<()> {
+            let mut claims =
+                crate::license::verify_token(crate::license::TEST_UNLOCK_TOKEN).unwrap();
+            claims.package = "symbolica_detach_registration_test".into();
+            let package = claims.package.clone();
+            let globals = PyDict::new(py);
+            register_library_unlock_module(claims, &globals, Arc::new(AtomicBool::new(true)))?;
+
+            let exercise = PyCFunction::new_closure(
+                py,
+                Some(c"exercise_detach"),
+                None,
+                move |args, _| -> PyResult<()> {
+                    let py = args.py();
+                    // A plain detach leaves the unlock to a frame walk that attaches again.
+                    assert!(!py.detach(crate::license::current_thread_is_unlocked));
+                    assert!(detach(py, crate::license::current_thread_is_unlocked));
+                    assert!(!crate::license::current_thread_is_unlocked());
+                    Ok(())
+                },
+            )?;
+            globals.set_item("exercise_detach", exercise)?;
+            py.run(c"exercise_detach()", Some(&globals), None)?;
             REGISTERED_LIBRARY_UNLOCKS
                 .write()
                 .unwrap()

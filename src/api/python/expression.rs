@@ -41,7 +41,7 @@ impl PythonHeldExpression {
         let mut out = Atom::default();
 
         // TODO: pass a transformer state?
-        py.detach(|| {
+        detach(py, || {
             Workspace::get_local()
                 .with(|workspace| {
                     self.expr.replace_wildcards_with_matches_impl(
@@ -475,6 +475,37 @@ fn replace_with_has_opaque_callback(replacement: &ReplaceWith<'_>) -> bool {
     }
 }
 
+fn pattern_has_transformer(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Literal(_) | Pattern::Wildcard(_, _) => false,
+        Pattern::Fn(_, arguments)
+        | Pattern::Mul(arguments)
+        | Pattern::Add(arguments)
+        | Pattern::Alternative(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Pow(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Transformer(_) => true,
+    }
+}
+
+/// Whether a replacement or match with `rhs` and `condition` should keep the GIL, see
+/// [detach_unless_callbacks]: it has a callback, which runs on the calling thread, and
+/// no held transformer, which may run Python callbacks on worker threads. A callback
+/// may be a Rust closure, such as that of a comparison, which then keeps the GIL too.
+pub(crate) fn replacement_keeps_gil(
+    rhs: Option<&ReplaceWith<'_>>,
+    condition: Option<&Condition<PatternRestriction>>,
+) -> bool {
+    let has_transformer = match rhs {
+        Some(ReplaceWith::Pattern(pattern)) => pattern_has_transformer(pattern),
+        _ => false,
+    };
+    !has_transformer
+        && (rhs.is_some_and(|rhs| matches!(rhs, ReplaceWith::Map(_)))
+            || condition.is_some_and(|condition| {
+                condition_has_opaque_callback(condition, restriction_has_opaque_callback)
+            }))
+}
+
 fn transformer_has_opaque_callback(transformer: &Transformer) -> bool {
     match transformer {
         Transformer::IfElse(condition, if_block, else_block) => {
@@ -652,7 +683,7 @@ impl PythonTransformer {
             TransformerState::default()
         };
 
-        let _ = py.detach(|| {
+        let _ = detach(py, || {
             Workspace::get_local()
                 .with(|ws| {
                     Transformer::execute_chain(e.as_view(), &self.chain, ws, &state, &mut out)
@@ -1150,6 +1181,9 @@ impl PythonTransformer {
         ))]
         f: Py<PyAny>,
     ) -> PyResult<PythonTransformer> {
+        // Capture behind an `Arc`, so that cloning the transformer does not require
+        // the thread to be attached.
+        let f = Arc::new(f);
         let transformer = Transformer::Map(Box::new(move |expr, _state, out| {
             let expr = PythonExpression {
                 expr: expr.to_owned(),
@@ -2702,6 +2736,9 @@ impl PythonPatternRestriction {
         ))]
         match_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let match_fn = Arc::new(match_fn);
         Ok(PythonPatternRestriction {
             condition: PatternRestriction::MatchStack(Box::new(move |m| {
                 let matches: HashMap<PythonExpression, PythonExpression> = m
@@ -2758,27 +2795,31 @@ impl PythonCondition {
 
     /// Evaluate the condition, returning None when its truth is undecidable.
     /// Unbound Transformers require an input and cannot be evaluated here.
-    pub fn eval(&self) -> PyResult<Option<bool>> {
-        if let Ok(truth) = algebraic_condition_truth(&self.condition) {
-            return Ok(truth);
-        }
+    pub fn eval(&self, py: Python) -> PyResult<Option<bool>> {
+        // Held transformers may run Python callbacks on worker threads, which
+        // deadlock if this thread keeps the GIL while it waits for them.
+        detach(py, || {
+            if let Ok(truth) = algebraic_condition_truth(&self.condition) {
+                return Ok(truth);
+            }
 
-        Ok(
-            match self
-                .condition
-                .evaluate(&None)
-                .map_err(exceptions::PyValueError::new_err)?
-            {
-                ConditionResult::True => Some(true),
-                ConditionResult::False => Some(false),
-                ConditionResult::Inconclusive => None,
-            },
-        )
+            Ok(
+                match self
+                    .condition
+                    .evaluate(&None)
+                    .map_err(exceptions::PyValueError::new_err)?
+                {
+                    ConditionResult::True => Some(true),
+                    ConditionResult::False => Some(false),
+                    ConditionResult::Inconclusive => None,
+                },
+            )
+        })
     }
 
     /// Convert a decidable condition to bool; raise TypeError for unknown truth.
-    pub fn __bool__(&self) -> PyResult<bool> {
-        self.eval()?.ok_or_else(|| {
+    pub fn __bool__(&self, py: Python) -> PyResult<bool> {
+        self.eval(py)?.ok_or_else(|| {
             exceptions::PyTypeError::new_err("The truth of this Condition is undecidable.")
         })
     }
@@ -4022,7 +4063,7 @@ impl PythonExpression {
             .try_iter()?
             .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(py.detach(|| Atom::sum(&terms)).into())
+        Ok(detach(py, || Atom::sum(&terms)).into())
     }
 
     /// Multiply all expressions in `factors` at once.
@@ -4056,7 +4097,7 @@ impl PythonExpression {
             .try_iter()?
             .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(py.detach(|| Atom::product(&factors)).into())
+        Ok(detach(py, || Atom::product(&factors)).into())
     }
 
     /// Euler's number `e`, approximately `2.7182`.
@@ -5093,22 +5134,26 @@ impl PythonExpression {
         filename: Option<&str>,
         compression_level: u32,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut bytes = Vec::new();
-        {
-            let output: Box<dyn std::io::Write> = if let Some(filename) = filename {
-                let f = File::create(filename).map_err(|e| {
-                    exceptions::PyIOError::new_err(format!("Could not create file: {e}"))
-                })?;
-                Box::new(BufWriter::new(f))
-            } else {
-                Box::new(&mut bytes)
-            };
-            let mut writer = CompressorWriter::new(output, 4096, compression_level, 22);
+        // compressing takes a while, even for small expressions
+        let bytes = detach(py, || -> PyResult<Vec<u8>> {
+            let mut bytes = Vec::new();
+            {
+                let output: Box<dyn std::io::Write> = if let Some(filename) = filename {
+                    let f = File::create(filename).map_err(|e| {
+                        exceptions::PyIOError::new_err(format!("Could not create file: {e}"))
+                    })?;
+                    Box::new(BufWriter::new(f))
+                } else {
+                    Box::new(&mut bytes)
+                };
+                let mut writer = CompressorWriter::new(output, 4096, compression_level, 22);
 
-            self.expr.as_view().export(&mut writer).map_err(|e| {
-                exceptions::PyIOError::new_err(format!("Could not write data: {e}"))
-            })?;
-        }
+                self.expr.as_view().export(&mut writer).map_err(|e| {
+                    exceptions::PyIOError::new_err(format!("Could not write data: {e}"))
+                })?;
+            }
+            Ok(bytes)
+        })?;
         if filename.is_some() {
             Ok(py.None().into_bound(py))
         } else {
@@ -5160,7 +5205,8 @@ impl PythonExpression {
         conflict_fn: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let is_bytes = filename.is_instance_of::<PyBytes>();
-        let input: Box<dyn std::io::Read> = if is_bytes {
+        // bytes objects are immutable, so their data can be read without the GIL
+        let input: Box<dyn std::io::Read + Send> = if is_bytes {
             Box::new(filename.cast::<PyBytes>()?.as_bytes())
         } else {
             let filename = filename.extract::<String>()?;
@@ -5168,20 +5214,23 @@ impl PythonExpression {
                 .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))?;
             Box::new(BufReader::new(f))
         };
-        let mut reader = brotli::Decompressor::new(input, 4096);
 
-        Atom::import(
-            &mut reader,
-            match conflict_fn {
-                Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
-                    Python::attach(|py| {
-                        f.call1(py, (name,)).unwrap().extract::<String>(py).unwrap()
-                    })
-                    .into()
-                })),
-                None => None,
-            },
-        )
+        // the conflict function attaches again when it is called
+        detach(filename.py(), move || {
+            let mut reader = brotli::Decompressor::new(input, 4096);
+            Atom::import(
+                &mut reader,
+                match conflict_fn {
+                    Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
+                        Python::attach(|py| {
+                            f.call1(py, (name,)).unwrap().extract::<String>(py).unwrap()
+                        })
+                        .into()
+                    })),
+                    None => None,
+                },
+            )
+        })
         .map(|a| a.into())
         .map_err(|e| {
             if is_bytes {
@@ -5390,7 +5439,7 @@ impl PythonExpression {
             .max_precision(max_precision)
             .exact_fallback(exact_fallback)
             .treat_floats_as_exact(treat_floats_as_exact);
-        py.detach(|| self.expr.check_zero_with(&settings)).into()
+        detach(py, || self.expr.check_zero_with(&settings)).into()
     }
 
     /// Check if the expression is a scalar. Symbols must have the scalar attribute.
@@ -6784,6 +6833,9 @@ impl PythonExpression {
         ))]
         filter_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let filter_fn = Arc::new(filter_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
@@ -6963,6 +7015,9 @@ impl PythonExpression {
         ))]
         cmp_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let cmp_fn = Arc::new(cmp_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
@@ -7077,7 +7132,7 @@ impl PythonExpression {
         // within the term mapper
         let failure = Mutex::new(None);
         let failure_ref = &failure;
-        let r = py.detach(move || {
+        let r = detach(py, move || {
             self.expr.as_view().map_terms(
                 |x| {
                     if failure_ref.lock().unwrap().is_some() {
@@ -7158,19 +7213,21 @@ impl PythonExpression {
         &self,
         var: Option<ConvertibleToExpression>,
         via_poly: Option<bool>,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         if let Some(var) = var {
             let e = var.to_expression();
 
             if matches!(e.expr, Atom::Var(_) | Atom::Fun(_)) {
                 if via_poly.unwrap_or(false) {
-                    let b = self
-                        .expr
-                        .as_view()
-                        .expand_via_poly::<i16>(Some(e.expr.as_view()));
+                    let b = detach(py, || {
+                        self.expr
+                            .as_view()
+                            .expand_via_poly::<i16>(Some(e.expr.as_view()))
+                    });
                     Ok(b.into())
                 } else {
-                    let b = self.expr.as_view().expand_in(e.expr.as_view());
+                    let b = detach(py, || self.expr.as_view().expand_in(e.expr.as_view()));
                     Ok(b.into())
                 }
             } else {
@@ -7179,10 +7236,10 @@ impl PythonExpression {
                 ))
             }
         } else if via_poly.unwrap_or(false) {
-            let b = self.expr.as_view().expand_via_poly::<i16>(None);
+            let b = detach(py, || self.expr.as_view().expand_via_poly::<i16>(None));
             Ok(b.into())
         } else {
-            let b = self.expr.as_view().expand();
+            let b = detach(py, || self.expr.as_view().expand());
             Ok(b.into())
         }
     }
@@ -7695,7 +7752,7 @@ impl PythonExpression {
     /// ----------
     /// x: Expression
     ///     The variable with respect to which to integrate.
-    pub fn integrate(&self, x: PythonExpression) -> PyResult<PythonExpression> {
+    pub fn integrate(&self, py: Python, x: PythonExpression) -> PyResult<PythonExpression> {
         let Some(x) = x.expr.get_symbol() else {
             return Err(exceptions::PyValueError::new_err(
                 "Integration must be done with respect to a variable",
@@ -7710,7 +7767,7 @@ impl PythonExpression {
             }
             error => error.into(),
         })?;
-        let result = (functions.integrate)(&self.expr, x);
+        let result = detach(py, || (functions.integrate)(&self.expr, x));
         Ok(match result {
             Ok(result) | Err(result) => result.into(),
         })
@@ -7744,6 +7801,7 @@ impl PythonExpression {
     ///     The variable with respect to which to integrate.
     pub fn integrate_with_steps(
         &self,
+        py: Python,
         x: PythonExpression,
     ) -> PyResult<(PythonExpression, String, Vec<PythonIntegrationStep>)> {
         let Some(x) = x.expr.get_symbol() else {
@@ -7760,7 +7818,8 @@ impl PythonExpression {
             }
             error => error.into(),
         })?;
-        let (result, overview, steps) = (functions.integrate_with_steps)(&self.expr, x);
+        let (result, overview, steps) =
+            detach(py, || (functions.integrate_with_steps)(&self.expr, x));
         Ok((
             match result {
                 Ok(result) | Err(result) => result.into(),
@@ -7805,14 +7864,15 @@ impl PythonExpression {
         &self,
         #[gen_stub(override_type(type_repr = "Expression"))] variables: &Bound<'_, PyTuple>,
     ) -> PyResult<PythonExpression> {
+        let py = variables.py();
         if variables.is_empty() {
-            return Ok(self.expr.as_view().apart_multivariate(&[]).into());
+            return Ok(detach(py, || self.expr.as_view().apart_multivariate(&[])).into());
         }
 
         if variables.len() == 1 {
             let x = variables.get_item(0)?.extract::<PythonExpression>()?;
             return if let Some(r) = x.expr.get_symbol() {
-                Ok(self.expr.apart(r).into())
+                Ok(detach(py, || self.expr.apart(r)).into())
             } else {
                 Err(exceptions::PyValueError::new_err(
                     "Univariate partial fraction decomposition must be done with respect to a symbol",
@@ -7828,7 +7888,7 @@ impl PythonExpression {
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(self.expr.as_view().apart_multivariate(&variables).into())
+        Ok(detach(py, || self.expr.as_view().apart_multivariate(&variables)).into())
     }
 
     /// Write the expression over a common denominator.
@@ -7839,8 +7899,8 @@ impl PythonExpression {
     /// >>> from symbolica import Expression
     /// >>> p = E('v1^2/2+v1^3/v4*v2+v3/(1+v4)')
     /// >>> print(p.together())
-    pub fn together(&self) -> PyResult<PythonExpression> {
-        Ok(self.expr.together().into())
+    pub fn together(&self, py: Python) -> PyResult<PythonExpression> {
+        Ok(detach(py, || self.expr.together()).into())
     }
 
     /// Cancel common factors between numerators and denominators.
@@ -7853,8 +7913,8 @@ impl PythonExpression {
     /// >>> p = E('1+(y+1)^10*(x+1)/(x^2+2x+1)')
     /// >>> print(p.cancel())
     /// 1+(y+1)**10/(x+1)
-    pub fn cancel(&self) -> PyResult<PythonExpression> {
-        Ok(self.expr.cancel().into())
+    pub fn cancel(&self, py: Python) -> PyResult<PythonExpression> {
+        Ok(detach(py, || self.expr.cancel()).into())
     }
 
     /// Factor the expression over the rationals, over the complex rationals, or
@@ -7881,6 +7941,7 @@ impl PythonExpression {
         &self,
         complex: bool,
         extension: Option<Vec<ConvertibleToExpression>>,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         if let Some(extension) = extension {
             let mut generators = extension
@@ -7890,16 +7951,17 @@ impl PythonExpression {
             if complex {
                 generators.push(Atom::i());
             }
-            self.expr
-                .factor_in_extension(&generators)
+            detach(py, || self.expr.factor_in_extension(&generators))
                 .map(Into::into)
                 .map_err(exceptions::PyValueError::new_err)
         } else {
-            Ok(if complex {
-                self.expr.factor_complex()
-            } else {
-                self.expr.factor()
-            }
+            Ok(detach(py, || {
+                if complex {
+                    self.expr.factor_complex()
+                } else {
+                    self.expr.factor()
+                }
+            })
             .into())
         }
     }
@@ -8426,6 +8488,7 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let pattern = pattern.to_expression().expr.to_pattern();
         let rhs = &rhs.to_replace_with()?;
@@ -8472,33 +8535,38 @@ impl PythonExpression {
             settings.rhs_cache_size = rhs_cache_size;
         }
 
-        let mut expr_ref = self.expr.as_view();
-
         let cond = cond.map(|r| r.0);
 
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_into(
-            &pattern,
-            rhs,
-            cond.as_ref(),
-            Some(&settings),
-            ReplaceSettings {
-                once,
-                bottom_up,
-                nested,
-            },
-            &mut out,
-        ) {
-            if !repeat {
-                break;
+        // Held transformers in the right-hand side may run Python callbacks on worker
+        // threads, which deadlock if this thread keeps the GIL while it waits for them.
+        let keep_gil = replacement_keeps_gil(Some(rhs), cond.as_ref());
+        let out = detach_unless_callbacks(py, keep_gil, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_into(
+                &pattern,
+                rhs,
+                cond.as_ref(),
+                Some(&settings),
+                ReplaceSettings {
+                    once,
+                    bottom_up,
+                    nested,
+                },
+                &mut out,
+            ) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all atoms matching the patterns. See `replace` for more information.
@@ -8528,31 +8596,43 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let reps = replacements
             .into_iter()
             .map(|x| x.replacement)
             .collect::<Vec<_>>();
 
-        let mut expr_ref = self.expr.as_view();
-
         let settings = ReplaceSettings {
             once,
             bottom_up,
             nested,
         };
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
-            if !repeat {
-                break;
+
+        // Held transformers may run Python callbacks on worker threads, see `replace`.
+        let has_transformer = reps
+            .iter()
+            .any(|r| matches!(&r.rhs, ReplaceWith::Pattern(p) if pattern_has_transformer(p)));
+        let keep_gil = !has_transformer
+            && reps
+                .iter()
+                .any(|r| replacement_keeps_gil(Some(&r.rhs), r.conditions.as_ref()));
+        let out = detach_unless_callbacks(py, keep_gil, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all wildcards in the expression with the corresponding values in `replacements`.
@@ -8707,13 +8787,14 @@ impl PythonExpression {
         domain: Option<PythonSolveDomain>,
     ) -> PyResult<PythonSolutionSet> {
         let domain = domain.unwrap_or(PythonSolveDomain::Complexes).into();
-        let mut builder = Atom::solve(&system.equations).over(domain);
-        builder.denominators = system.denominators;
-        Ok(PythonSolutionSet {
-            set: builder
-                .wrt(&variables.into_iter().map(|v| v.expr).collect::<Vec<_>>())
-                .map_err(solution::solve_error)?,
+        let variables = variables.into_iter().map(|v| v.expr).collect::<Vec<_>>();
+        let set = detach(_cls.py(), move || {
+            let mut builder = Atom::solve(&system.equations).over(domain);
+            builder.denominators = system.denominators;
+            builder.wrt(&variables)
         })
+        .map_err(solution::solve_error)?;
+        Ok(PythonSolutionSet { set })
     }
 
     /// Find the root of an expression in `x` numerically over the reals using Newton's method.
@@ -9119,17 +9200,16 @@ impl PythonExpression {
 
         let params: Vec<_> = params.iter().map(|x| x.expr.clone()).collect();
 
-        let eval = py
-            .detach(move || {
-                self.expr
-                    .evaluator(&params)
-                    .function_map(fn_map)
-                    .optimization_settings(settings)
-                    .build()
-            })
-            .map_err(|e| {
-                exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
-            })?;
+        let eval = detach(py, move || {
+            self.expr
+                .evaluator(&params)
+                .function_map(fn_map)
+                .optimization_settings(settings)
+                .build()
+        })
+        .map_err(|e| {
+            exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
+        })?;
 
         #[cfg(feature = "native_code_generation")]
         let mut jit_settings = JITCompilationSettings::new()
@@ -9140,22 +9220,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Create an evaluator that can jointly evaluate (nested) expressions in an optimized fashion.
@@ -9292,16 +9363,15 @@ impl PythonExpression {
         let params: Vec<_> = params.into_iter().map(|x| x.expr).collect();
         let exprs: Vec<_> = exprs.into_iter().map(|x| x.expr).collect();
 
-        let eval = py
-            .detach(move || {
-                Atom::evaluator_multiple(&exprs, &params)
-                    .function_map(fn_map)
-                    .optimization_settings(settings)
-                    .build()
-            })
-            .map_err(|e| {
-                exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
-            })?;
+        let eval = detach(py, move || {
+            Atom::evaluator_multiple(&exprs, &params)
+                .function_map(fn_map)
+                .optimization_settings(settings)
+                .build()
+        })
+        .map_err(|e| {
+            exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
+        })?;
 
         #[cfg(feature = "native_code_generation")]
         let mut jit_settings = JITCompilationSettings::new()
@@ -9312,22 +9382,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Canonize (products of) tensors in the expression by relabeling repeated indices.

@@ -1407,6 +1407,7 @@ impl<'a> AtomView<'a> {
             result_indices,
             external_fns: context.external_functions,
             settings,
+            function_stacks: FunctionStacks::new(),
         })
     }
 
@@ -1661,6 +1662,7 @@ impl<'a> AtomView<'a> {
                 result_indices,
                 external_fns: vec![],
                 settings: settings.clone(),
+                function_stacks: FunctionStacks::new(),
             };
             function_evaluator.optimize_instructions();
             function_evaluator.optimize_stack();
@@ -3018,6 +3020,7 @@ impl EvalTree<Complex<Rational>> {
             result_indices,
             external_fns: self.external_functions.clone(),
             settings: settings.clone(),
+            function_stacks: FunctionStacks::new(),
         };
 
         // Resolving branch destinations is required lowering, even when all
@@ -5966,6 +5969,7 @@ mod optimized_horner_search_tests {
             result_indices: vec![4],
             external_fns: vec![],
             settings: OptimizationSettings::default(),
+            function_stacks: FunctionStacks::new(),
         };
         let cost = evaluator_horner_cost(&evaluator);
         assert_eq!(cost.multiplications, 6);

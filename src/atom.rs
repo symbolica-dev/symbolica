@@ -653,17 +653,21 @@ impl EvaluationInfo {
             && self.tag_count == 0
             && let Some(eval) = &self.constant_eval
         {
-            // Failed numerical requests can reflect a transient RAM/time
-            // budget. Cache only successful initialization; concurrent callers
-            // still share one successful value and errors leave the cell empty.
-            let result = self
-                .constant_eval_cache
-                .get_or_try_init(|| {
-                    let result = eval(&[], 53)?;
-                    crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-                    Ok::<_, String>(result)
-                })
-                .cloned()?;
+            if let Some(v) = self.constant_eval_cache.get() {
+                let result = v.clone();
+                crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
+                return Ok(result);
+            }
+
+            // Evaluate outside of the cell, so that a slow or re-entrant evaluator
+            // (e.g. a Python callback that needs the interpreter, or one that refers
+            // to its own constant) cannot block or deadlock other threads.
+            // Failed numerical requests can reflect a transient RAM/time budget,
+            // so only a successful value is cached and errors leave the cell empty.
+            let result = eval(&[], 53)?;
+            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
+            let _ = self.constant_eval_cache.set(result);
+            let result = self.constant_eval_cache.get().unwrap().clone();
             crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
             return Ok(result);
         }
@@ -5205,5 +5209,46 @@ mod test {
         let imported = Symbol::import(&mut exported.as_slice()).unwrap();
         assert!(imported.is_flat());
         assert_eq!(imported.get_wildcard_level(), 1);
+    }
+
+    #[test]
+    fn constant_evaluator_may_reenter_its_cache() {
+        use super::EvaluationInfo;
+        use numerica::domains::float::Float;
+        use std::sync::{
+            OnceLock,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        static INFO: OnceLock<EvaluationInfo> = OnceLock::new();
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        // The evaluator asks for its own cached value. This used to deadlock,
+        // as it was called while the cache cell was being initialized.
+        let info = INFO.get_or_init(|| {
+            EvaluationInfo::constant(|_, prec| {
+                if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    INFO.get().unwrap().evaluate_constant(&[], prec)
+                } else {
+                    Ok(Float::with_val(prec, 2).into())
+                }
+            })
+        });
+
+        // Evaluate on another thread, so that a deadlock fails the test instead of
+        // hanging it.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(info.evaluate_constant(&[], 53).unwrap().to_f64().re);
+        });
+        let v = receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("evaluating the constant deadlocks");
+        assert_eq!(v, 2.);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        // The value is cached afterwards.
+        assert_eq!(info.evaluate_constant(&[], 53).unwrap().to_f64().re, 2.);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     }
 }
