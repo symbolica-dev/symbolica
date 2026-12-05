@@ -125,7 +125,7 @@ use crate::{
 
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::{
-    BatchEvaluator, CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
+    CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
     CompiledCudaRealEvaluator, CompiledNumber, CompiledRealEvaluator, CompiledSimdComplexEvaluator,
     CompiledSimdRealEvaluator, CudaComplexf64, CudaLoadSettings, CudaRealf64, EvaluatorLoader,
     ExportSettings, InlineASM, JITCompilationSettings, JITCompiledEvaluator,
@@ -1306,12 +1306,14 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 ///
 /// Do not modify or resize a NumPy array while a call reads it.
 ///
-/// Do not share objects with mutating methods, such as `TermStreamer`,
-/// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads.
-/// Using one from several threads at the same time can raise a `RuntimeError` saying
-/// that it is already borrowed. Give each thread its own object instead, for example a
-/// copy made with `copy.copy`. Threads can share an `Evaluator` or a compiled evaluator,
-/// but a compiled evaluator evaluates for one thread at a time.
+/// An `Evaluator` and the compiled evaluators can be shared between threads: several
+/// threads can evaluate the same evaluator at the same time, without making copies.
+///
+/// Do not share other objects with mutating methods, such as `TermStreamer`,
+/// `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between threads. Using
+/// one from several threads at the same time can raise a `RuntimeError` saying that it
+/// is already borrowed. Give each thread its own object instead, for example a copy
+/// made with `copy.copy`.
 ///
 /// Examples
 /// --------
