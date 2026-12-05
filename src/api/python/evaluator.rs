@@ -1,6 +1,7 @@
 use super::*;
 use crate::evaluate::{ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy};
 use crate::state::StateMap;
+use pyo3::marker::Ungil;
 
 // A saved evaluator starts with the magic, a version byte, and a native code generation flag.
 // Version 1 is followed by the state. Version 2 is followed by a flag that says whether the
@@ -794,6 +795,26 @@ impl PythonEvaluatorFunction {
 }
 
 /// An optimized evaluator for expressions.
+///
+/// Notes
+/// -----
+/// `evaluate` and `evaluate_complex` release the GIL while they evaluate more than one
+/// input row. With JIT compilation enabled (the default), several threads can call them on
+/// the same evaluator concurrently. The first call compiles the evaluator; on free-threaded
+/// Python, make that call before sharing the evaluator between threads.
+///
+/// The interpreted evaluation (JIT compilation disabled), `evaluate_with_prec` and
+/// `evaluate_complex_with_prec` use buffers owned by the evaluator. Calling them on one
+/// evaluator from several threads at the same time raises a `RuntimeError` saying that
+/// the evaluator is already borrowed. Give each thread its own copy instead:
+///
+/// >>> import copy
+/// >>> from symbolica import *
+/// >>> ev = E('x^2').evaluator([S('x')])
+/// >>> ev_for_thread = copy.copy(ev)
+///
+/// Copies share the JIT-compiled code. Do not modify a NumPy input array while it is being
+/// evaluated.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(from_py_object, name = "Evaluator", module = "symbolica.core")]
 #[derive(Clone)]
@@ -802,9 +823,9 @@ pub struct PythonExpressionEvaluator {
     pub eval_complex: ExpressionEvaluator<Complex<f64>>,
     pub eval_real: Option<ExpressionEvaluator<f64>>,
     #[cfg(feature = "native_code_generation")]
-    pub jit_real: Option<JITCompiledEvaluator<f64>>,
+    pub jit_real: Option<Arc<JITCompiledEvaluator<f64>>>,
     #[cfg(feature = "native_code_generation")]
-    pub jit_complex: Option<JITCompiledEvaluator<Complex<f64>>>,
+    pub jit_complex: Option<Arc<JITCompiledEvaluator<Complex<f64>>>>,
     pub eval_double_float: Option<ExpressionEvaluator<DoubleFloat>>,
     pub eval_double_float_complex: Option<ExpressionEvaluator<Complex<DoubleFloat>>>,
     pub eval_arb_prec: Option<(u32, ExpressionEvaluator<Float>)>,
@@ -874,6 +895,111 @@ impl PythonExpressionEvaluator {
             })
             .collect())
     }
+
+    /// Return the real JIT evaluator with its input and output lengths, compiling it on
+    /// first use, or `None` if JIT compilation is disabled.
+    ///
+    /// The evaluator is only borrowed while the `Arc` is cloned, so that several threads
+    /// can run the kernel of the same evaluator concurrently.
+    #[cfg(feature = "native_code_generation")]
+    fn jit_real_snapshot(
+        slf: &Bound<'_, Self>,
+    ) -> PyResult<Option<(Arc<JITCompiledEvaluator<f64>>, usize, usize)>> {
+        {
+            let this = slf.try_borrow()?;
+            if !this.jit_compile {
+                return Ok(None);
+            }
+            if let Some(eval) = &this.jit_real {
+                return Ok(Some((
+                    eval.clone(),
+                    this.eval_complex.get_input_len(),
+                    this.eval_complex.get_output_len(),
+                )));
+            }
+        }
+
+        // Compile with the GIL held: mapping the coefficients clones the
+        // external functions, which may hold Python callbacks.
+        let mut this = slf.try_borrow_mut()?;
+        if !this.jit_compile {
+            return Ok(None);
+        }
+        let eval = match &this.jit_real {
+            Some(eval) => eval.clone(),
+            None => {
+                let eval = Arc::new(
+                    this.eval_complex
+                        .clone()
+                        .map_coeff(&|x| x.re)
+                        .jit_compile(this.jit_settings.clone())
+                        .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
+                );
+                this.jit_real = Some(eval.clone());
+                eval
+            }
+        };
+        Ok(Some((
+            eval,
+            this.eval_complex.get_input_len(),
+            this.eval_complex.get_output_len(),
+        )))
+    }
+
+    /// Return the complex JIT evaluator with its input and output lengths, compiling it
+    /// on first use, or `None` if JIT compilation is disabled.
+    ///
+    /// The evaluator is only borrowed while the `Arc` is cloned, so that several threads
+    /// can run the kernel of the same evaluator concurrently.
+    #[cfg(feature = "native_code_generation")]
+    fn jit_complex_snapshot(
+        slf: &Bound<'_, Self>,
+    ) -> PyResult<Option<(Arc<JITCompiledEvaluator<Complex<f64>>>, usize, usize)>> {
+        {
+            let this = slf.try_borrow()?;
+            if !this.jit_compile {
+                return Ok(None);
+            }
+            if let Some(eval) = &this.jit_complex {
+                return Ok(Some((
+                    eval.clone(),
+                    this.eval_complex.get_input_len(),
+                    this.eval_complex.get_output_len(),
+                )));
+            }
+        }
+
+        // Compile with the GIL held: the external functions may hold Python callbacks.
+        let mut this = slf.try_borrow_mut()?;
+        if !this.jit_compile {
+            return Ok(None);
+        }
+        let eval = match &this.jit_complex {
+            Some(eval) => eval.clone(),
+            None => {
+                let eval = Arc::new(
+                    this.eval_complex
+                        .jit_compile(this.jit_settings.clone())
+                        .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
+                );
+                this.jit_complex = Some(eval.clone());
+                eval
+            }
+        };
+        Ok(Some((
+            eval,
+            this.eval_complex.get_input_len(),
+            this.eval_complex.get_output_len(),
+        )))
+    }
+}
+
+/// Run `f` without the GIL if there is more than one input row. For a single
+/// row, releasing and reacquiring the GIL costs more than the evaluation.
+///
+/// Python callbacks that `f` reaches attach again by themselves.
+fn detach_for_batch<T: Ungil>(py: Python<'_>, n_inputs: usize, f: impl Ungil + FnOnce() -> T) -> T {
+    if n_inputs > 1 { py.detach(f) } else { f() }
 }
 
 fn reshape_evaluator_inputs<T: Clone>(
@@ -1084,8 +1210,8 @@ impl PythonExpressionEvaluator {
                 rational_constants: eval.get_constants().to_vec(),
                 eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
                 eval_real: None,
-                jit_real,
-                jit_complex,
+                jit_real: jit_real.map(Arc::new),
+                jit_complex: jit_complex.map(Arc::new),
                 eval_double_float: None,
                 eval_double_float_complex: None,
                 eval_arb_prec: None,
@@ -1118,11 +1244,11 @@ impl PythonExpressionEvaluator {
                 || self
                     .jit_real
                     .as_ref()
-                    .is_some_and(JITCompiledEvaluator::uses_symbolic_state)
+                    .is_some_and(|jit| jit.uses_symbolic_state())
                 || self
                     .jit_complex
                     .as_ref()
-                    .is_some_and(JITCompiledEvaluator::uses_symbolic_state),
+                    .is_some_and(|jit| jit.uses_symbolic_state()),
         )?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -1300,7 +1426,7 @@ impl PythonExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -1308,59 +1434,38 @@ impl PythonExpressionEvaluator {
         inputs: EvaluationInput<'py, f64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if self.rational_constants.iter().any(|c| !c.is_real()) {
+        if slf
+            .try_borrow()?
+            .rational_constants
+            .iter()
+            .any(|c| !c.is_real())
+        {
             return Err(exceptions::PyValueError::new_err(
                 "Evaluator contains complex coefficients. Use evaluate_complex_flat instead.",
             ));
         }
 
         #[cfg(feature = "native_code_generation")]
-        let use_jit = self.jit_compile;
-        #[cfg(not(feature = "native_code_generation"))]
-        let use_jit = false;
+        if let Some((eval, input_len, output_len)) = Self::jit_real_snapshot(slf)? {
+            let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
-        #[cfg(feature = "native_code_generation")]
-        if use_jit && self.jit_real.is_none() {
-            let real_eval = self.eval_complex.clone().map_coeff(&|x| x.re);
-
-            self.jit_real = Some(
-                real_eval
-                    .jit_compile(self.jit_settings.clone())
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
-            );
-        }
-
-        if !use_jit && self.eval_real.is_none() {
-            self.eval_real = Some(self.eval_complex.clone().map_coeff(&|x| x.re));
-        }
-
-        let arr = reshape_evaluator_inputs(
-            CowArray::from(inputs.as_array()),
-            self.eval_complex.get_input_len(),
-        )?;
-
-        let n_inputs = arr.shape()[0];
-        let arr = if use_jit && n_inputs > 1 && !arr.is_standard_layout() {
-            CowArray::from(arr.as_standard_layout().into_owned())
-        } else {
-            arr
-        };
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval_complex.get_output_len()][..]);
-
-        #[cfg(feature = "native_code_generation")]
-        if use_jit {
-            let eval = self.jit_real.as_mut().unwrap();
+            let n_inputs = arr.shape()[0];
+            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
+                CowArray::from(arr.as_standard_layout().into_owned())
+            } else {
+                arr
+            };
+            let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
             if n_inputs > 1 {
-                eval.batch_evaluate(
-                    arr.as_slice().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert input to slice")
-                    })?,
-                    out.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                    n_inputs,
-                );
+                let args = arr.as_slice().ok_or_else(|| {
+                    exceptions::PyValueError::new_err("Failed to convert input to slice")
+                })?;
+                let out_slice = out.as_slice_mut().ok_or_else(|| {
+                    exceptions::PyValueError::new_err("Failed to convert output to slice")
+                })?;
+                // Python eval callbacks attach again, also from SymJIT worker threads.
+                py.detach(|| eval.batch_evaluate(args, out_slice, n_inputs));
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     eval.evaluate(
@@ -1376,18 +1481,35 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        let eval = self.eval_real.as_mut().unwrap();
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            eval.try_evaluate(
-                i.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                o.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            )
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+        let mut this = slf.try_borrow_mut()?;
+        let this = &mut *this;
+        if this.eval_real.is_none() {
+            this.eval_real = Some(this.eval_complex.clone().map_coeff(&|x| x.re));
         }
+
+        let arr = reshape_evaluator_inputs(
+            CowArray::from(inputs.as_array()),
+            this.eval_complex.get_input_len(),
+        )?;
+
+        let n_inputs = arr.shape()[0];
+        let mut out = ArrayD::zeros(&[n_inputs, this.eval_complex.get_output_len()][..]);
+
+        let eval = this.eval_real.as_mut().unwrap();
+        detach_for_batch(py, n_inputs, || -> PyResult<()> {
+            for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                eval.try_evaluate(
+                    i.as_slice().ok_or_else(|| {
+                        exceptions::PyValueError::new_err("Failed to convert input to slice")
+                    })?,
+                    o.as_slice_mut().ok_or_else(|| {
+                        exceptions::PyValueError::new_err("Failed to convert output to slice")
+                    })?,
+                )
+                .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+            }
+            Ok(())
+        })?;
 
         inputs.output(out, py)
     }
@@ -1480,7 +1602,7 @@ impl PythonExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate_complex<'py>(
-        &mut self,
+        slf: &Bound<'py, Self>,
         py: Python<'py>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
@@ -1489,35 +1611,16 @@ impl PythonExpressionEvaluator {
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
     ) -> PyResult<Bound<'py, PyAny>> {
         #[cfg(feature = "native_code_generation")]
-        if self.jit_compile && self.jit_complex.is_none() {
-            self.jit_complex = Some(
-                self.eval_complex
-                    .jit_compile(self.jit_settings.clone())
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
-            );
-        }
+        if let Some((eval, input_len, output_len)) = Self::jit_complex_snapshot(slf)? {
+            let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
-        let arr = reshape_evaluator_inputs(
-            CowArray::from(inputs.as_array()),
-            self.eval_complex.get_input_len(),
-        )?;
-
-        let n_inputs = arr.shape()[0];
-        #[cfg(feature = "native_code_generation")]
-        let use_jit = self.jit_compile;
-        #[cfg(not(feature = "native_code_generation"))]
-        let use_jit = false;
-
-        let arr = if use_jit && n_inputs > 1 && !arr.is_standard_layout() {
-            CowArray::from(arr.as_standard_layout().into_owned())
-        } else {
-            arr
-        };
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval_complex.get_output_len()][..]);
-
-        #[cfg(feature = "native_code_generation")]
-        if use_jit {
-            let eval = self.jit_complex.as_mut().unwrap();
+            let n_inputs = arr.shape()[0];
+            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
+                CowArray::from(arr.as_standard_layout().into_owned())
+            } else {
+                arr
+            };
+            let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
             if n_inputs > 1 {
                 let sc = unsafe {
@@ -1535,7 +1638,8 @@ impl PythonExpressionEvaluator {
                     )
                 };
 
-                eval.batch_evaluate(sc, os, n_inputs);
+                // Python eval callbacks attach again, also from SymJIT worker threads.
+                py.detach(|| eval.batch_evaluate(sc, os, n_inputs));
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     let sc = unsafe {
@@ -1563,24 +1667,36 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            let sc = unsafe {
-                std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
-                    || exceptions::PyValueError::new_err("Failed to convert input to slice"),
-                )?)
-            };
-            let os = unsafe {
-                std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
-                    o.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                )
-            };
+        let mut this = slf.try_borrow_mut()?;
+        let eval = &mut this.eval_complex;
 
-            self.eval_complex
-                .try_evaluate(sc, os)
-                .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
-        }
+        let arr =
+            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), eval.get_input_len())?;
+
+        let n_inputs = arr.shape()[0];
+        let mut out = ArrayD::zeros(&[n_inputs, eval.get_output_len()][..]);
+
+        detach_for_batch(py, n_inputs, || -> PyResult<()> {
+            for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                let sc = unsafe {
+                    std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
+                        || exceptions::PyValueError::new_err("Failed to convert input to slice"),
+                    )?)
+                };
+                let os = unsafe {
+                    std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
+                        o.as_slice_mut().ok_or_else(|| {
+                            exceptions::PyValueError::new_err("Failed to convert output to slice")
+                        })?,
+                    )
+                };
+
+                eval.try_evaluate(sc, os)
+                    .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+            }
+            Ok(())
+        })?;
+
         inputs.output(out, py)
     }
 
