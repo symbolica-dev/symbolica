@@ -4,7 +4,7 @@ use super::*;
 
 /// A scientific reference with explanations of its relevance to a computation.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(get_all, frozen, skip_from_py_object, module = "symbolica.core")]
+#[pyclass(get_all, frozen, module = "symbolica.core")]
 #[derive(Clone, Debug)]
 pub struct Citation {
     /// A stable identity for the citation, preferably a DOI or arXiv ID.

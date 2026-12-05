@@ -134,6 +134,15 @@ use crate::evaluate::{
 #[cfg(feature = "python_stubgen")]
 static NONE_ARG: fn() -> String = || "None".into();
 
+/// A stub default value that is written verbatim, without module qualification.
+#[cfg(feature = "python_stubgen")]
+const fn default_expr(value: fn() -> String) -> ParameterDefault {
+    ParameterDefault::Expr {
+        value,
+        source_module: None,
+    }
+}
+
 static DEFAULT_PRINT_OPTIONS: std::sync::LazyLock<PrintOptions> =
     std::sync::LazyLock::new(|| PrintOptions {
         hide_namespace: Some(Cow::Borrowed("python")),
@@ -456,11 +465,7 @@ impl Drop for FormattedOutputRenderGuard {
 
 /// A formatted string with rich notebook display representations.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(
-    name = "FormattedOutput",
-    skip_from_py_object,
-    module = "symbolica.core"
-)]
+#[pyclass(name = "FormattedOutput", module = "symbolica.core")]
 #[derive(Clone)]
 pub struct PythonFormattedOutput {
     content: Arc<FormattedOutputContent>,
@@ -2435,108 +2440,108 @@ PyFunctionInfo {
                     name: "names",
                     kind: ParameterKind::VarPositional,
                     type_info: || <&str>::type_input(),
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                 },
                 ParameterInfo {
                     name: "is_symmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_antisymmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_cyclesymmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_linear",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_flat",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_scalar",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_real",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_integer",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_positive",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "tags",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<Vec<String>>::type_input(),
                 },
                 ParameterInfo {
                     name: "aliases",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<Vec<String>>::type_input(),
                 },
                 ParameterInfo {
                     name: "normalization",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<PythonNormalization>::type_input(),
                 },
                 ParameterInfo {
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[[Expression, int], Expression]]"),
                 },
                 ParameterInfo {
                     name: "series",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[[typing.Sequence[Series]], typing.Optional[tuple[Expression, Expression]]]]"),
                 },
                 ParameterInfo {
                     name: "eval",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[dict[str, typing.Any]]"),
                 },
                 ParameterInfo {
                     name: "data",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[str | int | Expression | bytes | list | dict]"),
                 },
             ],
@@ -3063,103 +3068,103 @@ PyFunctionInfo {
                 ParameterInfo {
                     name: "is_symmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_antisymmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_cyclesymmetric",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_linear",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_flat",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_scalar",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_real",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_integer",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "is_positive",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<bool>::type_input(),
                 },
                 ParameterInfo {
                     name: "tags",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<Vec<String>>::type_input(),
                 },
                 ParameterInfo {
                     name: "aliases",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<Vec<String>>::type_input(),
                 },
                 ParameterInfo {
                     name: "normalization",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || Option::<PythonNormalization>::type_input(),
                 },
                 ParameterInfo {
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[[Expression, int], Expression]]"),
                 },
                 ParameterInfo {
                     name: "series",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[[typing.Sequence[Series]], typing.Optional[tuple[Expression, Expression]]]]"),
                 },
                 ParameterInfo {
                     name: "eval",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[dict[str, typing.Any]]"),
                 },
                 ParameterInfo {
                     name: "data",
                     kind: ParameterKind::KeywordOnly,
-                    default: ParameterDefault::Expr(NONE_ARG),
+                    default: default_expr(NONE_ARG),
                     type_info: || TypeInfo::unqualified("typing.Optional[str | int | Expression | bytes | list | dict]"),
                 },
             ],
@@ -3467,13 +3472,13 @@ PyFunctionInfo {
             ParameterInfo {
                 name: "default_namespace",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || <Option<&str>>::type_input(),
             },
             ParameterInfo {
                 name: "vars",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || Option::<Vec<PythonExpression>>::type_input(),
             },
         ],
@@ -3522,13 +3527,13 @@ submit! {
             ParameterInfo {
                 name: "default_namespace",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || <Option<&str>>::type_input(),
             },
             ParameterInfo {
                 name: "vars",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || Option::<Vec<PythonExpression>>::type_input(),
             },
         ],
@@ -3582,25 +3587,25 @@ submit! {
             ParameterInfo {
                 name: "power",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || Option::<(usize, PythonExpression)>::type_input(),
             },
             ParameterInfo {
                 name: "default_namespace",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || <Option<&str>>::type_input(),
             },
             ParameterInfo {
                 name: "minimal_poly",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || Option::<PythonPolynomial>::type_input(),
             },
             ParameterInfo {
                 name: "vars",
                 kind: ParameterKind::PositionalOrKeyword,
-                default: ParameterDefault::Expr(NONE_ARG),
+                default: default_expr(NONE_ARG),
                 type_info: || Option::<Vec<PythonExpression>>::type_input(),
             },
         ],

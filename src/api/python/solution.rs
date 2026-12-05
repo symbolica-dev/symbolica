@@ -158,12 +158,7 @@ pub(super) fn solve_error(error: SolveError) -> PyErr {
 
 /// A formula or domain restriction under which a solution branch is valid.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(
-    frozen,
-    skip_from_py_object,
-    name = "SolutionCondition",
-    module = "symbolica.core"
-)]
+#[pyclass(frozen, name = "SolutionCondition", module = "symbolica.core")]
 #[derive(Clone)]
 pub struct PythonSolutionCondition {
     condition: SolutionCondition,
@@ -236,12 +231,7 @@ impl PythonSolutionCondition {
 /// >>> y in branch
 /// False
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(
-    frozen,
-    skip_from_py_object,
-    name = "Solution",
-    module = "symbolica.core"
-)]
+#[pyclass(frozen, name = "Solution", module = "symbolica.core")]
 #[derive(Clone)]
 pub struct PythonSolution {
     solution: Solution,
@@ -471,12 +461,7 @@ impl PythonSolution {
 /// >>> bool(Expression.solve(x**2 + 1, [x], domain=Reals))
 /// False
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-#[pyclass(
-    frozen,
-    skip_from_py_object,
-    name = "SolutionSet",
-    module = "symbolica.core"
-)]
+#[pyclass(frozen, name = "SolutionSet", module = "symbolica.core")]
 #[derive(Clone)]
 pub struct PythonSolutionSet {
     pub(super) set: SolutionSet,

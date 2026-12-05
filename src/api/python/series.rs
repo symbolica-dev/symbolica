@@ -927,7 +927,7 @@ impl PythonTermStreamer {
 
 self_cell!(
     #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-    #[pyclass(skip_from_py_object, name = "AtomIterator", module = "symbolica.core")]
+    #[pyclass(name = "AtomIterator", module = "symbolica.core")]
     pub struct PythonAtomIterator {
         owner: Py<PythonExpression>,
         #[covariant]
@@ -983,7 +983,7 @@ type MatchIterator<'a> = PatternAtomTreeIterator<'a, 'a>;
 self_cell!(
     /// An iterator over matches.
     #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-    #[pyclass(skip_from_py_object, name = "MatchIterator", module = "symbolica.core")]
+    #[pyclass(name = "MatchIterator", module = "symbolica.core")]
     pub struct PythonMatchIterator {
         owner: OwnedMatch,
         #[not_covariant]
@@ -1025,11 +1025,7 @@ type ReplaceIteratorOne<'a> = ReplaceIterator<'a, 'a>;
 self_cell!(
     /// An iterator over all single replacements.
     #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
-    #[pyclass(
-        skip_from_py_object,
-        name = "ReplaceIterator",
-        module = "symbolica.core"
-    )]
+    #[pyclass(name = "ReplaceIterator", module = "symbolica.core")]
     pub struct PythonReplaceIterator {
         owner: OwnedReplace,
         #[not_covariant]

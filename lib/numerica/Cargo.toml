@@ -39,8 +39,8 @@ python-module = ["python", "pyo3/extension-module"]
 python_stubgen = ["python", "pyo3-stub-gen"]
 
 [dependencies]
-pyo3 = { version = "0.28", features = ["num-complex"], optional = true }
-numpy = { version = "0.28", optional = true }
+pyo3 = { version = "0.30", features = ["num-complex"], optional = true }
+numpy = { version = "0.30", optional = true }
 rand = "0.9"
 rand_core = "0.9"
 rug = { version = "1.27.0", optional = true }
@@ -62,7 +62,7 @@ smallvec = "1.13"
 serde = { version = "1.0", features = ["derive"], optional = true }
 bincode = { version = "2.0", optional = true }
 bincode-trait-derive = { version = "0.1.0", optional = true }
-pyo3-stub-gen = { version = "0.17", default-features = false, features = [
+pyo3-stub-gen = { version = "0.23", default-features = false, features = [
     "numpy",
 ], optional = true }
 itertools = "0.14.0"

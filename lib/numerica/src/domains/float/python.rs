@@ -2406,6 +2406,31 @@ impl PyStubType for PythonMultiPrecisionComplex {
     }
 }
 #[cfg(feature = "python_stubgen")]
+impl pyo3_stub_gen::runtime::PyRuntimeType for PythonMultiPrecisionFloat {
+    fn runtime_type_object(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        let types = [
+            py.get_type::<PythonFloat>().into_any(),
+            py.get_type::<PyInt>().into_any(),
+            py.get_type::<PyFloat>().into_any(),
+            py.get_type::<PyString>().into_any(),
+            py.import("decimal")?.getattr("Decimal")?,
+        ];
+        pyo3_stub_gen::runtime::union_type(py, &types)
+    }
+}
+#[cfg(feature = "python_stubgen")]
+impl pyo3_stub_gen::runtime::PyRuntimeType for PythonMultiPrecisionComplex {
+    fn runtime_type_object(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
+        let types = [
+            py.get_type::<PythonComplexFloat>().into_any(),
+            PythonMultiPrecisionFloat::runtime_type_object(py)?,
+            py.get_type::<PyComplex>().into_any(),
+            py.get_type::<PyTuple>().into_any(),
+        ];
+        pyo3_stub_gen::runtime::union_type(py, &types)
+    }
+}
+#[cfg(feature = "python_stubgen")]
 impl_stub_type!(Complex<f64> = Complex64);
 #[cfg(feature = "python_stubgen")]
 impl_stub_type!(Complex<Float> = PythonMultiPrecisionComplex);

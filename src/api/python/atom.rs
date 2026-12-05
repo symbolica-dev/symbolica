@@ -371,12 +371,21 @@ impl PyStubType for ReplaceFunction {
                 h.insert("decimal".into());
                 h
             },
+            source_module: None,
+            type_refs: Default::default(),
         }
     }
 }
 
 #[cfg(feature = "python_stubgen")]
-impl_stub_type!(ConvertibleToReplaceWith = ConvertibleToPattern | ReplaceFunction);
+impl PyStubType for ConvertibleToReplaceWith {
+    fn type_output() -> TypeInfo {
+        ConvertibleToPattern::type_output() | ReplaceFunction::type_output()
+    }
+    fn type_input() -> TypeInfo {
+        ConvertibleToPattern::type_input() | ReplaceFunction::type_input()
+    }
+}
 
 impl ConvertibleToReplaceWith {
     pub fn to_replace_with(self) -> PyResult<ReplaceWith<'static>> {
