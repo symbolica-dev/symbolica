@@ -1285,11 +1285,15 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 ///
 /// Do not modify a NumPy array while a call reads it.
 ///
-/// Do not share objects with mutating methods, such as `Evaluator`, the compiled
-/// evaluators, `TermStreamer`, `NumericalIntegrator`, `RandomNumberGenerator` and
-/// iterators, between threads. Using one from several threads at the same time can
-/// raise a `RuntimeError` saying that it is already borrowed. Give each thread its own
-/// object instead, for example a copy made with `copy.copy`.
+/// A `TermStreamer` can be shared between threads: calls on it wait for each other.
+/// So do the in-place methods of a `Matrix`, such as `row_reduce`. See the Threads
+/// sections of these classes.
+///
+/// Do not share other objects with mutating methods, such as `Evaluator`, the compiled
+/// evaluators, `NumericalIntegrator`, `RandomNumberGenerator` and iterators, between
+/// threads. Using one from several threads at the same time can raise a
+/// `RuntimeError` saying that it is already borrowed. Give each thread its own object
+/// instead, for example a copy made with `copy.copy`.
 ///
 /// Examples
 /// --------
