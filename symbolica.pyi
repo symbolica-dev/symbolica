@@ -11293,7 +11293,17 @@ class FiniteFieldRationalPolynomial:
         """
 
 class Matrix:
-    """A matrix with rational polynomial coefficients."""
+    """A matrix with rational polynomial coefficients.
+
+    Threads
+    -------
+    A matrix can be shared between threads. The in-place methods `row_reduce`,
+    `swap_rows` and `swap_cols` wait for each other, without holding the GIL. They
+    store their result at once: a thread that reads the matrix while another thread
+    row-reduces it sees the matrix as it was before the reduction. Printing and `map`
+    work on a copy of the matrix, so their callbacks, such as the `print` function of a
+    symbol, can change the matrix in place.
+    """
 
     def __new__(cls, nrows: int, ncols: int) -> Matrix:
         """
@@ -11463,6 +11473,10 @@ class Matrix:
     def row_reduce(self, max_col: int) -> int:
         """
         Row-reduce the first `max_col` columns of the matrix in-place using Gaussian elimination and return the rank.
+
+        The reduction runs on a copy of the matrix without the GIL, and the result is
+        stored at the end, so other threads can read the matrix meanwhile. Concurrent
+        in-place operations on the same matrix wait for each other.
 
         Parameters
         ----------

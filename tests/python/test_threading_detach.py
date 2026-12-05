@@ -121,6 +121,29 @@ def test_detached_methods_from_threads(tmp_path):
 
 
 @requires_license
+def test_shared_mutable_objects_wait(tmp_path):
+    # Threads that share a term streamer or change a matrix in place wait for each
+    # other, with or without the GIL, instead of raising that it is already borrowed.
+    x, y = S("detach_shared_x", "detach_shared_y")
+    e = ((x + y + 1) ** 6).expand()
+    # a small memory buffer makes pushes sort and write to disk
+    stream = TermStreamer(path=str(tmp_path), max_mem_bytes=64)
+    m = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced = Matrix.from_linear(2, 3, [x, 1, 2, y, 3, x + y])
+    reduced.row_reduce(3)
+
+    def target(index):
+        for _ in range(5):
+            stream.push(e)
+            stream.normalize()
+            m.row_reduce(3)
+
+    run_threads(target)
+    assert m == reduced
+    assert stream.to_expression() == (N_THREADS * 5 * e).expand()
+
+
+@requires_license
 def test_load_calls_conflict_function_without_the_gil(tmp_path):
     f, x = S("detach_conflict_f", "detach_conflict_x")
     path = tmp_path / "conflict.dat"

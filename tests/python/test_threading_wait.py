@@ -1,17 +1,18 @@
-"""Threads that use the same TermStreamer wait for each other.
+"""Threads that use the same TermStreamer or Matrix wait for each other.
 
-Methods of a term streamer release the GIL while they hold the stream. A second
-thread that uses the same term streamer must then wait for the first, as it did
-when the GIL serialized the calls, instead of raising "Already borrowed".
+Methods of these objects release the GIL while they hold the object. A second thread
+that uses the same object must then wait for the first, as it did when the GIL
+serialized the calls, instead of raising "Already borrowed".
 """
 
+import copy
 import threading
 
 import pytest
 from threading_helpers import requires_license, run_isolated
 from threading_helpers import run_threads as run_threads_n
 
-from symbolica import S, TermStreamer, Transformer
+from symbolica import Matrix, S, TermStreamer, Transformer
 
 N_THREADS = 4
 
@@ -267,6 +268,76 @@ def test_python_callback_while_another_thread_waits():
     assert output.strip() == "ok"
 
 
+def matrix_entries(x, y, n):
+    # a Vandermonde matrix in x + i plus y on the diagonal, which is not singular
+    return [(x + i) ** j + (y if i == j else 0) for i in range(n) for j in range(n)]
+
+
+@requires_license
+def test_concurrent_row_reduce():
+    x, y = S("wait_rr_x", "wait_rr_y")
+    n = 5
+    expected = Matrix.from_linear(n, n, matrix_entries(x, y, n))
+    expected_rank = expected.row_reduce(n)
+
+    shared = Matrix.from_linear(n, n, matrix_entries(x, y, n))
+    ranks = run_threads(lambda index: shared.row_reduce(n))
+
+    assert expected_rank == n
+    assert ranks == [expected_rank] * N_THREADS
+    assert shared == expected
+
+
+@requires_license
+def test_reads_and_swaps_during_row_reduce():
+    x, y = S("wait_rr_read_x", "wait_rr_read_y")
+    n = 5
+    m = Matrix.from_linear(n, n, matrix_entries(x, y, n))
+
+    def work(index):
+        for _ in range(10):
+            if index == 0:
+                m.row_reduce(n)
+            elif index == 1:
+                m.swap_rows(0, 1)
+                m.swap_cols(0, 1)
+            else:
+                m.det()
+                m.inv()
+                m.solve(Matrix.vec([1] * n))
+                m.map(lambda e: e * e)
+                m.transpose()
+                copy.copy(m)
+                str(m)
+                m[0, 0]
+                m + m
+
+    run_threads(work)
+    assert m.nrows() == n
+
+
+@requires_license
+def test_matrix_changed_from_its_own_map_callback():
+    output = run_isolated(
+        """
+        from symbolica import Matrix, S
+
+        x = S("wait_mat_callback_x")
+        m = Matrix.from_linear(2, 2, [x, 1, 2, x])
+
+        def callback(e):
+            m.swap_rows(0, 1)
+            return e
+
+        m.map(callback)
+        m.map(lambda e: (m.row_reduce(2), e)[1])
+        print("ok")
+        """,
+        "changing a matrix from its own map callback hangs",
+    )
+    assert output.strip() == "ok"
+
+
 @requires_license
 def test_add_while_callback_uses_the_other_stream():
     # A thread that adds two term streamers must not hold one while it waits for the
@@ -320,5 +391,52 @@ def test_add_while_callback_uses_the_other_stream():
         print("ok")
         """,
         "adding term streamers deadlocks against a callback that uses one of them",
+    )
+    assert output.strip() == "ok"
+
+
+@requires_license
+def test_matrix_changed_from_its_own_print_callback():
+    # Printing a matrix calls the print functions of symbols, which may change the
+    # matrix in place, so printing must not hold the matrix.
+    output = run_isolated(
+        """
+        from symbolica import Matrix, S
+
+        calls = []
+
+        def print_f(e, **kwargs):
+            calls.append(1)
+            m.swap_rows(0, 1)
+            return None
+
+        f = S("wait_print_f", print=print_f)
+        x = S("wait_print_x")
+        m = Matrix.from_linear(2, 2, [f(x), 1, 2, f(x)])
+
+        class Pretty:
+            def text(self, text):
+                pass
+
+        formatters = [
+            str,
+            repr,
+            lambda m: m.format(),
+            lambda m: m.format_plain(),
+            lambda m: m.to_latex(),
+            lambda m: m._repr_latex_(),
+            lambda m: m._repr_html_(),
+            lambda m: m._repr_pretty_(Pretty(), False),
+            lambda m: str(m.formatted(mathml=False)),
+            lambda m: m.formatted()._repr_mimebundle_(),
+            lambda m: m._repr_mimebundle_(),
+        ]
+        for i, formatter in enumerate(formatters):
+            calls.clear()
+            formatter(m)
+            assert calls, i
+        print("ok")
+        """,
+        "changing a matrix from a print function of a symbol hangs",
     )
     assert output.strip() == "ok"
