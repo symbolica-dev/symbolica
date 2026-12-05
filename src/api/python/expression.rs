@@ -1150,6 +1150,9 @@ impl PythonTransformer {
         ))]
         f: Py<PyAny>,
     ) -> PyResult<PythonTransformer> {
+        // Capture behind an `Arc`, so that cloning the transformer does not require
+        // the thread to be attached.
+        let f = Arc::new(f);
         let transformer = Transformer::Map(Box::new(move |expr, _state, out| {
             let expr = PythonExpression {
                 expr: expr.to_owned(),
@@ -2702,6 +2705,9 @@ impl PythonPatternRestriction {
         ))]
         match_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let match_fn = Arc::new(match_fn);
         Ok(PythonPatternRestriction {
             condition: PatternRestriction::MatchStack(Box::new(move |m| {
                 let matches: HashMap<PythonExpression, PythonExpression> = m
@@ -6784,6 +6790,9 @@ impl PythonExpression {
         ))]
         filter_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let filter_fn = Arc::new(filter_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
@@ -6963,6 +6972,9 @@ impl PythonExpression {
         ))]
         cmp_fn: Py<PyAny>,
     ) -> PyResult<PythonPatternRestriction> {
+        // Capture behind an `Arc`, so that cloning the restriction does not require
+        // the thread to be attached.
+        let cmp_fn = Arc::new(cmp_fn);
         let id = match self.expr.as_view() {
             AtomView::Var(v) => {
                 let name = v.get_symbol();
