@@ -352,21 +352,32 @@ impl LicenseManager {
             let mut holder = RESTRICTED_THREAD_HOLDER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let result = match *holder {
-                // Another thread of this process holds the permit. A holder with another
-                // process id was inherited through a fork and is ignored.
-                Some((holder_pid, _)) if holder_pid == pid => Ok(None),
-                _ => try_acquire_lock("symbolica-restricted-thread-0.lock"),
-            };
-            if let Ok(Some(lock)) = result {
-                *holder = Some((pid, thread));
+            // Another thread of this process holds or is acquiring the permit. A holder with
+            // another process id was inherited through a fork and is ignored.
+            if matches!(*holder, Some((holder_pid, _)) if holder_pid == pid) {
                 drop(holder);
+                panic!("{RESTRICTED_THREAD_WARNING}");
+            }
+            // Claim the permit and release the mutex before the file operations: a fork
+            // while they run would leave the mutex locked forever in the child.
+            *holder = Some((pid, thread));
+            drop(holder);
+
+            let result = try_acquire_lock("symbolica-restricted-thread-0.lock");
+            if let Ok(Some(lock)) = result {
                 *permit = Some(RestrictedThreadPermit {
                     pid,
                     thread,
                     _lock: lock,
                 });
                 return;
+            }
+
+            let mut holder = RESTRICTED_THREAD_HOLDER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *holder == Some((pid, thread)) {
+                *holder = None;
             }
             drop(holder);
 
