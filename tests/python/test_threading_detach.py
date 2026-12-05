@@ -1,13 +1,25 @@
 """Heavy calls release the GIL, so other Python threads can run meanwhile."""
 
+import pickle
 import subprocess
 import sys
 import textwrap
 import threading
+import time
 
 import pytest
 
-from symbolica import Graph, HalfEdge, S
+from symbolica import (
+    Expression,
+    Graph,
+    HalfEdge,
+    Integer,
+    Matrix,
+    Polynomial,
+    S,
+    TermStreamer,
+    Transformer,
+)
 
 N_THREADS = 4
 
@@ -43,6 +55,146 @@ def run_isolated(source, failure):
         pytest.fail(failure)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
+
+
+def test_concurrent_factor_gcd_expand():
+    x, y = S("detach_x", "detach_y")
+    a = (x + y + 1) ** 4 * (x - 2 * y) ** 3 * (x * y + 3)
+    b = (x + y + 1) ** 2 * (x * y + 3) * (x + 5) ** 2
+    expanded = a.expand()
+    assert expanded != a
+    factored = expanded.factor()
+    assert factored.expand() == expanded
+    p, q = expanded.to_polynomial(), b.expand().to_polynomial()
+    gcd = p.gcd(q)
+    assert gcd == ((x + y + 1) ** 2 * (x * y + 3)).expand().to_polynomial()
+    factors = p.factor()
+    together = (expanded / b).together()
+    assert together == ((x + y + 1) ** 2 * (x - 2 * y) ** 3 / (x + 5) ** 2).together()
+    n = (10**9 + 7) * (10**9 + 9) * 65537
+    sums = [a + i for i in range(4)]
+
+    def target(index):
+        for _ in range(10):
+            assert a.expand() == expanded
+            assert expanded.factor() == factored
+            assert p.gcd(q) == gcd
+            assert p.factor() == factors
+            assert Integer.factor(n) == [(65537, 1), (10**9 + 7, 1), (10**9 + 9, 1)]
+            assert (expanded / b).together() == together
+            assert Expression.sum(sums).expand() == (4 * a + 6).expand()
+
+    run_threads(target)
+
+
+def test_detached_methods_from_threads(tmp_path):
+    x, y = S("detach_m_x", "detach_m_y")
+    p = ((x + 1) ** 2 * (x - 3)).expand().to_polynomial()
+    q = ((x + 1) * (x + 7)).expand().to_polynomial()
+    r = ((x + y) / ((x + 1) * (x + 2))).to_rational_polynomial()
+    m = Matrix.from_linear(2, 2, [x, 1, 2, y])
+    b = Matrix.vec([1, x])
+    e = ((x + y) ** 3 / (x**2 - y**2)).expand()
+
+    def compute(index):
+        path = tmp_path / f"stream_{index}.dat"
+        stream = TermStreamer()
+        stream.push(e)
+        stream.normalize()
+        stream.save(str(path))
+        loaded = TermStreamer()
+        loaded.load(str(path), lambda name: name)
+        stream = stream.map_single_thread(Transformer().expand())
+
+        reduced = Matrix.from_linear(2, 2, [x, 1, 2, y])
+        rank = reduced.row_reduce(2)
+
+        return [
+            p.factor_square_free(),
+            p.extended_gcd(q),
+            p.resultant(q, x),
+            Polynomial.groebner_basis([p, q]),
+            r.apart(x),
+            r.gcd(r),
+            Integer.totient(10**12 + 39),
+            Integer.solve_integer_relation([-32.0177, 3.1416, 2.7183], 1e-5, 100),
+            m.inv(),
+            m.det(),
+            m.solve(b),
+            m.solve_any(b),
+            rank,
+            e.cancel(),
+            e.apart(x),
+            e.together(),
+            e.factor(),
+            Expression.solve(x**2 - 4, [x]),
+            Expression.load(e.save(), lambda name: name),
+            pickle.loads(pickle.dumps(e)),
+            stream.to_expression(),
+            loaded.to_expression(),
+        ]
+
+    expected = compute("main")
+    results = run_threads(compute)
+    for result in results:
+        assert [str(item) for item in result] == [str(item) for item in expected]
+
+
+def test_load_calls_conflict_function_without_the_gil(tmp_path):
+    f, x = S("detach_conflict_f", "detach_conflict_x")
+    path = tmp_path / "conflict.dat"
+    f(x, 1).save(str(path))
+    stream_path = tmp_path / "conflict_stream.dat"
+    stream = TermStreamer()
+    stream.push(f(x, 2))
+    stream.save(str(stream_path))
+
+    output = run_isolated(
+        f"""
+        from symbolica import Expression, S, TermStreamer
+
+        S("detach_conflict_f", is_symmetric=True)
+        renamed = []
+
+        def rename(name):
+            renamed.append(name)
+            return name + "_new"
+
+        print(Expression.load({str(path)!r}, rename))
+        stream = TermStreamer()
+        stream.load({str(stream_path)!r}, rename)
+        print(stream.to_expression())
+        print(renamed)
+        """,
+        "loading with a conflict function hangs",
+    )
+    assert "detach_conflict_f_new(detach_conflict_x,1)" in output
+    assert "detach_conflict_f_new(detach_conflict_x,2)" in output
+
+
+def test_other_threads_run_during_factorization():
+    # The counter can only record a time between the start and the end of the
+    # factorization if the factorization does not hold the GIL.
+    n = (10**15 + 37) * (10**15 + 91)
+    ticks = []
+    done = threading.Event()
+
+    def count():
+        while not done.wait(0.001):
+            ticks.append(time.perf_counter())
+
+    counter = threading.Thread(target=count)
+    counter.start()
+    try:
+        start = time.perf_counter()
+        result = Integer.factor(n)
+        end = time.perf_counter()
+    finally:
+        done.set()
+        counter.join()
+    assert result == [(10**15 + 37, 1), (10**15 + 91, 1)]
+    # A thread switch right after start or right before end gives a tick or two.
+    assert sum(start < t < end for t in ticks) > 5
 
 
 def test_condition_with_parallel_held_transformer_does_not_hang():
