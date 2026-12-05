@@ -728,13 +728,16 @@ impl PythonTermStreamer {
         filename: &str,
         #[gen_stub(override_type(type_repr = "typing.Optional[typing.Callable[[str], str]]"))]
         conflict_fn: Option<Py<PyAny>>,
+        py: Python<'_>,
     ) -> PyResult<u64> {
         let f = File::open(filename)
             .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))?;
-        let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
+        let stream = &mut self.stream;
 
-        self.stream
-            .import(
+        // the conflict function attaches again when it is called
+        detach(py, move || {
+            let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
+            stream.import(
                 &mut reader,
                 match conflict_fn {
                     Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
@@ -746,7 +749,8 @@ impl PythonTermStreamer {
                     None => None,
                 },
             )
-            .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))
+        })
+        .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))
     }
 
     /// Export terms and their state to a binary stream.
@@ -754,13 +758,15 @@ impl PythonTermStreamer {
     /// by using `Expression.load`. In the latter case, the whole term stream will be read into memory
     /// as a single expression.
     #[pyo3(signature = (filename, compression_level=9))]
-    pub fn save(&mut self, filename: &str, compression_level: u32) -> PyResult<()> {
+    pub fn save(&mut self, filename: &str, compression_level: u32, py: Python<'_>) -> PyResult<()> {
         let f = File::create(filename)
             .map_err(|e| exceptions::PyIOError::new_err(format!("Could not create file: {e}")))?;
-        let mut writer = CompressorWriter::new(BufWriter::new(f), 4096, compression_level, 22);
-        self.stream
-            .export(&mut writer)
-            .map_err(exceptions::PyIOError::new_err)
+        let stream = &mut self.stream;
+        detach(py, move || {
+            let mut writer = CompressorWriter::new(BufWriter::new(f), 4096, compression_level, 22);
+            stream.export(&mut writer)
+        })
+        .map_err(exceptions::PyIOError::new_err)
     }
 
     /// Get the total number of bytes of the stream.
@@ -779,13 +785,16 @@ impl PythonTermStreamer {
     }
 
     /// Add an expression to the term stream.
-    pub fn push(&mut self, expr: PythonExpression) {
-        self.stream.push(expr.expr.clone());
+    pub fn push(&mut self, expr: PythonExpression, py: Python<'_>) {
+        // pushing may write the in-memory buffer to disk
+        let stream = &mut self.stream;
+        detach(py, move || stream.push(expr.expr));
     }
 
     /// Sort and fuse all terms in the stream.
-    pub fn normalize(&mut self) {
-        self.stream.normalize();
+    pub fn normalize(&mut self, py: Python<'_>) {
+        let stream = &mut self.stream;
+        detach(py, || stream.normalize());
     }
 
     /// Create a new term streamer with a given path for its files,
@@ -799,8 +808,9 @@ impl PythonTermStreamer {
     ///     The maximum in-memory buffer size in bytes.
     /// n_cores: int | None
     ///     The number of CPU cores used for streaming operations.
-    pub fn to_expression(&mut self) -> PythonExpression {
-        self.stream.to_expression().into()
+    pub fn to_expression(&mut self, py: Python<'_>) -> PythonExpression {
+        let stream = &mut self.stream;
+        detach(py, || stream.to_expression()).into()
     }
 
     /// Apply a transformer to all terms in the stream.
@@ -866,6 +876,7 @@ impl PythonTermStreamer {
         &mut self,
         op: PythonTransformer,
         stats_to_file: Option<String>,
+        py: Python,
     ) -> PyResult<Self> {
         let state = if let Some(stats_to_file) = stats_to_file {
             let file = File::create(stats_to_file).map_err(|e| {
@@ -881,14 +892,22 @@ impl PythonTermStreamer {
             TransformerState::default()
         };
 
-        // map every term in the expression
-        let s = self.stream.map_single_thread(|x| {
-            let mut out = Atom::default();
-            Workspace::get_local().with(|ws| {
-                let _ = Transformer::execute_chain(x.as_view(), &op.chain, ws, &state, &mut out)
-                    .unwrap_or_else(|e| panic!("Transformer failed during execution: {e:?}"));
-            });
-            out
+        // release the GIL as Python functions may be called from
+        // within the term mapper
+        let stream = &mut self.stream;
+        let s = detach(py, move || {
+            // map every term in the expression
+            stream.map_single_thread(|x| {
+                let mut out = Atom::default();
+                Workspace::get_local().with(|ws| {
+                    let _ =
+                        Transformer::execute_chain(x.as_view(), &op.chain, ws, &state, &mut out)
+                            .unwrap_or_else(|e| {
+                                panic!("Transformer failed during execution: {e:?}")
+                            });
+                });
+                out
+            })
         });
 
         Ok(PythonTermStreamer { stream: s })
