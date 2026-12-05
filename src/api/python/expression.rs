@@ -5099,22 +5099,26 @@ impl PythonExpression {
         filename: Option<&str>,
         compression_level: u32,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let mut bytes = Vec::new();
-        {
-            let output: Box<dyn std::io::Write> = if let Some(filename) = filename {
-                let f = File::create(filename).map_err(|e| {
-                    exceptions::PyIOError::new_err(format!("Could not create file: {e}"))
-                })?;
-                Box::new(BufWriter::new(f))
-            } else {
-                Box::new(&mut bytes)
-            };
-            let mut writer = CompressorWriter::new(output, 4096, compression_level, 22);
+        // compressing takes a while, even for small expressions
+        let bytes = detach(py, || -> PyResult<Vec<u8>> {
+            let mut bytes = Vec::new();
+            {
+                let output: Box<dyn std::io::Write> = if let Some(filename) = filename {
+                    let f = File::create(filename).map_err(|e| {
+                        exceptions::PyIOError::new_err(format!("Could not create file: {e}"))
+                    })?;
+                    Box::new(BufWriter::new(f))
+                } else {
+                    Box::new(&mut bytes)
+                };
+                let mut writer = CompressorWriter::new(output, 4096, compression_level, 22);
 
-            self.expr.as_view().export(&mut writer).map_err(|e| {
-                exceptions::PyIOError::new_err(format!("Could not write data: {e}"))
-            })?;
-        }
+                self.expr.as_view().export(&mut writer).map_err(|e| {
+                    exceptions::PyIOError::new_err(format!("Could not write data: {e}"))
+                })?;
+            }
+            Ok(bytes)
+        })?;
         if filename.is_some() {
             Ok(py.None().into_bound(py))
         } else {
@@ -5166,7 +5170,8 @@ impl PythonExpression {
         conflict_fn: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let is_bytes = filename.is_instance_of::<PyBytes>();
-        let input: Box<dyn std::io::Read> = if is_bytes {
+        // bytes objects are immutable, so their data can be read without the GIL
+        let input: Box<dyn std::io::Read + Send> = if is_bytes {
             Box::new(filename.cast::<PyBytes>()?.as_bytes())
         } else {
             let filename = filename.extract::<String>()?;
@@ -5174,20 +5179,23 @@ impl PythonExpression {
                 .map_err(|e| exceptions::PyIOError::new_err(format!("Could not read file: {e}")))?;
             Box::new(BufReader::new(f))
         };
-        let mut reader = brotli::Decompressor::new(input, 4096);
 
-        Atom::import(
-            &mut reader,
-            match conflict_fn {
-                Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
-                    Python::attach(|py| {
-                        f.call1(py, (name,)).unwrap().extract::<String>(py).unwrap()
-                    })
-                    .into()
-                })),
-                None => None,
-            },
-        )
+        // the conflict function attaches again when it is called
+        detach(filename.py(), move || {
+            let mut reader = brotli::Decompressor::new(input, 4096);
+            Atom::import(
+                &mut reader,
+                match conflict_fn {
+                    Some(f) => Some(Box::new(move |name: &str| -> SmartString<LazyCompact> {
+                        Python::attach(|py| {
+                            f.call1(py, (name,)).unwrap().extract::<String>(py).unwrap()
+                        })
+                        .into()
+                    })),
+                    None => None,
+                },
+            )
+        })
         .map(|a| a.into())
         .map_err(|e| {
             if is_bytes {
@@ -7170,19 +7178,21 @@ impl PythonExpression {
         &self,
         var: Option<ConvertibleToExpression>,
         via_poly: Option<bool>,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         if let Some(var) = var {
             let e = var.to_expression();
 
             if matches!(e.expr, Atom::Var(_) | Atom::Fun(_)) {
                 if via_poly.unwrap_or(false) {
-                    let b = self
-                        .expr
-                        .as_view()
-                        .expand_via_poly::<i16>(Some(e.expr.as_view()));
+                    let b = detach(py, || {
+                        self.expr
+                            .as_view()
+                            .expand_via_poly::<i16>(Some(e.expr.as_view()))
+                    });
                     Ok(b.into())
                 } else {
-                    let b = self.expr.as_view().expand_in(e.expr.as_view());
+                    let b = detach(py, || self.expr.as_view().expand_in(e.expr.as_view()));
                     Ok(b.into())
                 }
             } else {
@@ -7191,10 +7201,10 @@ impl PythonExpression {
                 ))
             }
         } else if via_poly.unwrap_or(false) {
-            let b = self.expr.as_view().expand_via_poly::<i16>(None);
+            let b = detach(py, || self.expr.as_view().expand_via_poly::<i16>(None));
             Ok(b.into())
         } else {
-            let b = self.expr.as_view().expand();
+            let b = detach(py, || self.expr.as_view().expand());
             Ok(b.into())
         }
     }
@@ -7707,7 +7717,7 @@ impl PythonExpression {
     /// ----------
     /// x: Expression
     ///     The variable with respect to which to integrate.
-    pub fn integrate(&self, x: PythonExpression) -> PyResult<PythonExpression> {
+    pub fn integrate(&self, py: Python, x: PythonExpression) -> PyResult<PythonExpression> {
         let Some(x) = x.expr.get_symbol() else {
             return Err(exceptions::PyValueError::new_err(
                 "Integration must be done with respect to a variable",
@@ -7722,7 +7732,7 @@ impl PythonExpression {
             }
             error => error.into(),
         })?;
-        let result = (functions.integrate)(&self.expr, x);
+        let result = detach(py, || (functions.integrate)(&self.expr, x));
         Ok(match result {
             Ok(result) | Err(result) => result.into(),
         })
@@ -7756,6 +7766,7 @@ impl PythonExpression {
     ///     The variable with respect to which to integrate.
     pub fn integrate_with_steps(
         &self,
+        py: Python,
         x: PythonExpression,
     ) -> PyResult<(PythonExpression, String, Vec<PythonIntegrationStep>)> {
         let Some(x) = x.expr.get_symbol() else {
@@ -7772,7 +7783,8 @@ impl PythonExpression {
             }
             error => error.into(),
         })?;
-        let (result, overview, steps) = (functions.integrate_with_steps)(&self.expr, x);
+        let (result, overview, steps) =
+            detach(py, || (functions.integrate_with_steps)(&self.expr, x));
         Ok((
             match result {
                 Ok(result) | Err(result) => result.into(),
@@ -7817,14 +7829,15 @@ impl PythonExpression {
         &self,
         #[gen_stub(override_type(type_repr = "Expression"))] variables: &Bound<'_, PyTuple>,
     ) -> PyResult<PythonExpression> {
+        let py = variables.py();
         if variables.is_empty() {
-            return Ok(self.expr.as_view().apart_multivariate(&[]).into());
+            return Ok(detach(py, || self.expr.as_view().apart_multivariate(&[])).into());
         }
 
         if variables.len() == 1 {
             let x = variables.get_item(0)?.extract::<PythonExpression>()?;
             return if let Some(r) = x.expr.get_symbol() {
-                Ok(self.expr.apart(r).into())
+                Ok(detach(py, || self.expr.apart(r)).into())
             } else {
                 Err(exceptions::PyValueError::new_err(
                     "Univariate partial fraction decomposition must be done with respect to a symbol",
@@ -7840,7 +7853,7 @@ impl PythonExpression {
             })
             .collect::<PyResult<Vec<_>>>()?;
 
-        Ok(self.expr.as_view().apart_multivariate(&variables).into())
+        Ok(detach(py, || self.expr.as_view().apart_multivariate(&variables)).into())
     }
 
     /// Write the expression over a common denominator.
@@ -7851,8 +7864,8 @@ impl PythonExpression {
     /// >>> from symbolica import Expression
     /// >>> p = E('v1^2/2+v1^3/v4*v2+v3/(1+v4)')
     /// >>> print(p.together())
-    pub fn together(&self) -> PyResult<PythonExpression> {
-        Ok(self.expr.together().into())
+    pub fn together(&self, py: Python) -> PyResult<PythonExpression> {
+        Ok(detach(py, || self.expr.together()).into())
     }
 
     /// Cancel common factors between numerators and denominators.
@@ -7865,8 +7878,8 @@ impl PythonExpression {
     /// >>> p = E('1+(y+1)^10*(x+1)/(x^2+2x+1)')
     /// >>> print(p.cancel())
     /// 1+(y+1)**10/(x+1)
-    pub fn cancel(&self) -> PyResult<PythonExpression> {
-        Ok(self.expr.cancel().into())
+    pub fn cancel(&self, py: Python) -> PyResult<PythonExpression> {
+        Ok(detach(py, || self.expr.cancel()).into())
     }
 
     /// Factor the expression over the rationals, over the complex rationals, or
@@ -7893,6 +7906,7 @@ impl PythonExpression {
         &self,
         complex: bool,
         extension: Option<Vec<ConvertibleToExpression>>,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         if let Some(extension) = extension {
             let mut generators = extension
@@ -7902,16 +7916,17 @@ impl PythonExpression {
             if complex {
                 generators.push(Atom::i());
             }
-            self.expr
-                .factor_in_extension(&generators)
+            detach(py, || self.expr.factor_in_extension(&generators))
                 .map(Into::into)
                 .map_err(exceptions::PyValueError::new_err)
         } else {
-            Ok(if complex {
-                self.expr.factor_complex()
-            } else {
-                self.expr.factor()
-            }
+            Ok(detach(py, || {
+                if complex {
+                    self.expr.factor_complex()
+                } else {
+                    self.expr.factor()
+                }
+            })
             .into())
         }
     }
@@ -8719,13 +8734,14 @@ impl PythonExpression {
         domain: Option<PythonSolveDomain>,
     ) -> PyResult<PythonSolutionSet> {
         let domain = domain.unwrap_or(PythonSolveDomain::Complexes).into();
-        let mut builder = Atom::solve(&system.equations).over(domain);
-        builder.denominators = system.denominators;
-        Ok(PythonSolutionSet {
-            set: builder
-                .wrt(&variables.into_iter().map(|v| v.expr).collect::<Vec<_>>())
-                .map_err(solution::solve_error)?,
+        let variables = variables.into_iter().map(|v| v.expr).collect::<Vec<_>>();
+        let set = detach(_cls.py(), move || {
+            let mut builder = Atom::solve(&system.equations).over(domain);
+            builder.denominators = system.denominators;
+            builder.wrt(&variables)
         })
+        .map_err(solution::solve_error)?;
+        Ok(PythonSolutionSet { set })
     }
 
     /// Find the root of an expression in `x` numerically over the reals using Newton's method.
