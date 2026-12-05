@@ -9171,22 +9171,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Create an evaluator that can jointly evaluate (nested) expressions in an optimized fashion.
@@ -9342,22 +9333,13 @@ impl PythonExpression {
             jit_settings = jit_settings.with_option(k, v);
         }
 
-        Ok(PythonExpressionEvaluator {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
-            jit_settings,
-        })
+        #[allow(unused_mut)]
+        let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            evaluator.jit_settings = jit_settings;
+        }
+        Ok(evaluator)
     }
 
     /// Canonize (products of) tensors in the expression by relabeling repeated indices.
