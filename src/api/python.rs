@@ -1302,6 +1302,30 @@ pub fn set_library_key(py: Python, key: &str) -> PyResult<()> {
 /// such as symbolic differentiation, integration, simplification,
 /// pattern matching and solving equations.
 ///
+/// Threads
+/// -------
+/// Heavy computations, such as factorization, expansion, solving and the evaluation
+/// of batches, release the GIL, so that other Python threads can run meanwhile.
+///
+/// Python callbacks, such as pattern conditions, `map` functions and the `eval`,
+/// `print`, `normalize` and `derivative` functions of symbols, can run concurrently
+/// on several OS threads, such as Symbolica's worker threads. They must be thread
+/// safe.
+///
+/// Do not modify or resize a NumPy array while a call reads it.
+///
+/// An `Evaluator` and the compiled evaluators can be shared between threads: several
+/// threads can evaluate the same evaluator at the same time, without making copies. A
+/// `TermStreamer` can be shared as well: calls on it wait for each other. So do the
+/// in-place methods of a `Matrix`, such as `row_reduce`. See the documentation of these
+/// classes.
+///
+/// Do not share other objects with mutating methods, such as `NumericalIntegrator`,
+/// `RandomNumberGenerator` and iterators, between threads. Using one from several
+/// threads at the same time can raise a `RuntimeError` saying that it is already
+/// borrowed. Give each thread its own object instead, for example a copy made with
+/// `copy.copy`.
+///
 /// Examples
 /// --------
 ///
