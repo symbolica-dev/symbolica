@@ -8457,6 +8457,7 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let pattern = pattern.to_expression().expr.to_pattern();
         let rhs = &rhs.to_replace_with()?;
@@ -8503,33 +8504,37 @@ impl PythonExpression {
             settings.rhs_cache_size = rhs_cache_size;
         }
 
-        let mut expr_ref = self.expr.as_view();
-
         let cond = cond.map(|r| r.0);
 
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_into(
-            &pattern,
-            rhs,
-            cond.as_ref(),
-            Some(&settings),
-            ReplaceSettings {
-                once,
-                bottom_up,
-                nested,
-            },
-            &mut out,
-        ) {
-            if !repeat {
-                break;
+        // Held transformers in the right-hand side may run Python callbacks on worker
+        // threads, which deadlock if this thread keeps the GIL while it waits for them.
+        let out = detach(py, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_into(
+                &pattern,
+                rhs,
+                cond.as_ref(),
+                Some(&settings),
+                ReplaceSettings {
+                    once,
+                    bottom_up,
+                    nested,
+                },
+                &mut out,
+            ) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all atoms matching the patterns. See `replace` for more information.
@@ -8559,31 +8564,36 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let reps = replacements
             .into_iter()
             .map(|x| x.replacement)
             .collect::<Vec<_>>();
 
-        let mut expr_ref = self.expr.as_view();
-
         let settings = ReplaceSettings {
             once,
             bottom_up,
             nested,
         };
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
-            if !repeat {
-                break;
+
+        // Held transformers may run Python callbacks on worker threads, see `replace`.
+        let out = detach(py, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all wildcards in the expression with the corresponding values in `replacements`.

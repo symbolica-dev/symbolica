@@ -1002,12 +1002,16 @@ impl PythonMatchIterator {
 
     /// Return the next match.
     #[gen_stub(override_return_type(type_repr = "builtins.dict[Expression, Expression]"))]
-    fn __next__(&mut self) -> Option<HashMap<PythonExpression, PythonExpression>> {
-        self.with_dependent_mut(|_, i| {
-            i.next().map(|m| {
-                m.into_iter()
-                    .map(|(k, v)| (Atom::var(k).into(), { v.into() }))
-                    .collect()
+    fn __next__(&mut self, py: Python) -> Option<HashMap<PythonExpression, PythonExpression>> {
+        // Conditions may expand held transformers that run Python callbacks on worker
+        // threads, which deadlock if this thread keeps the GIL while it waits for them.
+        detach(py, || {
+            self.with_dependent_mut(|_, i| {
+                i.next().map(|m| {
+                    m.into_iter()
+                        .map(|(k, v)| (Atom::var(k).into(), { v.into() }))
+                        .collect()
+                })
             })
         })
     }
@@ -1048,8 +1052,12 @@ impl PythonReplaceIterator {
 
     /// Return the next replacement.
     #[gen_stub(override_return_type(type_repr = "Expression"))]
-    fn __next__(&mut self) -> PyResult<Option<PythonExpression>> {
-        self.with_dependent_mut(|_, i| Ok(i.next().map(|x| x.into())))
+    fn __next__(&mut self, py: Python) -> PyResult<Option<PythonExpression>> {
+        // Held transformers in the right-hand side may run Python callbacks on worker
+        // threads, which deadlock if this thread keeps the GIL while it waits for them.
+        detach(py, || {
+            self.with_dependent_mut(|_, i| Ok(i.next().map(|x| x.into())))
+        })
     }
 }
 

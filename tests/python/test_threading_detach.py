@@ -222,6 +222,35 @@ def test_condition_with_parallel_held_transformer_does_not_hang():
     assert "done" in output
 
 
+def test_replace_with_parallel_held_transformer_does_not_hang():
+    # The held right-hand sides run the Python callback on worker threads. This
+    # used to deadlock because replace kept the GIL while it waited for them.
+    output = run_isolated(
+        """
+        from symbolica import Replacement, S, T
+
+        x, y, x_, f = S("detach_rep_x", "detach_rep_y", "detach_rep_x_", "detach_rep_f")
+        held = x_.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2))
+        e = f(x + y + 1)
+        expected = 2 * x + 2 * y + 2
+        assert e.replace(f(x_), held) == expected
+        assert e.replace_multiple([Replacement(f(x_), held)]) == expected
+        assert list(e.replace_iter(f(x_), held)) == [expected]
+
+        # a restriction that returns a Condition with a parallel held transformer
+        def doubles(m):
+            return m.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2)).eq(expected)
+
+        cond = x_.req(doubles)
+        assert e.replace(f(x_), x_, cond) == x + y + 1
+        assert len(list(e.match(f(x_), cond))) == 1
+        print("done")
+        """,
+        "replacing with a parallel held transformer hangs",
+    )
+    assert "done" in output
+
+
 def test_graph_generation_can_be_interrupted():
     output = run_isolated(
         """
