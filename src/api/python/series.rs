@@ -666,6 +666,12 @@ impl PythonSeries {
 
 /// A term streamer that can handle large expressions, by
 /// streaming terms to and from disk.
+///
+/// Threads
+/// -------
+/// Do not share a term streamer between threads: using it from several threads at
+/// the same time can raise a `RuntimeError` saying that it is already borrowed. Give
+/// each thread its own term streamer and combine them with `+=`.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(name = "TermStreamer", subclass, module = "symbolica.core")]
 pub struct PythonTermStreamer {
