@@ -308,3 +308,50 @@ def test_matrix_changed_from_its_own_map_callback():
         "changing a matrix from its own map callback hangs",
     )
     assert output.strip() == "ok"
+
+
+def test_matrix_changed_from_its_own_print_callback():
+    # Printing a matrix calls the print functions of symbols, which may change the
+    # matrix in place, so printing must not hold the matrix.
+    output = run_isolated(
+        """
+        from symbolica import Matrix, S
+
+        calls = []
+
+        def print_f(e, **kwargs):
+            calls.append(1)
+            m.swap_rows(0, 1)
+            return None
+
+        f = S("wait_print_f", print=print_f)
+        x = S("wait_print_x")
+        m = Matrix.from_linear(2, 2, [f(x), 1, 2, f(x)])
+
+        class Pretty:
+            def text(self, text):
+                pass
+
+        formatters = [
+            str,
+            repr,
+            lambda m: m.format(),
+            lambda m: m.format_plain(),
+            lambda m: m.to_latex(),
+            lambda m: m._repr_latex_(),
+            lambda m: m._repr_html_(),
+            lambda m: m._repr_pretty_(Pretty(), False),
+            lambda m: str(m.formatted(mathml=False)),
+            lambda m: m.formatted()._repr_mimebundle_(),
+            lambda m: m._repr_mimebundle_(),
+        ]
+        for i, formatter in enumerate(formatters):
+            calls.clear()
+            formatter(m)
+            assert calls, i
+        print("ok")
+        """,
+        "changing a matrix from a print function of a symbol hangs",
+        timeout=60,
+    )
+    assert output.strip() == "ok"
