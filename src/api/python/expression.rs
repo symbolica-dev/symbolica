@@ -2764,27 +2764,31 @@ impl PythonCondition {
 
     /// Evaluate the condition, returning None when its truth is undecidable.
     /// Unbound Transformers require an input and cannot be evaluated here.
-    pub fn eval(&self) -> PyResult<Option<bool>> {
-        if let Ok(truth) = algebraic_condition_truth(&self.condition) {
-            return Ok(truth);
-        }
+    pub fn eval(&self, py: Python) -> PyResult<Option<bool>> {
+        // Held transformers may run Python callbacks on worker threads, which
+        // deadlock if this thread keeps the GIL while it waits for them.
+        detach(py, || {
+            if let Ok(truth) = algebraic_condition_truth(&self.condition) {
+                return Ok(truth);
+            }
 
-        Ok(
-            match self
-                .condition
-                .evaluate(&None)
-                .map_err(exceptions::PyValueError::new_err)?
-            {
-                ConditionResult::True => Some(true),
-                ConditionResult::False => Some(false),
-                ConditionResult::Inconclusive => None,
-            },
-        )
+            Ok(
+                match self
+                    .condition
+                    .evaluate(&None)
+                    .map_err(exceptions::PyValueError::new_err)?
+                {
+                    ConditionResult::True => Some(true),
+                    ConditionResult::False => Some(false),
+                    ConditionResult::Inconclusive => None,
+                },
+            )
+        })
     }
 
     /// Convert a decidable condition to bool; raise TypeError for unknown truth.
-    pub fn __bool__(&self) -> PyResult<bool> {
-        self.eval()?.ok_or_else(|| {
+    pub fn __bool__(&self, py: Python) -> PyResult<bool> {
+        self.eval(py)?.ok_or_else(|| {
             exceptions::PyTypeError::new_err("The truth of this Condition is undecidable.")
         })
     }
