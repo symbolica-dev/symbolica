@@ -276,6 +276,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                         result_indices: vec![body.result_index],
                                         external_fns,
                                         settings: self.settings.clone(),
+                                        function_stacks: FunctionStacks::new(),
                                     }
                                     .vectorize_impl(v, bodies, true)?;
                                     bodies.insert(key, evaluator);

@@ -1,6 +1,15 @@
 use super::*;
-use crate::evaluate::{ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy};
+use crate::domains::float::ElementaryFunctions;
+#[cfg(feature = "native_code_generation")]
+use crate::evaluate::CompiledEvaluatorScratch;
+#[cfg(feature = "native_code_generation")]
+use crate::evaluate::{CompiledCode, ExportedCode};
+use crate::evaluate::{
+    EvaluatorScratch, ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy,
+};
 use crate::state::StateMap;
+#[cfg(feature = "native_code_generation")]
+use pyo3::sync::MutexExt;
 
 // A saved evaluator starts with the magic, a version byte, and a native code generation flag.
 // Version 1 is followed by the state. Version 2 is followed by a flag that says whether the
@@ -263,24 +272,7 @@ mod tests {
     fn python_evaluator(
         evaluator: &ExpressionEvaluator<Complex<Rational>>,
     ) -> PythonExpressionEvaluator {
-        PythonExpressionEvaluator {
-            rational_constants: evaluator.get_constants().to_vec(),
-            eval_complex: evaluator
-                .clone()
-                .map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: false,
-            #[cfg(feature = "native_code_generation")]
-            jit_settings: JITCompilationSettings::default(),
-        }
+        PythonExpressionEvaluator::new(evaluator.clone(), false)
     }
 
     /// Return the version, native code generation flag, and state flag of a saved evaluator.
@@ -793,30 +785,295 @@ impl PythonEvaluatorFunction {
     }
 }
 
+/// The largest number of scratches that a [ScratchPool] keeps for reuse. More threads
+/// can evaluate at the same time; the scratches they need on top are dropped afterwards.
+fn max_pooled_scratches() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// Working memory (evaluation stacks or buffers) for evaluating one shared evaluator from
+/// several threads at the same time, so that only the working memory is duplicated.
+///
+/// The lock is only held to take or return a scratch, never during an evaluation or a
+/// call into Python, so a thread that holds the GIL can safely wait for it.
+struct ScratchPool<S> {
+    scratches: Mutex<Vec<S>>,
+}
+
+impl<S> ScratchPool<S> {
+    const fn new() -> Self {
+        Self {
+            scratches: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<S>> {
+        // The pool stays consistent if a thread panicked while holding the lock.
+        self.scratches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run `f` with a scratch from the pool, or with one made by `new_scratch` if the
+    /// pool is empty, and put the scratch back into the pool afterwards.
+    fn with<R>(&self, new_scratch: impl FnOnce() -> S, f: impl FnOnce(&mut S) -> R) -> R {
+        let pooled = self.lock().pop();
+        let mut scratch = pooled.unwrap_or_else(new_scratch);
+        let result = f(&mut scratch);
+        let mut scratches = self.lock();
+        if scratches.len() < max_pooled_scratches() {
+            scratches.push(scratch);
+        }
+        result
+    }
+
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+impl<S> Clone for ScratchPool<S> {
+    /// A copy starts with an empty pool.
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+/// An interpreted evaluator that several threads can evaluate at the same time, each
+/// with a scratch from its pool.
+struct PooledEvaluator<T> {
+    evaluator: ExpressionEvaluator<T>,
+    scratches: ScratchPool<EvaluatorScratch<T>>,
+}
+
+impl<T: ElementaryFunctions> PooledEvaluator<T> {
+    fn new(evaluator: ExpressionEvaluator<T>) -> Self {
+        Self {
+            evaluator,
+            scratches: ScratchPool::new(),
+        }
+    }
+
+    fn with_scratch<R>(&self, f: impl FnOnce(&mut EvaluatorScratch<T>) -> R) -> R {
+        self.scratches.with(|| self.evaluator.new_scratch(), f)
+    }
+
+    fn evaluate(&self, params: &[T], out: &mut [T]) -> PyResult<()> {
+        self.with_scratch(|scratch| self.evaluator.try_evaluate_with(scratch, params, out))
+            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))
+    }
+}
+
+/// The number of most recently used precisions for which an evaluator is kept.
+const MAX_CACHED_PRECISIONS: usize = 4;
+
+/// Shared multiple-precision evaluators for the most recently used precisions.
+///
+/// The lock is only held to look up or insert an evaluator. An evaluator is built
+/// without holding it, so that other threads keep evaluating in the meantime.
+struct PrecisionCache<T> {
+    entries: Mutex<Vec<(u32, Arc<PooledEvaluator<T>>)>>,
+}
+
+impl<T: ElementaryFunctions> PrecisionCache<T> {
+    const fn new() -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(u32, Arc<PooledEvaluator<T>>)>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Find the evaluator for `prec` and mark it as the most recently used, by moving
+    /// it to the back, so that the least recently used evaluator is evicted first.
+    fn find(
+        entries: &mut Vec<(u32, Arc<PooledEvaluator<T>>)>,
+        prec: u32,
+    ) -> Option<Arc<PooledEvaluator<T>>> {
+        let index = entries
+            .iter()
+            .position(|(cached_prec, _)| *cached_prec == prec)?;
+        let entry = entries.remove(index);
+        let evaluator = entry.1.clone();
+        entries.push(entry);
+        Some(evaluator)
+    }
+
+    /// Return the evaluator for `prec`, building it with `build` if it is not cached.
+    /// Threads that need the same new precision at the same time may each build it, and
+    /// the first one is kept.
+    fn get_or_build(
+        &self,
+        prec: u32,
+        build: impl FnOnce() -> ExpressionEvaluator<T>,
+    ) -> Arc<PooledEvaluator<T>> {
+        if let Some(evaluator) = Self::find(&mut self.lock(), prec) {
+            return evaluator;
+        }
+
+        let built = Arc::new(PooledEvaluator::new(build()));
+        let mut entries = self.lock();
+        if let Some(evaluator) = Self::find(&mut entries, prec) {
+            return evaluator;
+        }
+        let evicted = (entries.len() >= MAX_CACHED_PRECISIONS).then(|| entries.remove(0));
+        entries.push((prec, built.clone()));
+        // Drop an evicted evaluator, which may hold Python callbacks, after unlocking.
+        drop(entries);
+        drop(evicted);
+        built
+    }
+
+    fn pooled_scratch_count(&self) -> usize {
+        self.lock()
+            .iter()
+            .map(|(_, evaluator)| evaluator.scratches.len())
+            .sum()
+    }
+}
+
+impl<T> Clone for PrecisionCache<T> {
+    /// A copy shares the cached evaluators, which are not modified after they are built.
+    fn clone(&self) -> Self {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Self {
+            entries: Mutex::new(entries),
+        }
+    }
+}
+
+/// Copy the value of a cell, which is not modified after it is set.
+fn clone_once_lock<T: Clone>(py: Python<'_>, cell: &PyOnceLock<T>) -> PyOnceLock<T> {
+    let copy = PyOnceLock::new();
+    if let Some(value) = cell.get(py) {
+        let _ = copy.set(py, value.clone());
+    }
+    copy
+}
+
 /// An optimized evaluator for expressions.
+///
+/// Notes
+/// -----
+/// An evaluator can be shared between threads: several threads can call its evaluation
+/// methods on the same evaluator at the same time, without making copies. Each call
+/// takes its own working memory from a small pool that the evaluator keeps, while the
+/// instructions, the JIT-compiled code and the registered functions are shared.
+/// `evaluate` and `evaluate_complex` release the GIL while they evaluate more than one
+/// input row, so that threads evaluate in parallel. Python functions registered with
+/// `eval` are called with the GIL held. If the evaluator calls such functions, a build
+/// of Python with a GIL keeps it during the whole evaluation, as taking it back for
+/// every call is slow, unless the JIT-compiled code evaluates on several threads.
+///
+/// The first evaluation compiles the evaluator if JIT compilation is enabled (the
+/// default), and the first evaluation with a precision prepares an evaluator for that
+/// precision; threads that evaluate in the meantime wait for the compilation. Methods
+/// that change the evaluator, such as `merge`, `dualize`, `set_real_params` and
+/// `jit_compile`, raise a `RuntimeError` saying that the evaluator is already borrowed
+/// when another thread is evaluating it at that moment.
+///
+/// Do not modify a NumPy input array while it is being evaluated.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(from_py_object, name = "Evaluator", module = "symbolica.core")]
-#[derive(Clone)]
 pub struct PythonExpressionEvaluator {
     pub rational_constants: Vec<Complex<Rational>>,
     pub eval_complex: ExpressionEvaluator<Complex<f64>>,
-    pub eval_real: Option<ExpressionEvaluator<f64>>,
+    complex_scratches: ScratchPool<EvaluatorScratch<Complex<f64>>>,
+    // Evaluators derived from `eval_complex` on first use. They are not modified after
+    // they are built, so that threads (and copies) can share them.
+    eval_real: PyOnceLock<Arc<PooledEvaluator<f64>>>,
     #[cfg(feature = "native_code_generation")]
-    pub jit_real: Option<JITCompiledEvaluator<f64>>,
+    jit_real: PyOnceLock<Arc<JITCompiledEvaluator<f64>>>,
     #[cfg(feature = "native_code_generation")]
-    pub jit_complex: Option<JITCompiledEvaluator<Complex<f64>>>,
-    pub eval_double_float: Option<ExpressionEvaluator<DoubleFloat>>,
-    pub eval_double_float_complex: Option<ExpressionEvaluator<Complex<DoubleFloat>>>,
-    pub eval_arb_prec: Option<(u32, ExpressionEvaluator<Float>)>,
-    pub eval_arb_prec_complex: Option<(u32, ExpressionEvaluator<Complex<Float>>)>,
+    jit_complex: PyOnceLock<Arc<JITCompiledEvaluator<Complex<f64>>>>,
+    eval_double_float: PyOnceLock<Arc<PooledEvaluator<DoubleFloat>>>,
+    eval_double_float_complex: PyOnceLock<Arc<PooledEvaluator<Complex<DoubleFloat>>>>,
+    eval_arb_prec: PrecisionCache<Float>,
+    eval_arb_prec_complex: PrecisionCache<Complex<Float>>,
     pub jit_compile: bool,
     #[cfg(feature = "native_code_generation")]
     pub jit_settings: JITCompilationSettings,
 }
 
+impl Clone for PythonExpressionEvaluator {
+    /// Copy the evaluator. The copy shares the evaluators that were built from it,
+    /// including JIT-compiled code, but not its working memory.
+    fn clone(&self) -> Self {
+        Python::attach(|py| Self {
+            rational_constants: self.rational_constants.clone(),
+            eval_complex: self.eval_complex.clone(),
+            complex_scratches: ScratchPool::new(),
+            eval_real: clone_once_lock(py, &self.eval_real),
+            #[cfg(feature = "native_code_generation")]
+            jit_real: clone_once_lock(py, &self.jit_real),
+            #[cfg(feature = "native_code_generation")]
+            jit_complex: clone_once_lock(py, &self.jit_complex),
+            eval_double_float: clone_once_lock(py, &self.eval_double_float),
+            eval_double_float_complex: clone_once_lock(py, &self.eval_double_float_complex),
+            eval_arb_prec: self.eval_arb_prec.clone(),
+            eval_arb_prec_complex: self.eval_arb_prec_complex.clone(),
+            jit_compile: self.jit_compile,
+            #[cfg(feature = "native_code_generation")]
+            jit_settings: self.jit_settings.clone(),
+        })
+    }
+}
+
 impl PythonExpressionEvaluator {
-    fn evaluate_double_float<'py>(
-        &mut self,
+    /// Create a Python evaluator for an evaluator with exact coefficients, with the
+    /// default JIT settings.
+    pub(crate) fn new(eval: ExpressionEvaluator<Complex<Rational>>, jit_compile: bool) -> Self {
+        Self {
+            rational_constants: eval.get_constants().to_vec(),
+            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
+            complex_scratches: ScratchPool::new(),
+            eval_real: PyOnceLock::new(),
+            #[cfg(feature = "native_code_generation")]
+            jit_real: PyOnceLock::new(),
+            #[cfg(feature = "native_code_generation")]
+            jit_complex: PyOnceLock::new(),
+            eval_double_float: PyOnceLock::new(),
+            eval_double_float_complex: PyOnceLock::new(),
+            eval_arb_prec: PrecisionCache::new(),
+            eval_arb_prec_complex: PrecisionCache::new(),
+            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
+            #[cfg(feature = "native_code_generation")]
+            jit_settings: JITCompilationSettings::default(),
+        }
+    }
+
+    /// Replace the evaluator and drop everything that was derived from the old one.
+    fn replace_evaluator(&mut self, eval: ExpressionEvaluator<Complex<Rational>>) {
+        let jit_compile = self.jit_compile;
+        #[cfg(feature = "native_code_generation")]
+        let jit_settings = std::mem::take(&mut self.jit_settings);
+        *self = Self::new(eval, jit_compile);
+        #[cfg(feature = "native_code_generation")]
+        {
+            self.jit_settings = jit_settings;
+        }
+    }
+
+    fn real_evaluator(&self, py: Python<'_>) -> &PooledEvaluator<f64> {
+        self.eval_real.get_or_init(py, || {
+            Arc::new(PooledEvaluator::new(
+                self.eval_complex.clone().map_coeff(&|x| x.re),
+            ))
+        })
+    }
+
+    fn evaluate_double_float(
+        &self,
+        py: Python<'_>,
         inputs: Vec<PythonMultiPrecisionFloat>,
     ) -> PyResult<Vec<PythonMultiPrecisionFloat>> {
         if self.rational_constants.iter().any(|c| !c.is_real()) {
@@ -825,39 +1082,35 @@ impl PythonExpressionEvaluator {
             ));
         }
 
-        if self.eval_double_float.is_none() {
-            self.eval_double_float = Some(
+        let eval = self.eval_double_float.get_or_init(py, || {
+            Arc::new(PooledEvaluator::new(
                 self.eval_complex
                     .set_coeff(&self.rational_constants)
                     .map_coeff(&|x| (&x.re).into()),
-            );
-        }
-
-        let eval = &mut self.eval_double_float.as_mut().unwrap();
+            ))
+        });
 
         let inputs = inputs
             .into_iter()
             .map(|x| x.0.to_double_float())
             .collect::<Vec<_>>();
         let mut out = vec![0f64.into(); self.eval_complex.get_output_len()];
-        eval.try_evaluate(&inputs, &mut out)
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+        eval.evaluate(&inputs, &mut out)?;
         Ok(out.into_iter().map(|x| Float::from(x).into()).collect())
     }
 
     fn evaluate_double_float_complex(
-        &mut self,
+        &self,
+        py: Python<'_>,
         inputs: Vec<PythonMultiPrecisionComplex>,
     ) -> PyResult<Vec<PythonMultiPrecisionComplex>> {
-        if self.eval_double_float_complex.is_none() {
-            self.eval_double_float_complex = Some(
+        let eval = self.eval_double_float_complex.get_or_init(py, || {
+            Arc::new(PooledEvaluator::new(
                 self.eval_complex
                     .set_coeff(&self.rational_constants)
                     .map_coeff(&|x| Complex::new((&x.re).into(), (&x.im).into())),
-            );
-        }
-
-        let eval = &mut self.eval_double_float_complex.as_mut().unwrap();
+            ))
+        });
 
         let inputs = inputs
             .into_iter()
@@ -865,8 +1118,7 @@ impl PythonExpressionEvaluator {
             .collect::<Vec<_>>();
         let mut out =
             vec![Complex::from(DoubleFloat::from(0.)); self.eval_complex.get_output_len()];
-        eval.try_evaluate(&inputs, &mut out)
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+        eval.evaluate(&inputs, &mut out)?;
         Ok(out
             .into_iter()
             .map(|x| {
@@ -874,6 +1126,127 @@ impl PythonExpressionEvaluator {
             })
             .collect())
     }
+
+    /// Export the evaluator to C++ while it is borrowed.
+    #[cfg(feature = "native_code_generation")]
+    fn export_cpp<T: CompiledNumber>(
+        slf: &Bound<'_, Self>,
+        filename: &str,
+        function_name: &str,
+        settings: ExportSettings,
+    ) -> PyResult<ExportedCode<T>> {
+        slf.try_borrow()?
+            .eval_complex
+            .export_cpp::<T>(filename, function_name, settings)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))
+    }
+
+    /// Return the real JIT evaluator, compiling it on first use, or `None` if JIT
+    /// compilation is disabled.
+    ///
+    /// The compilation runs with the GIL held, as mapping the coefficients clones the
+    /// external functions, which may hold Python callbacks. Threads that need the
+    /// evaluator in the meantime wait without the GIL.
+    #[cfg(feature = "native_code_generation")]
+    fn jit_real(&self, py: Python<'_>) -> PyResult<Option<&JITCompiledEvaluator<f64>>> {
+        if !self.jit_compile {
+            return Ok(None);
+        }
+        let eval = self.jit_real.get_or_try_init(py, || {
+            self.eval_complex
+                .clone()
+                .map_coeff(&|x| x.re)
+                .jit_compile(self.jit_settings.clone())
+                .map(Arc::new)
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))
+        })?;
+        Ok(Some(eval))
+    }
+
+    /// Return the complex JIT evaluator, compiling it on first use, or `None` if JIT
+    /// compilation is disabled. See [Self::jit_real].
+    #[cfg(feature = "native_code_generation")]
+    fn jit_complex(&self, py: Python<'_>) -> PyResult<Option<&JITCompiledEvaluator<Complex<f64>>>> {
+        if !self.jit_compile {
+            return Ok(None);
+        }
+        let eval = self.jit_complex.get_or_try_init(py, || {
+            self.eval_complex
+                .jit_compile(self.jit_settings.clone())
+                .map(Arc::new)
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))
+        })?;
+        Ok(Some(eval))
+    }
+
+    /// The number of scratches that the evaluator keeps for reuse.
+    fn pooled_scratch_count(&self, py: Python<'_>) -> usize {
+        self.complex_scratches.len()
+            + self
+                .eval_real
+                .get(py)
+                .map_or(0, |eval| eval.scratches.len())
+            + self
+                .eval_double_float
+                .get(py)
+                .map_or(0, |eval| eval.scratches.len())
+            + self
+                .eval_double_float_complex
+                .get(py)
+                .map_or(0, |eval| eval.scratches.len())
+            + self.eval_arb_prec.pooled_scratch_count()
+            + self.eval_arb_prec_complex.pooled_scratch_count()
+    }
+}
+
+/// Run `f` without the GIL if there is more than one input row. For a single
+/// row, releasing and reacquiring the GIL costs more than the evaluation.
+///
+/// Python callbacks that `f` reaches attach again by themselves. If `f` evaluates on
+/// this thread only and `callbacks` is set, as the evaluator may call registered
+/// functions, keep the GIL, see [detach_unless_callbacks].
+fn detach_for_batch<T: Send>(
+    py: Python<'_>,
+    n_inputs: usize,
+    callbacks: bool,
+    f: impl Send + FnOnce() -> T,
+) -> T {
+    if n_inputs > 1 {
+        detach_unless_callbacks(py, callbacks, f)
+    } else {
+        f()
+    }
+}
+
+/// Whether a batch evaluation with `eval` should keep the GIL, see [detach_for_batch].
+/// SymJIT evaluates a batch on worker threads if it is configured to use threads. The
+/// callbacks on those threads then need the GIL, so the batch must not hold it.
+#[cfg(feature = "native_code_generation")]
+fn jit_batch_keeps_gil<T>(eval: &JITCompiledEvaluator<T>) -> bool {
+    eval.calls_external_implementations() && !eval.batch_uses_threads()
+}
+
+/// Compile exported code and load the library without the GIL, as compilers can
+/// take a long time. Compiled code does not call back into Python.
+#[cfg(feature = "native_code_generation")]
+fn compile_and_load<T: CompiledNumber>(
+    py: Python<'_>,
+    code: ExportedCode<T>,
+    library_name: &str,
+    options: CompileOptions,
+    load: impl Send + FnOnce(CompiledCode<T>) -> Result<T::Evaluator, String>,
+) -> PyResult<T::Evaluator>
+where
+    ExportedCode<T>: Send,
+    T::Evaluator: Send,
+{
+    detach(py, move || {
+        let compiled = code
+            .compile(library_name, options)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Compilation error: {}", e)))?;
+        load(compiled)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Library loading error: {}", e)))
+    })
 }
 
 fn reshape_evaluator_inputs<T: Clone>(
@@ -951,47 +1324,25 @@ impl PythonExpressionEvaluator {
     ) -> PyResult<Self> {
         let eval = ExpressionEvaluator::from_instructions(&instructions.exported)
             .map_err(exceptions::PyValueError::new_err)?;
-        Ok(Self {
-            rational_constants: eval.get_constants().to_vec(),
-            eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-            eval_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_real: None,
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: None,
-            eval_double_float: None,
-            eval_double_float_complex: None,
-            eval_arb_prec: None,
-            eval_arb_prec_complex: None,
-            jit_compile: false,
-            #[cfg(feature = "native_code_generation")]
-            jit_settings: JITCompilationSettings::default(),
-        })
+        Ok(Self::new(eval, false))
     }
 
-    /// Copy the evaluator.
+    /// Copy the evaluator. The copy shares the JIT-compiled code. Copies are not needed
+    /// to evaluate from several threads, as an evaluator can be shared between threads.
     pub fn __copy__(&self) -> PythonExpressionEvaluator {
-        PythonExpressionEvaluator {
-            rational_constants: self.rational_constants.clone(),
-            eval_complex: self.eval_complex.clone(),
-            eval_real: self.eval_real.clone(),
-            #[cfg(feature = "native_code_generation")]
-            jit_real: self.jit_real.clone(),
-            #[cfg(feature = "native_code_generation")]
-            jit_complex: self.jit_complex.clone(),
-            eval_double_float: self.eval_double_float.clone(),
-            eval_double_float_complex: self.eval_double_float_complex.clone(),
-            eval_arb_prec: self.eval_arb_prec.clone(),
-            eval_arb_prec_complex: self.eval_arb_prec_complex.clone(),
-            jit_compile: self.jit_compile,
-            #[cfg(feature = "native_code_generation")]
-            jit_settings: self.jit_settings.clone(),
-        }
+        self.clone()
     }
 
     /// Deep copy the evaluator without serializing it.
     pub fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
         self.clone()
+    }
+
+    /// Return the number of evaluation buffers that the evaluator keeps for reuse
+    /// by later calls. This is at most the number of CPUs per number type.
+    #[gen_stub(skip)]
+    fn _pooled_scratch_count(&self, py: Python<'_>) -> usize {
+        self.pooled_scratch_count(py)
     }
 
     /// Set whether to use JIT compilation, optionally updating the JIT settings.
@@ -1018,8 +1369,8 @@ impl PythonExpressionEvaluator {
         #[cfg(feature = "native_code_generation")]
         {
             self.jit_compile = jit_compile;
-            self.jit_real = None;
-            self.jit_complex = None;
+            self.jit_real = PyOnceLock::new();
+            self.jit_complex = PyOnceLock::new();
 
             let mut jit_settings = self.jit_settings.clone();
 
@@ -1055,16 +1406,7 @@ impl PythonExpressionEvaluator {
             let bytes: &[u8] = evaluator.extract()?;
             let eval: ExpressionEvaluator<Complex<Rational>> = decode_saved_evaluator(bytes)?;
 
-            return Ok(PythonExpressionEvaluator {
-                rational_constants: eval.get_constants().to_vec(),
-                eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-                eval_real: None,
-                eval_double_float: None,
-                eval_double_float_complex: None,
-                eval_arb_prec: None,
-                eval_arb_prec_complex: None,
-                jit_compile: false,
-            });
+            return Ok(PythonExpressionEvaluator::new(eval, false));
         }
 
         #[cfg(feature = "native_code_generation")]
@@ -1080,19 +1422,16 @@ impl PythonExpressionEvaluator {
             let (jit_compile, jit_settings, eval, jit_real, jit_complex): SavedEvaluator =
                 decode_saved_evaluator(bytes)?;
 
-            Ok(PythonExpressionEvaluator {
-                rational_constants: eval.get_constants().to_vec(),
-                eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
-                eval_real: None,
-                jit_real,
-                jit_complex,
-                eval_double_float: None,
-                eval_double_float_complex: None,
-                eval_arb_prec: None,
-                eval_arb_prec_complex: None,
-                jit_compile,
-                jit_settings,
-            })
+            let py = _cls.py();
+            let mut loaded = PythonExpressionEvaluator::new(eval, jit_compile);
+            loaded.jit_settings = jit_settings;
+            if let Some(jit_real) = jit_real {
+                let _ = loaded.jit_real.set(py, Arc::new(jit_real));
+            }
+            if let Some(jit_complex) = jit_complex {
+                let _ = loaded.jit_complex.set(py, Arc::new(jit_complex));
+            }
+            Ok(loaded)
         }
     }
 
@@ -1111,18 +1450,18 @@ impl PythonExpressionEvaluator {
                 self.jit_compile,
                 &self.jit_settings,
                 evaluator,
-                &self.jit_real,
-                &self.jit_complex,
+                self.jit_real.get(py),
+                self.jit_complex.get(py),
             ),
             include_state
                 || self
                     .jit_real
-                    .as_ref()
-                    .is_some_and(JITCompiledEvaluator::uses_symbolic_state)
+                    .get(py)
+                    .is_some_and(|jit| jit.uses_symbolic_state())
                 || self
                     .jit_complex
-                    .as_ref()
-                    .is_some_and(JITCompiledEvaluator::uses_symbolic_state),
+                    .get(py)
+                    .is_some_and(|jit| jit.uses_symbolic_state()),
         )?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -1143,7 +1482,7 @@ impl PythonExpressionEvaluator {
         }
 
         if complex {
-            let evaluator = self.jit_complex.as_ref().ok_or_else(|| {
+            let evaluator = self.jit_complex.get(py).ok_or_else(|| {
                 exceptions::PyRuntimeError::new_err(
                     "Cannot export a SymJIT application because the JIT payload has not been compiled. Call evaluate_complex() once before exporting it.",
                 )
@@ -1155,7 +1494,7 @@ impl PythonExpressionEvaluator {
             }
             Ok(PyBytes::new(py, evaluator.as_bytes()))
         } else {
-            let evaluator = self.jit_real.as_ref().ok_or_else(|| {
+            let evaluator = self.jit_real.get(py).ok_or_else(|| {
                 exceptions::PyRuntimeError::new_err(
                     "Cannot export a SymJIT application because the JIT payload has not been compiled. Call evaluate_double() once before exporting it.",
                 )
@@ -1260,17 +1599,7 @@ impl PythonExpressionEvaluator {
             exceptions::PyValueError::new_err(format!("Could not merge evaluators: {e}",))
         })?;
 
-        self.rational_constants = r.get_constants().to_vec();
-        self.eval_complex = r.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64()));
-        self.eval_real = None;
-        #[cfg(feature = "native_code_generation")]
-        {
-            self.jit_real = None;
-            self.jit_complex = None;
-        }
-        self.eval_arb_prec = None;
-        self.eval_arb_prec_complex = None;
-
+        self.replace_evaluator(r);
         Ok(())
     }
 
@@ -1300,7 +1629,7 @@ impl PythonExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -1314,53 +1643,32 @@ impl PythonExpressionEvaluator {
             ));
         }
 
-        #[cfg(feature = "native_code_generation")]
-        let use_jit = self.jit_compile;
-        #[cfg(not(feature = "native_code_generation"))]
-        let use_jit = false;
+        let input_len = self.eval_complex.get_input_len();
+        let output_len = self.eval_complex.get_output_len();
 
         #[cfg(feature = "native_code_generation")]
-        if use_jit && self.jit_real.is_none() {
-            let real_eval = self.eval_complex.clone().map_coeff(&|x| x.re);
+        if let Some(eval) = self.jit_real(py)? {
+            let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
-            self.jit_real = Some(
-                real_eval
-                    .jit_compile(self.jit_settings.clone())
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
-            );
-        }
-
-        if !use_jit && self.eval_real.is_none() {
-            self.eval_real = Some(self.eval_complex.clone().map_coeff(&|x| x.re));
-        }
-
-        let arr = reshape_evaluator_inputs(
-            CowArray::from(inputs.as_array()),
-            self.eval_complex.get_input_len(),
-        )?;
-
-        let n_inputs = arr.shape()[0];
-        let arr = if use_jit && n_inputs > 1 && !arr.is_standard_layout() {
-            CowArray::from(arr.as_standard_layout().into_owned())
-        } else {
-            arr
-        };
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval_complex.get_output_len()][..]);
-
-        #[cfg(feature = "native_code_generation")]
-        if use_jit {
-            let eval = self.jit_real.as_mut().unwrap();
+            let n_inputs = arr.shape()[0];
+            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
+                CowArray::from(arr.as_standard_layout().into_owned())
+            } else {
+                arr
+            };
+            let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
             if n_inputs > 1 {
-                eval.batch_evaluate(
-                    arr.as_slice().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert input to slice")
-                    })?,
-                    out.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                    n_inputs,
-                );
+                let args = arr.as_slice().ok_or_else(|| {
+                    exceptions::PyValueError::new_err("Failed to convert input to slice")
+                })?;
+                let out_slice = out.as_slice_mut().ok_or_else(|| {
+                    exceptions::PyValueError::new_err("Failed to convert output to slice")
+                })?;
+                // Python eval callbacks attach again, also from SymJIT worker threads.
+                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    eval.batch_evaluate(args, out_slice, n_inputs)
+                });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     eval.evaluate(
@@ -1376,18 +1684,35 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        let eval = self.eval_real.as_mut().unwrap();
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            eval.try_evaluate(
-                i.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                o.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            )
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
-        }
+        let eval = self.real_evaluator(py);
+        let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
+
+        let n_inputs = arr.shape()[0];
+        let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
+
+        let callbacks = eval.evaluator.calls_external_implementations();
+        detach_for_batch(py, n_inputs, callbacks, || {
+            eval.with_scratch(|scratch| -> PyResult<()> {
+                for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                    eval.evaluator
+                        .try_evaluate_with(
+                            scratch,
+                            i.as_slice().ok_or_else(|| {
+                                exceptions::PyValueError::new_err(
+                                    "Failed to convert input to slice",
+                                )
+                            })?,
+                            o.as_slice_mut().ok_or_else(|| {
+                                exceptions::PyValueError::new_err(
+                                    "Failed to convert output to slice",
+                                )
+                            })?,
+                        )
+                        .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+                }
+                Ok(())
+            })
+        })?;
 
         inputs.output(out, py)
     }
@@ -1413,13 +1738,14 @@ impl PythonExpressionEvaluator {
     ///     The input values or batches to evaluate.
     /// decimal_digit_precision: int
     ///     Positive decimal precision. Invalid precision or input counts raise ValueError.
-    fn evaluate_with_prec<'py>(
-        &mut self,
+    fn evaluate_with_prec(
+        &self,
         inputs: Vec<PythonMultiPrecisionFloat>,
         decimal_digit_precision: u32,
+        py: Python<'_>,
     ) -> PyResult<Vec<PythonMultiPrecisionFloat>> {
         if decimal_digit_precision == 32 {
-            return self.evaluate_double_float(inputs);
+            return self.evaluate_double_float(py, inputs);
         }
 
         let prec = Float::decimal_digits_to_bits(decimal_digit_precision as f64)
@@ -1431,25 +1757,15 @@ impl PythonExpressionEvaluator {
             ));
         }
 
-        if self
-            .eval_arb_prec
-            .as_ref()
-            .is_none_or(|(cached_prec, _)| *cached_prec != prec)
-        {
-            self.eval_arb_prec = Some((
-                prec,
-                self.eval_complex
-                    .set_coeff(&self.rational_constants)
-                    .map_coeff_with_prec(&|x| x.re.to_multi_prec_float(prec), prec),
-            ));
-        }
-
-        let eval = &mut self.eval_arb_prec.as_mut().unwrap().1;
+        let eval = self.eval_arb_prec.get_or_build(prec, || {
+            self.eval_complex
+                .set_coeff(&self.rational_constants)
+                .map_coeff_with_prec(&|x| x.re.to_multi_prec_float(prec), prec)
+        });
 
         let inputs = inputs.into_iter().map(|x| x.0).collect::<Vec<_>>();
         let mut out = vec![Float::with_val(prec, 0); self.eval_complex.get_output_len()];
-        eval.try_evaluate(&inputs, &mut out)
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+        eval.evaluate(&inputs, &mut out)?;
         Ok(out.into_iter().map(|x| x.into()).collect())
     }
 
@@ -1480,7 +1796,7 @@ impl PythonExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate_complex<'py>(
-        &mut self,
+        &self,
         py: Python<'py>,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
@@ -1488,36 +1804,20 @@ impl PythonExpressionEvaluator {
         ))]
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        #[cfg(feature = "native_code_generation")]
-        if self.jit_compile && self.jit_complex.is_none() {
-            self.jit_complex = Some(
-                self.eval_complex
-                    .jit_compile(self.jit_settings.clone())
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
-            );
-        }
-
-        let arr = reshape_evaluator_inputs(
-            CowArray::from(inputs.as_array()),
-            self.eval_complex.get_input_len(),
-        )?;
-
-        let n_inputs = arr.shape()[0];
-        #[cfg(feature = "native_code_generation")]
-        let use_jit = self.jit_compile;
-        #[cfg(not(feature = "native_code_generation"))]
-        let use_jit = false;
-
-        let arr = if use_jit && n_inputs > 1 && !arr.is_standard_layout() {
-            CowArray::from(arr.as_standard_layout().into_owned())
-        } else {
-            arr
-        };
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval_complex.get_output_len()][..]);
+        let input_len = self.eval_complex.get_input_len();
+        let output_len = self.eval_complex.get_output_len();
 
         #[cfg(feature = "native_code_generation")]
-        if use_jit {
-            let eval = self.jit_complex.as_mut().unwrap();
+        if let Some(eval) = self.jit_complex(py)? {
+            let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
+
+            let n_inputs = arr.shape()[0];
+            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
+                CowArray::from(arr.as_standard_layout().into_owned())
+            } else {
+                arr
+            };
+            let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
             if n_inputs > 1 {
                 let sc = unsafe {
@@ -1535,7 +1835,10 @@ impl PythonExpressionEvaluator {
                     )
                 };
 
-                eval.batch_evaluate(sc, os, n_inputs);
+                // Python eval callbacks attach again, also from SymJIT worker threads.
+                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    eval.batch_evaluate(sc, os, n_inputs)
+                });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
                     let sc = unsafe {
@@ -1563,24 +1866,47 @@ impl PythonExpressionEvaluator {
             return inputs.output(out, py);
         }
 
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            let sc = unsafe {
-                std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
-                    || exceptions::PyValueError::new_err("Failed to convert input to slice"),
-                )?)
-            };
-            let os = unsafe {
-                std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
-                    o.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                )
-            };
+        let eval = &self.eval_complex;
+        let scratches = &self.complex_scratches;
+        let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
-            self.eval_complex
-                .try_evaluate(sc, os)
-                .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
-        }
+        let n_inputs = arr.shape()[0];
+        let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
+
+        let callbacks = eval.calls_external_implementations();
+        detach_for_batch(py, n_inputs, callbacks, || {
+            scratches.with(
+                || eval.new_scratch(),
+                |scratch| -> PyResult<()> {
+                    for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                        let sc = unsafe {
+                            std::mem::transmute::<&[Complex64], &[Complex<f64>]>(
+                                i.as_slice().ok_or_else(|| {
+                                    exceptions::PyValueError::new_err(
+                                        "Failed to convert input to slice",
+                                    )
+                                })?,
+                            )
+                        };
+                        let os = unsafe {
+                            std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
+                                o.as_slice_mut().ok_or_else(|| {
+                                    exceptions::PyValueError::new_err(
+                                        "Failed to convert output to slice",
+                                    )
+                                })?,
+                            )
+                        };
+
+                        eval.try_evaluate_with(scratch, sc, os).map_err(|error| {
+                            exceptions::PyValueError::new_err(error.to_string())
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+
         inputs.output(out, py)
     }
 
@@ -1606,49 +1932,39 @@ impl PythonExpressionEvaluator {
     ///     The input values or batches to evaluate.
     /// decimal_digit_precision: int
     ///     Positive decimal precision. Invalid precision or input counts raise ValueError.
-    fn evaluate_complex_with_prec<'py>(
-        &mut self,
+    fn evaluate_complex_with_prec(
+        &self,
         inputs: Vec<PythonMultiPrecisionComplex>,
         decimal_digit_precision: u32,
+        py: Python<'_>,
     ) -> PyResult<Vec<PythonMultiPrecisionComplex>> {
         if decimal_digit_precision == 32 {
-            return self.evaluate_double_float_complex(inputs);
+            return self.evaluate_double_float_complex(py, inputs);
         }
 
         let prec = Float::decimal_digits_to_bits(decimal_digit_precision as f64)
             .map_err(exceptions::PyValueError::new_err)?;
 
-        if self
-            .eval_arb_prec_complex
-            .as_ref()
-            .is_none_or(|(cached_prec, _)| *cached_prec != prec)
-        {
-            // build a new arb prec evaluator with the desired precision
-            self.eval_arb_prec_complex = Some((
-                prec,
-                self.eval_complex
-                    .set_coeff(&self.rational_constants)
-                    .map_coeff_with_prec(
-                        &|x| {
-                            Complex::new(
-                                x.re.to_multi_prec_float(prec),
-                                x.im.to_multi_prec_float(prec),
-                            )
-                        },
-                        prec,
-                    ),
-            ));
-        }
-
-        let eval = &mut self.eval_arb_prec_complex.as_mut().unwrap().1;
+        let eval = self.eval_arb_prec_complex.get_or_build(prec, || {
+            self.eval_complex
+                .set_coeff(&self.rational_constants)
+                .map_coeff_with_prec(
+                    &|x| {
+                        Complex::new(
+                            x.re.to_multi_prec_float(prec),
+                            x.im.to_multi_prec_float(prec),
+                        )
+                    },
+                    prec,
+                )
+        });
 
         let inputs = inputs.into_iter().map(|x| x.0).collect::<Vec<_>>();
         let mut out = vec![
             Complex::new(Float::with_val(prec, 0), Float::with_val(prec, 0));
             self.eval_complex.get_output_len()
         ];
-        eval.try_evaluate(&inputs, &mut out)
-            .map_err(|error| exceptions::PyValueError::new_err(error.to_string()))?;
+        eval.evaluate(&inputs, &mut out)?;
         Ok(out.into_iter().map(PythonMultiPrecisionComplex).collect())
     }
 
@@ -1702,17 +2018,7 @@ impl PythonExpressionEvaluator {
                 exceptions::PyValueError::new_err(format!("Could not dualize evaluator: {}", e))
             })?;
 
-        self.rational_constants = r.get_constants().to_vec();
-        self.eval_complex = r.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64()));
-        self.eval_real = None;
-        #[cfg(feature = "native_code_generation")]
-        {
-            self.jit_real = None;
-            self.jit_complex = None;
-        }
-        self.eval_arb_prec = None;
-        self.eval_arb_prec_complex = None;
-
+        self.replace_evaluator(r);
         Ok(())
     }
 
@@ -1752,8 +2058,9 @@ impl PythonExpressionEvaluator {
     ) -> PyResult<()> {
         #[cfg(feature = "native_code_generation")]
         {
-            self.jit_complex = None; // force a recompilation
+            self.jit_complex = PyOnceLock::new(); // force a recompilation
         }
+        self.complex_scratches = ScratchPool::new();
         let mut settings = ComplexEvaluatorSettings::new(sqrt_real, log_real, powf_real, verbose);
         if real_if_args_real {
             settings = settings.real_if_args_real();
@@ -1814,7 +2121,7 @@ impl PythonExpressionEvaluator {
         cuda_block_size = 512
     ))]
     fn compile(
-        &self,
+        slf: &Bound<'_, Self>,
         function_name: &str,
         filename: &str,
         library_name: &str,
@@ -1873,156 +2180,65 @@ impl PythonExpressionEvaluator {
             }
         };
 
+        let settings = ExportSettings {
+            include_header: true,
+            inline_asm,
+            custom_header,
+            ..Default::default()
+        };
+        let cuda_settings = CudaLoadSettings {
+            number_of_evaluations: cuda_number_of_evaluations,
+            block_size: cuda_block_size,
+        };
+
         match number_type {
-            "real" => PythonCompiledRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<f64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "real" => PythonCompiledRealExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<f64>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load(),
+            )?)
             .into_py_any(py),
-            "complex" => PythonCompiledComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<Complex<f64>>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "complex" => PythonCompiledComplexExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<Complex<f64>>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load(),
+            )?)
             .into_py_any(py),
-            "real_4x" => PythonCompiledSimdRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<wide::f64x4>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "real_4x" => PythonCompiledSimdRealExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<wide::f64x4>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load(),
+            )?)
             .into_py_any(py),
-            "complex_4x" => PythonCompiledSimdComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<Complex<wide::f64x4>>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "complex_4x" => PythonCompiledSimdComplexExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<Complex<wide::f64x4>>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load(),
+            )?)
             .into_py_any(py),
-            "cuda_real" => PythonCompiledCudaRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<CudaRealf64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load_with_settings(CudaLoadSettings {
-                        number_of_evaluations: cuda_number_of_evaluations,
-                        block_size: cuda_block_size,
-                    })
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "cuda_real" => PythonCompiledCudaRealExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<CudaRealf64>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load_with_settings(cuda_settings),
+            )?)
             .into_py_any(py),
-            "cuda_complex" => PythonCompiledCudaComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<CudaComplexf64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load_with_settings(CudaLoadSettings {
-                        number_of_evaluations: cuda_number_of_evaluations,
-                        block_size: cuda_block_size,
-                    })
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
-            }
+            "cuda_complex" => PythonCompiledCudaComplexExpressionEvaluator::new(compile_and_load(
+                py,
+                Self::export_cpp::<CudaComplexf64>(slf, filename, function_name, settings)?,
+                library_name,
+                options,
+                |code| code.load_with_settings(cuda_settings),
+            )?)
             .into_py_any(py),
             _ => Err(exceptions::PyValueError::new_err(format!(
                 "Invalid number type {} specified.",
@@ -2691,6 +2907,11 @@ cuda_block_size: int | None
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads: several threads can call `evaluate` on
+/// the same evaluator at the same time, without making copies. Each call takes its own
+/// evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+/// is shared. `evaluate` releases the GIL while it evaluates a batch.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2700,7 +2921,18 @@ cuda_block_size: int | None
 )]
 #[derive(Clone)]
 pub struct PythonCompiledRealExpressionEvaluator {
-    pub eval: CompiledRealEvaluator,
+    pub eval: Arc<CompiledRealEvaluator>,
+    scratches: ScratchPool<CompiledEvaluatorScratch<f64>>,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledRealExpressionEvaluator {
+    fn new(eval: CompiledRealEvaluator) -> Self {
+        Self {
+            eval: Arc::new(eval),
+            scratches: ScratchPool::new(),
+        }
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -2711,10 +2943,28 @@ impl PythonCompiledRealExpressionEvaluator {
     /// Load a compiled library, previously generated with `Evaluator.compile`.
     #[classmethod]
     fn load(_cls: &Bound<'_, PyType>, filename: &str, function_name: &str) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledRealEvaluator::load(filename, function_name)
+        Ok(Self::new(
+            CompiledRealEvaluator::load(filename, function_name)
                 .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library. Copies are not needed
+    /// to evaluate from several threads, as an evaluator can be shared between threads.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    /// Return the number of evaluation buffers that the evaluator keeps for reuse
+    /// by later calls. This is at most the number of CPUs.
+    #[gen_stub(skip)]
+    fn _pooled_scratch_count(&self) -> usize {
+        self.scratches.len()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -2725,7 +2975,7 @@ impl PythonCompiledRealExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2738,22 +2988,41 @@ impl PythonCompiledRealExpressionEvaluator {
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            self.eval.evaluate(
-                i.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                o.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            );
-        }
+        let eval = &*self.eval;
+        detach_for_batch(py, n_inputs, false, || {
+            self.scratches.with(
+                || eval.new_scratch(),
+                |scratch| -> PyResult<()> {
+                    for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                        eval.evaluate_with(
+                            scratch,
+                            i.as_slice().ok_or_else(|| {
+                                exceptions::PyValueError::new_err(
+                                    "Failed to convert input to slice",
+                                )
+                            })?,
+                            o.as_slice_mut().ok_or_else(|| {
+                                exceptions::PyValueError::new_err(
+                                    "Failed to convert output to slice",
+                                )
+                            })?,
+                        );
+                    }
+                    Ok(())
+                },
+            )
+        })?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads: several threads can call `evaluate` on
+/// the same evaluator at the same time, without making copies. Each call takes its own
+/// evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+/// is shared. `evaluate` releases the GIL while it evaluates a batch.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2763,7 +3032,18 @@ impl PythonCompiledRealExpressionEvaluator {
 )]
 #[derive(Clone)]
 pub struct PythonCompiledSimdRealExpressionEvaluator {
-    pub eval: CompiledSimdRealEvaluator,
+    pub eval: Arc<CompiledSimdRealEvaluator>,
+    scratches: ScratchPool<CompiledEvaluatorScratch<wide::f64x4>>,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledSimdRealExpressionEvaluator {
+    fn new(eval: CompiledSimdRealEvaluator) -> Self {
+        Self {
+            eval: Arc::new(eval),
+            scratches: ScratchPool::new(),
+        }
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -2774,10 +3054,28 @@ impl PythonCompiledSimdRealExpressionEvaluator {
     /// Load a compiled library, previously generated with `Evaluator.compile`.
     #[classmethod]
     fn load(_cls: &Bound<'_, PyType>, filename: &str, function_name: &str) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledSimdRealEvaluator::load(filename, function_name)
+        Ok(Self::new(
+            CompiledSimdRealEvaluator::load(filename, function_name)
                 .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library. Copies are not needed
+    /// to evaluate from several threads, as an evaluator can be shared between threads.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    /// Return the number of evaluation buffers that the evaluator keeps for reuse
+    /// by later calls. This is at most the number of CPUs.
+    #[gen_stub(skip)]
+    fn _pooled_scratch_count(&self) -> usize {
+        self.scratches.len()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -2788,7 +3086,7 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2802,23 +3100,31 @@ impl PythonCompiledSimdRealExpressionEvaluator {
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
 
-        self.eval
-            .evaluate_batch(
-                n_inputs,
-                arr.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                out.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
+        let args = arr
+            .as_slice()
+            .ok_or_else(|| exceptions::PyValueError::new_err("Failed to convert input to slice"))?;
+        let out_slice = out.as_slice_mut().ok_or_else(|| {
+            exceptions::PyValueError::new_err("Failed to convert output to slice")
+        })?;
+        let eval = &*self.eval;
+        detach_for_batch(py, n_inputs, false, || {
+            self.scratches.with(
+                || eval.new_scratch(),
+                |scratch| eval.evaluate_batch_with(scratch, n_inputs, args, out_slice),
             )
-            .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads. `evaluate` releases the GIL while it
+/// evaluates, but calls on the same evaluator run one at a time, as they use the device
+/// buffers of the evaluator. A copy made with `copy.copy` has its own device buffers, so
+/// that threads with their own copy can launch evaluations concurrently.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2826,9 +3132,39 @@ impl PythonCompiledSimdRealExpressionEvaluator {
     name = "CompiledCudaRealEvaluator",
     module = "symbolica.core"
 )]
-#[derive(Clone)]
 pub struct PythonCompiledCudaRealExpressionEvaluator {
-    pub eval: CompiledCudaRealEvaluator,
+    // CUDA evaluations of one evaluator share its device buffers, so they run one at a
+    // time. The lock is only taken without the GIL, see `evaluate`.
+    eval: Mutex<CompiledCudaRealEvaluator>,
+    input_len: usize,
+    output_len: usize,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledCudaRealExpressionEvaluator {
+    fn new(eval: CompiledCudaRealEvaluator) -> Self {
+        Self {
+            input_len: eval.get_input_len(),
+            output_len: eval.get_output_len(),
+            eval: Mutex::new(eval),
+        }
+    }
+}
+
+#[cfg(feature = "native_code_generation")]
+impl Clone for PythonCompiledCudaRealExpressionEvaluator {
+    /// Copy the evaluator. The copy shares the loaded library but allocates its own
+    /// device buffers.
+    fn clone(&self) -> Self {
+        // Wait without the GIL for an evaluation of another thread to finish.
+        Python::attach(|py| {
+            let eval = self
+                .eval
+                .lock_py_attached(py)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::new(eval.clone())
+        })
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -2847,8 +3183,8 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         number_of_evaluations: usize,
         block_size: usize,
     ) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledCudaRealEvaluator::load_with_settings(
+        Ok(Self::new(
+            CompiledCudaRealEvaluator::load_with_settings(
                 filename,
                 function_name,
                 CudaLoadSettings {
@@ -2857,7 +3193,19 @@ impl PythonCompiledCudaRealExpressionEvaluator {
                 },
             )
             .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own device
+    /// buffers, so that threads with their own copy can evaluate concurrently.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own device
+    /// buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -2868,7 +3216,7 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2876,28 +3224,36 @@ impl PythonCompiledCudaRealExpressionEvaluator {
         inputs: EvaluationInput<'py, f64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+        let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.input_len)?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, self.output_len][..]);
 
-        self.eval
-            .evaluate(
-                arr.as_slice().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert input to slice")
-                })?,
-                out.as_slice_mut().ok_or_else(|| {
-                    exceptions::PyValueError::new_err("Failed to convert output to slice")
-                })?,
-            )
-            .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
+        let args = arr
+            .as_slice()
+            .ok_or_else(|| exceptions::PyValueError::new_err("Failed to convert input to slice"))?;
+        let out_slice = out.as_slice_mut().ok_or_else(|| {
+            exceptions::PyValueError::new_err("Failed to convert output to slice")
+        })?;
+        // Take the lock without the GIL, as another thread may hold it for a long time.
+        detach(py, || {
+            self.eval
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evaluate(args, out_slice)
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads. `evaluate` releases the GIL while it
+/// evaluates, but calls on the same evaluator run one at a time, as they use the device
+/// buffers of the evaluator. A copy made with `copy.copy` has its own device buffers, so
+/// that threads with their own copy can launch evaluations concurrently.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2905,9 +3261,39 @@ impl PythonCompiledCudaRealExpressionEvaluator {
     name = "CompiledCudaComplexEvaluator",
     module = "symbolica.core"
 )]
-#[derive(Clone)]
 pub struct PythonCompiledCudaComplexExpressionEvaluator {
-    pub eval: CompiledCudaComplexEvaluator,
+    // CUDA evaluations of one evaluator share its device buffers, so they run one at a
+    // time. The lock is only taken without the GIL, see `evaluate`.
+    eval: Mutex<CompiledCudaComplexEvaluator>,
+    input_len: usize,
+    output_len: usize,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledCudaComplexExpressionEvaluator {
+    fn new(eval: CompiledCudaComplexEvaluator) -> Self {
+        Self {
+            input_len: eval.get_input_len(),
+            output_len: eval.get_output_len(),
+            eval: Mutex::new(eval),
+        }
+    }
+}
+
+#[cfg(feature = "native_code_generation")]
+impl Clone for PythonCompiledCudaComplexExpressionEvaluator {
+    /// Copy the evaluator. The copy shares the loaded library but allocates its own
+    /// device buffers.
+    fn clone(&self) -> Self {
+        // Wait without the GIL for an evaluation of another thread to finish.
+        Python::attach(|py| {
+            let eval = self
+                .eval
+                .lock_py_attached(py)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::new(eval.clone())
+        })
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -2926,8 +3312,8 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         number_of_evaluations: usize,
         block_size: usize,
     ) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledCudaComplexEvaluator::load_with_settings(
+        Ok(Self::new(
+            CompiledCudaComplexEvaluator::load_with_settings(
                 filename,
                 function_name,
                 CudaLoadSettings {
@@ -2936,7 +3322,19 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
                 },
             )
             .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own device
+    /// buffers, so that threads with their own copy can evaluate concurrently.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library but has its own device
+    /// buffers.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -2947,7 +3345,7 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -2955,11 +3353,10 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
         inputs: EvaluationInput<'py, Complex64, IxDyn>,
         py: Python<'py>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let arr =
-            reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.eval.get_input_len())?;
+        let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), self.input_len)?;
 
         let n_inputs = arr.shape()[0];
-        let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
+        let mut out = ArrayD::zeros(&[n_inputs, self.output_len][..]);
 
         let sc = unsafe {
             std::mem::transmute::<&[Complex64], &[Complex<f64>]>(arr.as_slice().ok_or_else(
@@ -2974,15 +3371,25 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
             )
         };
 
-        self.eval
-            .evaluate(sc, os)
-            .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
+        // Take the lock without the GIL, as another thread may hold it for a long time.
+        detach(py, || {
+            self.eval
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evaluate(sc, os)
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(format!("Evaluation error: {}", e)))?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads: several threads can call `evaluate` on
+/// the same evaluator at the same time, without making copies. Each call takes its own
+/// evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+/// is shared. `evaluate` releases the GIL while it evaluates a batch.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -2992,7 +3399,18 @@ impl PythonCompiledCudaComplexExpressionEvaluator {
 )]
 #[derive(Clone)]
 pub struct PythonCompiledComplexExpressionEvaluator {
-    pub eval: CompiledComplexEvaluator,
+    pub eval: Arc<CompiledComplexEvaluator>,
+    scratches: ScratchPool<CompiledEvaluatorScratch<Complex<f64>>>,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledComplexExpressionEvaluator {
+    fn new(eval: CompiledComplexEvaluator) -> Self {
+        Self {
+            eval: Arc::new(eval),
+            scratches: ScratchPool::new(),
+        }
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -3003,10 +3421,28 @@ impl PythonCompiledComplexExpressionEvaluator {
     /// Load a compiled library, previously generated with `Evaluator.compile`.
     #[classmethod]
     fn load(_cls: &Bound<'_, PyType>, filename: &str, function_name: &str) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledComplexEvaluator::load(filename, function_name)
+        Ok(Self::new(
+            CompiledComplexEvaluator::load(filename, function_name)
                 .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library. Copies are not needed
+    /// to evaluate from several threads, as an evaluator can be shared between threads.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    /// Return the number of evaluation buffers that the evaluator keeps for reuse
+    /// by later calls. This is at most the number of CPUs.
+    #[gen_stub(skip)]
+    fn _pooled_scratch_count(&self) -> usize {
+        self.scratches.len()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -3017,7 +3453,7 @@ impl PythonCompiledComplexExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3030,28 +3466,48 @@ impl PythonCompiledComplexExpressionEvaluator {
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, self.eval.get_output_len()][..]);
-        for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-            let sc = unsafe {
-                std::mem::transmute::<&[Complex64], &[Complex<f64>]>(i.as_slice().ok_or_else(
-                    || exceptions::PyValueError::new_err("Failed to convert input to slice"),
-                )?)
-            };
-            let os = unsafe {
-                std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
-                    o.as_slice_mut().ok_or_else(|| {
-                        exceptions::PyValueError::new_err("Failed to convert output to slice")
-                    })?,
-                )
-            };
+        let eval = &*self.eval;
+        detach_for_batch(py, n_inputs, false, || {
+            self.scratches.with(
+                || eval.new_scratch(),
+                |scratch| -> PyResult<()> {
+                    for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
+                        let sc = unsafe {
+                            std::mem::transmute::<&[Complex64], &[Complex<f64>]>(
+                                i.as_slice().ok_or_else(|| {
+                                    exceptions::PyValueError::new_err(
+                                        "Failed to convert input to slice",
+                                    )
+                                })?,
+                            )
+                        };
+                        let os = unsafe {
+                            std::mem::transmute::<&mut [Complex64], &mut [Complex<f64>]>(
+                                o.as_slice_mut().ok_or_else(|| {
+                                    exceptions::PyValueError::new_err(
+                                        "Failed to convert output to slice",
+                                    )
+                                })?,
+                            )
+                        };
 
-            self.eval.evaluate(sc, os);
-        }
+                        eval.evaluate_with(scratch, sc, os);
+                    }
+                    Ok(())
+                },
+            )
+        })?;
 
         inputs.output(out, py)
     }
 }
 
 /// A compiled and optimized evaluator for expressions.
+///
+/// An evaluator can be shared between threads: several threads can call `evaluate` on
+/// the same evaluator at the same time, without making copies. Each call takes its own
+/// evaluation buffer from a small pool that the evaluator keeps, while the loaded library
+/// is shared. `evaluate` releases the GIL while it evaluates a batch.
 #[cfg(feature = "native_code_generation")]
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -3061,7 +3517,18 @@ impl PythonCompiledComplexExpressionEvaluator {
 )]
 #[derive(Clone)]
 pub struct PythonCompiledSimdComplexExpressionEvaluator {
-    pub eval: CompiledSimdComplexEvaluator,
+    pub eval: Arc<CompiledSimdComplexEvaluator>,
+    scratches: ScratchPool<CompiledEvaluatorScratch<Complex<wide::f64x4>>>,
+}
+
+#[cfg(feature = "native_code_generation")]
+impl PythonCompiledSimdComplexExpressionEvaluator {
+    fn new(eval: CompiledSimdComplexEvaluator) -> Self {
+        Self {
+            eval: Arc::new(eval),
+            scratches: ScratchPool::new(),
+        }
+    }
 }
 
 #[cfg(feature = "native_code_generation")]
@@ -3072,10 +3539,28 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
     /// Load a compiled library, previously generated with `Evaluator.compile`.
     #[classmethod]
     fn load(_cls: &Bound<'_, PyType>, filename: &str, function_name: &str) -> PyResult<Self> {
-        Ok(Self {
-            eval: CompiledSimdComplexEvaluator::load(filename, function_name)
+        Ok(Self::new(
+            CompiledSimdComplexEvaluator::load(filename, function_name)
                 .map_err(|e| exceptions::PyValueError::new_err(format!("Load error: {}", e)))?,
-        })
+        ))
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library. Copies are not needed
+    /// to evaluate from several threads, as an evaluator can be shared between threads.
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    /// Copy the evaluator. The copy shares the loaded library.
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    /// Return the number of evaluation buffers that the evaluator keeps for reuse
+    /// by later calls. This is at most the number of CPUs.
+    #[gen_stub(skip)]
+    fn _pooled_scratch_count(&self) -> usize {
+        self.scratches.len()
     }
 
     /// Evaluate the expression for multiple inputs and return the results.
@@ -3086,7 +3571,7 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
         imports = ("numpy.typing", "numpy")
     ))]
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -3113,9 +3598,14 @@ impl PythonCompiledSimdComplexExpressionEvaluator {
             )
         };
 
-        self.eval
-            .evaluate_batch(n_inputs, sc, os)
-            .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
+        let eval = &*self.eval;
+        detach_for_batch(py, n_inputs, false, || {
+            self.scratches.with(
+                || eval.new_scratch(),
+                |scratch| eval.evaluate_batch_with(scratch, n_inputs, sc, os),
+            )
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(format!("Batch error: {}", e)))?;
 
         inputs.output(out, py)
     }

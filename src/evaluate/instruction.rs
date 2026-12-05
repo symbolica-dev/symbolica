@@ -412,6 +412,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             result_indices: outputs.into_iter().map(index).collect(),
             external_fns,
             settings,
+            function_stacks: FunctionStacks::new(),
         }
     }
 }

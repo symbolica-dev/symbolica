@@ -13,6 +13,99 @@ pub struct ExpressionEvaluator<T> {
     pub(super) result_indices: Vec<usize>,
     pub(super) external_fns: Vec<ExternalFunctionContainer<T>>,
     pub(super) settings: OptimizationSettings,
+    pub(super) function_stacks: FunctionStacks<T>,
+}
+
+/// The working stacks of the functions an evaluator calls, one per entry of its
+/// `external_fns`: the reusable stack of a function body, or the argument buffer
+/// of a callback. They are allocated on first use and grown when they are too
+/// small, so that a stale or foreign set of stacks is still safe to use. They are
+/// never shared or serialized, and clones start empty.
+pub(super) struct FunctionStacks<T>(Vec<Vec<T>>);
+
+impl<T> FunctionStacks<T> {
+    pub(super) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    /// Return one stack per function, adding empty stacks if there are too few.
+    #[inline]
+    fn for_functions(&mut self, function_count: usize) -> &mut [Vec<T>] {
+        if self.0.len() < function_count {
+            self.0.resize_with(function_count, Vec::new);
+        }
+        &mut self.0
+    }
+}
+
+impl<T> Default for FunctionStacks<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Clone for FunctionStacks<T> {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+/// The functions that a program can call, with their working stacks. It is passed by a
+/// single reference, to keep the registers of the interpreter loop free.
+struct Calls<'a, T> {
+    functions: &'a [ExternalFunctionContainer<T>],
+    stacks: &'a mut [Vec<T>],
+}
+
+/// Working memory for evaluating an [ExpressionEvaluator] through a shared reference
+/// with [ExpressionEvaluator::evaluate_with]. Threads that each own a scratch can
+/// evaluate the same evaluator at the same time, while the instructions and function
+/// implementations stay shared.
+///
+/// A scratch holds the evaluation stack, which starts with the parameters and the
+/// constants of the evaluator, and the stacks of the functions that it calls. Create
+/// it with [ExpressionEvaluator::new_scratch], or start with an empty scratch, which
+/// is initialized on first use. Use a scratch only with the evaluator that created it
+/// (or with clones of that evaluator): a scratch of a different evaluator is
+/// re-initialized if its stack size differs, but otherwise keeps the other
+/// evaluator's constants.
+pub struct EvaluatorScratch<T> {
+    stack: Vec<T>,
+    function_stacks: FunctionStacks<T>,
+}
+
+impl<T> EvaluatorScratch<T> {
+    /// Create an empty scratch, which is initialized on its first evaluation.
+    pub const fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            function_stacks: FunctionStacks::new(),
+        }
+    }
+}
+
+impl<T> Default for EvaluatorScratch<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Clone> Clone for EvaluatorScratch<T> {
+    fn clone(&self) -> Self {
+        Self {
+            stack: self.stack.clone(),
+            function_stacks: FunctionStacks::new(),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for EvaluatorScratch<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvaluatorScratch")
+            .field("stack_len", &self.stack.len())
+            .field("function_stacks", &self.function_stacks.0.len())
+            .finish()
+    }
 }
 
 /// Immutable, coefficient-independent instructions for a single non-inlined function.
@@ -173,6 +266,7 @@ impl<'de, T: serde::Deserialize<'de> + EvaluationDomain> serde::Deserialize<'de>
             result_indices,
             external_fns,
             settings,
+            function_stacks: FunctionStacks::new(),
         })
     }
 }
@@ -208,6 +302,7 @@ impl<Context: crate::state::HasStateMap, T: bincode::Decode<Context> + Evaluatio
             result_indices: bincode::Decode::decode(decoder)?,
             external_fns: bincode::Decode::decode(decoder)?,
             settings: bincode::Decode::decode(decoder)?,
+            function_stacks: FunctionStacks::new(),
         })
     }
 }
@@ -230,6 +325,7 @@ impl<
             result_indices: bincode::BorrowDecode::borrow_decode(decoder)?,
             external_fns: bincode::BorrowDecode::borrow_decode(decoder)?,
             settings: bincode::BorrowDecode::borrow_decode(decoder)?,
+            function_stacks: FunctionStacks::new(),
         })
     }
 }
@@ -272,26 +368,132 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
     /// Evaluate the expression evaluator and write the results in `out`.
     #[inline]
     pub fn try_evaluate(&mut self, params: &[T], out: &mut [T]) -> Result<(), EvaluationError> {
-        if params.len() != self.param_count {
+        self.check_evaluation_lengths(params.len(), out.len())?;
+        let function_stacks = self.function_stacks.for_functions(self.external_fns.len());
+        Self::evaluate_into(
+            &self.instructions,
+            &self.result_indices,
+            &mut self.stack,
+            &self.external_fns,
+            function_stacks,
+            params,
+            out,
+        );
+        Ok(())
+    }
+
+    /// Create a scratch for [Self::evaluate_with], which holds the evaluation stack
+    /// with the constants of this evaluator.
+    pub fn new_scratch(&self) -> EvaluatorScratch<T> {
+        EvaluatorScratch {
+            stack: self.stack.clone(),
+            function_stacks: FunctionStacks::new(),
+        }
+    }
+
+    /// Evaluate the expression evaluator through a shared reference, using the working
+    /// memory in `scratch`, and write the results in `out`. Several threads can evaluate
+    /// the same evaluator at the same time, each with its own scratch.
+    ///
+    /// The scratch must have been created by this evaluator or a clone of it, see
+    /// [EvaluatorScratch].
+    #[inline]
+    pub fn try_evaluate_with(
+        &self,
+        scratch: &mut EvaluatorScratch<T>,
+        params: &[T],
+        out: &mut [T],
+    ) -> Result<(), EvaluationError> {
+        self.check_evaluation_lengths(params.len(), out.len())?;
+        if scratch.stack.len() != self.stack.len() {
+            scratch.stack.clone_from(&self.stack);
+        }
+        let function_stacks = scratch
+            .function_stacks
+            .for_functions(self.external_fns.len());
+        Self::evaluate_into(
+            &self.instructions,
+            &self.result_indices,
+            &mut scratch.stack,
+            &self.external_fns,
+            function_stacks,
+            params,
+            out,
+        );
+        Ok(())
+    }
+
+    /// Evaluate the expression evaluator through a shared reference, using the working
+    /// memory in `scratch`, and write the results in `out`. See [Self::try_evaluate_with].
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build()
+    ///     .unwrap().map_coeff(&|c| c.re.to_f64());
+    ///
+    /// std::thread::scope(|s| {
+    ///     for x in 0..4 {
+    ///         let evaluator = &evaluator;
+    ///         s.spawn(move || {
+    ///             let mut scratch = evaluator.new_scratch();
+    ///             let mut out = [0.];
+    ///             evaluator.evaluate_with(&mut scratch, &[x as f64], &mut out);
+    ///             assert_eq!(out, [(x * x + 1) as f64]);
+    ///         });
+    ///     }
+    /// });
+    /// ```
+    #[inline]
+    pub fn evaluate_with(&self, scratch: &mut EvaluatorScratch<T>, params: &[T], out: &mut [T]) {
+        self.try_evaluate_with(scratch, params, out).unwrap();
+    }
+
+    #[inline]
+    fn check_evaluation_lengths(
+        &self,
+        param_len: usize,
+        out_len: usize,
+    ) -> Result<(), EvaluationError> {
+        if param_len != self.param_count {
             return Err(EvaluationError::InvalidParameterCount {
                 expected: self.param_count,
-                actual: params.len(),
+                actual: param_len,
             });
         }
-        if out.len() != self.result_indices.len() {
+        if out_len != self.result_indices.len() {
             return Err(EvaluationError::InvalidOutputCount {
                 expected: self.result_indices.len(),
-                actual: out.len(),
+                actual: out_len,
             });
         }
-        for (t, p) in self.stack.iter_mut().zip(params) {
+        Ok(())
+    }
+
+    /// Run the root program on `stack`, which must have the evaluator's size and
+    /// constants, with one function stack per external function.
+    #[inline(always)]
+    fn evaluate_into(
+        instructions: &[(Instr, ComplexPhase)],
+        result_indices: &[usize],
+        stack: &mut [T],
+        external_fns: &[ExternalFunctionContainer<T>],
+        function_stacks: &mut [Vec<T>],
+        params: &[T],
+        out: &mut [T],
+    ) {
+        for (t, p) in stack.iter_mut().zip(params) {
             t.set_from(p);
         }
-        Self::evaluate_program(&self.instructions, &mut self.stack, &mut self.external_fns);
-        for (o, i) in out.iter_mut().zip(&self.result_indices) {
-            o.set_from(&self.stack[*i]);
+        let mut calls = Calls {
+            functions: external_fns,
+            stacks: function_stacks,
+        };
+        Self::evaluate_program(instructions, stack, &mut calls);
+        for (o, i) in out.iter_mut().zip(result_indices) {
+            o.set_from(&stack[*i]);
         }
-        Ok(())
     }
 
     // Keep the interpreter loop in the caller, as it was before sharing it with bodies.
@@ -299,7 +501,7 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
     fn evaluate_program(
         instructions: &[(Instr, ComplexPhase)],
         stack: &mut [T],
-        external_fns: &mut [ExternalFunctionContainer<T>],
+        calls: &mut Calls<'_, T>,
     ) {
         let mut tmp = T::new_zero();
         let mut i = 0;
@@ -358,7 +560,7 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
                     }
                 }
                 _ => {
-                    if let Some(idx) = Self::evaluate_impl_no_ops(stack, instr, external_fns) {
+                    if let Some(idx) = Self::evaluate_impl_no_ops(stack, instr, calls) {
                         i = idx;
                         continue;
                     }
@@ -391,7 +593,7 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
     fn evaluate_impl_no_ops(
         stack: &mut [T],
         instr: &Instr,
-        external_fns: &mut [ExternalFunctionContainer<T>],
+        calls: &mut Calls<'_, T>,
     ) -> Option<usize> {
         match instr {
             Instr::Powf(r, b, e) => {
@@ -409,28 +611,34 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
             },
             Instr::ExternalFun(r, s, args) => {
                 // Callees precede callers. No recursion means this function's stack is
-                // disjoint from every mutable function instance it can call.
-                let (callees, current) = external_fns.split_at_mut(*s);
-                let external = &mut current[0];
+                // disjoint from the stacks of every function it can call.
+                let external = &calls.functions[*s];
+                let (callee_stacks, current) = calls.stacks.split_at_mut(*s);
+                let function_stack = &mut current[0];
+                let mut callees = Calls {
+                    functions: &calls.functions[..*s],
+                    stacks: callee_stacks,
+                };
                 if let Some(body) = &external.body {
-                    if external.stack.is_empty() {
-                        external.stack.resize_with(body.stack_size, T::new_zero);
+                    // The body instructions index the stack without bounds checks.
+                    if function_stack.len() < body.stack_size {
+                        function_stack.resize_with(body.stack_size, T::new_zero);
                     }
                     // Construction fixes the call signature, including hidden global slots.
                     debug_assert_eq!(args.len(), body.param_count);
-                    for (dst, src) in external.stack.iter_mut().zip(args) {
+                    for (dst, src) in function_stack.iter_mut().zip(args) {
                         dst.set_from(&stack[*src]);
                     }
-                    Self::evaluate_program(&body.instructions, &mut external.stack, callees);
-                    stack[*r].set_from(&external.stack[body.result_index]);
+                    Self::evaluate_program(&body.instructions, function_stack, &mut callees);
+                    stack[*r].set_from(&function_stack[body.result_index]);
                 } else if let Some(f) = external.imp.as_ref() {
-                    if external.stack.len() < args.len() {
-                        external.stack.resize_with(args.len(), T::new_zero);
+                    if function_stack.len() < args.len() {
+                        function_stack.resize_with(args.len(), T::new_zero);
                     }
-                    for (dst, src) in external.stack.iter_mut().zip(args) {
+                    for (dst, src) in function_stack.iter_mut().zip(args) {
                         dst.set_from(&stack[*src]);
                     }
-                    let result = (f)(&external.stack[..args.len()]);
+                    let result = (f)(&function_stack[..args.len()]);
                     stack[*r] = result;
                 } else {
                     panic!(
@@ -716,6 +924,7 @@ impl ExpressionEvaluator<Complex<Rational>> {
             result_indices: self.result_indices,
             external_fns: vec![],
             settings: self.settings,
+            function_stacks: FunctionStacks::new(),
         })
     }
 }
@@ -749,6 +958,7 @@ impl<T: Default> ExpressionEvaluator<T> {
             result_indices: self.result_indices,
             external_fns,
             settings: self.settings,
+            function_stacks: FunctionStacks::new(),
         }
     }
 
@@ -795,6 +1005,7 @@ impl<T: Default> ExpressionEvaluator<T> {
             result_indices: self.result_indices.clone(),
             external_fns: self.external_fns.iter().map(|x| x.map()).collect(),
             settings: self.settings.clone(),
+            function_stacks: FunctionStacks::new(),
         }
     }
 
@@ -806,6 +1017,12 @@ impl<T: Default> ExpressionEvaluator<T> {
     /// Return the number of results produced by one evaluation.
     pub fn get_output_len(&self) -> usize {
         self.result_indices.len()
+    }
+
+    /// Return whether an evaluation may call a registered implementation of an
+    /// external function, such as a callback.
+    pub fn calls_external_implementations(&self) -> bool {
+        self.external_fns.iter().any(|f| f.imp.is_some())
     }
 
     /// Borrow the numerical constants stored by the evaluator.
@@ -1491,9 +1708,9 @@ mod tests {
             let body = exact.body.as_ref().unwrap();
             assert!(Arc::ptr_eq(body, real.body.as_ref().unwrap()));
             assert!(Arc::ptr_eq(body, complex.body.as_ref().unwrap()));
-            assert!(real.stack.is_empty());
-            assert!(complex.stack.is_empty());
         }
+        assert!(real.function_stacks.0.is_empty());
+        assert!(complex.function_stacks.0.is_empty());
         assert_eq!(real.evaluate_single(&[3., 10.]), 21.);
         assert_eq!(
             complex.evaluate_single(&[Complex::new(3., 1.), Complex::new(10., 0.)]),
@@ -1511,7 +1728,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(consumed, bytes.len());
-            assert!(restored.external_fns.iter().all(|f| f.stack.is_empty()));
+            assert!(restored.function_stacks.0.is_empty());
             assert_eq!(
                 restored.evaluate_single(&[Complex::new(3., 1.), Complex::new(10., 0.)]),
                 Complex::new(22., 6.)
@@ -1587,13 +1804,14 @@ mod tests {
         left.evaluate(&[DoubleFloat::from(3.)], &mut output);
         assert_eq!(output.each_ref().map(|x| x.to_f64()), [16., 25.]);
         let allocations = left
-            .external_fns
+            .function_stacks
+            .0
             .iter()
-            .map(|f| f.stack.as_ptr())
+            .map(|s| s.as_ptr())
             .collect::<Vec<_>>();
         let mut cloned = left.clone();
+        assert!(cloned.function_stacks.0.is_empty());
         for (original, cloned) in left.external_fns.iter().zip(&cloned.external_fns) {
-            assert!(cloned.stack.is_empty());
             if let Some(body) = &original.body {
                 assert!(Arc::ptr_eq(body, cloned.body.as_ref().unwrap()));
             }
@@ -1603,9 +1821,10 @@ mod tests {
         left.evaluate(&[DoubleFloat::from(3.)], &mut output);
         assert_eq!(output.each_ref().map(|x| x.to_f64()), [16., 25.]);
         assert_eq!(
-            left.external_fns
+            left.function_stacks
+                .0
                 .iter()
-                .map(|f| f.stack.as_ptr())
+                .map(|s| s.as_ptr())
                 .collect::<Vec<_>>(),
             allocations
         );
@@ -1679,6 +1898,7 @@ mod tests {
             result_indices: vec![5, 6, 7],
             external_fns: vec![external],
             settings: OptimizationSettings::default(),
+            function_stacks: FunctionStacks::new(),
         };
         let mut callback_allocation = None;
         for optimized in [false, true] {
@@ -1697,7 +1917,7 @@ mod tests {
             ] {
                 evaluator.evaluate(&inputs, &mut output);
                 assert_eq!(output, expected);
-                let callback_stack = &evaluator.external_fns[0].stack;
+                let callback_stack = &evaluator.function_stacks.0[0];
                 assert_eq!(callback_stack.len(), 5);
                 assert_eq!(
                     *callback_allocation.get_or_insert(callback_stack.as_ptr()),
@@ -1723,7 +1943,7 @@ mod tests {
             evaluator.evaluate(&[1., 2., 3.], &mut output);
             assert_eq!(output, [17., 7., 30.]);
             assert_eq!(
-                Some(evaluator.external_fns[0].stack.as_ptr()),
+                Some(evaluator.function_stacks.0[0].as_ptr()),
                 callback_allocation
             );
         }
@@ -1760,9 +1980,10 @@ mod tests {
         assert_eq!(left.evaluate_single(&input).to_f64(), 13.);
         assert_eq!(right.evaluate_single(&input).to_f64(), 21.);
         assert_eq!(
-            left.external_fns
+            left.function_stacks
+                .0
                 .iter()
-                .filter(|f| !f.stack.is_empty())
+                .filter(|s| !s.is_empty())
                 .count(),
             2
         );
@@ -1772,18 +1993,15 @@ mod tests {
         left.evaluate(&input, &mut output);
         assert_eq!(output.each_ref().map(|x| x.to_f64()), [13., 21.]);
         assert_eq!(left.stack.len(), stack_len);
-        assert_eq!(
-            left.external_fns
-                .iter()
-                .find(|f| f.body.is_none())
-                .unwrap()
-                .stack
-                .len(),
-            4
-        );
+        let callback = left
+            .external_fns
+            .iter()
+            .position(|f| f.body.is_none())
+            .unwrap();
+        assert_eq!(left.function_stacks.0[callback].len(), 4);
         // merge already ran CSE, CPE, and stack allocation.
         let mut cloned = left.clone();
-        assert!(cloned.external_fns.iter().all(|f| f.stack.is_empty()));
+        assert!(cloned.function_stacks.0.is_empty());
         cloned.evaluate(&[DoubleFloat::from(5.)], &mut output);
         assert_eq!(output.each_ref().map(|x| x.to_f64()), [21., 33.]);
         #[cfg(feature = "bincode")]
@@ -1796,12 +2014,178 @@ mod tests {
                     crate::state::StateMap::default(),
                 )
                 .unwrap();
-            assert!(decoded.external_fns.iter().all(|f| f.stack.is_empty()));
+            assert!(decoded.function_stacks.0.is_empty());
             assert_eq!(decoded.stack.len(), left.stack.len());
             decoded.evaluate(&input, &mut output);
             assert_eq!(output.each_ref().map(|x| x.to_f64()), [13., 21.]);
             assert_eq!(decoded.stack.len(), stack_len);
         }
+    }
+
+    /// An evaluator with an inlined function, a function with a body that calls another
+    /// function with a body, and a numerical callback.
+    fn shared_function_evaluator() -> ExpressionEvaluator<f64> {
+        shared_function_evaluator_with(
+            "scratch_eval::outer(x) + scratch_eval::inl(y) + scratch_eval::sum(x, y, 2) + 1/3",
+            &["x", "y"],
+        )
+        .map_coeff(&|c| c.re.to_f64())
+    }
+
+    fn shared_function_evaluator_with(
+        expression: &str,
+        params: &[&str],
+    ) -> ExpressionEvaluator<Complex<Rational>> {
+        // A symbol can only be defined once with an evaluation function.
+        static SUM: std::sync::LazyLock<Symbol> = std::sync::LazyLock::new(|| {
+            crate::symbol!(
+                "scratch_eval::sum",
+                eval = EvaluationInfo::new().register(|args: &[f64]| args.iter().sum::<f64>())
+            )
+        });
+        std::sync::LazyLock::force(&SUM);
+        let never = FunctionRegistrationOptions::new().inlining(InliningPolicy::Never);
+        crate::parse!(expression)
+            .evaluator(&params.iter().map(|p| crate::parse!(p)).collect::<Vec<_>>())
+            .add_function_with_options(
+                crate::symbol!("scratch_eval::inner"),
+                vec![crate::symbol!("z")],
+                crate::parse!("z^2 + scratch_eval::sum(z, 1)"),
+                never.clone(),
+            )
+            .unwrap()
+            .add_function_with_options(
+                crate::symbol!("scratch_eval::outer"),
+                vec![crate::symbol!("z")],
+                crate::parse!("scratch_eval::inner(z) * scratch_eval::inner(z + 1)"),
+                never,
+            )
+            .unwrap()
+            .add_function_with_options(
+                crate::symbol!("scratch_eval::inl"),
+                vec![crate::symbol!("z")],
+                crate::parse!("3*z + 5"),
+                FunctionRegistrationOptions::new().inlining(InliningPolicy::Always),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn shared_function_reference(x: f64, y: f64) -> f64 {
+        let inner = |z: f64| z * z + z + 1.;
+        inner(x) * inner(x + 1.) + 3. * y + 5. + x + y + 2. + 1. / 3.
+    }
+
+    #[test]
+    fn evaluate_with_scratch_matches_evaluate() {
+        let mut evaluator = shared_function_evaluator();
+        assert!(evaluator.external_fns.iter().any(|f| f.body.is_some()));
+        assert!(evaluator.external_fns.iter().any(|f| f.imp.is_some()));
+
+        let mut scratch = evaluator.new_scratch();
+        let mut empty_scratch = EvaluatorScratch::new();
+        for (x, y) in [(1., 2.), (-0.5, 3.), (2.25, -1.)] {
+            let expected = shared_function_reference(x, y);
+            let mut out = [0.];
+            evaluator.evaluate_with(&mut scratch, &[x, y], &mut out);
+            assert!(
+                (out[0] - expected).abs() < 1e-12,
+                "{} vs {expected}",
+                out[0]
+            );
+            let mut empty_out = [0.];
+            evaluator.evaluate_with(&mut empty_scratch, &[x, y], &mut empty_out);
+            assert_eq!(empty_out, out);
+            assert_eq!(evaluator.evaluate_single(&[x, y]), out[0]);
+        }
+        // Evaluating through a scratch does not touch the evaluator's own stacks.
+        let evaluator = shared_function_evaluator();
+        let mut out = [0.];
+        evaluator.evaluate_with(&mut scratch, &[1., 2.], &mut out);
+        assert!(evaluator.function_stacks.0.is_empty());
+
+        // The function stacks are reused.
+        let allocations = scratch
+            .function_stacks
+            .0
+            .iter()
+            .map(|s| s.as_ptr())
+            .collect::<Vec<_>>();
+        assert!(scratch.function_stacks.0.iter().any(|s| !s.is_empty()));
+        evaluator.evaluate_with(&mut scratch, &[3., 4.], &mut out);
+        assert_eq!(
+            scratch
+                .function_stacks
+                .0
+                .iter()
+                .map(|s| s.as_ptr())
+                .collect::<Vec<_>>(),
+            allocations
+        );
+
+        assert!(matches!(
+            evaluator.try_evaluate_with(&mut scratch, &[1.], &mut out),
+            Err(EvaluationError::InvalidParameterCount { .. })
+        ));
+        assert!(matches!(
+            evaluator.try_evaluate_with(&mut scratch, &[1., 2.], &mut []),
+            Err(EvaluationError::InvalidOutputCount { .. })
+        ));
+    }
+
+    #[test]
+    fn evaluate_with_scratch_from_threads() {
+        let evaluator = shared_function_evaluator();
+        std::thread::scope(|s| {
+            for thread in 0..8 {
+                let evaluator = &evaluator;
+                s.spawn(move || {
+                    let mut scratch = evaluator.new_scratch();
+                    let mut out = [0.];
+                    for i in 0..200 {
+                        let (x, y) = (thread as f64 * 0.25 - 1., i as f64 * 0.01);
+                        evaluator.evaluate_with(&mut scratch, &[x, y], &mut out);
+                        let expected = shared_function_reference(x, y);
+                        assert!((out[0] - expected).abs() < 1e-9 * expected.abs().max(1.));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn evaluate_with_reinitializes_a_scratch_of_another_size() {
+        let exact = crate::parse!("x + 1/7")
+            .evaluator(&[crate::parse!("x")])
+            .build()
+            .unwrap();
+        let small = exact.clone().map_coeff(&|c| c.re.to_f64());
+        let mut scratch = small.new_scratch();
+        let mut out = [0.];
+        small.evaluate_with(&mut scratch, &[1.], &mut out);
+        assert_eq!(out, [1. + 1. / 7.]);
+
+        // A merged evaluator has a larger stack and more functions than the old scratch.
+        let mut merged = exact;
+        merged
+            .merge(shared_function_evaluator_in_x(), None)
+            .unwrap();
+        let merged = merged.map_coeff(&|c| c.re.to_f64());
+        assert!(merged.stack.len() > small.stack.len());
+        let mut merged_out = [0., 0.];
+        merged.evaluate_with(&mut scratch, &[2.], &mut merged_out);
+        assert_eq!(merged_out[0], 2. + 1. / 7.);
+        let expected = shared_function_reference(2., 2.);
+        assert!((merged_out[1] - expected).abs() < 1e-12);
+    }
+
+    /// [shared_function_evaluator] with `y = x`, as merging requires the same parameters.
+    fn shared_function_evaluator_in_x() -> ExpressionEvaluator<Complex<Rational>> {
+        shared_function_evaluator_with(
+            "scratch_eval::outer(x) + scratch_eval::inl(x) + scratch_eval::sum(x, x, 2) + 1/3",
+            &["x"],
+        )
     }
 
     #[test]
@@ -1814,6 +2198,7 @@ mod tests {
             result_indices: vec![7],
             external_fns: vec![],
             settings: OptimizationSettings::default(),
+            function_stacks: FunctionStacks::new(),
         };
 
         // Four copies of parameter 0 contain two usable (0, 0) pairs. Other
@@ -1844,6 +2229,7 @@ mod merge_operand_remapping_tests {
             external_fns: vec![],
             // An existing abort skips the first CSE pass while leaving CPE enabled.
             settings: OptimizationSettings::new().abort_level(1),
+            function_stacks: FunctionStacks::new(),
         };
         let other = ExpressionEvaluator {
             stack: [2i64, 1, 2, 0].map(exact).to_vec(),
@@ -1853,6 +2239,7 @@ mod merge_operand_remapping_tests {
             result_indices: vec![3],
             external_fns: vec![],
             settings: OptimizationSettings::new(),
+            function_stacks: FunctionStacks::new(),
         };
         // Remapping the incoming constants produces [1, 1, 0, 1, 1, 1].
         // CPE must see sorted operands to compact repeated arguments correctly.
@@ -1884,6 +2271,7 @@ mod cse_tests {
             result_indices: results,
             external_fns: vec![],
             settings: OptimizationSettings::default(),
+            function_stacks: FunctionStacks::new(),
         }
     }
 

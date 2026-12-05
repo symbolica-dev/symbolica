@@ -46,6 +46,7 @@ impl<T: Numeric + EvaluationDomain> ExpressionEvaluator<T> {
             result_indices: (program.outputs..program.stack_size).collect(),
             external_fns: importer.external,
             settings: OptimizationSettings::default(),
+            function_stacks: FunctionStacks::new(),
         })
     }
 }

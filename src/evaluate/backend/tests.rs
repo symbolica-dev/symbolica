@@ -190,3 +190,73 @@ fn compiled_dimensions_survive_reload_and_function_switch() {
     std::fs::remove_file(source).unwrap();
     std::fs::remove_file(library).unwrap();
 }
+
+#[test]
+fn compiled_evaluator_is_shared_between_threads_with_scratches() {
+    let base = std::env::temp_dir().join(format!("symbolica_shared_real_{}", std::process::id()));
+    let source = base.with_extension("cpp");
+    let library = base.with_extension("so");
+    let evaluator = Atom::evaluator_multiple(
+        &[parse!("x^3*y + sin(x) + 1/3"), parse!("(x+y)^4")],
+        &[parse!("x"), parse!("y")],
+    )
+    .build()
+    .unwrap();
+    let real = evaluator.clone().map_coeff(&|c| c.re.to_f64());
+    real.export_cpp::<f64>(&source, "shared_real", ExportSettings::new())
+        .unwrap()
+        .compile(&library, generic_cpp_compile_options())
+        .unwrap();
+    let complex = evaluator.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64()));
+    let complex_source = base.with_file_name(format!(
+        "{}_complex.cpp",
+        base.file_name().unwrap().to_string_lossy()
+    ));
+    let complex_library = complex_source.with_extension("so");
+    complex
+        .export_cpp::<Complex<f64>>(&complex_source, "shared_complex", ExportSettings::new())
+        .unwrap()
+        .compile(&complex_library, generic_cpp_compile_options())
+        .unwrap();
+
+    let compiled = CompiledRealEvaluator::load(&library, "shared_real").unwrap();
+    let compiled_complex =
+        CompiledComplexEvaluator::load(&complex_library, "shared_complex").unwrap();
+    let expected = |x: f64, y: f64| [x.powi(3) * y + x.sin() + 1. / 3., (x + y).powi(4)];
+    std::thread::scope(|s| {
+        for thread in 0..8 {
+            let (compiled, compiled_complex) = (&compiled, &compiled_complex);
+            s.spawn(move || {
+                // An empty scratch is sized on first use.
+                let mut scratch = if thread % 2 == 0 {
+                    compiled.new_scratch()
+                } else {
+                    CompiledEvaluatorScratch::new()
+                };
+                let mut complex_scratch = compiled_complex.new_scratch();
+                for i in 0..500 {
+                    let (x, y) = (thread as f64 * 0.1 - 0.4, i as f64 * 0.002);
+                    let mut out = [0.; 2];
+                    compiled.evaluate_with(&mut scratch, &[x, y], &mut out);
+                    let mut complex_out = [Complex::new(0., 0.); 2];
+                    compiled_complex.evaluate_with(
+                        &mut complex_scratch,
+                        &[Complex::new(x, 0.), Complex::new(y, 0.)],
+                        &mut complex_out,
+                    );
+                    for ((actual, complex), expected) in
+                        out.into_iter().zip(complex_out).zip(expected(x, y))
+                    {
+                        assert!((actual - expected).abs() < 1e-12);
+                        assert!((complex.re - expected).abs() < 1e-12);
+                        assert_eq!(complex.im, 0.);
+                    }
+                }
+            });
+        }
+    });
+
+    for file in [source, library, complex_source, complex_library] {
+        std::fs::remove_file(file).unwrap();
+    }
+}

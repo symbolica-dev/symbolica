@@ -2,8 +2,8 @@ use super::*;
 
 /// A registered external function together with its symbolic tags, numerical
 /// implementation, and optional shared instruction body. Each evaluator owns one
-/// entry per function, including its reusable evaluation stack; cloned evaluators
-/// share bodies but have independent stacks.
+/// entry per function; cloned evaluators share bodies. The working stacks of the
+/// functions are kept separately, in the evaluator or in an [EvaluatorScratch].
 pub struct ExternalFunctionContainer<T> {
     pub(super) export_name: String,
     pub(super) symbol: Symbol,
@@ -11,9 +11,6 @@ pub struct ExternalFunctionContainer<T> {
     pub(super) fixed_args: Vec<Complex<Rational>>,
     pub(super) imp: Option<Box<dyn ExternalFunction<T>>>,
     pub(super) constant_index: Option<usize>,
-    // Reusable body stack, or argument buffer for callbacks. Allocated on first
-    // use and grown for larger callback arities; never shared or serialized.
-    pub(super) stack: Vec<T>,
     pub(super) body: Option<Arc<FunctionBody>>,
 }
 
@@ -50,7 +47,6 @@ impl<'de, T: EvaluationDomain> serde::Deserialize<'de> for ExternalFunctionConta
             tags,
             fixed_args,
             imp: None,
-            stack: Vec::new(),
             constant_index,
             body: body.map(Arc::from),
         };
@@ -101,7 +97,6 @@ impl<Context, T: EvaluationDomain> bincode::Decode<Context> for ExternalFunction
             tags: tags.iter().map(|s| crate::parse!(s)).collect(),
             fixed_args,
             imp: None,
-            stack: Vec::new(),
             constant_index,
             body: body.map(Arc::from),
         };
@@ -133,7 +128,6 @@ impl<'de, Context, T: EvaluationDomain> bincode::BorrowDecode<'de, Context>
             tags: tags.iter().map(|s| crate::parse!(s)).collect(),
             fixed_args,
             imp: None,
-            stack: Vec::new(),
             constant_index,
             body: body.map(Arc::from),
         };
@@ -152,7 +146,6 @@ impl<T> Clone for ExternalFunctionContainer<T> {
             tags: self.tags.clone(),
             fixed_args: self.fixed_args.clone(),
             imp: self.imp.clone(),
-            stack: Vec::new(),
             constant_index: self.constant_index,
             body: self.body.clone(),
         }
@@ -234,7 +227,6 @@ impl<T> ExternalFunctionContainer<T> {
             tags,
             fixed_args,
             imp: None,
-            stack: Vec::new(),
             constant_index: None,
             body: None,
         }
@@ -306,7 +298,6 @@ impl<T> ExternalFunctionContainer<T> {
             } else {
                 None
             },
-            stack: Vec::new(),
             constant_index: self.constant_index,
             body: self.body.clone(),
         }

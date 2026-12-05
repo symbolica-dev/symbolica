@@ -125,7 +125,7 @@ use crate::{
 
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::{
-    BatchEvaluator, CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
+    CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
     CompiledCudaRealEvaluator, CompiledNumber, CompiledRealEvaluator, CompiledSimdComplexEvaluator,
     CompiledSimdRealEvaluator, CudaComplexf64, CudaLoadSettings, CudaRealf64, EvaluatorLoader,
     ExportSettings, InlineASM, JITCompilationSettings, JITCompiledEvaluator,
@@ -1189,6 +1189,47 @@ pub(crate) fn detach<T: Send>(py: Python<'_>, f: impl Send + FnOnce() -> T) -> T
     })
 }
 
+/// Return whether the interpreter runs with a GIL: always on a default build, and on a
+/// free-threaded build that enabled it.
+pub(crate) fn gil_enabled(py: Python<'_>) -> bool {
+    // A free-threaded build can enable the GIL later on, but never disables it again.
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    if ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let enabled = py
+        .import("sys")
+        .and_then(|sys| match sys.getattr("_is_gil_enabled") {
+            Ok(is_enabled) => is_enabled.call0()?.extract::<bool>(),
+            // before Python 3.13
+            Err(_) => Ok(true),
+        })
+        .unwrap_or(true);
+    if enabled {
+        ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    enabled
+}
+
+/// Run `f`, which may call Python callbacks on this thread, without the GIL, unless the
+/// interpreter has a GIL and `keep_gil_for_callbacks` is set.
+///
+/// With a GIL, every callback of a detached `f` waits to take the GIL back, which
+/// takes long when another Python thread is busy. Set `keep_gil_for_callbacks` only
+/// if `f` calls Python callbacks and does not wait for other threads that may call
+/// them, as those threads would wait for the GIL forever.
+pub(crate) fn detach_unless_callbacks<T: Send>(
+    py: Python<'_>,
+    keep_gil_for_callbacks: bool,
+    f: impl Send + FnOnce() -> T,
+) -> T {
+    if keep_gil_for_callbacks && gil_enabled(py) {
+        f()
+    } else {
+        detach(py, f)
+    }
+}
+
 fn validated_library_unlock_caller_globals<'py>(
     py: Python<'py>,
     claims: &UnlockClaims,
@@ -1336,8 +1377,8 @@ fn set_license_key(key: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
-    LicenseManager::request_hobbyist_license(&name, &email)
+fn request_hobbyist_license(py: Python<'_>, name: String, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_hobbyist_license(&name, &email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1357,8 +1398,13 @@ fn request_hobbyist_license(name: String, email: String) -> PyResult<()> {
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn request_trial_license(name: String, email: String, company: String) -> PyResult<()> {
-    LicenseManager::request_trial_license(&name, &email, &company)
+fn request_trial_license(
+    py: Python<'_>,
+    name: String,
+    email: String,
+    company: String,
+) -> PyResult<()> {
+    py.detach(|| LicenseManager::request_trial_license(&name, &email, &company))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1382,12 +1428,13 @@ fn request_trial_license(name: String, email: String, company: String) -> PyResu
 )]
 #[pyfunction]
 fn request_sublicense(
+    py: Python<'_>,
     name: String,
     email: String,
     company: String,
     super_license: String,
 ) -> PyResult<()> {
-    LicenseManager::request_sublicense(&name, &email, &company, &super_license)
+    py.detach(|| LicenseManager::request_sublicense(&name, &email, &company, &super_license))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }
@@ -1403,8 +1450,8 @@ fn request_sublicense(
     gen_stub_pyfunction(module = "symbolica.core")
 )]
 #[pyfunction]
-fn get_license_key(email: String) -> PyResult<()> {
-    LicenseManager::get_license_key(&email)
+fn get_license_key(py: Python<'_>, email: String) -> PyResult<()> {
+    py.detach(|| LicenseManager::get_license_key(&email))
         .map(|_| println!("A license key was sent to your e-mail address."))
         .map_err(exceptions::PyConnectionError::new_err)
 }

@@ -19,6 +19,12 @@ pub struct PythonMatrix {
 }
 
 impl PythonMatrix {
+    /// Copy the matrix out of `slf`, so that no borrow is held while the GIL is released
+    /// or Python code runs, for example a print function of a symbol.
+    fn snapshot(slf: &Bound<'_, Self>) -> PyResult<Self> {
+        Ok(slf.try_borrow()?.clone())
+    }
+
     fn unify(&self, rhs: &PythonMatrix) -> (PythonMatrix, PythonMatrix) {
         let mut self_data = self.matrix.clone().into_vec();
         let n_self = self_data.len();
@@ -280,21 +286,19 @@ impl PythonMatrix {
     }
 
     /// Return the inverse of the matrix, if it exists.
-    pub fn inv(&self) -> PyResult<PythonMatrix> {
+    pub fn inv(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonMatrix {
-            matrix: self
-                .matrix
-                .inv()
+            matrix: detach(py, || this.matrix.inv())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
 
     /// Return the determinant of the matrix.
-    pub fn det(&self) -> PyResult<PythonRationalPolynomial> {
+    pub fn det(slf: &Bound<'_, Self>, py: Python<'_>) -> PyResult<PythonRationalPolynomial> {
+        let this = Self::snapshot(slf)?;
         Ok(PythonRationalPolynomial {
-            poly: self
-                .matrix
-                .det()
+            poly: detach(py, || this.matrix.det())
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -305,12 +309,10 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve(slf: &Bound<'_, Self>, b: PythonMatrix, py: Python<'_>) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }
@@ -322,12 +324,14 @@ impl PythonMatrix {
     /// ----------
     /// b: Matrix
     ///     The right-hand-side matrix `b` in `A * x = b`.
-    pub fn solve_any(&self, b: PythonMatrix) -> PyResult<PythonMatrix> {
-        let (new_self, new_rhs) = self.unify(&b);
+    pub fn solve_any(
+        slf: &Bound<'_, Self>,
+        b: PythonMatrix,
+        py: Python<'_>,
+    ) -> PyResult<PythonMatrix> {
+        let (new_self, new_rhs) = slf.try_borrow()?.unify(&b);
         Ok(PythonMatrix {
-            matrix: new_self
-                .matrix
-                .solve_any(&new_rhs.matrix)
+            matrix: detach(py, || new_self.matrix.solve_any(&new_rhs.matrix))
                 .map_err(|e| exceptions::PyValueError::new_err(format!("{}", e)))?,
         })
     }

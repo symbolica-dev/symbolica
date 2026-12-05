@@ -1,5 +1,6 @@
 """Helpers for the tests that call Symbolica from several threads."""
 
+import contextlib
 import subprocess
 import sys
 import textwrap
@@ -62,3 +63,66 @@ def run_isolated(source, failure):
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
 
+
+def assert_runs_without_the_gil(call, min_seconds=0.2):
+    """Repeat `call` for at least `min_seconds` and check that another Python thread
+    ran during a call, which it can only do if `call` releases the GIL.
+
+    A call should take a few milliseconds at least, so that the other thread can
+    run several times during it."""
+    ticks = []
+    done = threading.Event()
+
+    def count():
+        while not done.wait(0.0001):
+            ticks.append(time.perf_counter())
+
+    calls = []
+    counter = threading.Thread(target=count)
+    counter.start()
+    try:
+        total = 0.0
+        while total < min_seconds:
+            start = time.perf_counter()
+            call()
+            end = time.perf_counter()
+            calls.append((start, end))
+            total += end - start
+    finally:
+        done.set()
+        counter.join()
+    # If a call holds the GIL, the counter can only record a time inside it when
+    # Python switches threads right before or after it, so once or twice.
+    inside = max(sum(start < t < end for t in ticks) for start, end in calls)
+    assert inside > 5, f"at most {inside} ticks during one of {len(calls)} calls"
+
+
+@contextlib.contextmanager
+def busy_python_thread():
+    """Run a CPU-bound Python thread, which takes the GIL whenever another thread
+    releases it, until the context exits."""
+    stop = []
+
+    def spin():
+        n = 0
+        while not stop:
+            n += 1
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+    time.sleep(0.05)
+    try:
+        yield
+    finally:
+        stop.append(True)
+        thread.join()
+
+
+def total_time(call, repeat=5):
+    """Return the time in seconds of `repeat` calls of `call`.
+
+    Not the shortest time, as how long a thread waits for the GIL varies a lot."""
+    start = time.perf_counter()
+    for _ in range(repeat):
+        call()
+    return time.perf_counter() - start
