@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "native_code_generation")]
+use crate::evaluate::{CompiledCode, ExportedCode};
 use crate::evaluate::{ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy};
 use crate::state::StateMap;
 use pyo3::marker::Ungil;
@@ -896,6 +898,20 @@ impl PythonExpressionEvaluator {
             .collect())
     }
 
+    /// Export the evaluator to C++ while it is borrowed.
+    #[cfg(feature = "native_code_generation")]
+    fn export_cpp<T: CompiledNumber>(
+        slf: &Bound<'_, Self>,
+        filename: &str,
+        function_name: &str,
+        settings: ExportSettings,
+    ) -> PyResult<ExportedCode<T>> {
+        slf.try_borrow()?
+            .eval_complex
+            .export_cpp::<T>(filename, function_name, settings)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))
+    }
+
     /// Return the real JIT evaluator with its input and output lengths, compiling it on
     /// first use, or `None` if JIT compilation is disabled.
     ///
@@ -1000,6 +1016,29 @@ impl PythonExpressionEvaluator {
 /// Python callbacks that `f` reaches attach again by themselves.
 fn detach_for_batch<T: Ungil>(py: Python<'_>, n_inputs: usize, f: impl Ungil + FnOnce() -> T) -> T {
     if n_inputs > 1 { py.detach(f) } else { f() }
+}
+
+/// Compile exported code and load the library without the GIL, as compilers can
+/// take a long time. Compiled code does not call back into Python.
+#[cfg(feature = "native_code_generation")]
+fn compile_and_load<T: CompiledNumber>(
+    py: Python<'_>,
+    code: ExportedCode<T>,
+    library_name: &str,
+    options: CompileOptions,
+    load: impl Send + FnOnce(CompiledCode<T>) -> Result<T::Evaluator, String>,
+) -> PyResult<T::Evaluator>
+where
+    ExportedCode<T>: Send,
+    T::Evaluator: Send,
+{
+    py.detach(move || {
+        let compiled = code
+            .compile(library_name, options)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Compilation error: {}", e)))?;
+        load(compiled)
+            .map_err(|e| exceptions::PyValueError::new_err(format!("Library loading error: {}", e)))
+    })
 }
 
 fn reshape_evaluator_inputs<T: Clone>(
@@ -1930,7 +1969,7 @@ impl PythonExpressionEvaluator {
         cuda_block_size = 512
     ))]
     fn compile(
-        &self,
+        slf: &Bound<'_, Self>,
         function_name: &str,
         filename: &str,
         library_name: &str,
@@ -1989,155 +2028,81 @@ impl PythonExpressionEvaluator {
             }
         };
 
+        let settings = ExportSettings {
+            include_header: true,
+            inline_asm,
+            custom_header,
+            ..Default::default()
+        };
+        let cuda_settings = CudaLoadSettings {
+            number_of_evaluations: cuda_number_of_evaluations,
+            block_size: cuda_block_size,
+        };
+
         match number_type {
             "real" => PythonCompiledRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<f64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<f64>(slf, filename, function_name, settings)?,
+                    library_name,
+                    options,
+                    |code| code.load(),
+                )?,
             }
             .into_py_any(py),
             "complex" => PythonCompiledComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<Complex<f64>>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<Complex<f64>>(slf, filename, function_name, settings)?,
+                    library_name,
+                    options,
+                    |code| code.load(),
+                )?,
             }
             .into_py_any(py),
             "real_4x" => PythonCompiledSimdRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<wide::f64x4>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<wide::f64x4>(slf, filename, function_name, settings)?,
+                    library_name,
+                    options,
+                    |code| code.load(),
+                )?,
             }
             .into_py_any(py),
             "complex_4x" => PythonCompiledSimdComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<Complex<wide::f64x4>>(
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<Complex<wide::f64x4>>(
+                        slf,
                         filename,
                         function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load()
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                        settings,
+                    )?,
+                    library_name,
+                    options,
+                    |code| code.load(),
+                )?,
             }
             .into_py_any(py),
             "cuda_real" => PythonCompiledCudaRealExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<CudaRealf64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load_with_settings(CudaLoadSettings {
-                        number_of_evaluations: cuda_number_of_evaluations,
-                        block_size: cuda_block_size,
-                    })
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<CudaRealf64>(slf, filename, function_name, settings)?,
+                    library_name,
+                    options,
+                    |code| code.load_with_settings(cuda_settings),
+                )?,
             }
             .into_py_any(py),
             "cuda_complex" => PythonCompiledCudaComplexExpressionEvaluator {
-                eval: self
-                    .eval_complex
-                    .export_cpp::<CudaComplexf64>(
-                        filename,
-                        function_name,
-                        ExportSettings {
-                            include_header: true,
-                            inline_asm,
-                            custom_header,
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| exceptions::PyValueError::new_err(format!("Export error: {}", e)))?
-                    .compile(library_name, options)
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Compilation error: {}", e))
-                    })?
-                    .load_with_settings(CudaLoadSettings {
-                        number_of_evaluations: cuda_number_of_evaluations,
-                        block_size: cuda_block_size,
-                    })
-                    .map_err(|e| {
-                        exceptions::PyValueError::new_err(format!("Library loading error: {}", e))
-                    })?,
+                eval: compile_and_load(
+                    py,
+                    Self::export_cpp::<CudaComplexf64>(slf, filename, function_name, settings)?,
+                    library_name,
+                    options,
+                    |code| code.load_with_settings(cuda_settings),
+                )?,
             }
             .into_py_any(py),
             _ => Err(exceptions::PyValueError::new_err(format!(
