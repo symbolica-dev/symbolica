@@ -475,6 +475,37 @@ fn replace_with_has_opaque_callback(replacement: &ReplaceWith<'_>) -> bool {
     }
 }
 
+fn pattern_has_transformer(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Literal(_) | Pattern::Wildcard(_, _) => false,
+        Pattern::Fn(_, arguments)
+        | Pattern::Mul(arguments)
+        | Pattern::Add(arguments)
+        | Pattern::Alternative(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Pow(arguments) => arguments.iter().any(pattern_has_transformer),
+        Pattern::Transformer(_) => true,
+    }
+}
+
+/// Whether a replacement or match with `rhs` and `condition` should keep the GIL, see
+/// [detach_unless_callbacks]: it has a callback, which runs on the calling thread, and
+/// no held transformer, which may run Python callbacks on worker threads. A callback
+/// may be a Rust closure, such as that of a comparison, which then keeps the GIL too.
+pub(crate) fn replacement_keeps_gil(
+    rhs: Option<&ReplaceWith<'_>>,
+    condition: Option<&Condition<PatternRestriction>>,
+) -> bool {
+    let has_transformer = match rhs {
+        Some(ReplaceWith::Pattern(pattern)) => pattern_has_transformer(pattern),
+        _ => false,
+    };
+    !has_transformer
+        && (rhs.is_some_and(|rhs| matches!(rhs, ReplaceWith::Map(_)))
+            || condition.is_some_and(|condition| {
+                condition_has_opaque_callback(condition, restriction_has_opaque_callback)
+            }))
+}
+
 fn transformer_has_opaque_callback(transformer: &Transformer) -> bool {
     match transformer {
         Transformer::IfElse(condition, if_block, else_block) => {
@@ -2764,27 +2795,31 @@ impl PythonCondition {
 
     /// Evaluate the condition, returning None when its truth is undecidable.
     /// Unbound Transformers require an input and cannot be evaluated here.
-    pub fn eval(&self) -> PyResult<Option<bool>> {
-        if let Ok(truth) = algebraic_condition_truth(&self.condition) {
-            return Ok(truth);
-        }
+    pub fn eval(&self, py: Python) -> PyResult<Option<bool>> {
+        // Held transformers may run Python callbacks on worker threads, which
+        // deadlock if this thread keeps the GIL while it waits for them.
+        detach(py, || {
+            if let Ok(truth) = algebraic_condition_truth(&self.condition) {
+                return Ok(truth);
+            }
 
-        Ok(
-            match self
-                .condition
-                .evaluate(&None)
-                .map_err(exceptions::PyValueError::new_err)?
-            {
-                ConditionResult::True => Some(true),
-                ConditionResult::False => Some(false),
-                ConditionResult::Inconclusive => None,
-            },
-        )
+            Ok(
+                match self
+                    .condition
+                    .evaluate(&None)
+                    .map_err(exceptions::PyValueError::new_err)?
+                {
+                    ConditionResult::True => Some(true),
+                    ConditionResult::False => Some(false),
+                    ConditionResult::Inconclusive => None,
+                },
+            )
+        })
     }
 
     /// Convert a decidable condition to bool; raise TypeError for unknown truth.
-    pub fn __bool__(&self) -> PyResult<bool> {
-        self.eval()?.ok_or_else(|| {
+    pub fn __bool__(&self, py: Python) -> PyResult<bool> {
+        self.eval(py)?.ok_or_else(|| {
             exceptions::PyTypeError::new_err("The truth of this Condition is undecidable.")
         })
     }
@@ -8453,6 +8488,7 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let pattern = pattern.to_expression().expr.to_pattern();
         let rhs = &rhs.to_replace_with()?;
@@ -8499,33 +8535,38 @@ impl PythonExpression {
             settings.rhs_cache_size = rhs_cache_size;
         }
 
-        let mut expr_ref = self.expr.as_view();
-
         let cond = cond.map(|r| r.0);
 
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_into(
-            &pattern,
-            rhs,
-            cond.as_ref(),
-            Some(&settings),
-            ReplaceSettings {
-                once,
-                bottom_up,
-                nested,
-            },
-            &mut out,
-        ) {
-            if !repeat {
-                break;
+        // Held transformers in the right-hand side may run Python callbacks on worker
+        // threads, which deadlock if this thread keeps the GIL while it waits for them.
+        let keep_gil = replacement_keeps_gil(Some(rhs), cond.as_ref());
+        let out = detach_unless_callbacks(py, keep_gil, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_into(
+                &pattern,
+                rhs,
+                cond.as_ref(),
+                Some(&settings),
+                ReplaceSettings {
+                    once,
+                    bottom_up,
+                    nested,
+                },
+                &mut out,
+            ) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all atoms matching the patterns. See `replace` for more information.
@@ -8555,31 +8596,43 @@ impl PythonExpression {
         once: bool,
         bottom_up: bool,
         nested: bool,
+        py: Python,
     ) -> PyResult<PythonExpression> {
         let reps = replacements
             .into_iter()
             .map(|x| x.replacement)
             .collect::<Vec<_>>();
 
-        let mut expr_ref = self.expr.as_view();
-
         let settings = ReplaceSettings {
             once,
             bottom_up,
             nested,
         };
-        let mut out = RecycledAtom::new();
-        let mut out2 = RecycledAtom::new();
-        while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
-            if !repeat {
-                break;
+
+        // Held transformers may run Python callbacks on worker threads, see `replace`.
+        let has_transformer = reps
+            .iter()
+            .any(|r| matches!(&r.rhs, ReplaceWith::Pattern(p) if pattern_has_transformer(p)));
+        let keep_gil = !has_transformer
+            && reps
+                .iter()
+                .any(|r| replacement_keeps_gil(Some(&r.rhs), r.conditions.as_ref()));
+        let out = detach_unless_callbacks(py, keep_gil, || {
+            let mut expr_ref = self.expr.as_view();
+            let mut out = RecycledAtom::new();
+            let mut out2 = RecycledAtom::new();
+            while expr_ref.replace_multiple_into(&reps, settings, &mut out) {
+                if !repeat {
+                    break;
+                }
+
+                std::mem::swap(&mut out, &mut out2);
+                expr_ref = out2.as_view();
             }
+            out.into_inner()
+        });
 
-            std::mem::swap(&mut out, &mut out2);
-            expr_ref = out2.as_view();
-        }
-
-        Ok(out.into_inner().into())
+        Ok(out.into())
     }
 
     /// Replace all wildcards in the expression with the corresponding values in `replacements`.

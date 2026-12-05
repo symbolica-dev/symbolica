@@ -7,10 +7,10 @@ pub(super) fn match_callback_decision(value: &Bound<'_, PyAny>) -> PyResult<Cond
         Ok(ConditionResult::Inconclusive)
     } else if let Ok(value) = value.cast::<pyo3::types::PyBool>() {
         Ok(value.extract::<bool>()?.into())
-    } else if let Ok(value) = value.extract::<PythonCondition>() {
-        value
-            .condition
-            .evaluate(&None)
+    } else if let Ok(condition) = value.extract::<PythonCondition>() {
+        // The condition may expand held transformers that run Python callbacks on
+        // worker threads, see `PythonCondition::eval`.
+        detach(value.py(), || condition.condition.evaluate(&None))
             .map_err(exceptions::PyValueError::new_err)
     } else {
         Err(exceptions::PyTypeError::new_err(

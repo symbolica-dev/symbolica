@@ -4,8 +4,10 @@ import pickle
 
 from threading_helpers import (
     assert_runs_without_the_gil,
+    busy_python_thread,
     requires_license,
     run_isolated,
+    total_time,
 )
 from threading_helpers import run_threads as run_threads_n
 
@@ -14,6 +16,7 @@ from symbolica import (
     Integer,
     Matrix,
     Polynomial,
+    Replacement,
     S,
     TermStreamer,
     Transformer,
@@ -167,3 +170,76 @@ def test_heavy_calls_run_without_the_gil():
     assert_runs_without_the_gil(e.factor)
     assert_runs_without_the_gil(lambda: p.gcd(q))
     assert_runs_without_the_gil(m.inv)
+
+
+@requires_license
+def test_condition_with_parallel_held_transformer_does_not_hang():
+    # map_terms runs the Python callback on worker threads. This used to
+    # deadlock because Condition.eval kept the GIL while it waited for them.
+    output = run_isolated(
+        """
+        from symbolica import S, T
+
+        x, y = S("detach_cond_x", "detach_cond_y")
+        held = (x + y + 1).hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2))
+        assert bool(held.eq(2 * x + 2 * y + 2))
+        assert held.eq(2 * x + 2 * y + 2).eval() is True
+        assert held.ne(x).eval() is True
+        print("done")
+        """,
+        "evaluating a Condition with a parallel held transformer hangs",
+    )
+    assert "done" in output
+
+
+@requires_license
+def test_replace_with_parallel_held_transformer_does_not_hang():
+    # The held right-hand sides run the Python callback on worker threads. This
+    # used to deadlock because replace kept the GIL while it waited for them.
+    output = run_isolated(
+        """
+        from symbolica import Replacement, S, T
+
+        x, y, x_, f = S("detach_rep_x", "detach_rep_y", "detach_rep_x_", "detach_rep_f")
+        held = x_.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2))
+        e = f(x + y + 1)
+        expected = 2 * x + 2 * y + 2
+        assert e.replace(f(x_), held) == expected
+        assert e.replace_multiple([Replacement(f(x_), held)]) == expected
+        assert list(e.replace_iter(f(x_), held)) == [expected]
+
+        # a restriction that returns a Condition with a parallel held transformer
+        def doubles(m):
+            return m.hold(T().map_terms(T().map(lambda e: e * 2), n_cores=2)).eq(expected)
+
+        cond = x_.req(doubles)
+        assert e.replace(f(x_), x_, cond) == x + y + 1
+        assert len(list(e.match(f(x_), cond))) == 1
+        print("done")
+        """,
+        "replacing with a parallel held transformer hangs",
+    )
+    assert "done" in output
+
+
+def test_replace_with_python_callbacks_is_fast_while_another_thread_is_busy():
+    # A replacement that released the GIL had to take it back from the busy thread
+    # for every call of a Python callback, which made it about 1000 times slower.
+    x, a_, f = S("detach_busy_x", "detach_busy_a_", "detach_busy_f")
+    e = Expression.num(0)
+    for i in range(1000):
+        e += f(i) * x ** (i % 7)
+    cond = a_.req(lambda m: True)
+    expected = e.replace(f(a_), 2 * a_)
+
+    calls = [
+        lambda: e.replace(f(a_), 2 * a_, cond),
+        lambda: e.replace(f(a_), lambda m: 2 * m[a_]),
+        lambda: e.replace_multiple([Replacement(f(a_), 2 * a_, cond)]),
+    ]
+    for call in calls:
+        assert call() == expected
+
+    with busy_python_thread():
+        times = [total_time(call) for call in calls]
+    assert all(t < 0.5 for t in times), times
