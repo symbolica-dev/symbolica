@@ -166,6 +166,7 @@ pub mod prelude {
             MultivariatePolynomial, PolynomialRing, PolynomialSamplingPolicy,
             PositiveRealRootCountError,
         },
+        reconstruction::RationalReconstruction,
         series::{Series, SeriesDepth},
         univariate::{
             UnivariatePolynomial, UnivariatePolynomialRing, UnivariatePolynomialSamplingPolicy,

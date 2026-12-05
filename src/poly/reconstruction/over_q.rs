@@ -2,6 +2,10 @@
 //! combined by Chinese remaindering, and each coefficient is recovered by
 //! maximal-quotient rational reconstruction (Monagan, ISSAC 2004).
 //!
+//! This is the lifting of functions. Rational numbers, which have no
+//! variables and so nothing to interpolate, have a driver of their own in
+//! [`number`], over the same sessions and primes.
+//!
 //! # Contract
 //!
 //! For every prime field the lifting hands it, the oracle returns the values
@@ -130,6 +134,7 @@ use std::collections::HashSet;
 
 mod content_factors;
 mod lifting;
+pub(super) mod number;
 mod support_reuse;
 
 /// The methods other than the BMA ones reconstruct images modulo the

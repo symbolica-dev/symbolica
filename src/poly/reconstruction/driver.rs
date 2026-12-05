@@ -41,6 +41,42 @@ impl Settings {
         if variables == 0 {
             return invalid("at least one variable is required".into());
         }
+        self.validate_ranges(over_q)?;
+        if self.may_use_bma()
+            && let Some(bounds) = &self.bma_degree_bounds
+        {
+            if bounds.len() != variables {
+                return invalid(format!(
+                    "bma_degree_bounds has {} entries for {variables} variables",
+                    bounds.len()
+                ));
+            }
+            if let Some(cap) = self.max_degree
+                && bounds.iter().any(|&bound| bound > cap)
+            {
+                return invalid(format!("bma_degree_bounds exceed max_degree {cap}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the settings of a call that reconstructs rational numbers (see
+    /// `over_q/number.rs`). The settings that a number ignores are checked
+    /// for their ranges all the same, so that a reconstructor is valid or
+    /// not whatever it reconstructs; the denominator hints, which a number
+    /// cannot use, are rejected.
+    pub(super) fn validate_number(&self) -> Result<()> {
+        if !self.denominator_hints.is_empty() || !self.output_denominator_hints.is_empty() {
+            return Err(Error::InvalidSettings(
+                "denominator hints need a rational function; a number has no variables".into(),
+            ));
+        }
+        self.validate_ranges(true)
+    }
+
+    /// Check the ranges of the settings that do not depend on the variables.
+    fn validate_ranges(&self, over_q: bool) -> Result<()> {
+        let invalid = |message: String| Err(Error::InvalidSettings(message));
         if !(1..=MAX_VERIFICATION_POINTS).contains(&self.verification_points) {
             return invalid(format!(
                 "verification_points must be between 1 and {MAX_VERIFICATION_POINTS}, not {}",
@@ -60,21 +96,6 @@ impl Settings {
         }
         if over_q && self.max_primes.is_some_and(|primes| primes < 2) {
             return invalid("max_primes must be at least 2: one image and one check".into());
-        }
-        if self.may_use_bma()
-            && let Some(bounds) = &self.bma_degree_bounds
-        {
-            if bounds.len() != variables {
-                return invalid(format!(
-                    "bma_degree_bounds has {} entries for {variables} variables",
-                    bounds.len()
-                ));
-            }
-            if let Some(cap) = self.max_degree
-                && bounds.iter().any(|&bound| bound > cap)
-            {
-                return invalid(format!("bma_degree_bounds exceed max_degree {cap}"));
-            }
         }
         Ok(())
     }

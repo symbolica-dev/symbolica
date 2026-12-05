@@ -113,7 +113,7 @@ use crate::domains::{
 /// Consecutive failed prime images, or consecutive verification primes that
 /// could not decide on a candidate, after which lifting stops with
 /// [`Error::PrimeLimit`].
-const MAX_CONSECUTIVE_FAILED_IMAGES: usize = 4;
+pub(super) const MAX_CONSECUTIVE_FAILED_IMAGES: usize = 4;
 /// A coefficient guess with `|num| * den < M / 2^GUESS_MARGIN_BITS` is frozen
 /// before it repeats; a wrong small guess is caught by the checks of the next
 /// image (tuned empirically).

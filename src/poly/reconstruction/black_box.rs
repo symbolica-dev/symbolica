@@ -14,7 +14,10 @@
 //! `parallel.rs`). So one slot suffices: when the first point of the next
 //! prime arrives, no call holds the state of the previous prime any more,
 //! and dropping it there before the next setup leaves at most one state
-//! alive. The states belong to the call, so none outlives it.
+//! alive. The states belong to the call, so none outlives it. A [`Rational`]
+//! number, whose plain closure is evaluated at several primes at once on
+//! several threads (see `prime_window.rs`), runs a black box with a state on
+//! the calling thread, one prime at a time, to keep it so.
 //!
 //! A prime whose setup returned `None` or an error is answered at every
 //! point as the plain closure that runs the setup at each point would answer
@@ -227,11 +230,18 @@ where
         let states = States::new(&parts.setup);
         let mut eval = lock(&parts.eval).clone();
         let states = &states;
-        reconstructor
-            .reconstruct_points(move |field: &Zp64, point: &[Element]| {
-                states.evaluate::<T, O, _>(&mut eval, field, point)
-            })
-            .map_err(|error| states.lift(error))
+        let oracle = move |field: &Zp64, point: &[Element]| {
+            states.evaluate::<T, O, _>(&mut eval, field, point)
+        };
+        // A number has one point per prime: on several threads it would be
+        // evaluated at several primes at once, each with a state of its own
+        // (see `prime_window.rs`). One prime at a time keeps one state alive.
+        if R::NUMBER {
+            reconstructor.reconstruct_serial(oracle)
+        } else {
+            reconstructor.reconstruct_points(oracle)
+        }
+        .map_err(|error| states.lift(error))
     }
 }
 
@@ -261,11 +271,16 @@ where
         let states = States::new(&parts.setup);
         let mut eval = lock(&parts.eval).clone();
         let states = &states;
-        reconstructor
-            .reconstruct_multiple_points(move |field: &Zp64, point: &[Element]| {
-                states.evaluate::<T, O, _>(&mut eval, field, point)
-            })
-            .map_err(|error| states.lift(error))
+        let oracle = move |field: &Zp64, point: &[Element]| {
+            states.evaluate::<T, O, _>(&mut eval, field, point)
+        };
+        // One prime at a time for numbers, as for `reconstruct`.
+        if R::NUMBER {
+            reconstructor.reconstruct_multiple_serial(oracle)
+        } else {
+            reconstructor.reconstruct_multiple_points(oracle)
+        }
+        .map_err(|error| states.lift(error))
     }
 }
 

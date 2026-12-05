@@ -22,6 +22,7 @@
 //! | [`FactorizedRationalPolynomial<R, E>`](FactorizedRationalPolynomial) | `Zp64` or `Z` | as `RationalPolynomial`, with a factorized denominator |
 //! | [`MultivariatePolynomial<Zp64, E>`](MultivariatePolynomial) | a prime field `Zp64` | a polynomial `f` over `Z_p` |
 //! | [`MultivariatePolynomial<RationalField, E>`](MultivariatePolynomial) | [`Q`](const@crate::domains::rational::Q) | a polynomial `f` over Q |
+//! | [`Rational`] | `Q` | a number over Q, without variables (see [Rational numbers](#rational-numbers)) |
 //!
 //! Over `Z_p` the function is reconstructed in that field. Over Q it is
 //! reconstructed modulo several primes, the images are combined by Chinese
@@ -126,7 +127,10 @@
 //! - The primes come one at a time. Once the oracle has been called at a new
 //!   prime, it is never called at an earlier one again, and on several threads
 //!   it sees a point of the next prime only after every call at the previous
-//!   one has returned. So it can prepare data once per prime, such as its
+//!   one has returned, except for a [`Rational`] output, whose plain closure
+//!   is called at up to `cores` primes at once, each prime once, in the order
+//!   of the sequence (see [Rational numbers](#rational-numbers)). So it can
+//!   prepare data once per prime, such as its
 //!   inputs modulo `p`, and keep only that of the current prime;
 //!   [`BlackBox::with_state`] does this once for all threads (see
 //!   [Black boxes](#black-boxes)). Over `Z_p` there is one prime. Over Q
@@ -434,6 +438,126 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Rational numbers
+//!
+//! A [`Rational`] output reconstructs one number over Q from its values
+//! modulo primes: a black box that computes a number at a fixed rational
+//! point, such as a determinant, the value of a function or the coefficients
+//! of a reduction at that point, possibly many numbers at once. A number has
+//! no variables. With the [prelude](crate::prelude),
+//! `Rational::reconstruct(oracle)` and `Rational::reconstructor()` come from
+//! [`RationalReconstruction`]:
+//!
+//! ```
+//! use symbolica::prelude::*;
+//!
+//! // 22/7 - 1/3, from a black box that computes it modulo any prime.
+//! let r = Rational::reconstruct(|field, _| {
+//!     let a = field.div(&field.to_element(22), &field.to_element(7));
+//!     Some(field.sub(&a, &field.inv(&field.to_element(3))))
+//! })?;
+//! assert_eq!(r, (59, 21));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The oracle is the usual closure `|field, point|` in any form of
+//! [`OracleOutput`] and [`BlackBox`]. Its point is empty, or the point of
+//! [`sample_point`](Reconstructor::sample_point) modulo the prime, which
+//! turns the black box of a function into one of its value at that point. A
+//! [`Reconstructor<Rational>`](Reconstructor) takes the settings of every
+//! reconstructor, and its
+//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple)
+//! reconstructs several numbers from vectors of values, one entry per number.
+//!
+//! There is nothing to interpolate, so the values are lifted directly. The
+//! oracle is called once per prime, at the consecutive primes above 2^61,
+//! without those that divide a denominator of the sample point. Each value
+//! checks the candidate of the earlier primes, which is the result when it
+//! agrees; otherwise the value joins the Chinese remaindering of the earlier
+//! ones, and maximal quotient rational reconstruction \[6\] gives the next
+//! candidate. So every call is both a check and an image: a number whose
+//! numerator and denominator need `k` primes costs `k + 1` calls, two for
+//! zero and for small numbers, and about one more per 61 bits of
+//! `|numerator| · denominator`. With several numbers, each value vector
+//! serves all of them, so the call makes the calls of its costliest number,
+//! and each number has the result and the
+//! [`output_stats`](Reconstructor::output_stats) of a call of its own.
+//!
+//! The settings of the interpolation do not apply: the method, the degree
+//! settings, `max_attempts` and `degree_race` are ignored (but checked for
+//! their ranges), and so are [`seed`](Reconstructor::seed), since the primes
+//! are fixed and nothing is random, and
+//! [`verification_points`](Reconstructor::verification_points), since the
+//! agreement at one more prime is the check (see
+//! [Results and guarantees](#results-and-guarantees)). Variables and
+//! denominator hints give [`InvalidSettings`](ReconstructionError::InvalidSettings).
+//! A number ends with its result, with [`PrimeLimit`](ReconstructionError::PrimeLimit)
+//! after 4 primes in a row without a value, after
+//! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] unusable primes in a row or at
+//! [`max_primes`](Reconstructor::max_primes), with
+//! [`ProbeLimit`](ReconstructionError::ProbeLimit) once it has read
+//! [`max_probes`](Reconstructor::max_probes) primes, or with an error of the
+//! whole call, such as an oracle `Err` at a prime that it reads. An oracle that
+//! is not the reduction of one number never gives a candidate that agrees, so
+//! set `max_primes` or a time budget for a call that must end.
+//!
+//! A number has one point per prime, so [`cores(n)`](Reconstructor::cores)
+//! evaluates a plain closure at up to `n` primes at once, each on a worker
+//! thread with a clone of the oracle, in the order of the sequence. The
+//! [`lookahead`](Reconstructor::lookahead) decides which primes, for a number
+//! that `J` calls reconstruct on one core:
+//!
+//! - [`Lookahead::Certain`] (default): windows of `n` primes; the next window
+//!   starts when the reconstruction reads its first prime. `n · ⌈J/n⌉`
+//!   calls, in `⌈J/n⌉` rounds of calls.
+//! - [`Lookahead::Speculative`]: a rolling window: before it reads a prime,
+//!   the reconstruction hands over the `n - 1` after it as well, so that a
+//!   slow call holds back no other. `J + n - 1` calls.
+//! - [`Lookahead::None`]: one prime at a time, `J` calls.
+//!
+//! The windows end at `max_primes` and at `max_probes`, so neither limit is
+//! exceeded on several cores. Every prime handed over is evaluated,
+//! also after an oracle `Err`, and which primes are handed over follows from
+//! the values read, so unlike for functions every lookahead is deterministic:
+//! `probes`, `used_primes` and `unused_probes` depend on the cores and the
+//! lookahead, but not on the timing, except after a resource limit. The
+//! result, the error and `output_stats` are those of one core. A
+//! [`BlackBox::with_state`] black box runs one prime at a time, so that one
+//! state is alive at a time: its setup may be the whole computation, with
+//! threads of its own. A batched black box receives one point, of one prime,
+//! per batch.
+//!
+//! Several numbers on four cores, and a batched black box:
+//!
+//! ```
+//! use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+//!
+//! let mut reconstructor = Rational::reconstructor().cores(4).max_primes(64);
+//! let numbers = reconstructor.reconstruct_multiple(|field, _| {
+//!     let half = field.inv(&field.to_element(2));
+//!     vec![
+//!         Some(field.inv(&field.to_element(3))),
+//!         Some(field.neg(&field.mul(&field.to_element(5), &half))),
+//!     ]
+//! })?;
+//! assert_eq!(numbers[0], Ok((1, 3).into()));
+//! assert_eq!(numbers[1], Ok((-5, 2).into()));
+//! // An image and a check for each number, whatever the cores.
+//! assert_eq!(reconstructor.output_stats()[1].probes, 2);
+//!
+//! // 2^-100, from a black box that evaluates batches, here of one point.
+//! let r = Rational::reconstruct(BlackBox::batched(|batch| {
+//!     let field = batch.field();
+//!     let value = field.inv(&field.pow(&field.to_element(2), 100));
+//!     batch.points().map(|_| Some(value)).collect::<Vec<_>>()
+//! }))?;
+//! assert_eq!(r, Rational::from((Integer::one(), Integer::from(2).pow(100))));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! [`sample_point`](Reconstructor::sample_point) shows a black box with a
+//! state.
+//!
 //! # Choosing a method
 //!
 //! | Method | Prime | Use when |
@@ -550,6 +674,11 @@
 //! A black box with a state per prime ([`BlackBox::with_state`]) takes either
 //! way: `points` on the worker threads, `batched` in batches, with its setup
 //! run once per prime for all of them (see [Black boxes](#black-boxes)).
+//!
+//! A [`Rational`] number has one point per prime, so its plain closure is
+//! evaluated at up to `n` primes at once instead, as
+//! [Rational numbers](#rational-numbers) describes; the rest of this section
+//! is about functions.
 //!
 //! The count of `cores` is capped by the threads that the license allows (see
 //! [`LicenseManager::max_threads`](crate::license::LicenseManager::max_threads)),
@@ -737,6 +866,21 @@
 //! prime; the verification primes are fixed, not random. With primes of 61 bits
 //! or more this is negligible. With a small prime, prefer a larger one or raise
 //! `verification_points`.
+//!
+//! A [`Rational`] number `c` is accepted when the candidate of the earlier
+//! primes agrees with the value at one more prime. A wrong candidate `c'`
+//! agrees only when that prime divides the numerator of `c' - c`. Against
+//! that case the check of a function over Q protects no better, since every
+//! verification point agrees when a lifted coefficient is wrong in this way;
+//! the points guard against a wrong function modulo the prime, which a
+//! number cannot have. A wrong candidate also needs a spurious result of
+//! maximal quotient rational reconstruction first, which is rare in itself,
+//! and a numerator of `B` bits has at most `B / 61` prime factors among the
+//! about 2^55 primes between 2^61 and 2^62. The primes of a number are the
+//! same in every call, whatever the [`seed`](Reconstructor::seed) or the
+//! cores, so a second call reads the same primes and repeats a wrong result;
+//! to check a result independently, compare it with the black box at a
+//! prime outside the sequence, such as one below 2^61.
 //!
 //! The sample points follow from the [`seed`](Reconstructor::seed), the prime
 //! and their role, so equal settings give the same result, and on one core the
@@ -984,6 +1128,8 @@
 //! - `parallel.rs`: the pool of worker threads that evaluates the points of
 //!   that store with a per-point oracle when `cores` is above one, and the
 //!   threads of its lanes;
+//! - `prime_window.rs`: the worker threads that evaluate the oracle of
+//!   rational numbers at several primes at once;
 //! - `driver.rs`: validation, the loop over the outputs of a phase, in turn
 //!   or on lanes, the round of a call over a prime field, the attempt loop,
 //!   degree-bound widening and termination;
@@ -1007,7 +1153,8 @@
 //!   output between primes, its Chinese remaindering and rational
 //!   reconstruction \[6\]; `over_q/support_reuse.rs` reconstructs later
 //!   images from the learned support, and `over_q/content_factors.rs` removes
-//!   small univariate factors.
+//!   small univariate factors; `over_q/number.rs` lifts rational numbers,
+//!   with one sequence of primes that are images and checks at once.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
 
@@ -1017,6 +1164,7 @@ use crate::{
         factorized_rational_polynomial::FactorizedRationalPolynomial,
         finite_field::{FiniteFieldCore, FiniteFieldElement, Zp64},
         integer::IntegerRing,
+        rational::Rational,
         rational_polynomial::RationalPolynomial,
     },
     license::LicenseManager,
@@ -1043,6 +1191,7 @@ mod keys;
 mod output;
 mod over_q;
 mod parallel;
+mod prime_window;
 mod session;
 mod store;
 mod univariate;
@@ -1206,7 +1355,12 @@ mod sealed {
 /// - [`MultivariatePolynomial<Zp64, E>`](MultivariatePolynomial), with
 ///   `Ring = Zp64`: a polynomial over the prime field;
 /// - [`MultivariatePolynomial<RationalField, E>`](MultivariatePolynomial), with
-///   `Ring = RationalField`: a polynomial over Q.
+///   `Ring = RationalField`: a polynomial over Q;
+/// - [`Rational`], with `Ring = RationalField`: a number over Q, which has
+///   no variables (see
+///   [Rational numbers](crate::poly::reconstruction#rational-numbers)), and
+///   whose `reconstructor` and `reconstruct` come from
+///   [`RationalReconstruction`].
 ///
 /// In each case `Ring` is the coefficient ring of the type, so the ring
 /// argument of [`Reconstructor::new`] determines it, and a type annotation
@@ -1228,6 +1382,11 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
     /// rational function over Q, `RationalField` for a polynomial over Q.
     type Ring: Ring;
 
+    /// The output is a [`Rational`]: a number, which has no variables (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    #[doc(hidden)]
+    const NUMBER: bool = false;
+
     /// Reconstruct the outputs of `session` as values of this type over
     /// `ring`: the implementation of [`Reconstructor::reconstruct`] and
     /// [`Reconstructor::reconstruct_multiple`].
@@ -1237,6 +1396,114 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
         session: session::Session<'_>,
         _: sealed::Token,
     ) -> session::Outcome<Self>;
+}
+
+/// The reconstruction of a [`Rational`] number from its values modulo
+/// primes, as the associated functions `Rational::reconstructor()` and
+/// `Rational::reconstruct(oracle)` (see
+/// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+///
+/// [`Rational`] belongs to the `numerica` crate, so these functions come
+/// from this trait, which the [prelude](crate::prelude) exports: with
+/// `use symbolica::prelude::*`, `Rational::reconstruct(..)` works as an
+/// associated function of `Rational`. They mirror
+/// [`RationalPolynomial::reconstructor`] and
+/// [`RationalPolynomial::reconstruct`], without the ring and the variables:
+/// a number is reconstructed over Q, and has no variables. A
+/// [`Reconstructor<Rational>`](Reconstructor) offers every setting, and
+/// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) for several
+/// numbers at once.
+///
+/// The trait is sealed: it is implemented for `Rational` only.
+///
+/// # Examples
+///
+/// `22/7 - 1/3` from a black box that computes it modulo any prime:
+///
+/// ```
+/// use symbolica::prelude::*;
+///
+/// let r = Rational::reconstruct(|field, _| {
+///     let a = field.div(&field.to_element(22), &field.to_element(7));
+///     Some(field.sub(&a, &field.inv(&field.to_element(3))))
+/// })?;
+/// assert_eq!(r, (59, 21));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub trait RationalReconstruction: ReconstructionOutput {
+    /// Create a [`Reconstructor`] of a rational number with the default
+    /// settings: `Reconstructor::new(&Q, ())`.
+    ///
+    /// # Examples
+    ///
+    /// `-3/8` on four cores, with a limit on the primes:
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let mut reconstructor = Rational::reconstructor().cores(4).max_primes(64);
+    /// let r = reconstructor.reconstruct(|field, _| {
+    ///     Some(field.neg(&field.div(&field.to_element(3), &field.to_element(8))))
+    /// })?;
+    /// assert_eq!(r, (-3, 8));
+    /// // An image and a check.
+    /// assert_eq!(reconstructor.output_stats()[0].probes, 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    fn reconstructor() -> Reconstructor<Self>;
+
+    /// Reconstruct a rational number from its values modulo primes with the
+    /// default settings.
+    ///
+    /// This is `Self::reconstructor().reconstruct(oracle)`: the oracle
+    /// receives a prime field and an empty point, and returns the number
+    /// modulo that prime, in any form of [`OracleOutput`] (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    /// Use a [`Reconstructor`] to change the settings, to read the
+    /// statistics, to give the black box a point with
+    /// [`sample_point`](Reconstructor::sample_point), or to reconstruct
+    /// several numbers at once.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Reconstructor::reconstruct`] for a number, with the default
+    /// settings: [`ReconstructionError::Oracle`] when the oracle returned
+    /// `Err` at a prime that was read, and [`ReconstructionError::PrimeLimit`]
+    /// when the oracle has no value at 4 primes in a row, or answers
+    /// [`OracleValue::UnusablePrime`] at
+    /// [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] primes in a row. An oracle that is
+    /// not the reduction of one rational number never gives a candidate that
+    /// agrees at the next prime; with the default settings, which set no
+    /// limits, the call then does not end.
+    ///
+    /// # Panics
+    ///
+    /// As [`Reconstructor::reconstruct`]: when the oracle panics.
+    ///
+    /// # Examples
+    ///
+    /// A fallible black box, which can also reject a prime:
+    ///
+    /// ```
+    /// use symbolica::{poly::reconstruction::OracleValue, prelude::*};
+    ///
+    /// // -10^30 / 7, from a black box that divides by 7.
+    /// let r = Rational::reconstruct(|field, _| {
+    ///     let seven = field.to_element(7);
+    ///     if field.is_zero(&seven) {
+    ///         return Ok(OracleValue::UnusablePrime);
+    ///     }
+    ///     let big = field.pow(&field.to_element(10), 30);
+    ///     Ok::<_, String>(OracleValue::Value(field.neg(&field.div(&big, &seven))))
+    /// });
+    /// let expected = Rational::from((Integer::from(10).pow(30), Integer::from(-7)));
+    /// assert_eq!(r, Ok(expected));
+    /// ```
+    fn reconstruct<F, O>(oracle: F) -> std::result::Result<Self, ReconstructionError<O::Error>>
+    where
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
+        O: OracleOutput,
+        O::Error: Send;
 }
 
 /// A value that the oracle of [`Reconstructor::reconstruct`] can return.
@@ -1911,7 +2178,10 @@ impl<'a> Batch<'a> {
 
     /// All points, in the order of the batch.
     pub fn points(&self) -> impl ExactSizeIterator<Item = &'a [FiniteFieldElement<u64>]> + 'a {
-        self.points.chunks_exact(self.variables)
+        // Not `chunks_exact`, which rejects the points without coordinates
+        // of a number.
+        let (points, variables) = (self.points, self.variables);
+        (0..self.len()).map(move |index| &points[index * variables..(index + 1) * variables])
     }
 
     /// All coordinates as integers in `[0, p)`, point after point: point `i`
@@ -1983,6 +2253,12 @@ pub enum Priority {
 /// ([`Reconstructor::output_stats`]). It changes how many points a batch
 /// holds or several threads can evaluate at once, and with `Speculative` how
 /// many points are evaluated.
+///
+/// For a [`Rational`] number, which has one point per prime, the variants
+/// choose which primes a per-point oracle on several cores evaluates ahead:
+/// none, windows of `cores` primes (`Certain`), or a rolling window of
+/// `cores` primes (`Speculative`). For numbers all three are deterministic
+/// (see [Rational numbers](crate::poly::reconstruction#rational-numbers)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Lookahead {
@@ -1998,6 +2274,13 @@ pub enum Lookahead {
     /// only where a function announced a point and then did not use it,
     /// because its attempt failed;
     /// [`ReconstructionStats::unused_probes`] counts them.
+    ///
+    /// For a [`Rational`] number, of which nothing beyond the next prime is
+    /// certain, it means a fixed window instead: on `n` cores, the primes in
+    /// windows of `n`, so `n · ⌈J/n⌉` calls for a number that `J` calls
+    /// reconstruct on one core. A small number, which takes two, then makes
+    /// `n` calls, of which up to `n - 2` are unused; which they are does not
+    /// depend on the timing.
     #[default]
     Certain,
     /// Also the points that the reconstruction may ask for
@@ -2174,6 +2457,10 @@ pub enum OracleValue<V> {
 /// [`RationalPolynomial::reconstruct`], are shorthands for
 /// `Reconstructor::new(ring, variables).reconstruct(oracle)`.
 ///
+/// A [`Rational`] number has no variables: start from
+/// `Rational::reconstructor()` of [`RationalReconstruction`] (see
+/// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+///
 /// `T` is rarely named in full: the ring argument determines its coefficient
 /// ring, so a type annotation of the result that names the kind of output and
 /// the exponent type suffices, or the `reconstructor` function of the kind of
@@ -2276,9 +2563,23 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// cannot be converted, such as the atom `x + 1`, an empty list, and `()`
     /// or `None`, which leave the variables to be discovered and so give none
     /// here, make every call fail with [`ReconstructionError::InvalidSettings`]
-    /// before the oracle is called.
+    /// before the oracle is called. A [`Rational`] number is the exception:
+    /// it has no variables, so it takes `()`, `None` or an empty list, and
+    /// any variable makes its calls fail with `InvalidSettings` (see
+    /// [`sample_point`](Reconstructor::sample_point) for the point of a
+    /// function).
     pub fn new(ring: &T::Ring, variables: impl IntoVariableMap) -> Self {
         let variables = variables.into_var_map().and_then(|variables| {
+            if T::NUMBER {
+                return match variables {
+                    Some(variables) if !variables.is_empty() => Err(
+                        "a number has no variables: give `()`, and the point of a function \
+                         with `sample_point`"
+                            .to_owned(),
+                    ),
+                    _ => Ok(Arc::new(Vec::new())),
+                };
+            }
             variables.ok_or_else(|| {
                 "the variables must be given: `()` or `None` leaves them to be discovered, \
                  which a reconstruction cannot do"
@@ -2360,6 +2661,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   [`ReconstructionError::ResourceLimit`] when a limit of the settings
     ///   is reached.
     ///
+    /// A [`Rational`] number fails only with the errors of the whole call,
+    /// `PrimeLimit` and `ProbeLimit` (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    ///
     /// Over a prime field the call terminates also without limits. An
     /// explicitly chosen BMA method can take very long before that on an
     /// oracle that does not fit it, see [`ReconstructionMethod::PolynomialBma`];
@@ -2409,6 +2714,18 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             return self.reconstruct_serial(oracle);
         }
         let settings = self.licensed_settings(threads);
+        if T::NUMBER {
+            let (results, mut oracle_error) = self.run_session_on_prime_window(
+                oracle,
+                threads,
+                Some(1),
+                &settings,
+                |value: O| store::Answer::of_value(value.into_result()),
+            );
+            return self
+                .only_result(results)
+                .map_err(|error| error.into_public(&mut oracle_error));
+        }
         // The only function runs on the calling thread.
         let (results, mut oracle_error) = self.run_session_on_threads(
             oracle,
@@ -2734,6 +3051,13 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             multiple: true,
             ..self.licensed_settings(threads)
         };
+        if T::NUMBER {
+            let (results, mut oracle_error) =
+                self.run_session_on_prime_window(oracle, threads, None, &settings, |values: O| {
+                    store::Answer::of_values(values.into_values())
+                });
+            return Self::multiple_results(results, &mut oracle_error);
+        }
         // Up to one function per thread reconstructs at once.
         let (results, mut oracle_error) = self.run_session_on_threads(
             oracle,
@@ -2795,11 +3119,13 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         B: FnMut(&Batch<'_>) -> Vec<O>,
         O: sealed::PointValues,
     {
-        // One lane per licensed core (see `cores`).
-        let lanes = self.threads();
+        // One lane per licensed core (see `cores`). The numbers of a phase
+        // read one value each, which leaves nothing to run at once.
+        let threads = self.threads();
+        let lanes = if T::NUMBER { 1 } else { threads };
         let settings = Settings {
             multiple: true,
-            ..self.licensed_settings(lanes)
+            ..self.licensed_settings(threads)
         };
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
@@ -2849,6 +3175,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// another, and the other counters are the sums of those of
     /// [`output_stats`](Self::output_stats). So `poles`, the points without a
     /// value summed over the functions, can exceed `probes`.
+    ///
+    /// For [`Rational`] numbers, `successful_images` counts the values that
+    /// were combined into a candidate, and the counters of the interpolation,
+    /// such as `attempts` and `selected_methods`, stay zero.
     pub fn stats(&self) -> &ReconstructionStats {
         &self.stats
     }
@@ -2879,6 +3209,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     }
 
     /// Set the seed of the random sample points (default: a fixed constant).
+    /// Ignored for a [`Rational`] number, which uses no random points.
     ///
     /// With a deterministic oracle, equal settings give the same result and the
     /// same oracle calls. Every sample point is computed from the seed, the
@@ -2898,7 +3229,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// The same number of agreeing samples ends each univariate interpolation,
     /// and over Q the candidate is also checked at this many points modulo an
     /// independent prime. More points make a wrong result less likely, at the
-    /// cost of more oracle calls.
+    /// cost of more oracle calls. Ignored for a [`Rational`] number, which is
+    /// checked at one more prime (see
+    /// [Results and guarantees](crate::poly::reconstruction#results-and-guarantees)).
     pub fn verification_points(mut self, points: usize) -> Self {
         self.settings.verification_points = points;
         self
@@ -2982,7 +3315,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// For [`reconstruct_multiple`](Self::reconstruct_multiple) the limit
     /// applies to each function: it counts the points that function used,
     /// including those that another function requested first, and a function
-    /// that reaches it fails alone.
+    /// that reaches it fails alone. For a [`Rational`] number it counts the
+    /// primes at which the number read a value.
     ///
     /// With a [`BlackBox::batched`] oracle, or on several
     /// [`cores`](Self::cores), the limit still counts the points that each
@@ -2998,6 +3332,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// room, so a tight limit can leave fewer points to announce as certain,
     /// and a batched oracle then gets more, smaller batches. With
     /// [`Lookahead::None`] the evaluated points are exactly those of a per-point oracle.
+    ///
+    /// For a [`Rational`] number on several cores, the primes evaluated ahead
+    /// stop at the limit, so the oracle is called at most `max_probes`
+    /// times, as on one core.
     pub fn max_probes(mut self, probes: usize) -> Self {
         self.settings.max_probes = Some(probes);
         self
@@ -3031,6 +3369,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`reconstruct_multiple`](Self::reconstruct_multiple) the limit applies
     /// to the whole call: every function that has not finished when it is
     /// reached fails with `PrimeLimit`. Ignored when the ring is a prime field.
+    ///
+    /// For a [`Rational`] number every prime is an image and a check at once,
+    /// so a number that needs `k` primes for its reconstruction needs a limit
+    /// of `k + 1`; on several [`cores`](Self::cores), the primes evaluated
+    /// ahead stop at the limit too (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
     pub fn max_primes(mut self, primes: usize) -> Self {
         self.settings.max_primes = Some(primes);
         self
@@ -3111,6 +3455,15 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [Multi-core evaluation](crate::poly::reconstruction#multi-core-evaluation)
     /// for what it can change, and for errors, panics and the stack of the
     /// threads.
+    ///
+    /// For a [`Rational`] number, which has one point per prime, the workers
+    /// evaluate a plain closure at up to `n` primes at once instead (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    /// With the default [`Lookahead::Certain`] they evaluate windows of `n`
+    /// primes: a number that takes `J` calls on one core takes `n · ⌈J/n⌉`,
+    /// in `⌈J/n⌉` rounds, so a small number, of two calls, takes `n`. The
+    /// calls stop at [`max_primes`](Self::max_primes) and at
+    /// [`max_probes`](Self::max_probes), and do not depend on the timing.
     pub fn cores(mut self, cores: usize) -> Self {
         self.settings.cores = cores;
         self
@@ -3127,7 +3480,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// ([`output_stats`](Self::output_stats)), only how the points are
     /// grouped into batches, how many threads can work at once and, with
     /// [`Lookahead::Speculative`], how many are evaluated. A per-point oracle
-    /// on one thread ignores it.
+    /// on one thread ignores it. For a [`Rational`] number on several cores it
+    /// sets which primes are evaluated ahead (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
     pub fn lookahead(mut self, lookahead: Lookahead) -> Self {
         self.settings.lookahead = lookahead;
         self
@@ -3336,6 +3691,46 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         (results, finished.failure)
     }
 
+    /// [`Self::run_session`] for a session of numbers (see `over_q/number.rs`)
+    /// with the per-point `oracle` evaluated at several primes at once on up
+    /// to `threads` worker threads, whose values `answer` turns into answers
+    /// (see `prime_window.rs`): `outputs` is `Some(1)` for
+    /// [`reconstruct`](Self::reconstruct) and `None` for
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple). The threads run
+    /// in the resource scope of the settings. Also returns the error of the
+    /// oracle that ended the session, if any.
+    ///
+    /// # Panics
+    ///
+    /// When the oracle panics: the panic is raised again here, once every
+    /// thread has stopped.
+    fn run_session_on_prime_window<F, V, E>(
+        &mut self,
+        oracle: F,
+        threads: usize,
+        outputs: Option<usize>,
+        settings: &Settings,
+        answer: fn(V) -> std::result::Result<store::Answer, E>,
+    ) -> (Result<Vec<Result<T>>>, Option<E>)
+    where
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> V + Clone + Send,
+        E: Send,
+    {
+        let (outcome, finished) =
+            resources::ResourceBudget::new(settings.resource_limits).run(|| {
+                prime_window::run(
+                    oracle,
+                    threads,
+                    outputs,
+                    settings.last_hinted_output(),
+                    answer,
+                    |values| self.session_outcome(values, settings),
+                )
+            });
+        let results = self.record(outcome, finished.outputs, finished.log);
+        (results, finished.failure)
+    }
+
     /// [`Self::run_session`] with the batch black box `black_box` of a
     /// [`BlackBox::batched`] oracle, called on this thread for the points of
     /// `store`, whose values `answer` turns into answers, with the functions of
@@ -3505,6 +3900,9 @@ struct Settings {
     /// every announcement off (see `Context::ahead`), so its oracle calls are
     /// exactly the requests of the functions.
     lookahead: Lookahead,
+    /// The point of [`Reconstructor::sample_point`], for a [`Rational`]
+    /// output.
+    sample_point: Option<Arc<[Rational]>>,
 }
 
 impl Default for Settings {
@@ -3533,6 +3931,7 @@ impl Default for Settings {
             bma_alternation: false,
             cores: 1,
             lookahead: Lookahead::Certain,
+            sample_point: None,
         }
     }
 }
@@ -3753,6 +4152,14 @@ pub struct ReconstructionStats {
     /// depends on the timing of the threads with `Lookahead::Speculative`
     /// and after an error of the whole call. Zero for a per-point oracle on
     /// one thread and in [`Reconstructor::output_stats`].
+    ///
+    /// For a [`Rational`] number on several cores it counts the primes of
+    /// the window that were evaluated after the last one that a number read:
+    /// up to `cores - 1` with either lookahead (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)). The
+    /// count follows from the cores, the lookahead and the primes read, also
+    /// with `Speculative` and after an oracle `Err`; only a resource limit or
+    /// a panic makes it depend on the timing.
     pub unused_probes: usize,
     /// Calls of a [`BlackBox::batched`] oracle; zero for a per-point oracle and in
     /// [`Reconstructor::output_stats`].
@@ -3800,7 +4207,10 @@ pub enum ReconstructionError<E = Infallible> {
     /// verification primes gave too few values to accept or reject a
     /// candidate, or the oracle answered [`OracleValue::UnusablePrime`] at
     /// [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] consecutive primes at which the
-    /// function asked for a value.
+    /// function asked for a value. For a [`Rational`] number: another prime
+    /// would exceed `max_primes`, the oracle had no value at four
+    /// consecutive primes, or it answered `UnusablePrime` at
+    /// `MAX_CONSECUTIVE_UNUSABLE_PRIMES` consecutive primes.
     PrimeLimit,
     /// No candidate verified up to the largest allowed degree bound (see
     /// [`Reconstructor::max_degree`]): the function's degree exceeds the
@@ -3863,8 +4273,9 @@ impl<E> fmt::Display for ReconstructionError<E> {
             Self::AttemptLimit => f.write_str("reconstruction reached its attempt limit"),
             Self::PrimeLimit => f.write_str(
                 "reconstruction over Q ran out of primes: the prime limit was reached, \
-                 no prime is left, four consecutive prime images failed, four \
-                 consecutive verification primes could not check the candidate, or \
+                 no prime is left, four consecutive prime images failed or had no \
+                 value, four consecutive verification primes could not check the \
+                 candidate, or \
                  the oracle rejected too many consecutive primes as unusable",
             ),
             Self::DegreeLimit => f.write_str(

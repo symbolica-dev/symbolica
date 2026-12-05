@@ -639,3 +639,78 @@ fn factorized_with_exponents<R: Ring, E: PositiveExponent>(
             .collect::<Result<_>>()?,
     })
 }
+
+impl sealed::Sealed for Rational {}
+
+/// A rational number has no variables: its oracle receives an empty point,
+/// or the point of [`Reconstructor::sample_point`], and the values modulo
+/// primes are lifted to Q directly (see `over_q/number.rs`).
+impl ReconstructionOutput for Rational {
+    type Ring = RationalField;
+
+    const NUMBER: bool = true;
+
+    fn reconstruct_session(
+        _: &RationalField,
+        session: Session<'_>,
+        _: sealed::Token,
+    ) -> Outcome<Self> {
+        super::over_q::number::reconstruct(session)
+    }
+}
+
+impl RationalReconstruction for Rational {
+    fn reconstructor() -> Reconstructor<Self> {
+        Reconstructor::new(&Q, ())
+    }
+
+    fn reconstruct<F, O>(oracle: F) -> std::result::Result<Self, ReconstructionError<O::Error>>
+    where
+        F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> O + Clone + Send,
+        O: OracleOutput,
+        O::Error: Send,
+    {
+        Self::reconstructor().reconstruct(oracle)
+    }
+}
+
+impl Reconstructor<Rational> {
+    /// Give the black box of a number this point, reduced modulo each prime
+    /// (default: none, an empty point). Unrelated to the random sample points
+    /// of a function, which follow from the [`seed`](Self::seed): this point
+    /// is fixed and given.
+    ///
+    /// The point turns a black box of a function into one of its value at
+    /// the point: the oracle receives the coordinates modulo the prime, in
+    /// the order given here, and returns the value of its function there, so
+    /// the call reconstructs `f(point)`. Primes that divide the denominator
+    /// of a coordinate are skipped without an oracle call, and do not count
+    /// towards [`max_primes`](Self::max_primes).
+    ///
+    /// # Examples
+    ///
+    /// `f(1/2, 3)` for `f(x, y) = -(x^2 + y/3)`, from a black box with a
+    /// state that it prepares once per prime (see [`BlackBox::with_state`]):
+    ///
+    /// ```
+    /// use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+    ///
+    /// let mut reconstructor = Rational::reconstructor().sample_point(&[(1, 2).into(), 3.into()]);
+    /// let r = reconstructor.reconstruct(
+    ///     BlackBox::with_state(|field: &Zp64| Some(field.inv(&field.to_element(3)))).points(
+    ///         |third, field, p| {
+    ///             let x2 = field.mul(&p[0], &p[0]);
+    ///             Some(field.neg(&field.add(&x2, &field.mul(&p[1], third))))
+    ///         },
+    ///     ),
+    /// )?;
+    /// assert_eq!(r, (-5, 4));
+    /// // One setup and one oracle call per prime: an image and a check.
+    /// assert_eq!(reconstructor.stats().probes, 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn sample_point(mut self, point: &[Rational]) -> Self {
+        self.settings.sample_point = Some(point.into());
+        self
+    }
+}
