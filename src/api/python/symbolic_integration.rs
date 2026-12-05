@@ -273,8 +273,11 @@ mod tests {
             };
             let input = PythonExpression { expr: Atom::num(5) };
             for error in [
-                input.integrate(variable.clone()).err().unwrap(),
-                input.integrate_with_steps(variable.clone()).err().unwrap(),
+                input.integrate(py, variable.clone()).err().unwrap(),
+                input
+                    .integrate_with_steps(py, variable.clone())
+                    .err()
+                    .unwrap(),
             ] {
                 assert!(error.is_instance_of::<exceptions::PyNotImplementedError>(py));
                 assert_eq!(
@@ -283,8 +286,8 @@ mod tests {
                 );
             }
             for error in [
-                input.integrate(input.clone()).err().unwrap(),
-                input.integrate_with_steps(input.clone()).err().unwrap(),
+                input.integrate(py, input.clone()).err().unwrap(),
+                input.integrate_with_steps(py, input.clone()).err().unwrap(),
             ] {
                 assert!(error.is_instance_of::<exceptions::PyValueError>(py));
                 assert_eq!(
@@ -296,10 +299,11 @@ mod tests {
             PYTHON_INTEGRATION.register(&IMPLEMENTATION).unwrap();
             PYTHON_INTEGRATION.register(&IMPLEMENTATION).unwrap();
             assert_eq!(
-                input.integrate(variable.clone()).unwrap().expr,
+                input.integrate(py, variable.clone()).unwrap().expr,
                 variable.expr
             );
-            let (result, overview, steps) = input.integrate_with_steps(variable.clone()).unwrap();
+            let (result, overview, steps) =
+                input.integrate_with_steps(py, variable.clone()).unwrap();
             assert_eq!(result.expr, variable.expr);
             assert_eq!(overview, "registered overview");
             assert_eq!(steps.len(), 1);

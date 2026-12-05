@@ -921,6 +921,7 @@ impl PythonPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "Polynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
             if self.poly.ring() != rhs.poly.ring() {
@@ -929,7 +930,7 @@ impl PythonPolynomial {
                 ))
             } else {
                 Ok(Self {
-                    poly: self.poly.gcd(&rhs.poly),
+                    poly: detach(py, || self.poly.gcd(&rhs.poly)),
                 })
             }
         } else {
@@ -945,7 +946,7 @@ impl PythonPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
@@ -968,6 +969,7 @@ impl PythonPolynomial {
     pub fn extended_gcd(
         &self,
         rhs: Self,
+        py: Python<'_>,
     ) -> PyResult<(PythonPolynomial, PythonPolynomial, PythonPolynomial)> {
         if self.poly.ring() != rhs.poly.ring() {
             return Err(exceptions::PyValueError::new_err(
@@ -986,7 +988,7 @@ impl PythonPolynomial {
             ));
         }
 
-        let (g, s, t) = self.poly.eea_univariate(&rhs.poly);
+        let (g, s, t) = detach(py, || self.poly.eea_univariate(&rhs.poly));
         Ok((Self { poly: g }, Self { poly: s }, Self { poly: t }))
     }
 
@@ -998,7 +1000,7 @@ impl PythonPolynomial {
     ///     The right-hand-side operand.
     /// var: Expression
     ///     The variable with respect to which the resultant is computed.
-    pub fn resultant(&self, rhs: Self, var: &PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: &PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -1018,7 +1020,7 @@ impl PythonPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -1035,7 +1037,7 @@ impl PythonPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -1050,9 +1052,8 @@ impl PythonPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(&self, py: Python<'_>) -> Vec<(PythonPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -1068,9 +1069,8 @@ impl PythonPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -1284,7 +1284,7 @@ impl PythonPolynomial {
     /// inputs: npt.ArrayLike
     ///     The input value.
     fn evaluate<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -1321,7 +1321,7 @@ impl PythonPolynomial {
     /// inputs: npt.ArrayLike
     ///     The input value.
     fn evaluate_complex<'py>(
-        &mut self,
+        &self,
         #[gen_stub(override_type(
             type_repr = "numpy.typing.ArrayLike",
             imports = ("numpy.typing",),
@@ -1649,7 +1649,9 @@ impl PythonPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -1659,7 +1661,7 @@ impl PythonPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.into_iter().map(|p| p.poly).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -1889,12 +1891,14 @@ impl PythonPolynomial {
         &self,
         b: Self,
         new_symbol: Option<PolyVariable>,
+        py: Python<'_>,
     ) -> PyResult<(PythonPolynomial, PythonPolynomial, PythonPolynomial)> {
         let a = AlgebraicExtension::new(self.poly.clone());
         let bb = b.poly.to_number_field(&a);
 
-        let (new_field, map1, map2) =
-            AlgebraicExtension::new(self.poly.clone()).adjoin(&bb, new_symbol);
+        let (new_field, map1, map2) = detach(py, || {
+            AlgebraicExtension::new(self.poly.clone()).adjoin(&bb, new_symbol)
+        });
 
         Ok((
             Self {
@@ -1925,7 +1929,7 @@ impl PythonPolynomial {
     /// ----------
     /// minimal_poly: Polynomial
     ///     The minimal polynomial that defines the algebraic extension.
-    pub fn simplify_algebraic_number(&self, minimal_poly: Self) -> PyResult<Self> {
+    pub fn simplify_algebraic_number(&self, minimal_poly: Self, py: Python<'_>) -> PyResult<Self> {
         let a = AlgebraicExtension::new(minimal_poly.poly);
         let m = a
             .try_element_from_polynomial(self.poly.clone())
@@ -1935,7 +1939,7 @@ impl PythonPolynomial {
                     e
                 ))
             })?;
-        let poly_nf = a.minimal_polynomial_of_element(&m);
+        let poly_nf = detach(py, || a.minimal_polynomial_of_element(&m));
 
         Ok(Self { poly: poly_nf })
     }
@@ -2614,6 +2618,7 @@ impl PythonFiniteFieldPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "FiniteFieldPolynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
             if self.poly.ring() != rhs.poly.ring() {
@@ -2622,7 +2627,7 @@ impl PythonFiniteFieldPolynomial {
                 ))
             } else {
                 Ok(Self {
-                    poly: self.poly.gcd(&rhs.poly),
+                    poly: detach(py, || self.poly.gcd(&rhs.poly)),
                 })
             }
         } else {
@@ -2638,7 +2643,7 @@ impl PythonFiniteFieldPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
@@ -2661,6 +2666,7 @@ impl PythonFiniteFieldPolynomial {
     pub fn extended_gcd(
         &self,
         rhs: Self,
+        py: Python<'_>,
     ) -> PyResult<(
         PythonFiniteFieldPolynomial,
         PythonFiniteFieldPolynomial,
@@ -2683,7 +2689,7 @@ impl PythonFiniteFieldPolynomial {
             ));
         }
 
-        let (g, s, t) = self.poly.eea_univariate(&rhs.poly);
+        let (g, s, t) = detach(py, || self.poly.eea_univariate(&rhs.poly));
         Ok((Self { poly: g }, Self { poly: s }, Self { poly: t }))
     }
 
@@ -2714,7 +2720,7 @@ impl PythonFiniteFieldPolynomial {
     ///     The right-hand-side operand.
     /// var: Expression
     ///     The variable with respect to which the resultant is computed.
-    pub fn resultant(&self, rhs: Self, var: PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -2734,7 +2740,7 @@ impl PythonFiniteFieldPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -2751,7 +2757,7 @@ impl PythonFiniteFieldPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -2766,9 +2772,8 @@ impl PythonFiniteFieldPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonFiniteFieldPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(&self, py: Python<'_>) -> Vec<(PythonFiniteFieldPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -2784,9 +2789,8 @@ impl PythonFiniteFieldPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonFiniteFieldPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonFiniteFieldPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -3093,7 +3097,9 @@ impl PythonFiniteFieldPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -3103,7 +3109,7 @@ impl PythonFiniteFieldPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -3299,6 +3305,7 @@ impl PythonFiniteFieldPolynomial {
         &self,
         b: Self,
         new_symbol: Option<PolyVariable>,
+        py: Python<'_>,
     ) -> PyResult<(
         PythonFiniteFieldPolynomial,
         PythonFiniteFieldPolynomial,
@@ -3313,8 +3320,9 @@ impl PythonFiniteFieldPolynomial {
         let a = AlgebraicExtension::new(self.poly.clone());
         let bb = b.poly.to_number_field(&a);
 
-        let (new_field, map1, map2) =
-            AlgebraicExtension::new(self.poly.clone()).adjoin(&bb, new_symbol);
+        let (new_field, map1, map2) = detach(py, || {
+            AlgebraicExtension::new(self.poly.clone()).adjoin(&bb, new_symbol)
+        });
 
         Ok((
             Self {
@@ -3336,7 +3344,7 @@ impl PythonFiniteFieldPolynomial {
     /// ----------
     /// minimal_poly: FiniteFieldPolynomial
     ///     The minimal polynomial that defines the algebraic extension.
-    pub fn simplify_algebraic_number(&self, minimal_poly: Self) -> PyResult<Self> {
+    pub fn simplify_algebraic_number(&self, minimal_poly: Self, py: Python<'_>) -> PyResult<Self> {
         let a = AlgebraicExtension::new(minimal_poly.poly);
         let m = a
             .try_element_from_polynomial(self.poly.clone())
@@ -3346,7 +3354,7 @@ impl PythonFiniteFieldPolynomial {
                     e
                 ))
             })?;
-        let poly_nf = a.minimal_polynomial_of_element(&m);
+        let poly_nf = detach(py, || a.minimal_polynomial_of_element(&m));
 
         Ok(Self { poly: poly_nf })
     }
@@ -3986,11 +3994,12 @@ impl PythonPrimeTwoPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "FiniteFieldPolynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
 
             Ok(Self {
-                poly: self.poly.gcd(&rhs.poly),
+                poly: detach(py, || self.poly.gcd(&rhs.poly)),
             })
         } else {
             let mut args = vec![self.poly.clone()];
@@ -4001,13 +4010,13 @@ impl PythonPrimeTwoPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
 
     /// Compute the resultant of two polynomials with respect to the variable `var`.
-    pub fn resultant(&self, rhs: Self, var: PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -4027,7 +4036,7 @@ impl PythonPrimeTwoPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -4044,7 +4053,7 @@ impl PythonPrimeTwoPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -4059,9 +4068,8 @@ impl PythonPrimeTwoPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonPrimeTwoPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(&self, py: Python<'_>) -> Vec<(PythonPrimeTwoPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -4077,9 +4085,8 @@ impl PythonPrimeTwoPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonPrimeTwoPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonPrimeTwoPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -4345,7 +4352,9 @@ impl PythonPrimeTwoPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -4355,7 +4364,7 @@ impl PythonPrimeTwoPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -5059,6 +5068,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "FiniteFieldPolynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
             if self.poly.ring() != rhs.poly.ring() {
@@ -5067,7 +5077,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
                 ))
             } else {
                 Ok(Self {
-                    poly: self.poly.gcd(&rhs.poly),
+                    poly: detach(py, || self.poly.gcd(&rhs.poly)),
                 })
             }
         } else {
@@ -5083,7 +5093,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
@@ -5101,6 +5111,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
     pub fn extended_gcd(
         &self,
         rhs: Self,
+        py: Python<'_>,
     ) -> PyResult<(
         PythonGaloisFieldPrimeTwoPolynomial,
         PythonGaloisFieldPrimeTwoPolynomial,
@@ -5123,12 +5134,12 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
             ));
         }
 
-        let (g, s, t) = self.poly.eea_univariate(&rhs.poly);
+        let (g, s, t) = detach(py, || self.poly.eea_univariate(&rhs.poly));
         Ok((Self { poly: g }, Self { poly: s }, Self { poly: t }))
     }
 
     /// Compute the resultant of two polynomials with respect to the variable `var`.
-    pub fn resultant(&self, rhs: Self, var: PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -5148,7 +5159,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -5165,7 +5176,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -5180,9 +5191,11 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonGaloisFieldPrimeTwoPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(
+        &self,
+        py: Python<'_>,
+    ) -> Vec<(PythonGaloisFieldPrimeTwoPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -5198,9 +5211,8 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonGaloisFieldPrimeTwoPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonGaloisFieldPrimeTwoPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -5466,7 +5478,9 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -5476,7 +5490,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -6215,6 +6229,7 @@ impl PythonGaloisFieldPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "GaloisFieldPolynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
             if self.poly.ring() != rhs.poly.ring() {
@@ -6223,7 +6238,7 @@ impl PythonGaloisFieldPolynomial {
                 ))
             } else {
                 Ok(Self {
-                    poly: self.poly.gcd(&rhs.poly),
+                    poly: detach(py, || self.poly.gcd(&rhs.poly)),
                 })
             }
         } else {
@@ -6239,13 +6254,13 @@ impl PythonGaloisFieldPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
 
     /// Compute the resultant of two polynomials with respect to the variable `var`.
-    pub fn resultant(&self, rhs: Self, var: PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -6265,7 +6280,7 @@ impl PythonGaloisFieldPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -6282,7 +6297,7 @@ impl PythonGaloisFieldPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -6297,9 +6312,8 @@ impl PythonGaloisFieldPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonGaloisFieldPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(&self, py: Python<'_>) -> Vec<(PythonGaloisFieldPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -6315,9 +6329,8 @@ impl PythonGaloisFieldPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonGaloisFieldPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonGaloisFieldPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -6583,7 +6596,9 @@ impl PythonGaloisFieldPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -6593,7 +6608,7 @@ impl PythonGaloisFieldPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -7377,6 +7392,7 @@ impl PythonNumberFieldPolynomial {
         &self,
         #[gen_stub(override_type(type_repr = "NumberFieldPolynomial"))] rhs: &Bound<'_, PyTuple>,
     ) -> PyResult<Self> {
+        let py = rhs.py();
         if rhs.len() == 1 {
             let rhs = rhs.get_item(0)?.extract::<Self>()?;
             if self.poly.ring() != rhs.poly.ring() {
@@ -7385,7 +7401,7 @@ impl PythonNumberFieldPolynomial {
                 ))
             } else {
                 Ok(Self {
-                    poly: self.poly.gcd(&rhs.poly),
+                    poly: detach(py, || self.poly.gcd(&rhs.poly)),
                 })
             }
         } else {
@@ -7401,7 +7417,7 @@ impl PythonNumberFieldPolynomial {
             }
 
             Ok(Self {
-                poly: PolynomialGCD::gcd_multiple(args),
+                poly: detach(py, || PolynomialGCD::gcd_multiple(args)),
             })
         }
     }
@@ -7414,7 +7430,7 @@ impl PythonNumberFieldPolynomial {
     ///     The right-hand-side operand.
     /// var: Expression
     ///     The variable with respect to which the resultant is computed.
-    pub fn resultant(&self, rhs: Self, var: PythonExpression) -> PyResult<Self> {
+    pub fn resultant(&self, rhs: Self, var: PythonExpression, py: Python<'_>) -> PyResult<Self> {
         let x = self
             .poly
             .get_vars_ref()
@@ -7434,7 +7450,7 @@ impl PythonNumberFieldPolynomial {
             let rhs_uni = rhs.poly.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         } else {
             let mut new_self = self.poly.clone();
@@ -7451,7 +7467,7 @@ impl PythonNumberFieldPolynomial {
             let rhs_uni = new_rhs.to_univariate(x);
 
             Ok(Self {
-                poly: self_uni.resultant(&rhs_uni),
+                poly: detach(py, || self_uni.resultant(&rhs_uni)),
             })
         }
     }
@@ -7466,9 +7482,8 @@ impl PythonNumberFieldPolynomial {
     /// >>> print('Square-free factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor_square_free():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor_square_free(&self) -> Vec<(PythonNumberFieldPolynomial, usize)> {
-        self.poly
-            .square_free_factorization()
+    pub fn factor_square_free(&self, py: Python<'_>) -> Vec<(PythonNumberFieldPolynomial, usize)> {
+        detach(py, || self.poly.square_free_factorization())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -7484,9 +7499,8 @@ impl PythonNumberFieldPolynomial {
     /// >>> print('Factorization of {}:'.format(p))
     /// >>> for f, exp in p.factor():
     /// >>>     print('\t({})^{}'.format(f, exp))
-    pub fn factor(&self) -> Vec<(PythonNumberFieldPolynomial, usize)> {
-        self.poly
-            .factor()
+    pub fn factor(&self, py: Python<'_>) -> Vec<(PythonNumberFieldPolynomial, usize)> {
+        detach(py, || self.poly.factor())
             .into_iter()
             .map(|(f, p)| (Self { poly: f }, p))
             .collect()
@@ -7780,7 +7794,9 @@ impl PythonNumberFieldPolynomial {
                 .iter()
                 .map(|p| p.poly.reorder::<GrevLexOrder>())
                 .collect();
-            let gb = GroebnerBasis::new(&grevlex_ideal, print_stats);
+            let gb = detach(_cls.py(), || {
+                GroebnerBasis::new(&grevlex_ideal, print_stats)
+            });
 
             gb.system
                 .into_iter()
@@ -7790,7 +7806,7 @@ impl PythonNumberFieldPolynomial {
                 .collect()
         } else {
             let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = GroebnerBasis::new(&ideal, print_stats);
+            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
             gb.system.into_iter().map(|p| Self { poly: p }).collect()
         }
     }
@@ -8292,17 +8308,17 @@ impl PythonRationalPolynomial {
     /// ----------
     /// rhs: RationalPolynomial
     ///     The right-hand-side operand.
-    pub fn gcd(&self, rhs: Self) -> Self {
+    pub fn gcd(&self, rhs: Self, py: Python<'_>) -> Self {
         if self.poly.get_variables() == rhs.poly.get_variables() {
             Self {
-                poly: self.poly.gcd(&rhs.poly),
+                poly: detach(py, || self.poly.gcd(&rhs.poly)),
             }
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
             Self {
-                poly: new_self.gcd(&new_rhs),
+                poly: detach(py, || new_self.gcd(&new_rhs)),
             }
         }
     }
@@ -8361,7 +8377,7 @@ impl PythonRationalPolynomial {
     /// x: Expression | None
     ///     The variable with respect to which to perform the partial-fraction decomposition.
     #[pyo3(signature = (x = None))]
-    pub fn apart(&self, x: Option<PythonExpression>) -> PyResult<Vec<Self>> {
+    pub fn apart(&self, x: Option<PythonExpression>, py: Python<'_>) -> PyResult<Vec<Self>> {
         if let Some(x) = x {
             let id = match x.expr.as_view() {
                 AtomView::Var(x) => x.get_symbol(),
@@ -8385,16 +8401,12 @@ impl PythonRationalPolynomial {
                     x.__str__()?
                 )))?;
 
-            Ok(self
-                .poly
-                .apart(x)
+            Ok(detach(py, || self.poly.apart(x))
                 .into_iter()
                 .map(|f| Self { poly: f })
                 .collect())
         } else {
-            Ok(self
-                .poly
-                .apart_multivariate()
+            Ok(detach(py, || self.poly.apart_multivariate())
                 .into_iter()
                 .map(|f| Self { poly: f })
                 .collect())
@@ -8867,17 +8879,17 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn gcd(&self, rhs: Self) -> Self {
+    pub fn gcd(&self, rhs: Self, py: Python<'_>) -> Self {
         if self.poly.get_variables() == rhs.poly.get_variables() {
             Self {
-                poly: self.poly.gcd(&rhs.poly),
+                poly: detach(py, || self.poly.gcd(&rhs.poly)),
             }
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
             Self {
-                poly: new_self.gcd(&new_rhs),
+                poly: detach(py, || new_self.gcd(&new_rhs)),
             }
         }
     }
@@ -8940,7 +8952,7 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// x: Expression | None
     ///     The variable with respect to which to perform the partial-fraction decomposition.
-    pub fn apart(&self, x: PythonExpression) -> PyResult<Vec<Self>> {
+    pub fn apart(&self, x: PythonExpression, py: Python<'_>) -> PyResult<Vec<Self>> {
         let id = match x.expr.as_view() {
             AtomView::Var(x) => x.get_symbol(),
             _ => {
@@ -8963,9 +8975,7 @@ impl PythonFiniteFieldRationalPolynomial {
                 x.__str__()?
             )))?;
 
-        Ok(self
-            .poly
-            .apart(x)
+        Ok(detach(py, || self.poly.apart(x))
             .into_iter()
             .map(|f| Self { poly: f })
             .collect())
