@@ -172,6 +172,52 @@ def test_stream_used_from_its_own_callback_raises():
 
 
 @requires_license
+def test_callbacks_push_into_a_stream_that_sorts_in_parallel():
+    # Two threads map two term streamers that share one Rayon pool, as `src2` is a
+    # map of `src`. Both callbacks push into `sink`, whose small memory budget makes
+    # a push sort the buffer while it holds `sink`. A parallel sort on a worker of the
+    # shared pool let that worker run a callback of the other map while it waited,
+    # which then waited for `sink` on the thread that held it, forever.
+    output = run_isolated(
+        """
+        import threading
+        from symbolica import S, TermStreamer, Transformer
+
+        x = S("wait_steal_x")
+        src = TermStreamer(n_cores=4)
+        for i in range(2000):
+            src.push(x**i)
+        src2 = src.map(Transformer().map(lambda t: t * 2))
+        sink = TermStreamer(n_cores=4, max_mem_bytes=64)
+
+        def callback(t):
+            sink.push(t)
+            return t
+
+        results, errors = [], []
+
+        def run(stream):
+            try:
+                results.append(stream.map(Transformer().map(callback)).get_num_terms())
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=run, args=(s,)) for s in (src, src2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert errors == [], errors
+        assert results == [2000, 2000], results
+        assert sink.to_expression() == (3 * sum(x**i for i in range(2000))).expand()
+        print("ok")
+        """,
+        "callbacks that push into a term streamer that sorts in parallel hang",
+    )
+    assert output.strip() == "ok"
+
+
+@requires_license
 def test_python_callback_while_another_thread_waits():
     # A thread waiting for the term streamer must not hold the GIL, as the Python
     # callbacks of the map that holds it need the GIL.

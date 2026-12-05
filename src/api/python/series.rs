@@ -668,30 +668,34 @@ impl PythonSeries {
 type Stream = TermStreamer<CompressorWriter<BufWriter<File>>>;
 
 thread_local! {
-    /// The addresses of the term streamers whose operation is running a Python callback
-    /// on this thread. Using such a term streamer from the callback would wait for
-    /// the operation that runs the callback, so it raises an error instead.
-    static STREAMS_IN_CALLBACK: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// The addresses of the term streamers that an operation which waits for the code
+    /// running on this thread uses: the term streamers whose operation runs a Python
+    /// callback on this thread, and those that this thread holds the lock of. The
+    /// latter matters on a Rayon worker thread, which runs unrelated jobs while it
+    /// waits for parallel work, so that a callback of another operation can run on
+    /// the thread that holds a term streamer. Using such a term streamer would wait for
+    /// the operation that holds it, so it raises an error instead.
+    static STREAMS_IN_USE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Marks term streamers as running a callback on the current thread until dropped.
-struct CallbackScope {
+/// Marks term streamers as in use on the current thread until dropped.
+struct InUseScope {
     len: usize,
 }
 
-impl CallbackScope {
+impl InUseScope {
     fn enter(streams: &[usize]) -> Self {
-        STREAMS_IN_CALLBACK.with_borrow_mut(|s| {
+        STREAMS_IN_USE.with_borrow_mut(|s| {
             let len = s.len();
             s.extend_from_slice(streams);
-            CallbackScope { len }
+            InUseScope { len }
         })
     }
 }
 
-impl Drop for CallbackScope {
+impl Drop for InUseScope {
     fn drop(&mut self) {
-        STREAMS_IN_CALLBACK.with_borrow_mut(|s| s.truncate(self.len));
+        STREAMS_IN_USE.with_borrow_mut(|s| s.truncate(self.len));
     }
 }
 
@@ -742,21 +746,23 @@ impl PythonTermStreamer {
     }
 
     /// Raise an error if the current thread runs a callback of an operation on this
-    /// term streamer, as waiting for the lock would then never end.
-    fn check_not_in_callback(&self) -> PyResult<()> {
-        if STREAMS_IN_CALLBACK.with_borrow(|s| s.contains(&self.address())) {
+    /// term streamer, or holds its lock, as waiting for the lock would then never end.
+    fn check_not_in_use(&self) -> PyResult<()> {
+        if STREAMS_IN_USE.with_borrow(|s| s.contains(&self.address())) {
             Err(exceptions::PyRuntimeError::new_err(
-                "The term streamer cannot be used from a callback of one of its own operations",
+                "The term streamer cannot be used from a callback of one of its own operations, \
+                 or from other work that runs on a thread while that thread waits in such an \
+                 operation",
             ))
         } else {
             Ok(())
         }
     }
 
-    /// The term streamers to mark as running a callback during an operation on this
-    /// one: this one, and those of the operations whose callback runs this operation.
+    /// The term streamers to mark as in use in the callbacks of an operation on this
+    /// one: this one, and those in use on the thread that starts the operation.
     fn callback_scope(&self) -> Vec<usize> {
-        let mut streams = STREAMS_IN_CALLBACK.with_borrow(|s| s.clone());
+        let mut streams = STREAMS_IN_USE.with_borrow(|s| s.clone());
         streams.push(self.address());
         streams
     }
@@ -768,7 +774,7 @@ impl PythonTermStreamer {
         py: Python<'_>,
         f: impl FnOnce(&mut Stream) -> R + Send,
     ) -> PyResult<R> {
-        self.check_not_in_callback()?;
+        self.check_not_in_use()?;
         Ok(match self.stream.try_lock() {
             Ok(mut stream) => f(&mut stream),
             Err(TryLockError::Poisoned(e)) => f(&mut e.into_inner()),
@@ -782,8 +788,12 @@ impl PythonTermStreamer {
         py: Python<'_>,
         f: impl FnOnce(&mut Stream) -> R + Send,
     ) -> PyResult<R> {
-        self.check_not_in_callback()?;
-        Ok(detach(py, || f(&mut lock_stream(&self.stream))))
+        self.check_not_in_use()?;
+        Ok(detach(py, || {
+            let mut stream = lock_stream(&self.stream);
+            let _held = InUseScope::enter(&[self.address()]);
+            f(&mut stream)
+        }))
     }
 
     /// Lock the streams of `self` and `other`, which must be different objects. Call
@@ -862,17 +872,19 @@ impl PythonTermStreamer {
     /// Add this expression to `other`, returning the result.
     ///
     pub fn __add__(&self, rhs: &Self, py: Python<'_>) -> PyResult<Self> {
-        self.check_not_in_callback()?;
-        rhs.check_not_in_callback()?;
+        self.check_not_in_use()?;
+        rhs.check_not_in_use()?;
 
         Ok(detach(py, || {
             if std::ptr::eq(self, rhs) {
                 let mut stream = lock_stream(&self.stream);
+                let _held = InUseScope::enter(&[self.address()]);
                 let mut sum = stream.map_single_thread(|x| x);
                 sum += &mut *stream;
                 sum
             } else {
                 let (mut a, mut b) = self.lock_pair(rhs);
+                let _held = InUseScope::enter(&[self.address(), rhs.address()]);
                 &mut *a + &mut *b
             }
         })
@@ -880,17 +892,19 @@ impl PythonTermStreamer {
     }
 
     pub fn __iadd__(&self, rhs: &Self, py: Python<'_>) -> PyResult<()> {
-        self.check_not_in_callback()?;
-        rhs.check_not_in_callback()?;
+        self.check_not_in_use()?;
+        rhs.check_not_in_use()?;
 
         detach(py, || {
             if std::ptr::eq(self, rhs) {
                 let mut stream = lock_stream(&self.stream);
+                let _held = InUseScope::enter(&[self.address()]);
                 let mut sum = stream.map_single_thread(|x| x);
                 sum += &mut *stream;
                 *stream = sum;
             } else {
                 let (mut a, mut b) = self.lock_pair(rhs);
+                let _held = InUseScope::enter(&[self.address(), rhs.address()]);
                 *a += &mut *b;
             }
         });
@@ -922,7 +936,7 @@ impl PythonTermStreamer {
 
         // the conflict function attaches again when it is called
         self.with_stream_detached(py, move |stream| {
-            let _scope = CallbackScope::enter(&scope);
+            let _scope = InUseScope::enter(&scope);
             let mut reader = brotli::Decompressor::new(BufReader::new(f), 4096);
             stream.import(
                 &mut reader,
@@ -972,14 +986,18 @@ impl PythonTermStreamer {
 
     /// Add an expression to the term stream.
     pub fn push(&self, expr: PythonExpression, py: Python<'_>) -> PyResult<()> {
-        self.check_not_in_callback()?;
+        self.check_not_in_use()?;
         let expr = expr.expr;
 
         let mut stream = match self.stream.try_lock() {
             Ok(stream) => stream,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                detach(py, move || lock_stream(&self.stream).push(expr));
+                detach(py, move || {
+                    let mut stream = lock_stream(&self.stream);
+                    let _held = InUseScope::enter(&[self.address()]);
+                    stream.push(expr)
+                });
                 return Ok(());
             }
         };
@@ -988,7 +1006,10 @@ impl PythonTermStreamer {
         // as releasing it costs more than pushing a few terms
         if stream.push_may_flush(expr.as_view()) {
             let stream = &mut *stream;
-            detach(py, move || stream.push(expr));
+            detach(py, move || {
+                let _held = InUseScope::enter(&[self.address()]);
+                stream.push(expr)
+            });
         } else {
             stream.push(expr);
         }
@@ -1041,7 +1062,7 @@ impl PythonTermStreamer {
             // map every term in the expression
             stream
                 .map(|x| {
-                    let _scope = CallbackScope::enter(&scope);
+                    let _scope = InUseScope::enter(&scope);
                     let mut out = Atom::default();
                     let _ = Workspace::get_local().with(|ws| {
                         let _ = Transformer::execute_chain(
@@ -1083,7 +1104,7 @@ impl PythonTermStreamer {
         // release the GIL as Python functions may be called from
         // within the term mapper
         self.with_stream_detached(py, move |stream| {
-            let _scope = CallbackScope::enter(&scope);
+            let _scope = InUseScope::enter(&scope);
             // map every term in the expression
             stream
                 .map_single_thread(|x| {

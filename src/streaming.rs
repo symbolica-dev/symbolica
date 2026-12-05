@@ -401,8 +401,15 @@ impl<W: WriteableNamedStream> TermStreamer<W> {
     }
 
     /// Sort in the configured pool, without entering Rayon for a serial stream.
+    ///
+    /// On a Rayon worker thread, for example when `map` pushes a term into its
+    /// output, sort serially instead. The caller then typically holds a lock, such as
+    /// the one on the output of `map`, and a worker that waits for parallel work runs
+    /// other jobs in the meantime, which may wait for that same lock forever.
     fn sort_buffer_by(&mut self, compare: impl Fn(&Atom, &Atom) -> std::cmp::Ordering + Sync) {
-        if let Some(pool) = &self.thread_pool {
+        if let Some(pool) = &self.thread_pool
+            && rayon::current_thread_index().is_none()
+        {
             pool.install(|| self.mem_buf.par_sort_by(&compare));
         } else {
             self.mem_buf.sort_by(compare);
