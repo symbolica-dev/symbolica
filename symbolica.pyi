@@ -9106,7 +9106,7 @@ class Polynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -9352,7 +9352,7 @@ class Polynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -9600,7 +9600,7 @@ class Polynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -9813,7 +9813,7 @@ class Polynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -11591,7 +11591,7 @@ class FiniteFieldPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -11841,7 +11841,7 @@ class FiniteFieldPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -12094,7 +12094,7 @@ class FiniteFieldPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -12307,7 +12307,7 @@ class FiniteFieldPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -12896,7 +12896,7 @@ class RationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -13160,7 +13160,7 @@ class RationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -13428,7 +13428,7 @@ class RationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -13666,7 +13666,7 @@ class RationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -14214,7 +14214,7 @@ class FiniteFieldRationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -14474,7 +14474,7 @@ class FiniteFieldRationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -14738,7 +14738,7 @@ class FiniteFieldRationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of
@@ -14968,7 +14968,7 @@ class FiniteFieldRationalPolynomial:
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
-        zero coordinates. It is called on this thread, with the GIL held: once per
+        zero coordinates. It is called on this thread, one call at a time: once per
         point, or with `batch=True` once per batch of points. An exception other than
         `UnusablePrime` raised by the black box stops the reconstruction and is
         re-raised unchanged, and the black box is not called again; a return value of

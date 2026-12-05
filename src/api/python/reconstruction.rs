@@ -3,9 +3,9 @@
 //! statistics and the errors. The reconstruction itself is
 //! [`crate::poly::reconstruction`].
 //!
-//! A per-point black box needs the GIL for every call, so it cannot run on
-//! other threads: it is called on this thread, one point at a time, through
-//! the serial entry points of [`Reconstructor`]. A batch black box
+//! A per-point black box is called one call at a time, on this thread,
+//! through the serial entry points of [`Reconstructor`]: every call needs the
+//! interpreter, so worker threads would only take turns calling it. A batch black box
 //! (`batch=True`) is called through [`BlackBox::batched`]: the reconstruction runs
 //! without the GIL and takes it again for each batch, so that other Python
 //! threads, such as those that feed a process pool, run in the meantime.
@@ -211,8 +211,8 @@ impl Settings {
                     .map_err(|e: String| exceptions::PyValueError::new_err(e))
             })
             .collect::<PyResult<Vec<PolyVariable>>>()?;
-        // A per-point black box runs on this thread, one point at a time,
-        // since it needs the GIL for every call; asking for more cores
+        // A per-point black box runs on this thread, one call at a time,
+        // since every call needs the interpreter; asking for more cores
         // without batches is a mistake, not a request to ignore.
         if self.n_cores < 1 {
             return Err(exceptions::PyValueError::new_err(format!(
@@ -222,9 +222,9 @@ impl Settings {
         }
         if self.n_cores > 1 && !self.batch {
             return Err(exceptions::PyValueError::new_err(
-                "n_cores above 1 needs batch=True: a per-point black box is called with the \
-                 GIL held, so only one thread can call it; with batch=True it receives batches \
-                 of points, which it can evaluate in parallel, for example in a process pool",
+                "n_cores above 1 needs batch=True: a per-point black box is called one call at \
+                 a time, on this thread; with batch=True it receives batches of points, which \
+                 it can evaluate in parallel, for example in a process pool",
             ));
         }
         let u16_max = u64::from(u16::MAX);
@@ -514,7 +514,7 @@ where
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
-        let result = py.detach(|| {
+        let result = detach(py, || {
             reconstructor.reconstruct(BlackBox::batched(|batch: &Batch<'_>| {
                 Python::attach(|py| {
                     evaluate_batch(
@@ -575,7 +575,7 @@ where
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
-        let result = py.detach(|| {
+        let result = detach(py, || {
             reconstructor.reconstruct_multiple(BlackBox::batched(|batch: &Batch<'_>| {
                 Python::attach(|py| {
                     evaluate_batch(
@@ -865,7 +865,7 @@ macro_rules! calls_doc {
     () => {
         r#"The black box must be deterministic: a point must always give the same value.
 Most coordinates are nonzero, but some methods also evaluate at points with
-zero coordinates. It is called on this thread, with the GIL held: once per
+zero coordinates. It is called on this thread, one call at a time: once per
 point, or with `batch=True` once per batch of points. An exception other than
 `UnusablePrime` raised by the black box stops the reconstruction and is
 re-raised unchanged, and the black box is not called again; a return value of
