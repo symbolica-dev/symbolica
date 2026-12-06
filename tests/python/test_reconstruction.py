@@ -1446,3 +1446,189 @@ def test_interrupt_stops_numbers_on_several_cores():
             black_box, n_cores=2, lookahead="none", progress=progress
         )
     assert len(primes) <= len(calls) <= 5
+
+
+class LoggedNumbers:
+    """A black box of numbers that records its answers as JSON lines, as
+    `Logged` does for functions, and fails after `limit` calls."""
+
+    def __init__(self, black_box, limit=None):
+        import threading
+
+        self.black_box = black_box
+        self.limit = limit
+        self.lines = []
+        self.calls = 0
+        self.lock = threading.Lock()
+
+    def record(self, entry):
+        with self.lock:
+            self.lines.append(json.dumps(entry))
+
+    def __call__(self, prime):
+        with self.lock:
+            self.calls += 1
+            calls = self.calls
+        if self.limit is not None and calls > self.limit:
+            raise RuntimeError("crashed")
+        try:
+            value = self.black_box(prime)
+        except UnusablePrime:
+            self.record([prime, None, None])
+            raise
+        self.record([prime, [], value])
+        return value
+
+    def samples(self):
+        return [json.loads(line) for line in self.lines]
+
+
+NUMBERS = [(1, 3), (2**200 + 1, 3**90), (0, 1)]
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_replay_of_numbers(multiple):
+    if multiple:
+        black_box = NumberRecorder(*NUMBERS, single=False)
+        reconstruct = Expression.reconstruct_numbers
+    else:
+        black_box = NumberRecorder(NUMBERS[1])
+        reconstruct = Expression.reconstruct_number
+    run = lambda box, **settings: reconstruct(box, return_stats=True, **settings)
+
+    first = LoggedNumbers(black_box)
+    expected, stats = run(first)
+    assert stats["replayed_probes"] == 0 and stats["unused_replay_samples"] == 0
+    assert first.calls == stats["probes"] == len(first.lines) > 3
+
+    # All of it: the black box is not called.
+    again = LoggedNumbers(black_box)
+    result, replayed = run(again, replay=first.samples())
+    assert result == expected and again.calls == 0
+    assert replayed["replayed_probes"] == stats["probes"]
+    assert replayed["unused_replay_samples"] == 0
+    assert without_replay(replayed) == without_replay(stats)
+    if multiple:
+        assert replayed["output_stats"] == stats["output_stats"]
+
+    # A call that crashed after some calls resumes from its record.
+    crashed = LoggedNumbers(black_box, limit=3)
+    with pytest.raises(RuntimeError, match="crashed"):
+        run(crashed)
+    resumed = LoggedNumbers(black_box)
+    result, resumed_stats = run(resumed, replay=crashed.samples())
+    assert result == expected
+    assert resumed_stats["replayed_probes"] == 3 == len(crashed.lines)
+    assert resumed.calls == stats["probes"] - 3
+    assert resumed_stats["unused_replay_samples"] == 0
+
+    # And one that a progress callable stopped after the first prime.
+    stopped = LoggedNumbers(black_box)
+    try:
+        partial = reconstruct(stopped, progress=lambda info: True)
+        assert any(isinstance(r, ReconstructionError) for r in partial)
+    except ReconstructionError as error:
+        assert error.kind == "stopped"
+    assert stopped.calls == 1
+    resumed = LoggedNumbers(black_box)
+    result, resumed_stats = run(resumed, replay=stopped.samples())
+    assert result == expected and resumed.calls == stats["probes"] - 1
+
+    # A failure at a limit has the replay counters in its stats.
+    if not multiple:
+        with pytest.raises(ReconstructionError) as info:
+            reconstruct(again, replay=first.samples(), max_primes=2)
+        error_stats = info.value.stats
+        assert info.value.kind == "prime_limit" and set(error_stats) == STATS_KEYS
+        assert error_stats["replayed_probes"] == 2 and again.calls == 0
+        assert error_stats["unused_replay_samples"] == stats["probes"] - 2
+
+
+def test_replay_of_numbers_at_unusable_primes():
+    seen = []
+
+    def black_box(prime):
+        seen.append(prime)
+        if len(seen) == 1:
+            raise UnusablePrime
+        if len(seen) == 2:
+            return None
+        return number_mod(5, 3, prime)
+
+    first = LoggedNumbers(black_box)
+    r, stats = Expression.reconstruct_number(first, return_stats=True)
+    assert [seen[0], None, None] in first.samples()
+    again = LoggedNumbers(black_box)
+    s, replayed = Expression.reconstruct_number(
+        again, replay=[tuple(e) for e in first.samples()], return_stats=True
+    )
+    assert s == r == E("5/3") and again.calls == 0
+    assert replayed["unusable_primes"] == stats["unusable_primes"] == 1
+    assert replayed["poles"] == stats["poles"] == 1
+
+
+def test_invalid_replays_of_numbers_raise_before_the_black_box_is_called():
+    black_box = NumberRecorder((1, 3))
+    p = 2305843009213693967  # the first prime above 2^61
+    for replay, error in [
+        ([(p, [1], 3)], ValueError),
+        ([(p, [], 3), (p, [], 4)], ValueError),
+        ([(p, [], [3])], TypeError),
+        ([(p, None, 3)], ValueError),
+        ([(p, 3)], ValueError),
+    ]:
+        with pytest.raises(error):
+            Expression.reconstruct_number(black_box, replay=replay)
+    for replay, error in [
+        ([(p, [], 3)], TypeError),
+        ([(p, [], [1, 2]), (p + 2, [], [1])], ValueError),
+        ([(p, [], [])], ValueError),
+    ]:
+        with pytest.raises(error):
+            Expression.reconstruct_numbers(lambda prime: [black_box(prime)], replay=replay)
+    assert black_box.primes == []
+
+
+@requires_license
+@pytest.mark.parametrize("lookahead", ["none", "certain", "speculative"])
+def test_replay_of_numbers_on_several_cores(lookahead):
+    black_box = NumberRecorder(*NUMBERS, single=False)
+    run = lambda box, **settings: Expression.reconstruct_numbers(
+        box, n_cores=2, lookahead=lookahead, return_stats=True, **settings
+    )
+    first = LoggedNumbers(black_box)
+    expected, stats = run(first)
+    assert first.calls == stats["probes"]
+    # The primes of numbers are fixed, also those evaluated ahead.
+    again = LoggedNumbers(black_box)
+    result, replayed = run(again, replay=first.samples())
+    assert result == expected and again.calls == 0
+    assert replayed["unused_replay_samples"] == 0
+    assert without_replay(replayed) == without_replay(stats)
+
+    # The record of one core is used in full on two.
+    serial = LoggedNumbers(black_box)
+    Expression.reconstruct_numbers(serial)
+    mixed = LoggedNumbers(black_box)
+    result, mixed_stats = run(mixed, replay=serial.samples())
+    assert result == expected
+    assert mixed_stats["replayed_probes"] == serial.calls
+    assert mixed.calls == stats["probes"] - serial.calls
+    assert mixed_stats["unused_replay_samples"] == 0
+
+
+def test_replay_of_another_degree_race_setting():
+    # A record of a call with the degree race (the default) serves a call
+    # without it, at the points that the two share.
+    first = Logged(small_and_large)
+    RationalPolynomial.reconstruct_multiple(first, [x, y])
+    expected, stats = RationalPolynomial.reconstruct_multiple(
+        small_and_large, [x, y], degree_race=False, return_stats=True
+    )
+    again = Logged(small_and_large)
+    result, replayed = RationalPolynomial.reconstruct_multiple(
+        again, [x, y], degree_race=False, replay=first.samples(), return_stats=True
+    )
+    assert result == expected
+    assert again.calls + replayed["replayed_probes"] == replayed["probes"] == stats["probes"]
+    assert replayed["replayed_probes"] > 0

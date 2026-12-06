@@ -237,6 +237,7 @@ impl Settings {
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        replay: Option<Py<PyAny>>,
     ) -> Self {
         Self {
             method: "automatic".to_owned(),
@@ -249,14 +250,14 @@ impl Settings {
             max_attempts: None,
             max_primes,
             max_time,
-            degree_race: false,
+            degree_race: true,
             denominator_hints: None,
             output_denominator_hints: None,
             batch: false,
             n_cores,
             lookahead: lookahead.to_owned(),
             progress,
-            replay: None,
+            replay,
         }
     }
 
@@ -2726,8 +2727,9 @@ n_cores: int
     The largest number of primes at which the black box is called at once
     (default: 1), capped by the threads that the license allows. See above.
     Each of these calls runs on a thread of its own, and unless `lookahead`
-    is "none" or `max_primes` is smaller, the black box is called at least
-    `n_cores` times, so keep it to the calls that can usefully run at once.
+    is "none", `max_primes` is smaller or `replay` answers the primes, the
+    black box is called at least `n_cores` times, so keep it to the calls
+    that can usefully run at once.
 lookahead: str
     At which primes the black box is called before the reconstruction reads
     them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -2742,6 +2744,77 @@ lookahead: str
     };
 }
 pub(crate) use number_keywords_doc;
+
+// The `replay` keyword of `Expression.reconstruct_number` (`value`) and
+// `Expression.reconstruct_numbers` (`values`).
+macro_rules! number_replay_doc {
+    (value) => {
+        r#"replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+    Answers of the black box recorded during earlier calls, to resume a call
+    that was interrupted or crashed without calling the black box again at
+    their primes (default: None). Each entry is a `(prime, [], value)` tuple
+    or list, with the value that the black box returned at `prime` and the
+    empty point of a number, or `(prime, None, None)` for a prime at which it
+    raised `UnusablePrime`. The primes are the same in every call, so the
+    black box is called only at the primes without an entry. The entries must
+    be answers of the same black box, which is not checked; entries of other
+    primes are not used, and do not change the result. With
+    `return_stats=True`, `replayed_probes` counts the primes answered from
+    `replay`, included in `probes`, and `unused_replay_samples` the entries
+    that were not used. The values are reduced modulo the prime, as those
+    that the black box returns are, so the raw return values can be
+    recorded. Points that are not empty, and two entries at the same prime
+    with different values, raise ValueError. To record, wrap the black box,
+    with `record` as in `RationalPolynomial.reconstruct`:
+
+        def recorded(prime):
+            try:
+                value = black_box(prime)
+            except UnusablePrime:
+                record([prime, None, None])
+                raise
+            record([prime, [], value])
+            return value
+
+    and repeat the call with `recorded` as the black box and with
+    `replay=samples`.
+"#
+    };
+    (values) => {
+        r#"replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+    Answers of the black box recorded during earlier calls, to resume a call
+    that was interrupted or crashed without calling the black box again at
+    their primes (default: None). Each entry is a `(prime, [], values)` tuple
+    or list, with the list or None that the black box returned at `prime` and
+    the empty point of a number, or `(prime, None, None)` for a prime at
+    which it raised `UnusablePrime`. The primes are the same in every call,
+    so the black box is called only at the primes without an entry. The
+    entries must be answers of the same black box, which is not checked;
+    entries of other primes are not used, and do not change the results.
+    With `return_stats=True`, `replayed_probes` counts the primes answered
+    from `replay`, included in `probes`, and `unused_replay_samples` the
+    entries that were not used. The values are reduced modulo the prime, as
+    those that the black box returns are, so the raw return values can be
+    recorded. Points that are not empty, two entries at the same prime with
+    different values, and lists of values of different lengths or of none
+    raise ValueError. To record, wrap the black box, with `record` as in
+    `RationalPolynomial.reconstruct`:
+
+        def recorded(prime):
+            try:
+                values = black_box(prime)
+            except UnusablePrime:
+                record([prime, None, None])
+                raise
+            record([prime, [], values])
+            return values
+
+    and repeat the call with `recorded` as the black box and with
+    `replay=samples`.
+"#
+    };
+}
+pub(crate) use number_replay_doc;
 
 macro_rules! number_reconstruct_doc {
     () => {
@@ -2787,7 +2860,9 @@ black_box: Callable[[int], int | None]
     and is re-raised unchanged. Once `progress` has stopped the
     reconstruction, it is not called again. A `progress` that returns a
     falsy value changes neither the result nor the calls of the black box.
-return_stats: bool
+"#,
+            $crate::api::python::reconstruction::number_replay_doc!(value),
+            r#"return_stats: bool
     Also return the statistics of the call (default: False).
 
 Returns
@@ -2801,14 +2876,15 @@ Expression | tuple[Expression, dict[str, int | list[int] | list[str]]]
     UnusablePrime), `poles` (the calls that returned None),
     `successful_images` (the values combined into a candidate) and
     `unused_probes` (with `n_cores` above 1, the calls at primes that the
-    reconstruction did not read, included in `probes`). The counters of the
+    reconstruction did not read, included in `probes`), `replayed_probes`
+    and `unused_replay_samples` (see `replay`). The counters of the
     interpolation of functions are zero.
 
 Raises
 ------
 ValueError
-    If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
-    unknown `lookahead`.
+    If a setting is invalid: `max_primes` below 2, `n_cores` below 1, an
+    unknown `lookahead` or an invalid entry of `replay`.
 ReconstructionError
     If the reconstruction fails: the black box returned None at 4 primes in
     a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
@@ -2886,7 +2962,9 @@ black_box: Callable[[int], Sequence[int | None] | None]
     and is re-raised unchanged. Once `progress` has stopped the
     reconstruction, it is not called again. A `progress` that returns a
     falsy value changes neither the results nor the calls of the black box.
-return_stats: bool
+"#,
+            $crate::api::python::reconstruction::number_replay_doc!(values),
+            r#"return_stats: bool
     Also return the statistics of the call and of each number (default:
     False).
 
@@ -2904,9 +2982,9 @@ list[Expression | ReconstructionError] | tuple[list[Expression | ReconstructionE
 Raises
 ------
 ValueError
-    If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
-    unknown `lookahead`. Also if the black box returns lists of different
-    lengths.
+    If a setting is invalid: `max_primes` below 2, `n_cores` below 1, an
+    unknown `lookahead` or an invalid entry of `replay`. Also if the black
+    box returns lists of different lengths.
 ReconstructionError
     If `max_time` is exceeded (`kind` "time_limit"), or the black box never
     returns a list of values; the error is then that of the first number.
@@ -2958,6 +3036,10 @@ reconstruct_stub!(
             "progress",
             "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
         ),
+        stub_param!(
+            "replay",
+            "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
+        ),
     ]
 );
 
@@ -2984,6 +3066,10 @@ reconstruct_stub!(
         stub_param!(
             "progress",
             "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+        ),
+        stub_param!(
+            "replay",
+            "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
         ),
     ]
 );
