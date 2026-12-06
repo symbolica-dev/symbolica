@@ -714,8 +714,7 @@ pub fn create_symbolica_module<'a, 'b>(
     )?;
     m.add(
         "ReconstructionError",
-        m.py()
-            .get_type::<reconstruction::errors::ReconstructionError>(),
+        reconstruction::errors::reconstruction_error_type(m.py())?,
     )?;
     m.add(
         "UnusablePrime",

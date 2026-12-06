@@ -19,6 +19,7 @@ TARGETS = {
     *((name, "reconstruct") for name in (
         "Polynomial", "FiniteFieldPolynomial", "RationalPolynomial", "FiniteFieldRationalPolynomial",
     )),
+    ("Expression", "reconstruct_number"), ("Expression", "reconstruct_numbers"),
     ("Float", "__new__"), ("Float", "from_ratio"), ("Float", "with_precision"),
     ("Float", "to_decimal"), ("Float", "as_integer_ratio"),
     ("ComplexFloat", "__new__"), ("ComplexFloat", "with_precision"),

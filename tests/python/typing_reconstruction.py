@@ -1,9 +1,10 @@
 """Check the reconstruction signatures with ty."""
 
-from typing import assert_type
+from typing import Literal, assert_type
 
 from symbolica import (
     E,
+    Expression,
     FiniteFieldPolynomial,
     FiniteFieldRationalPolynomial,
     Polynomial,
@@ -132,3 +133,45 @@ assert_type(
 
 error: RuntimeError = ReconstructionError("failed")
 unusable: Exception = UnusablePrime()
+
+assert_type(Expression.reconstruct_number(lambda p: 1), Expression)
+assert_type(
+    Expression.reconstruct_number(
+        lambda p: None,
+        max_primes=10,
+        max_time=1.5,
+        n_cores=4,
+        lookahead="speculative",
+        progress=lambda info: info["done"] > 0,
+        return_stats=False,
+    ),
+    Expression,
+)
+assert_type(
+    Expression.reconstruct_number(lambda p: 1, return_stats=True), tuple[Expression, Stats]
+)
+
+
+def numbers(prime: int) -> list[int | None]:
+    return [1, None]
+
+
+assert_type(Expression.reconstruct_numbers(numbers), list[Expression | ReconstructionError])
+assert_type(
+    Expression.reconstruct_numbers(numbers, n_cores=2, lookahead="none", return_stats=True),
+    tuple[list[Expression | ReconstructionError], MultipleStats],
+)
+
+Kind = Literal[
+    "probe_limit",
+    "attempt_limit",
+    "time_limit",
+    "prime_limit",
+    "degree_limit",
+    "no_values",
+    "not_a_polynomial",
+    "stopped",
+    "unusable_prime",
+]
+assert_type(error.kind, Kind | None)
+stats: MultipleStats | None = error.stats
