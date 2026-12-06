@@ -12487,6 +12487,11 @@ class RationalPolynomial:
             The numerator polynomial.
         den: Polynomial
             The denominator polynomial.
+
+        Raises
+        ------
+        ZeroDivisionError
+            If `den` is zero.
         """
 
     @classmethod
@@ -12516,6 +12521,8 @@ class RationalPolynomial:
         ------
         ValueError
             If the input is not a valid Symbolica rational polynomial.
+        ZeroDivisionError
+            If the input divides by zero.
         """
 
     def __copy__(self) -> RationalPolynomial:
@@ -12683,46 +12690,6 @@ class RationalPolynomial:
             The right-hand-side operand.
         """
 
-    def __lt__(self, rhs: int) -> bool:
-        """
-        Check if the rational polynomial is less than an integer.
-
-        Parameters
-        ----------
-        rhs: int
-            The right-hand-side operand.
-        """
-
-    def __le__(self, rhs: int) -> bool:
-        """
-        Check if the rational polynomial is less than or equal to an integer.
-
-        Parameters
-        ----------
-        rhs: int
-            The right-hand-side operand.
-        """
-
-    def __gt__(self, rhs: int) -> bool:
-        """
-        Check if the rational polynomial is greater than an integer.
-
-        Parameters
-        ----------
-        rhs: int
-            The right-hand-side operand.
-        """
-
-    def __ge__(self, rhs: int) -> bool:
-        """
-        Check if the polynomial is greater than or equal to an integer.
-
-        Parameters
-        ----------
-        rhs: int
-            The right-hand-side operand.
-        """
-
     def __add__(self, rhs: RationalPolynomial) -> RationalPolynomial:
         """
         Add two rational polynomials `self` and `rhs`, returning the result.
@@ -12753,16 +12720,6 @@ class RationalPolynomial:
             The right-hand-side operand.
         """
 
-    def __floordiv__(self, rhs: Polynomial) -> Polynomial:
-        """
-        Divide the polynomial `self` by `rhs`, rounding down, returning the result.
-
-        Parameters
-        ----------
-        rhs: Polynomial
-            The right-hand-side operand.
-        """
-
     def __truediv__(self, rhs: RationalPolynomial) -> RationalPolynomial:
         """
         Divide the rational polynomial `self` by `rhs` if possible, returning the result.
@@ -12771,6 +12728,11 @@ class RationalPolynomial:
         ----------
         rhs: RationalPolynomial
             The right-hand-side operand.
+
+        Raises
+        ------
+        ZeroDivisionError
+            If `rhs` is zero.
         """
 
     def __neg__(self) -> RationalPolynomial:
@@ -12796,6 +12758,13 @@ class RationalPolynomial:
         ----------
         prime: int
             The prime modulus of the target finite field.
+
+        Raises
+        ------
+        ValueError
+            If `prime` is not an odd prime.
+        ZeroDivisionError
+            If the denominator vanishes modulo `prime`.
         """
 
     def to_expression(self) -> Expression:
@@ -13870,6 +13839,13 @@ class FiniteFieldRationalPolynomial:
             The numerator polynomial.
         den: FiniteFieldPolynomial
             The denominator polynomial.
+
+        Raises
+        ------
+        ValueError
+            If `num` and `den` have different moduli.
+        ZeroDivisionError
+            If `den` is zero.
         """
 
     @classmethod
@@ -13904,7 +13880,10 @@ class FiniteFieldRationalPolynomial:
         Raises
         ------
         ValueError
-            If the input is not a valid Symbolica rational polynomial.
+            If the input is not a valid Symbolica rational polynomial, or if `prime`
+            is not an odd prime.
+        ZeroDivisionError
+            If a denominator in the input vanishes modulo `prime`.
         """
 
     def __eq__(self, rhs: object) -> bool:
@@ -14062,6 +14041,16 @@ class FiniteFieldRationalPolynomial:
         Get the list of variables in the internal ordering of the polynomial.
         """
 
+    def numerator(self) -> FiniteFieldPolynomial:
+        """
+        Get the numerator.
+        """
+
+    def denominator(self) -> FiniteFieldPolynomial:
+        """
+        Get the denominator.
+        """
+
     def __add__(
         self, rhs: FiniteFieldRationalPolynomial
     ) -> FiniteFieldRationalPolynomial:
@@ -14108,6 +14097,11 @@ class FiniteFieldRationalPolynomial:
         ----------
         rhs: FiniteFieldRationalPolynomial
             The right-hand-side operand.
+
+        Raises
+        ------
+        ZeroDivisionError
+            If `rhs` is zero.
         """
 
     def __neg__(self) -> FiniteFieldRationalPolynomial:
@@ -14130,7 +14124,38 @@ class FiniteFieldRationalPolynomial:
         Get the modulus of the finite field.
         """
 
-    def derivative(self, x: Expression) -> RationalPolynomial:
+    def evaluate(self, values: Sequence[int]) -> int:
+        """
+        Evaluate the rational polynomial at point `values`.
+
+        Examples
+        --------
+
+        >>> from symbolica import *
+        >>> f = E('(x*y+2*x+x^2)/(x-y)').to_rational_polynomial().to_finite_field(5)
+        >>> f.evaluate([2, 4])
+
+        Yields `2`.
+
+        Parameters
+        ----------
+        values: Sequence[int]
+            The input value.
+
+        Raises
+        ------
+        ZeroDivisionError
+            If the denominator vanishes at `values`.
+        """
+
+    def to_expression(self) -> Expression:
+        """
+        Convert the rational polynomial to an expression.
+
+        The coefficients are written in the symmetric representation.
+        """
+
+    def derivative(self, x: Expression) -> FiniteFieldRationalPolynomial:
         """
         Take a derivative in `x`.
 
