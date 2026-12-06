@@ -161,6 +161,14 @@ assert_type(
     Expression.reconstruct_numbers(numbers, n_cores=2, lookahead="none", return_stats=True),
     tuple[list[Expression | ReconstructionError], MultipleStats],
 )
+assert_type(
+    Expression.reconstruct_number(lambda p: 1, replay=[(prime, [], 1), (prime, None, None)]),
+    Expression,
+)
+assert_type(
+    Expression.reconstruct_numbers(numbers, replay=[[prime, [], [1, None]]]),
+    list[Expression | ReconstructionError],
+)
 
 Kind = Literal[
     "probe_limit",

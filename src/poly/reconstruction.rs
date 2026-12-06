@@ -1250,6 +1250,244 @@
 //! denominator hint, then all unknowns at once, on several cores and in
 //! batches.
 //!
+//! # Recipes
+//!
+//! - [From expressions](#from-expressions): a black box that evaluates
+//!   expressions modulo each prime.
+//! - [Several points at once with SIMD](#several-points-at-once-with-simd).
+//! - [Recording to a file and resuming](#recording-to-a-file-and-resuming).
+//! - Parallel evaluation: [`cores(n)`](Reconstructor::cores) evaluates a
+//!   per-point black box on `n` threads, as the first recipe does, and
+//!   [`BlackBox::batched`] hands whole batches to a pool, a GPU or a cluster
+//!   (see [Multi-core evaluation](#multi-core-evaluation)).
+//! - [Choosing the variable order](#choosing-the-variable-order), and early
+//!   results of many functions with
+//!   [`on_progress`](Reconstructor::on_progress) (see
+//!   [Progress and early results](#progress-and-early-results)).
+//! - Rational numbers: see [Rational numbers](#rational-numbers).
+//!
+//! ## From expressions
+//!
+//! Expressions that are cheap to evaluate but expensive to normalize, such as
+//! a large sum of fractions, are evaluated modulo each prime by an
+//! [`ExpressionEvaluator`](crate::evaluate::ExpressionEvaluator), built once.
+//! The setup of [`BlackBox::with_state`] maps its coefficients to the prime,
+//! or declares the prime unusable where a denominator of a coefficient
+//! vanishes modulo it. The evaluator changes while it evaluates, so each
+//! thread copies it from the state when the prime changes (see
+//! [`WithState::points`]). An inversion of zero, at a pole, gives no value:
+//!
+//! ```
+//! use symbolica::{poly::reconstruction::BlackBox, prelude::*};
+//!
+//! let vars = symbol!("x", "y");
+//! let params = [parse!("x"), parse!("y")];
+//! let exprs = [parse!("1/(x-y) - 1/(x+y)"), parse!("(x^2-y^2)/(3*x-3*y)")];
+//! let evaluator = Atom::evaluator_multiple(&exprs, &params).build()?;
+//!
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).cores(4);
+//! // The copy of this thread, and the prime that it was copied at.
+//! let mut copy = None;
+//! let results = reconstructor.reconstruct_multiple(
+//!     BlackBox::with_state(|field| evaluator.clone().map_to_ring(field).ok()).points(
+//!         move |modp, field, point| {
+//!             if copy.as_ref().map(|(prime, _)| *prime) != Some(field.get_prime()) {
+//!                 copy = Some((field.get_prime(), modp.clone()));
+//!             }
+//!             let (_, evaluator) = copy.as_mut().unwrap();
+//!             let mut values = vec![field.zero(); 2];
+//!             evaluator.try_evaluate_in_ring(point, &mut values, field).ok()?;
+//!             Some(values.into_iter().map(Some).collect::<Vec<_>>())
+//!         },
+//!     ),
+//! )?;
+//! let expected: RationalPolynomial<_, u16> =
+//!     parse!("2*y/(x^2-y^2)").to_rational_polynomial(&Q, &Z, vars);
+//! assert_eq!(results[0], Ok(expected));
+//! let expected: RationalPolynomial<_, u16> = parse!("(x+y)/3").to_rational_polynomial(&Q, &Z, vars);
+//! assert_eq!(results[1], Ok(expected));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! A pole of one expression here leaves all of them without a value at that
+//! point; such points are rare, so this costs little.
+//!
+//! ## Several points at once with SIMD
+//!
+//! [`Zp64x4`](crate::domains::finite_field::Zp64x4) and
+//! [`Zp64x8`](crate::domains::finite_field::Zp64x8) hold 4 or 8 elements of
+//! one prime field, one per *lane*, so that an evaluator mapped to them
+//! evaluates as many points in one pass, with AVX2 instructions when they are
+//! enabled at compile time (for example with `-C target-cpu=native`, see
+//! [`Zp64Lanes`](crate::domains::finite_field::Zp64Lanes)). A batched black
+//! box fills the lanes with the points of a batch and pads the last chunk
+//! with copies of its last point. An inversion of zero in any lane fails the
+//! whole chunk, and then its points are evaluated one at a time to find
+//! the pole:
+//!
+//! ```
+//! use std::sync::Mutex;
+//! use symbolica::{
+//!     domains::finite_field::{Zp64LaneElement, Zp64x4},
+//!     poly::reconstruction::{BlackBox, Reconstructor},
+//!     prelude::*,
+//! };
+//!
+//! let vars = symbol!("x", "y");
+//! let params = [parse!("x"), parse!("y")];
+//! let evaluator = parse!("(x^3+2*y)/(x*y-7)").evaluator(&params).build()?;
+//!
+//! let f: RationalPolynomial<_, u16> = Reconstructor::new(&Z, vars).reconstruct(
+//!     BlackBox::with_state(|field| {
+//!         let simd = evaluator.clone().map_to_ring(&Zp64x4::from_field(field.clone())).ok()?;
+//!         let scalar = evaluator.clone().map_to_ring(field).ok()?;
+//!         // Batches are evaluated on one thread, so the lock never waits.
+//!         Some(Mutex::new((simd, scalar)))
+//!     })
+//!     .batched(|state, batch| {
+//!         let (simd, scalar) = &mut *state.lock().unwrap();
+//!         let field = batch.field();
+//!         let lanes = Zp64x4::from_field(field.clone());
+//!         let points: Vec<_> = batch.points().collect();
+//!         let mut values = Vec::with_capacity(points.len());
+//!         for chunk in points.chunks(4) {
+//!             let lane = |i: usize| chunk[i.min(chunk.len() - 1)];
+//!             let args: Vec<_> = (0..batch.variables())
+//!                 .map(|v| Zp64LaneElement::<4>::from_lanes(std::array::from_fn(|i| lane(i)[v])))
+//!                 .collect();
+//!             let mut out = [lanes.zero()];
+//!             if simd.try_evaluate_in_ring(&args, &mut out, &lanes).is_ok() {
+//!                 values.extend((0..chunk.len()).map(|i| Some(out[0].lane(i))));
+//!             } else {
+//!                 values.extend(chunk.iter().map(|point| {
+//!                     let mut out = [field.zero()];
+//!                     scalar.try_evaluate_in_ring(point, &mut out, field).ok().map(|_| out[0])
+//!                 }));
+//!             }
+//!         }
+//!         values
+//!     }),
+//! )?;
+//! assert_eq!(f, parse!("(x^3+2*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, vars));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Lanes branch together, so an expression with conditionals is evaluated
+//! one point at a time instead. With several functions, the evaluator has an
+//! output per function and the black box returns a vector per point.
+//!
+//! ## Recording to a file and resuming
+//!
+//! A black box that writes each answer as a line of JSON, `[prime, point,
+//! value]` with `null` for no value and `[prime, null, null]` for a prime it
+//! cannot use, lets a call that stopped, crashed or ran out of time resume
+//! with [`Reconstructor::replay`] (see
+//! [Replaying recorded values](#replaying-recorded-values)). The resumed call
+//! appends the answers of its new points to the same file, so the file stays
+//! complete for the next resume. Here the first call is stopped by its
+//! progress callback after the first prime, as a user would stop it:
+//!
+//! ```
+//! use std::{
+//!     io::{BufRead, Write},
+//!     ops::ControlFlow,
+//!     sync::Mutex,
+//! };
+//! use symbolica::{poly::reconstruction::ReplaySample, prelude::*};
+//!
+//! let vars = symbol!("x", "y");
+//! // A file, in practice: File::options().create(true).append(true).open("samples.jsonl")?
+//! let log = Mutex::new(Vec::<u8>::new());
+//! // (x + 1) / (x y - 7), recorded line by line.
+//! let black_box = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
+//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
+//!     let value = (!field.is_zero(&den)).then(|| field.div(&field.add(&p[0], &field.one()), &den));
+//!     let point: Vec<u64> = p.iter().map(|c| field.from_element(c)).collect();
+//!     let entry = (field.get_prime(), point, value.map(|v| field.from_element(&v)));
+//!     writeln!(log.lock().unwrap(), "{}", serde_json::to_string(&entry).unwrap()).unwrap();
+//!     value
+//! };
+//!
+//! let mut first = RationalPolynomial::<_, u16>::reconstructor(&Z, vars)
+//!     .on_progress(|_| ControlFlow::Break(()));
+//! assert!(first.reconstruct(black_box).is_err());
+//!
+//! // Read the file back.
+//! let samples: Vec<_> = log.lock().unwrap().as_slice().lines().map(|line| {
+//!     let (prime, point, value): (u64, Option<Vec<u64>>, Option<u64>) =
+//!         serde_json::from_str(&line.unwrap()).unwrap();
+//!     match point {
+//!         Some(point) => ReplaySample::value(prime, point, value),
+//!         None => ReplaySample::unusable_prime(prime),
+//!     }
+//! }).collect();
+//!
+//! let mut resumed = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).replay(samples.clone());
+//! let f = resumed.reconstruct(black_box)?;
+//! assert_eq!(f, parse!("(x+1)/(x*y-7)").to_rational_polynomial(&Q, &Z, vars));
+//! assert_eq!(resumed.stats().replayed_probes, first.stats().probes);
+//! assert_eq!(resumed.stats().unused_replay_samples, 0);
+//!
+//! // A record of another call, here with another seed, leaves samples unused.
+//! let mut other = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).seed(1).replay(samples);
+//! assert_eq!(other.reconstruct(black_box)?, f);
+//! assert!(other.stats().unused_replay_samples > 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Nothing ties a record to its call, so a nonzero `unused_replay_samples`
+//! is the sign of a record of another call or of other settings. It changes
+//! no result as long as the record holds answers of the same black box, which
+//! the reconstruction cannot check: to resume only with the right file, also
+//! write a first line that names the black box, its inputs and the settings,
+//! and start a new file when it differs.
+//!
+//! ## Choosing the variable order
+//!
+//! The order of the variables changes the cost of a call, not its result. The
+//! functions of [`reconstruct_multiple`](Reconstructor::reconstruct_multiple)
+//! share it. [`BalancedZippel`](ReconstructionMethod::BalancedZippel), which
+//! they use for rational functions, interpolates the first variable along one
+//! line and each later variable along about as many lines as the result in
+//! the earlier variables has terms, so a variable of high degree is usually
+//! cheaper early (see also [Choosing a method](#choosing-a-method)). No order
+//! is best for every input: to choose between orders, reconstruct one image
+//! modulo a prime, with a [`Zp64`] ring, for each, and compare the oracle
+//! calls. A call over Q makes such an image at its first prime and builds on
+//! it at the others, so the order that is cheaper modulo one prime is usually
+//! cheaper there too. The black box receives the coordinates in the order of
+//! the variables:
+//!
+//! ```
+//! use symbolica::prelude::*;
+//!
+//! let field = Zp64::new(2_305_843_009_213_693_951); // 2^61 - 1
+//! let (x, y, z) = symbol!("x", "y", "z");
+//! let exprs = [parse!("(x^12*y+z)/(x+y*z+1)"), parse!("x^12+y*z^2")];
+//! let probes = |order: [Symbol; 3]| -> Result<usize, Box<dyn std::error::Error>> {
+//!     let params = order.map(Atom::var);
+//!     let mut evaluator =
+//!         Atom::evaluator_multiple(&exprs, &params).build()?.map_to_ring(&field)?;
+//!     let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, order);
+//!     reconstructor.reconstruct_multiple(move |field, point| {
+//!         let mut values = vec![field.zero(); 2];
+//!         evaluator.try_evaluate_in_ring(point, &mut values, field).ok()?;
+//!         Some(values.into_iter().map(Some).collect::<Vec<_>>())
+//!     })?;
+//!     Ok(reconstructor.stats().probes)
+//! };
+//! println!("x, y, z: {} calls; z, y, x: {} calls", probes([x, y, z])?, probes([z, y, x])?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! With many functions, [`on_progress`](Reconstructor::on_progress) hands
+//! over each result as soon as its function has finished (see
+//! [Progress and early results](#progress-and-early-results)): save it
+//! there, and the work survives a stop. With a
+//! [record](#recording-to-a-file-and-resuming), a resumed call reconstructs
+//! the finished functions again without calling the black box at their
+//! points.
+//!
 //! # References
 //!
 //! 1. A. Cuyt, W.-s. Lee, *Sparse interpolation of multivariate rational

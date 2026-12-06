@@ -4103,7 +4103,7 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_number(
         _cls: &Bound<'_, PyType>,
@@ -4114,10 +4114,12 @@ impl PythonExpression {
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        replay: Option<Py<PyAny>>,
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
-        let settings =
-            reconstruction::Settings::number(max_primes, max_time, n_cores, lookahead, progress);
+        let settings = reconstruction::Settings::number(
+            max_primes, max_time, n_cores, lookahead, progress, replay,
+        );
         let (number, stats) = reconstruction::reconstruct::<Rational>(
             py,
             &Q,
@@ -4137,7 +4139,7 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_multiple_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_numbers(
         _cls: &Bound<'_, PyType>,
@@ -4148,10 +4150,12 @@ impl PythonExpression {
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        replay: Option<Py<PyAny>>,
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
-        let settings =
-            reconstruction::Settings::number(max_primes, max_time, n_cores, lookahead, progress);
+        let settings = reconstruction::Settings::number(
+            max_primes, max_time, n_cores, lookahead, progress, replay,
+        );
         let results = reconstruction::reconstruct_multiple::<Rational>(
             py,
             &Q,
