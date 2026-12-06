@@ -59,11 +59,13 @@ const SMALL_FIELD_GCD_EXACT_CHECK_SIZE: u64 = 1 << 24;
 /// Return how often a loop that draws random points from the field of `ring` may restart.
 ///
 /// Over a small field there may be no usable point at all, so such a loop must give up
-/// eventually. Infinite rings have no limit.
+/// eventually. Over a large field a random point is almost always usable, so many failures
+/// mean that no point is (e.g. `y` and `y^p` take the same value at every point of `F_p`).
+/// Infinite rings have no limit.
 fn sample_restart_limit<R: Ring>(ring: &R) -> usize {
     ring.size()
         .and_then(|size| usize::try_from(size).ok())
-        .map_or(usize::MAX, |size| size.saturating_mul(4))
+        .map_or(usize::MAX, |size| size.saturating_mul(4).min(1024))
 }
 
 /// Largest dense coefficient buffer used for a sampled univariate GCD.
@@ -2826,8 +2828,11 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         let (row_sample_values, samples) = 'find_root_sample: loop {
             restarts += 1;
             if restarts > max_restarts {
+                // Usually no point can separate the monomials of the shape, so other current
+                // images would fail in the same way. Start from a new original image, so that
+                // the total number of attempts stays linear in the size of the field.
                 debug!("No usable sample point found: field is likely too small");
-                return Err(GCDError::BadCurrentImage);
+                return Err(GCDError::BadOriginalImage);
             }
 
             for v in &mut cache {
@@ -3067,8 +3072,11 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         let (row_sample_values, samples) = 'find_root_sample: loop {
             restarts += 1;
             if restarts > max_restarts {
+                // Usually no point can separate the monomials of the shape, so other current
+                // images would fail in the same way. Start from a new original image, so that
+                // the total number of attempts stays linear in the size of the field.
                 debug!("No usable sample point found: field is likely too small");
-                return Err(GCDError::BadCurrentImage);
+                return Err(GCDError::BadOriginalImage);
             }
 
             for v in &mut cache {
