@@ -10592,8 +10592,13 @@ mod tests {
                 );
             }
         }
-        let dividend = parse!("x*y+x").to_polynomial::<_, u32>(&Z, None);
-        let divisor = parse!("x+y").to_polynomial::<_, u32>(&Z, dividend.variables().clone());
+        // fix the variable order, which otherwise depends on which test created x and y first
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let dividend = parse!("x*y+x").to_polynomial::<_, u32>(&Z, variables.clone());
+        let divisor = parse!("x+y").to_polynomial::<_, u32>(&Z, variables);
         assert!(matches!(
             dividend.try_div_gcd_candidate_encoded(&divisor),
             DivisionAttempt::Unsupported
@@ -13012,8 +13017,13 @@ mod tests {
     #[test]
     fn hu_geometric_term_setup_falls_back_beyond_the_power_cache() {
         let field = Zp64::new(1_088_391_169);
+        // fix the variable order, which otherwise depends on which test created x and y first
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
         let integer_polynomial =
-            parse!("3*x+5*x*y^1001+7*x^2*y^17").to_polynomial::<_, u16>(&Z, None);
+            parse!("3*x+5*x*y^1001+7*x^2*y^17").to_polynomial::<_, u16>(&Z, variables);
         assert_eq!(integer_polynomial.degree(1), 1001);
         let polynomial = integer_polynomial.map_coeff(
             |coefficient| coefficient.to_finite_field(&field),
