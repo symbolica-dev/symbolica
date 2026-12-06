@@ -7,6 +7,7 @@
 //! their batches. The pool of threads of `parallel.rs` is the driver for a
 //! per-point oracle on several cores.
 use super::parallel::Inherited;
+use super::replay::Replay;
 use super::session::{OracleLog, Values, check_row, decode_value, encode_row};
 use super::*;
 use crate::domains::finite_field::FiniteFieldCore;
@@ -86,6 +87,19 @@ struct Entry {
     awaited: bool,
 }
 
+impl Entry {
+    /// A point that enters the store with `answer`, from the replay, and
+    /// that an output has `requested` or announced.
+    fn done(answer: Answer, requested: bool) -> Self {
+        Self {
+            slot: Slot::Done(answer),
+            requested,
+            used: false,
+            awaited: false,
+        }
+    }
+}
+
 /// The order in which waiting points are evaluated: by priority, then by
 /// output, then in the order of that output's requests and announcements. A
 /// point that several outputs ask for keeps the smallest of their keys. Each
@@ -119,6 +133,10 @@ type QueueKey = (Priority, usize, u64);
 /// timing. The phase decides for all its outputs instead (see
 /// [`Values::unusable_at_points`]).
 ///
+/// A point that the replay of the call has a sample of is answered from it
+/// when it enters the store, requested or announced, and never waits (see
+/// `replay.rs`).
+///
 /// Every announced point is evaluated before the phase ends, also when no
 /// output will use it any more, and also at an unusable prime. A pool of
 /// threads evaluates announced points whenever a thread is free, so which of
@@ -130,6 +148,9 @@ type QueueKey = (Priority, usize, u64);
 pub(super) struct Store {
     /// The session has one output, which answers with [`Answer::Value`].
     single: bool,
+    /// Answers the points that it has samples of when they enter the store,
+    /// in place of the oracle.
+    replay: Option<Arc<Replay>>,
     /// As for [`MultipleOracle`](super::session::MultipleOracle).
     last_hinted_output: Option<usize>,
     /// The number of outputs: one, or the length of the first value vector
@@ -157,21 +178,26 @@ pub(super) struct Store {
 
 impl Store {
     /// The store of a session of [`Reconstructor::reconstruct`], of one
-    /// output.
-    pub(super) fn single() -> Self {
-        Self::new(Some(1), None)
+    /// output, with `replay`.
+    pub(super) fn single(replay: Option<Arc<Replay>>) -> Self {
+        Self::new(Some(1), None, replay)
     }
 
     /// The store of a session of [`Reconstructor::reconstruct_multiple`], of
     /// the number of outputs that the first value vector tells, which must
-    /// include `last_hinted_output`.
-    pub(super) fn multiple(last_hinted_output: Option<usize>) -> Self {
-        Self::new(None, last_hinted_output)
+    /// include `last_hinted_output`, with `replay`.
+    pub(super) fn multiple(last_hinted_output: Option<usize>, replay: Option<Arc<Replay>>) -> Self {
+        Self::new(None, last_hinted_output, replay)
     }
 
-    fn new(outputs: Option<usize>, last_hinted_output: Option<usize>) -> Self {
+    fn new(
+        outputs: Option<usize>,
+        last_hinted_output: Option<usize>,
+        replay: Option<Arc<Replay>>,
+    ) -> Self {
         Self {
             single: outputs == Some(1),
+            replay,
             last_hinted_output,
             outputs,
             field: None,
@@ -237,6 +263,10 @@ impl Store {
     /// its key and this one.
     fn enqueue(&mut self, output: usize, point: Box<[Element]>, priority: Priority) {
         let key = self.next_key(output, priority);
+        if let Some(answer) = self.replayed(&point) {
+            self.entries.insert(point, Entry::done(answer, false));
+            return;
+        }
         match self.entries.entry(point) {
             MapEntry::Vacant(vacant) => {
                 self.pending.insert(key, vacant.key().clone());
@@ -281,6 +311,19 @@ impl Store {
         }
     }
 
+    /// The recorded answer at `point`, a point that is not in the store, if
+    /// the replay has one (see `replay.rs`): logged as a call, at once.
+    fn replayed(&mut self, point: &[Element]) -> Option<Answer> {
+        let replay = self.replay.as_ref()?;
+        if self.entries.contains_key(point) {
+            return None;
+        }
+        let field = self.field.as_ref().expect("points enter only at a prime");
+        let answer = replay.answer(field, point)?;
+        self.log.replay(field.get_prime());
+        Some(answer)
+    }
+
     /// Take over the points in `ahead` that `output` announced, and record
     /// its request of `point` at the prime of the store. Returns whether the
     /// point has an answer; if not, it waits to be evaluated first. Fails
@@ -301,6 +344,10 @@ impl Store {
         }
         // A point that is not evaluated yet is now needed first.
         let key = self.next_key(output, Priority::Blocking);
+        if let Some(answer) = self.replayed(point) {
+            self.entries.insert(point.into(), Entry::done(answer, true));
+            return Ok(true);
+        }
         let Some(entry) = self.entries.get_mut(point) else {
             let point: Box<[Element]> = point.into();
             self.pending.insert(key, point.clone());
@@ -760,7 +807,7 @@ where
     /// evaluates their batches (see [`BatchedOracle::coordinate`]): the
     /// batched oracle stays on the calling thread.
     fn run_lanes(&mut self, initial: usize, body: &(dyn Fn(&mut dyn Values) + Sync)) {
-        let store = std::mem::replace(&mut self.store, Store::new(None, None));
+        let store = std::mem::replace(&mut self.store, Store::new(None, None, None));
         let lanes = Lanes {
             state: Mutex::new(LaneState {
                 store,

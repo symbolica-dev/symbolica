@@ -9084,6 +9084,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> Polynomial:
         """
@@ -9280,6 +9281,53 @@ class Polynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9294,6 +9342,7 @@ class Polynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -9347,6 +9396,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[Polynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -9543,6 +9593,53 @@ class Polynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9557,6 +9654,7 @@ class Polynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -9610,6 +9708,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[Polynomial | ReconstructionError]:
         """
@@ -9774,6 +9873,54 @@ class Polynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -9842,6 +9989,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[Polynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -10006,6 +10154,54 @@ class Polynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -11642,6 +11838,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldPolynomial:
         """
@@ -11841,6 +12038,53 @@ class FiniteFieldPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -11855,6 +12099,7 @@ class FiniteFieldPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -11909,6 +12154,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -12108,6 +12354,53 @@ class FiniteFieldPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -12122,6 +12415,7 @@ class FiniteFieldPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -12176,6 +12470,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldPolynomial | ReconstructionError]:
         """
@@ -12338,6 +12633,54 @@ class FiniteFieldPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12408,6 +12751,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -12570,6 +12914,54 @@ class FiniteFieldPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12987,6 +13379,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> RationalPolynomial:
         """
@@ -13191,6 +13584,53 @@ class RationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -13206,6 +13646,7 @@ class RationalPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -13268,6 +13709,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[RationalPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -13472,6 +13914,53 @@ class RationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -13487,6 +13976,7 @@ class RationalPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -13550,6 +14040,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[RationalPolynomial | ReconstructionError]:
         """
@@ -13726,6 +14217,54 @@ class RationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -13807,6 +14346,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[RationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -13983,6 +14523,54 @@ class RationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -14434,6 +15022,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldRationalPolynomial:
         """
@@ -14641,6 +15230,53 @@ class FiniteFieldRationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -14655,6 +15291,7 @@ class FiniteFieldRationalPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -14711,6 +15348,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldRationalPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -14918,6 +15556,53 @@ class FiniteFieldRationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, value)` tuple or list,
+            with the point and the value as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the result. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -14932,6 +15617,7 @@ class FiniteFieldRationalPolynomial:
             primes at which the black box was called, in order), `unusable_primes`
             (those at which it raised UnusablePrime), `batches` (the calls of a batch
             black box), `unused_probes` (points of batches that no attempt used),
+            `replayed_probes` and `unused_replay_samples` (see `replay`),
             `selected_methods` (a list of method names) and more counters.
 
         Raises
@@ -14989,6 +15675,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldRationalPolynomial | ReconstructionError]:
         """
@@ -15162,6 +15849,54 @@ class FiniteFieldRationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -15238,6 +15973,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldRationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -15411,6 +16147,54 @@ class FiniteFieldRationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+            Answers of the black box recorded during earlier calls, to resume a
+            call that was interrupted or crashed without evaluating its points again
+            (default: None). Each entry is a `(prime, point, values)` tuple or list,
+            with the point and the values as the black box received and returned
+            them, or `(prime, None, None)` for a prime at which it raised
+            `UnusablePrime`. The sample points follow from the settings, so a call
+            with the settings of the recorded one evaluates the same points: each
+            point is looked up first, and only the points without an entry reach
+            the black box. The entries must be answers of the same black box, which
+            is not checked; entries of other points are not used, and do not change
+            the results. With `return_stats=True`, `replayed_probes` counts the points
+            answered from `replay`, included in `probes`, and `unused_replay_samples`
+            the entries that were not used: check that it is zero to accept only a
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
+
+                import json
+
+                def record(entry):
+                    with open("samples.jsonl", "a") as log:
+                        log.write(json.dumps(entry) + "\\n")
+
+                def recorded(prime, point):
+                    try:
+                        value = black_box(prime, point)
+                    except UnusablePrime:
+                        record([prime, None, None])
+                        raise
+                    record([prime, point, value])
+                    return value
+
+                with open("samples.jsonl") as log:
+                    samples = [json.loads(line) for line in log]
+
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).

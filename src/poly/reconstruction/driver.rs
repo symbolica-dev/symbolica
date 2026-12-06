@@ -250,8 +250,8 @@ impl ReconstructionStats {
 
     /// Add the work of one output, `other`, and append its selected methods.
     /// The counters of the session (`primes`, `used_primes`,
-    /// `unusable_primes`, `unused_probes` and `batches`) are left alone: the
-    /// session sets them.
+    /// `unusable_primes`, `unused_probes`, `batches`, `replayed_probes` and
+    /// `unused_replay_samples`) are left alone: the session sets them.
     pub(super) fn add_output(&mut self, other: &ReconstructionStats) {
         // Destructured so that a new counter cannot be forgotten here.
         let ReconstructionStats {
@@ -280,6 +280,8 @@ impl ReconstructionStats {
             factor_hypotheses,
             unused_probes: _,
             batches: _,
+            replayed_probes: _,
+            unused_replay_samples: _,
         } = other;
         // The counters ignored above, except those of the session, are those
         // of `add_image`.
@@ -304,6 +306,7 @@ impl ReconstructionStats {
         self.unusable_primes = unusable;
         self.unused_probes = log.unused;
         self.batches = log.batches;
+        self.replayed_probes = log.replayed;
     }
 
     /// Record that this output used a point modulo `prime` if its probes grew
