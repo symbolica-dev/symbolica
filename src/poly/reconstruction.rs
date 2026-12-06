@@ -1044,7 +1044,9 @@
 //!   [`Zp64::from_element`](crate::domains::finite_field::FiniteFieldCore::from_element),
 //!   or [`Batch::residues`] for the points of a batch. It records a prime
 //!   at which it answers [`OracleValue::UnusablePrime`], or at which the
-//!   setup of [`BlackBox::with_state`] returns `None`, as such.
+//!   setup of [`BlackBox::with_state`] returns `None`, as such. The format
+//!   of the record is up to the caller: [`ReplaySample`] is built from it
+//!   when the call resumes.
 //! - The next call takes the record as [`ReplaySample`]s. It looks up each
 //!   point that it evaluates, at the request of a function or ahead of it,
 //!   by its prime and coordinates, and only the points without a sample
@@ -1055,7 +1057,8 @@
 //!   [`output_stats`](Reconstructor::output_stats), of the same call without
 //!   a replay. [`stats`](Reconstructor::stats) counts the points that the
 //!   record answered as `probes` and as `replayed_probes`, and the samples
-//!   that answered no point as `unused_replay_samples`.
+//!   that answered no point as `unused_replay_samples`, and `batches` only
+//!   the batches that reached the black box.
 //!
 //! Nothing ties a record to a call: a call uses each sample at a point that
 //! it evaluates, whatever the call that recorded it, and leaves the others
@@ -2631,7 +2634,8 @@ pub enum OracleValue<V> {
 ///   `None` instead of the vector where no function has one.
 /// - [`unusable_prime`](Self::unusable_prime) records an
 ///   [`OracleValue::UnusablePrime`] answer, or the `None` of the setup of
-///   [`BlackBox::with_state`], for every point of the prime.
+///   [`BlackBox::with_state`], for every point of the prime that has no
+///   sample of its own.
 ///
 /// An `Err` of the black box has no sample: a call that replays the others
 /// calls the black box there again.
@@ -2674,8 +2678,14 @@ impl ReplaySample {
     /// `prime` cannot be used: the black box answered
     /// [`OracleValue::UnusablePrime`] there, or the setup of
     /// [`BlackBox::with_state`] returned `None`. It answers every point of the
-    /// prime, for [`Reconstructor::reconstruct`] and
-    /// [`Reconstructor::reconstruct_multiple`] alike.
+    /// prime that has no sample of its own, for
+    /// [`Reconstructor::reconstruct`] and
+    /// [`Reconstructor::reconstruct_multiple`] alike. So a black box that
+    /// gave values at some points of a prime before it declared the prime
+    /// unusable is replayed as it ran. A sample recorded by a call with other
+    /// settings answers the points of this call at the prime as well, so
+    /// this call may skip a prime at which its own points would have had
+    /// values; its result stays the same.
     pub fn unusable_prime(prime: u64) -> Self {
         Self {
             prime,
@@ -3462,9 +3472,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///
     /// With a [`replay`](Self::replay), the points that its samples answered
     /// count as oracle calls in `probes` and the primes, and also in
-    /// `replayed_probes`, so that the black box was called
-    /// `probes - replayed_probes` times; `unused_replay_samples` counts the
-    /// samples that answered no point.
+    /// `replayed_probes`, so that `probes - replayed_probes` points were
+    /// left to the black box: those at which it was called, and those at a
+    /// prime at which the setup of [`BlackBox::with_state`] returned `None`;
+    /// `unused_replay_samples` counts the samples that answered no point.
     pub fn stats(&self) -> &ReconstructionStats {
         &self.stats
     }
@@ -3885,7 +3896,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// call without them. [`stats`](Self::stats) counts the points that the
     /// samples answered in `probes`, as calls, and in
     /// [`replayed_probes`](ReconstructionStats::replayed_probes), so that
-    /// `probes - replayed_probes` black-box calls remain, and counts the
+    /// `probes - replayed_probes` points were left to the black box (see
+    /// [`stats`](Self::stats)), and counts the
     /// samples that the call did not use in
     /// [`unused_replay_samples`](ReconstructionStats::unused_replay_samples).
     /// Samples recorded with other settings or for another call match some
@@ -3897,8 +3909,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// black box is called when a coordinate or a value is not below its
     /// prime, when two samples at the same point differ, when the points
     /// have different numbers of coordinates or another number than the
-    /// black box receives, when value vectors have different lengths, and
-    /// when [`ReplaySample::value`] samples are given to
+    /// black box receives, when value vectors have different lengths or are
+    /// empty, and when [`ReplaySample::value`] samples are given to
     /// [`reconstruct_multiple`](Self::reconstruct_multiple) or
     /// [`ReplaySample::values`] samples to
     /// [`reconstruct`](Self::reconstruct). A value vector of another length
@@ -3915,8 +3927,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// use symbolica::{poly::reconstruction::ReplaySample, prelude::*};
     ///
     /// let vars = symbol!("x", "y");
-    /// // (x^2 + y) / (x - y + 1), recorded in `log`; a real black box would
-    /// // append each sample to a file.
+    /// // (x^2 + y) / (x - y + 1), recorded in `log` as the prime, the point
+    /// // and the value; a real black box would append them to a file, in a
+    /// // format of its choice.
     /// let log = Mutex::new(Vec::new());
     /// let calls = Mutex::new(0);
     /// let black_box = |field: &Zp64, p: &[FiniteFieldElement<u64>], limit: usize| {
@@ -3930,7 +3943,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///         .then(|| field.div(&field.add(&field.mul(&p[0], &p[0]), &p[1]), &den));
     ///     let point: Vec<u64> = p.iter().map(|c| field.from_element(c)).collect();
     ///     let residue = value.map(|v| field.from_element(&v));
-    ///     log.lock().unwrap().push(ReplaySample::value(field.get_prime(), point, residue));
+    ///     log.lock().unwrap().push((field.get_prime(), point, residue));
     ///     Ok(value)
     /// };
     ///
@@ -3940,6 +3953,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///
     /// // Resume: the first 5 points come from the log.
     /// let samples = log.lock().unwrap().clone();
+    /// let samples = samples
+    ///     .into_iter()
+    ///     .map(|(prime, point, value)| ReplaySample::value(prime, point, value));
     /// let mut reconstructor = reconstructor.replay(samples);
     /// let f = reconstructor.reconstruct(|field, p| black_box(field, p, usize::MAX))?;
     /// let expected: RationalPolynomial<_, u16> =
@@ -4832,8 +4848,9 @@ pub struct ReconstructionStats {
     /// [`Reconstructor::output_stats`].
     pub batches: usize,
     /// Points that the samples of [`Reconstructor::replay`] answered
-    /// instead of the black box; included in `probes`, so that the black box
-    /// was called `probes - replayed_probes` times. Zero in
+    /// instead of the black box; included in `probes`, so that
+    /// `probes - replayed_probes` points were left to the black box (see
+    /// [`Reconstructor::stats`]). Zero in
     /// [`Reconstructor::output_stats`].
     pub replayed_probes: usize,
     /// Samples of [`Reconstructor::replay`] that the call did not use,

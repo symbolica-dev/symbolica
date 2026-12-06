@@ -43,7 +43,7 @@ pub(super) enum Recorded {
     /// The values of the functions of
     /// [`Reconstructor::reconstruct_multiple`], `None` where one has none.
     Values(Box<[Option<u64>]>),
-    /// The prime is unusable at every point.
+    /// The prime is unusable at every point without a sample of its own.
     UnusablePrime,
 }
 
@@ -59,7 +59,8 @@ enum Stored {
 /// The samples of one prime.
 #[derive(Debug, Default)]
 struct PrimeSamples {
-    /// The index of the sample that declares the prime unusable, if any.
+    /// The index of the sample that declares the prime unusable, if any,
+    /// which answers the points without a sample of their own.
     unusable: Option<usize>,
     /// The samples at points, keyed by the residues of the point, with
     /// their index.
@@ -144,6 +145,9 @@ impl Samples {
                 Stored::Value(value)
             }
             Recorded::Values(values) => {
+                if values.is_empty() {
+                    return Err("a value vector with no values".to_owned());
+                }
                 if let Some(&value) = values.iter().flatten().find(|&&v| !below(v)) {
                     return Err(format!("the value {value} is not below the prime {prime}"));
                 }
@@ -254,14 +258,20 @@ impl Replay {
     /// replay has one, now marked as used: [`Answer::Value`] for a single
     /// value and [`Answer::Row`] for a value vector, as the oracle's answer
     /// would be stored.
+    ///
+    /// The sample at the point comes first, and a sample of an unusable
+    /// prime answers only the points without one: a black box may give
+    /// values at some points of a prime before it declares the prime
+    /// unusable, and a replay of that record has to give the same values
+    /// there, so that it evaluates the same points.
     pub(super) fn answer(&self, field: &Zp64, point: &[Element]) -> Option<Answer> {
         let samples = self.samples.primes.get(&field.get_prime())?;
-        if let Some(index) = samples.unusable {
+        let residues: Vec<u64> = point.iter().map(|c| field.from_element(c)).collect();
+        let Some((index, stored)) = samples.points.get(residues.as_slice()) else {
+            let index = samples.unusable?;
             self.use_sample(index);
             return Some(Answer::UnusablePrime);
-        }
-        let residues: Vec<u64> = point.iter().map(|c| field.from_element(c)).collect();
-        let (index, stored) = samples.points.get(residues.as_slice())?;
+        };
         self.use_sample(*index);
         Some(match stored {
             Stored::NoValue => Answer::NoValue,

@@ -41,6 +41,11 @@ struct Record {
     /// The primes at which the black box, or the setup of a black box with a
     /// state, declares the prime unusable.
     unusable: HashSet<u64>,
+    /// A prime and a point: the black box declares the prime unusable at
+    /// that point, and gives values at the other points of the prime.
+    unusable_points: Option<(u64, Vec<u64>)>,
+    /// The values given at the prime of `unusable_points`.
+    values_at_unusable: Calls,
 }
 
 impl Record {
@@ -49,6 +54,32 @@ impl Record {
             unusable: primes.into_iter().collect(),
             ..Self::default()
         }
+    }
+
+    /// A record whose black box declares `prime` unusable at `point` only.
+    fn unusable_at_point(prime: u64, point: Vec<u64>) -> Self {
+        Self {
+            unusable_points: Some((prime, point)),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the black box declares the prime of `field` unusable at
+    /// `point`.
+    fn unusable_at(&self, field: &Zp64, point: &[Element]) -> bool {
+        let prime = field.get_prime();
+        if self.unusable.contains(&prime) {
+            return true;
+        }
+        let Some((_, at_point)) = self.unusable_points.as_ref().filter(|(at, _)| *at == prime)
+        else {
+            return false;
+        };
+        let unusable = residues(field, point) == *at_point;
+        if !unusable {
+            self.values_at_unusable.add();
+        }
+        unusable
     }
 
     fn push(&self, sample: ReplaySample) {
@@ -74,7 +105,7 @@ impl Record {
     fn single(&self, field: &Zp64, point: &[Element], eval: Single<'_>) -> OracleValue<Element> {
         self.calls.add();
         let prime = field.get_prime();
-        if self.unusable.contains(&prime) {
+        if self.unusable_at(field, point) {
             self.push(ReplaySample::unusable_prime(prime));
             return OracleValue::UnusablePrime;
         }
@@ -94,7 +125,7 @@ impl Record {
     ) -> OracleValue<Vec<Option<Element>>> {
         self.calls.add();
         let prime = field.get_prime();
-        if self.unusable.contains(&prime) {
+        if self.unusable_at(field, point) {
             self.push(ReplaySample::unusable_prime(prime));
             return OracleValue::UnusablePrime;
         }
@@ -206,7 +237,8 @@ fn timing_dependent(cores: usize, lookahead: Lookahead) -> bool {
     lookahead == Lookahead::Speculative && cores > 1
 }
 
-/// Record a call of `run` with the reconstructor of `make`, then check that
+/// Record a call of `run` with the reconstructor of `make` and the black box
+/// of `new_record`, then check that
 /// replaying all of its samples, the first half of them, and the samples of
 /// the call with `foreign` settings gives the same result and work, with
 /// black-box calls only at the points without a sample. With `exact`, also
@@ -218,7 +250,7 @@ fn check_replays<T, R>(
     make: impl Fn() -> Reconstructor<T>,
     foreign: impl Fn() -> Reconstructor<T>,
     run: impl Fn(&mut Reconstructor<T>, &Record) -> R,
-    unusable: &[u64],
+    new_record: impl Fn() -> Record,
     exact: bool,
     context: &str,
 ) -> usize
@@ -228,14 +260,15 @@ where
 {
     // Each point counts as a call of the black box, except where the setup
     // of a black box with a state declared its prime unusable.
+    let whole_primes = !new_record().unusable.is_empty();
     let calls_are_probes = |calls: usize, probes: usize| {
-        if unusable.is_empty() {
+        if !whole_primes {
             assert_eq!(calls, probes, "{context}");
         } else {
             assert!(calls <= probes, "{context}");
         }
     };
-    let record = Record::with_unusable(unusable.iter().copied());
+    let record = new_record();
     let mut original = make();
     let expected = run(&mut original, &record);
     let samples = record.take();
@@ -244,7 +277,7 @@ where
     assert_eq!(stats.replayed_probes, 0, "{context}");
 
     // All of it: no call, no setup.
-    let record = Record::with_unusable(unusable.iter().copied());
+    let record = new_record();
     let mut replayed = make().replay(samples.clone());
     assert_eq!(run(&mut replayed, &record), expected, "{context}");
     assert_eq!(
@@ -268,15 +301,15 @@ where
 
     // The first half: calls for the rest only.
     let half = samples.len() / 2;
-    let record = Record::with_unusable(unusable.iter().copied());
+    let record = new_record();
     let mut resumed = make().replay(samples[..half].to_vec());
     assert_eq!(run(&mut resumed, &record), expected, "{context}");
     assert_eq!(resumed.output_stats(), original.output_stats(), "{context}");
     let again = resumed.stats();
     calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
     if exact {
-        // A sample of an unusable prime answers every point there.
-        if unusable.is_empty() {
+        // A sample of a prime whose setup failed answers every point there.
+        if !whole_primes {
             assert_eq!(again.replayed_probes, half, "{context}");
         } else {
             assert!(again.replayed_probes >= half, "{context}");
@@ -289,11 +322,11 @@ where
 
     // The samples of a call with other settings: the result stands, and the
     // samples at points of this call save their calls.
-    let record = Record::with_unusable(unusable.iter().copied());
+    let record = new_record();
     let mut other = foreign();
     run(&mut other, &record);
     let foreign_samples = record.take();
-    let record = Record::with_unusable(unusable.iter().copied());
+    let record = new_record();
     let mut mixed = make().replay(foreign_samples.clone());
     assert_eq!(run(&mut mixed, &record), expected, "{context}");
     assert_eq!(mixed.output_stats(), original.output_stats(), "{context}");
@@ -362,7 +395,7 @@ fn replays_of_functions_over_q_on_every_path() {
                     make,
                     foreign,
                     |r, record| run_single(r, form, record, &single),
-                    &[],
+                    Record::default,
                     exact,
                     &context,
                 );
@@ -371,7 +404,7 @@ fn replays_of_functions_over_q_on_every_path() {
                     make,
                     foreign,
                     |r, record| run_multiple(r, form, record, &values),
-                    &[],
+                    Record::default,
                     exact,
                     &context,
                 );
@@ -410,7 +443,7 @@ fn replays_of_every_output_type() {
                     .reconstructor::<Fraction>(&field, vars.clone())
             },
             |r, record| run_single(r, form, record, &fraction_box),
-            &[],
+            Record::default,
             true,
             &context,
         );
@@ -418,7 +451,7 @@ fn replays_of_every_output_type() {
             || base().reconstructor::<Poly>(&field, vars.clone()),
             || base().seed(7).reconstructor::<Poly>(&field, vars.clone()),
             |r, record| run_single(r, form, record, &poly_box),
-            &[],
+            Record::default,
             true,
             &context,
         );
@@ -426,7 +459,7 @@ fn replays_of_every_output_type() {
             || base().reconstructor::<QPoly>(&Q, vars.clone()),
             || base().seed(7).reconstructor::<QPoly>(&Q, vars.clone()),
             |r, record| run_single(r, form, record, &q_poly),
-            &[],
+            Record::default,
             true,
             &context,
         );
@@ -438,7 +471,7 @@ fn replays_of_every_output_type() {
                     .reconstructor::<QFactorized>(&Z, vars.clone())
             },
             |r, record| run_single(r, form, record, &q_fraction),
-            &[],
+            Record::default,
             true,
             &context,
         );
@@ -450,7 +483,7 @@ fn replays_of_every_output_type() {
                     .reconstructor::<Fraction>(&field, vars.clone())
             },
             |r, record| run_multiple(r, form, record, &|f, p| Some(vec![fraction_box(f, p)])),
-            &[],
+            Record::default,
             true,
             &context,
         );
@@ -491,7 +524,7 @@ fn replays_of_numbers() {
                     make,
                     foreign,
                     |r, record| run_single(r, form, record, &single),
-                    &[],
+                    Record::default,
                     true,
                     &context,
                 );
@@ -500,7 +533,7 @@ fn replays_of_numbers() {
                     make,
                     foreign,
                     |r, record| run_multiple(r, form, record, &several),
-                    &[],
+                    Record::default,
                     true,
                     &context,
                 );
@@ -523,7 +556,7 @@ fn a_number_at_a_sample_point_replays_its_coordinates() {
         make,
         make,
         |r, record| run_single(r, Form::Points, record, &eval),
-        &[],
+        Record::default,
         true,
         "sample point",
     );
@@ -549,7 +582,7 @@ fn unusable_primes_are_replayed() {
     let single = |field: &Zp64, point: &[Element]| values(field, point).unwrap()[0];
     // The first image prime above 2^61 and the first verification prime
     // above 2^62.
-    let image = PrimeIteratorU64::new(1 << 61).next().unwrap();
+    let image = first_image_prime();
     let check = PrimeIteratorU64::new(1 << 62).next().unwrap();
     for form in FORMS {
         for cores in [1, 4] {
@@ -564,7 +597,7 @@ fn unusable_primes_are_replayed() {
                 make,
                 foreign,
                 |r, record| run_single(r, form, record, &single),
-                &[image, check],
+                || Record::with_unusable([image, check]),
                 true,
                 &context,
             );
@@ -572,7 +605,7 @@ fn unusable_primes_are_replayed() {
                 make,
                 foreign,
                 |r, record| run_multiple(r, form, record, &values),
-                &[image],
+                || Record::with_unusable([image]),
                 true,
                 &context,
             );
@@ -592,6 +625,165 @@ fn unusable_primes_are_replayed() {
     assert_eq!(result, Err(ReconstructionError::UnusablePrime));
     assert_eq!(calls.get(), 0);
     assert_eq!(reconstructor.stats().replayed_probes, 1);
+}
+
+/// The first image prime above 2^61.
+fn first_image_prime() -> u64 {
+    PrimeIteratorU64::new(1 << 61).next().unwrap()
+}
+
+#[test]
+fn a_prime_declared_unusable_after_values_is_replayed() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let single = |field: &Zp64, point: &[Element]| values(field, point).unwrap()[0];
+    let image = first_image_prime();
+    // The fourth point at the image prime, in the order of a call on one
+    // core.
+    let points = Mutex::new(Vec::new());
+    settings()
+        .reconstructor::<QFraction>(&Z, vars.clone())
+        .reconstruct(|field, point| {
+            if field.get_prime() == image {
+                points.lock().unwrap().push(residues(field, point));
+            }
+            single(field, point)
+        })
+        .unwrap();
+    let fourth = points.into_inner().unwrap().swap_remove(3);
+    // The black box gives values at the image prime and then declares it
+    // unusable: the samples at points of the prime keep their values, and
+    // the sample of the unusable prime answers the other points there.
+    let new_record = || Record::unusable_at_point(image, fourth.clone());
+    for form in FORMS {
+        for cores in [1, 4] {
+            let context = format!("{form:?}, {cores} cores");
+            let make = || {
+                settings()
+                    .cores(cores)
+                    .reconstructor::<QFraction>(&Z, vars.clone())
+            };
+            let record = new_record();
+            let mut reconstructor = make();
+            run_single(&mut reconstructor, form, &record, &single).unwrap();
+            assert!(record.values_at_unusable.get() >= 3, "{context}");
+            assert_eq!(reconstructor.stats().unusable_primes, 1, "{context}");
+            let foreign = || make().seed(7);
+            check_replays(
+                make,
+                foreign,
+                |r, record| run_single(r, form, record, &single),
+                new_record,
+                true,
+                &context,
+            );
+            check_replays(
+                make,
+                foreign,
+                |r, record| run_multiple(r, form, record, &values),
+                new_record,
+                true,
+                &context,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_record_of_another_form_of_black_box_is_used() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let make = |cores, lookahead| {
+        settings()
+            .cores(cores)
+            .lookahead(lookahead)
+            .reconstructor::<QFraction>(&Z, vars.clone())
+    };
+    for ((from, from_cores, from_lookahead), (to, to_cores, to_lookahead)) in [
+        (
+            (Form::StateBatches, 4, Lookahead::Certain),
+            (Form::Points, 1, Lookahead::None),
+        ),
+        (
+            (Form::Points, 1, Lookahead::None),
+            (Form::Batched, 4, Lookahead::Certain),
+        ),
+        (
+            (Form::Batched, 1, Lookahead::None),
+            (Form::StatePoints, 4, Lookahead::Speculative),
+        ),
+    ] {
+        let context = format!("{from:?} on {from_cores} -> {to:?} on {to_cores}");
+        let record = Record::default();
+        let mut original = make(from_cores, from_lookahead);
+        let expected = run_multiple(&mut original, from, &record, &values);
+        let samples = record.take();
+        let record = Record::default();
+        let mut replayed = make(to_cores, to_lookahead).replay(samples);
+        assert_eq!(
+            run_multiple(&mut replayed, to, &record, &values),
+            expected,
+            "{context}"
+        );
+        assert_eq!(
+            replayed.output_stats(),
+            original.output_stats(),
+            "{context}"
+        );
+        let stats = replayed.stats();
+        assert_eq!(
+            record.calls.get(),
+            stats.probes - stats.replayed_probes,
+            "{context}"
+        );
+        // The points that the functions use are those of every form, so
+        // only points evaluated ahead and not used can reach the black box.
+        assert!(record.calls.get() <= stats.unused_probes, "{context}");
+    }
+}
+
+#[test]
+fn a_call_stopped_by_its_progress_callback_resumes() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    for form in FORMS {
+        for cores in [1, 4] {
+            let context = format!("{form:?}, {cores} cores");
+            let make = || {
+                settings()
+                    .cores(cores)
+                    .reconstructor::<QFraction>(&Z, vars.clone())
+            };
+            let record = Record::default();
+            let mut full = make();
+            let expected = run_multiple(&mut full, form, &record, &values);
+            let all_calls = record.calls.get();
+
+            // Stop at the first report, after the first prime.
+            let record = Record::default();
+            let mut stopped = make().on_progress(|_| std::ops::ControlFlow::Break(()));
+            let partial = run_multiple(&mut stopped, form, &record, &values);
+            assert_ne!(partial, expected, "{context}");
+            let calls = record.calls.get();
+            assert!(0 < calls && calls < all_calls, "{context}");
+
+            let samples = record.take();
+            let record = Record::default();
+            let mut resumed = make().replay(samples);
+            assert_eq!(
+                run_multiple(&mut resumed, form, &record, &values),
+                expected,
+                "{context}"
+            );
+            assert_eq!(record.calls.get(), all_calls - calls, "{context}");
+            assert_eq!(resumed.stats().replayed_probes, calls, "{context}");
+            assert_eq!(resumed.stats().unused_replay_samples, 0, "{context}");
+            assert_eq!(resumed.output_stats(), full.output_stats(), "{context}");
+        }
+    }
 }
 
 #[test]
@@ -688,6 +880,8 @@ fn samples_that_cannot_be_right_are_rejected_before_any_call() {
         values(vec![1, 2], Some(vec![Some(3)])),
         values(vec![1, 3], Some(vec![Some(3), None])),
     ]);
+    let message = multiple(vec![values(vec![1, 2], Some(vec![]))]);
+    assert!(message.contains("no values"), "{message}");
     // No value and an unusable prime fit both.
     for samples in [
         vec![value(vec![1, 2], None)],
