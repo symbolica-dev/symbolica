@@ -25,4 +25,4 @@ homepage = "https://symbolica.io"
 repository = "https://github.com/symbolica-dev/symbolica"
 
 [tool.maturin]
-features = ["python_api", "python_abi3", "tracing/release_max_level_info"]
+features = ["python_api", "python_abi3", "faster_alloc_dynamic_tls", "tracing/release_max_level_info"]
