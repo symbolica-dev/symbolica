@@ -559,8 +559,12 @@ impl Context<'_> {
 /// exactly that row `k` fits the new sample (its candidate survives where
 /// `p_k(a) != 0`), and so is no longer tight; only then does the race fall
 /// back to the explicit rows ([`RaceState::Exact`]), which it leaves again
-/// once every row is tight. The candidates, their checks and the winner are
-/// those of the explicit algorithm.
+/// once every row is tight. One exception stays with the recurrence: when the
+/// first row that fits is no candidate (`deg r <= deg t + 1`, typically the
+/// function that Thiele interpolation found), no later row can be one while
+/// it keeps fitting, so the race only follows the rows before it. The
+/// candidates, their checks and the winner are those of the explicit
+/// algorithm.
 struct DegreeRace {
     field: Zp64,
     variable: Arc<PolyVariable>,
@@ -593,8 +597,10 @@ struct Candidate {
 }
 
 enum RaceState {
-    /// Every row up to degree `alpha.len()` is tight. The candidates are the
-    /// rows `fresh` (by the degree of `t`), found at the last sample.
+    /// Every row up to degree `alpha.len()` is tight, or with `gap`, every row
+    /// below it, and the row of degree `alpha.len()` fits every sample but is
+    /// no candidate. The candidates are the rows `fresh` (by the degree of
+    /// `t`), found at the last sample.
     Tight {
         alpha: Vec<Element>,
         /// `beta[0]` is unused.
@@ -603,6 +609,7 @@ enum RaceState {
         /// of `I` at `x^(m-1)`.
         weight: Element,
         fresh: Range<usize>,
+        gap: bool,
     },
     /// The explicit interpolant, modulus (dense, from the constant term up)
     /// and candidates.
@@ -628,6 +635,7 @@ impl DegreeRace {
                 beta: Vec::new(),
                 weight: template.coefficient_ring().zero(),
                 fresh: 0..0,
+                gap: false,
             },
             scratch: Default::default(),
         }
@@ -687,12 +695,17 @@ impl DegreeRace {
             beta,
             weight,
             fresh,
+            gap,
         } = &mut self.state
         else {
             unreachable!()
         };
         let levels = alpha.len();
-        let next_levels = (m + 1).min(self.bound + 1);
+        let next_levels = if *gap {
+            levels
+        } else {
+            (m + 1).min(self.bound + 1)
+        };
         // p_k(x) and s_k(x), with s_k the numerators of the continued
         // fraction (s_0 = 0, s_1 = weight, the same recurrence), and
         // L_k = c p_k(x) + s_k(x), the new functional at p_k, times the
@@ -717,42 +730,49 @@ impl DegreeRace {
                 .zip(s.iter())
                 .map(|(p, s)| f.add(&f.mul(&residual, p), &f.mul(&modulus, s))),
         );
-        // Row k + 1 stays tight exactly when L_k != 0.
-        if l[..next_levels].iter().any(|l| f.is_zero(l)) {
-            // The candidate of row k fits the sample when L_k = 0 (and its
-            // denominator does not vanish there).
-            return Some(
-                fresh
-                    .clone()
-                    .filter(|&k| f.is_zero(&l[k]) && !f.is_zero(&p[k]))
-                    .collect(),
-            );
-        }
+        // Row k + 1 stays tight exactly when L_k != 0, and row k fits the
+        // sample when L_k = 0 (and its denominator does not vanish there).
+        let first = l[..next_levels].iter().position(|l| f.is_zero(l));
+        let fits = |k: usize| f.is_zero(&l[k]) && !f.is_zero(&p[k]);
+        // The rows that the recurrence keeps.
+        let live = match first {
+            // The row after the gap still fits.
+            None if *gap && fits(levels) => levels,
+            None if !*gap => next_levels,
+            // A new gap, at a row that is no candidate.
+            Some(k) if !*gap && !fresh.contains(&k) && fits(k) => k,
+            _ => return Some(fresh.clone().filter(|&k| fits(k)).collect()),
+        };
+        *gap = live < next_levels || *gap;
 
-        // A_k = -L_k / L_{k-1} for k = 1..=levels and c, with one inversion
-        // (an inversion costs far more than a multiplication).
+        // A_k = -L_k / L_{k-1} for the rows that remain (A_live = 0 at a gap)
+        // and c, with one inversion (an inversion costs far more than a
+        // multiplication).
+        let known = live.min(levels);
         a.clear();
-        a.resize(levels + 1, f.zero());
+        a.resize(known + 1, f.zero());
         prefix.clear();
         prefix.push(modulus);
-        for k in 0..levels {
+        for k in 0..known {
             prefix.push(f.mul(&prefix[k], &l[k]));
         }
         // inverse = 1 / (modulus L_0 ... L_{k-1})
-        let mut inverse = f.inv(&prefix[levels]);
-        for k in (0..levels).rev() {
+        let mut inverse = f.inv(&prefix[known]);
+        for k in (0..known).rev() {
             a[k + 1] = f.neg(&f.mul(&l[k + 1], &f.mul(&inverse, &prefix[k])));
             inverse = f.mul(&inverse, &l[k]);
         }
         let c = f.mul(&residual, &inverse);
-        if next_levels > levels {
+        alpha.truncate(live);
+        beta.truncate(live);
+        if live > levels {
             // A new level: p_m = M, extended by p_{m+1} = (z - x) M.
             alpha.push(x);
             beta.push(f.zero());
             a.push(f.zero());
         }
         let mut previous = f.zero();
-        for k in 0..next_levels {
+        for k in 0..live {
             let old = alpha[k];
             alpha[k] = f.sub(&f.add(&old, &a[k]), &a[k + 1]);
             if k > 0 {
@@ -761,7 +781,7 @@ impl DegreeRace {
             previous = old;
         }
         *weight = c;
-        *fresh = Self::fresh_rows(m + 1, next_levels);
+        *fresh = Self::fresh_rows(m + 1, live);
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
@@ -853,8 +873,14 @@ impl DegreeRace {
         self.newton.push(c);
         let m = self.nodes.len();
         let levels = m.min(self.bound + 1);
-        // The denominators of the rows, while they are those of tight rows.
+        // The top coefficients of the denominators of the rows, while they
+        // are those of tight rows.
         let mut tight = Vec::with_capacity(levels + 1);
+        let tops = |t: &[Element]| {
+            let k = degree(t);
+            let below = |i: usize| if k >= i { t[k - i] } else { f.zero() };
+            [t[k], below(1), below(2)]
+        };
         let last = euclid(&f, modulus, interpolant, self.bound, |r, t| {
             if degree(r) > degree(t) + 1
                 && degree(r) + degree(t) < m
@@ -869,11 +895,11 @@ impl DegreeRace {
                 });
             }
             if degree(t) == tight.len() {
-                tight.push(t.to_vec());
+                tight.push(tops(t));
             }
         });
         if degree(&last) == tight.len() {
-            tight.push(last);
+            tight.push(tops(&last));
         }
         // Back to the continued fraction once every row is tight, which
         // leaves only the candidates of this sample.
@@ -887,6 +913,7 @@ impl DegreeRace {
                 beta,
                 weight,
                 fresh,
+                gap: false,
             };
         }
         None
@@ -988,19 +1015,15 @@ fn euclid(
 }
 
 /// The recurrence `p_{k+1} = (x - alpha_k) p_k - beta_k p_{k-1}` of the
-/// monic multiples `p_k` of the dense `denominators[k]`, of degree `k`.
-fn recurrence(f: &Zp64, denominators: &[Vec<Element>]) -> (Vec<Element>, Vec<Element>) {
+/// monic `p_k` of degree `k`, from the coefficients of `x^k`, `x^(k-1)` and
+/// `x^(k-2)` (zero where absent) of a multiple of each, `denominators[k]`.
+fn recurrence(f: &Zp64, denominators: &[[Element; 3]]) -> (Vec<Element>, Vec<Element>) {
     // The coefficients of x^(k-1) and x^(k-2) of p_k.
     let tops: Vec<[Element; 2]> = denominators
         .iter()
-        .enumerate()
-        .map(|(k, t)| {
-            let lc = f.inv(&t[k]);
-            let at = |i: usize| f.mul(&t[i], &lc);
-            [
-                if k >= 1 { at(k - 1) } else { f.zero() },
-                if k >= 2 { at(k - 2) } else { f.zero() },
-            ]
+        .map(|[lc, a, b]| {
+            let lc = f.inv(lc);
+            [f.mul(a, &lc), f.mul(b, &lc)]
         })
         .collect();
     let levels = denominators.len() - 1;
@@ -1307,11 +1330,11 @@ mod tests {
     /// Feed the same samples of `value` to the race and to the reference and
     /// check that they agree after every sample: the same outcome, and the
     /// same samples still needed. Returns the samples and whether the race
-    /// won, when it ended. Counts the samples added in the tight and in the
-    /// explicit state in `states`.
+    /// won, when it ended. Counts the samples added in the tight state, the
+    /// tight state with a gap and the explicit state in `states`.
     fn compare(
         f: &Zp64,
-        states: &mut [usize; 2],
+        states: &mut [usize; 3],
         stream: &mut Stream,
         max_degree: usize,
         checks: usize,
@@ -1339,7 +1362,11 @@ mod tests {
                 continue;
             };
             added += 1;
-            states[usize::from(matches!(race.state, RaceState::Exact { .. }))] += 1;
+            states[match race.state {
+                RaceState::Tight { gap: false, .. } => 0,
+                RaceState::Tight { gap: true, .. } => 1,
+                RaceState::Exact { .. } => 2,
+            }] += 1;
             let expected = reference.add(x, y, checks);
             let got = race.add(x, y, checks).map(|outcome| match outcome {
                 RaceOutcome::Win(p, q) => Some((p, q)),
@@ -1392,7 +1419,7 @@ mod tests {
             Arc::new(crate::poly::PolyVariable::from(crate::symbol!("x"))),
         );
         let mut stream = Stream(1);
-        let mut states = [0; 2];
+        let mut states = [0; 3];
         let (mut wins, mut overflows) = (0, 0);
         for (numerator, denominator) in [
             (0, 0),
@@ -1454,14 +1481,17 @@ mod tests {
                 })
             });
         }
-        assert!(states.iter().all(|&s| s > 1000), "{states:?}");
+        assert!(
+            states[0] > 1000 && states[1] > 1000 && states[2] > 100,
+            "{states:?}"
+        );
     }
 
     /// On small primes, rows that are not tight and denominators that vanish
     /// at samples are frequent: the explicit fallback keeps the race exact.
     #[test]
     fn degree_race_matches_explicit_algorithm_on_small_primes() {
-        let mut states = [0; 2];
+        let mut states = [0; 3];
         for prime in [101, 257, 1009] {
             let f = Zp64::new(prime);
             let template = Poly::new(
@@ -1494,6 +1524,6 @@ mod tests {
                 });
             }
         }
-        assert!(states.iter().all(|&s| s > 300), "{states:?}");
+        assert!(states.iter().all(|&s| s > 250), "{states:?}");
     }
 }
