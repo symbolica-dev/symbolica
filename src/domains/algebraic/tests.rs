@@ -83,6 +83,8 @@ fn galois_extension_embedding_is_a_homomorphism() {
     check_galois_extension_embedding(Zp::new(5), 2, 4);
     check_galois_extension_embedding(Zp::new(7), 3, 6);
     check_galois_extension_embedding(Zp::new(5), 2, 2);
+    // finding the image of the generator splits quadratics over GF(2^16)
+    check_galois_extension_embedding(Z2, 8, 16);
 }
 
 #[test]
@@ -831,7 +833,10 @@ fn gcd_number_field() {
 #[test]
 fn galois() {
     for j in 1..10 {
-        let _ = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        let field = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        // the defining polynomial must not be a power, e.g. 1+t^2+t^8 = (1+t+t^4)^2
+        let poly = field.poly();
+        assert_eq!(poly.factor(), vec![(poly.clone(), 1)]);
     }
 
     for i in PrimeIteratorU64::new(2).take(20) {

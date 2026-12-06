@@ -5396,6 +5396,10 @@ where
         }
 
         let (f, p) = sf.pop().unwrap();
+        if p > 1 {
+            // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2
+            return false;
+        }
 
         let mut degrees = vec![0; self.nvars()];
         debug!("SFF {} {}", f, p);
@@ -5698,7 +5702,11 @@ where
             if random_poly.degree(var) == E::zero() {
                 continue;
             }
-            *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            // In characteristic 2 the splitting map below is the additive trace, so a monic
+            // random polynomial x+c could never separate two roots a and b with Tr(a+b) = 0.
+            if self.ring().characteristic() != 2 {
+                *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            }
 
             let g = random_poly.gcd(&s);
 
