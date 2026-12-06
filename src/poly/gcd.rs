@@ -9538,12 +9538,13 @@ where
     match gcd {
         Some(x) => x,
         None => {
-            // upgrade to a Galois field that is large enough
+            // upgrade to a Galois field that is large enough and that contains this field
             // TODO: start at a better bound?
             // TODO: run with Zp[var]/m_i instead and use CRT
-            let field = a.ring().upgrade(a.ring().extension_degree() as usize + 1);
-            let ag = a.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
-            let bg = b.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
+            let field = a.ring().upgrade(2 * a.ring().extension_degree() as usize);
+            let embedding = a.ring().embedding_into(&field);
+            let ag = a.map_coeff(|c| a.ring().upgrade_element(c, &embedding), field.clone());
+            let bg = b.map_coeff(|c| a.ring().upgrade_element(c, &embedding), field.clone());
             let g = PolynomialGCD::gcd(&ag, &bg, vars, bounds);
 
             // workaround for ICE https://github.com/rust-lang/rust/issues/146965
@@ -9552,7 +9553,7 @@ where
             let mut exponents = Vec::with_capacity(g.exponents.len());
 
             for m in g.into_iter() {
-                let nc = a.ring().downgrade_element(m.coefficient);
+                let nc = a.ring().downgrade_element(m.coefficient, &embedding);
                 if !a.ring().is_zero(&nc) {
                     coefficients.push(nc);
                     exponents.extend(m.exponents);
@@ -13595,6 +13596,79 @@ mod tests {
         for _ in 0..5 {
             let g = assert_gcd_with_cofactors(&a, &b);
             assert!(g.try_div(&common).is_some());
+        }
+    }
+
+    /// Parse polynomials in `x` and `y` with coefficients in `GF(p,k)` with generator `t`.
+    fn galois_field_polynomials<U: FiniteFieldWorkspace>(
+        field: &AlgebraicExtension<FiniteField<U>>,
+        inputs: &[&str],
+    ) -> Vec<MultivariatePolynomial<AlgebraicExtension<FiniteField<U>>, u16>>
+    where
+        FiniteField<U>: FiniteFieldCore<U> + PolynomialGCD<u16>,
+        <FiniteField<U> as Set>::Element: Copy,
+        Integer: ToFiniteField<U>,
+    {
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+            field.poly().get_vars_ref()[0].clone(),
+        ]);
+        inputs
+            .iter()
+            .map(|input| {
+                parse!(input)
+                    .to_polynomial::<_, u16>(field.poly().ring(), variables.clone())
+                    .to_number_field(field)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn galois_field_gcd_keeps_common_factor_after_upgrade() {
+        // The GCD is computed in GF(16), which used to receive the coefficients of GF(4) without
+        // a field embedding, so that it returned 1.
+        let field =
+            AlgebraicExtension::galois_field(Z2, 2, PolyVariable::Symbol(crate::symbol!("t")));
+        let [a, b, common] = galois_field_polynomials(
+            &field,
+            &[
+                "x+x*y+t*x^2*y^2+(1+t)*x^3*y^3+x^4*y^4+t*x^5*y^4",
+                "y+y^2+t*x*y+(1+t)*x^2*y^2+(1+t)*x^2*y^3+(1+t)*x^2*y^4+x^3*y^3+t*x^4*y^4",
+                "1+y+t*x*y+(1+t)*x^2*y^2+(1+t)*x^2*y^3+x^3*y^3",
+            ],
+        )
+        .try_into()
+        .unwrap();
+        for _ in 0..20 {
+            assert_eq!(a.gcd(&b), common.clone().make_monic());
+        }
+    }
+
+    #[test]
+    fn galois_field_gcd_with_unlucky_field() {
+        // Every point of GF(9) is unlucky, as for small_field_gcd_with_unlucky_field.
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            PolyVariable::Symbol(crate::symbol!("t")),
+        );
+        let [a, b, common] = galois_field_polynomials(
+            &field,
+            &["(y-t*x)*(y+1)+x^9-x", "(y-t*x)*(y+t)+(x^9-x)*y", "x+y+t"],
+        )
+        .try_into()
+        .unwrap();
+        for _ in 0..20 {
+            assert!(a.gcd(&b).is_one());
+            assert_eq!(
+                assert_gcd_with_cofactors(&(&a * &common), &(&b * &common)),
+                common.clone().make_monic()
+            );
+            assert_eq!(
+                (&a * &common).gcd(&(&b * &common)),
+                common.clone().make_monic()
+            );
         }
     }
 }
