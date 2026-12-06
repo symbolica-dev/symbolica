@@ -165,6 +165,11 @@ fn degree_race_saves_probes_on_unbalanced_slices() {
         // Degrees above the initial bound, which the race reports.
         ("x^50+5", "x^20+3", 16, 80),
         ("x^20+3", "x^50+5", 16, 80),
+        // Here the race reports the degree 40 above the bound 32 after about
+        // 45 samples, before Thiele interpolation exceeds that bound after
+        // about 66, and the retry at 64 starts from those samples.
+        ("x^40+5", "x+3", 16, 50),
+        ("x+3", "x^40+5", 16, 50),
     ] {
         let (n, d) = (poly(&field, &extended, num), poly(&field, &extended, den));
         for seed in 0..3 {
