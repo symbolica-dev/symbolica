@@ -2896,11 +2896,16 @@ impl Token {
 
                     match &args[1] {
                         Token::Number(n, false) => {
-                            if let Ok(x) = n.parse::<i32>() {
-                                exponents[var_index] += E::from_i32(x);
-                            } else {
+                            // a negative exponent or one that does not fit in `E` is
+                            // an error, so that the caller can fall back to a
+                            // rational polynomial
+                            let Some(e) = n.parse::<i32>().ok().and_then(|x| E::try_from(x).ok())
+                            else {
                                 Err("Invalid exponent")?
                             };
+                            exponents[var_index] = exponents[var_index]
+                                .checked_add(&e)
+                                .ok_or("Exponent overflow")?;
                         }
                         _ => Err("Unsupported exponent")?,
                     }
@@ -3144,16 +3149,31 @@ impl Token {
             Token::Op(_, _, Operator::Inv, args) => {
                 assert!(args.len() == 1);
                 let r = args[0].to_rational_polynomial(field, out_field, var_map, var_name_map)?;
+                if r.is_zero() {
+                    Err("Zero denominator")?;
+                }
                 Ok(r.inv())
             }
             Token::Op(_, _, Operator::Pow, args) => {
                 // we have a pow that could not be parsed by to_polynomial
-                // if the exponent is not -1, we pass the subexpression to
-                // the general routine
-                if Token::Number("-1".into(), false) == args[1] {
+                // if the exponent is not a negative integer, we pass the
+                // subexpression to the general routine
+                let negative_exponent = match &args[1] {
+                    Token::Number(n, false) => n.parse::<i32>().ok().filter(|e| *e < 0),
+                    _ => None,
+                };
+                if let Some(e) = negative_exponent {
                     let r =
                         args[0].to_rational_polynomial(field, out_field, var_map, var_name_map)?;
-                    Ok(r.inv())
+                    if r.is_zero() {
+                        Err("Zero denominator")?;
+                    }
+                    let r = r.inv();
+                    if e == -1 {
+                        Ok(r)
+                    } else {
+                        Ok(r.pow(e.unsigned_abs() as u64))
+                    }
                 } else {
                     Workspace::get_local().with(|ws| {
                         let mut atom = ws.new_atom();
