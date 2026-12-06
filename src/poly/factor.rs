@@ -5702,7 +5702,11 @@ where
             if random_poly.degree(var) == E::zero() {
                 continue;
             }
-            *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            // In characteristic 2 the splitting map below is the additive trace, so a monic
+            // random polynomial x+c could never separate two roots a and b with Tr(a+b) = 0.
+            if self.ring().characteristic() != 2 {
+                *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            }
 
             let g = random_poly.gcd(&s);
 

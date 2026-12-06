@@ -83,6 +83,8 @@ fn galois_extension_embedding_is_a_homomorphism() {
     check_galois_extension_embedding(Zp::new(5), 2, 4);
     check_galois_extension_embedding(Zp::new(7), 3, 6);
     check_galois_extension_embedding(Zp::new(5), 2, 2);
+    // finding the image of the generator splits quadratics over GF(2^16)
+    check_galois_extension_embedding(Z2, 8, 16);
 }
 
 #[test]
