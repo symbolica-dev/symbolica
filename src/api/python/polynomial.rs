@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::Field;
 use crate::poly::univariate::{IsolatedRoot, RootLocation, UnivariatePolynomial};
 
 /// Proven location of an isolated root relative to the coordinate axes.
@@ -7976,12 +7977,14 @@ impl PythonRationalPolynomial {
         match op {
             CompareOp::Eq => match other {
                 PolynomialOrInteger::Integer(i) => Ok(self.poly.denominator.is_one()
+                    && self.poly.numerator.is_constant()
                     && self.poly.numerator.get_constant()
                         == self.poly.numerator.ring().element_from_integer(i)),
                 PolynomialOrInteger::Polynomial(p) => Ok(self.poly == p.poly),
             },
             CompareOp::Ne => match other {
                 PolynomialOrInteger::Integer(i) => Ok(!self.poly.denominator.is_one()
+                    || !self.poly.numerator.is_constant()
                     || self.poly.numerator.get_constant()
                         != self.poly.numerator.ring().element_from_integer(i)),
                 PolynomialOrInteger::Polynomial(p) => Ok(self.poly != p.poly),
@@ -8280,18 +8283,27 @@ impl PythonRationalPolynomial {
     /// ----------
     /// rhs: RationalPolynomial
     ///     The right-hand-side operand.
-    pub fn __truediv__(&self, rhs: Self) -> Self {
+    ///
+    /// Raises
+    /// ------
+    /// ZeroDivisionError
+    ///     If `rhs` is zero.
+    pub fn __truediv__(&self, rhs: Self) -> PyResult<Self> {
+        if rhs.poly.is_zero() {
+            return Err(exceptions::PyZeroDivisionError::new_err("division by zero"));
+        }
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: &self.poly / &rhs.poly,
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: &new_self / &new_rhs,
-            }
+            })
         }
     }
 
@@ -8414,23 +8426,46 @@ impl PythonRationalPolynomial {
     }
 
     /// Create a new rational polynomial from a numerator and denominator polynomial.
+    ///
+    /// Raises
+    /// ------
+    /// ZeroDivisionError
+    ///     If `den` is zero.
     #[new]
-    pub fn __new__(num: &PythonPolynomial, den: &PythonPolynomial) -> Self {
-        Self {
-            poly: RationalPolynomial::from_num_den(num.poly.clone(), den.poly.clone(), &Z, true),
+    pub fn __new__(num: &PythonPolynomial, den: &PythonPolynomial) -> PyResult<Self> {
+        if den.poly.is_zero() {
+            return Err(exceptions::PyZeroDivisionError::new_err("division by zero"));
         }
+
+        Ok(Self {
+            poly: RationalPolynomial::from_num_den(num.poly.clone(), den.poly.clone(), &Z, true),
+        })
     }
 
     /// Convert the coefficients to finite fields with prime `prime`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `prime` is not an odd prime.
+    /// ZeroDivisionError
+    ///     If the denominator vanishes modulo `prime`.
     pub fn to_finite_field(&self, prime: u64) -> PyResult<PythonFiniteFieldRationalPolynomial> {
-        if prime < 3 || prime.is_multiple_of(2) {
-            return Err(exceptions::PyValueError::new_err(
-                "FiniteFieldPolynomial requires an odd prime modulus greater than 2",
-            ));
+        let field = prime_field(prime)?;
+        let den = self
+            .poly
+            .denominator
+            .map_coeff(|c| c.to_finite_field(&field), field.clone());
+        if den.is_zero() {
+            return Err(vanishing_denominator(prime));
         }
+        let num = self
+            .poly
+            .numerator
+            .map_coeff(|c| c.to_finite_field(&field), field.clone());
 
         Ok(PythonFiniteFieldRationalPolynomial {
-            poly: self.poly.to_finite_field(&Zp64::new(prime)),
+            poly: RationalPolynomial::from_num_den(num, den, &field, true),
         })
     }
 
@@ -8462,6 +8497,8 @@ impl PythonRationalPolynomial {
     /// ------
     /// ValueError
     ///     If the input is not a valid Symbolica rational polynomial.
+    /// ZeroDivisionError
+    ///     If the input divides by zero.
     #[pyo3(signature = (arg, vars, default_namespace = None))]
     #[classmethod]
     pub fn parse(
@@ -8496,7 +8533,11 @@ impl PythonRationalPolynomial {
         let e = Token::parse(arg, ParseSettings::polynomial())
             .map_err(|e: String| exceptions::PyValueError::new_err(e.to_string()))?
             .to_rational_polynomial(&Q, &Z, &Arc::new(var_map), &var_name_map)
-            .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| {
+                rational_polynomial_parse_error(&e, || {
+                    exceptions::PyZeroDivisionError::new_err("division by zero")
+                })
+            })?;
 
         Ok(Self { poly: e })
     }
@@ -8504,6 +8545,33 @@ impl PythonRationalPolynomial {
     /// Convert the polynomial to an expression.
     pub fn to_expression(&self) -> PyResult<PythonExpression> {
         Ok(self.poly.to_expression().into())
+    }
+}
+
+/// The finite field with modulus `prime`, or a `ValueError` if `prime` is not
+/// an odd prime.
+fn prime_field(prime: u64) -> PyResult<Zp64> {
+    if prime < 3 || prime.is_multiple_of(2) || !Integer::from(prime).is_prime(1) {
+        return Err(exceptions::PyValueError::new_err(format!(
+            "the modulus must be an odd prime, not {prime}"
+        )));
+    }
+    Ok(Zp64::new(prime))
+}
+
+/// The error for a rational polynomial whose denominator is zero modulo `prime`.
+fn vanishing_denominator(prime: u64) -> PyErr {
+    exceptions::PyZeroDivisionError::new_err(format!("the denominator vanishes modulo {prime}"))
+}
+
+/// Convert an error from parsing a rational polynomial: `zero_division` for a
+/// zero denominator, including a coefficient whose denominator vanishes in the
+/// field, and a `ValueError` otherwise.
+fn rational_polynomial_parse_error(e: &str, zero_division: impl FnOnce() -> PyErr) -> PyErr {
+    if e.to_ascii_lowercase().contains("zero denominator") {
+        zero_division()
+    } else {
+        exceptions::PyValueError::new_err(e.to_owned())
     }
 }
 
@@ -8518,6 +8586,19 @@ impl PythonRationalPolynomial {
 #[derive(Clone)]
 pub struct PythonFiniteFieldRationalPolynomial {
     pub poly: RationalPolynomial<Zp64, u16>,
+}
+
+impl PythonFiniteFieldRationalPolynomial {
+    /// Return an error if `self` and `rhs` have different moduli.
+    fn check_ring(&self, rhs: &Self) -> PyResult<()> {
+        if self.poly.numerator.ring() != rhs.poly.numerator.ring() {
+            Err(exceptions::PyValueError::new_err(
+                "Polynomials have different rings",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
@@ -8547,12 +8628,14 @@ impl PythonFiniteFieldRationalPolynomial {
         match op {
             CompareOp::Eq => match other {
                 PolynomialOrInteger::Integer(i) => Ok(self.poly.denominator.is_one()
+                    && self.poly.numerator.is_constant()
                     && self.poly.numerator.get_constant()
                         == self.poly.numerator.ring().element_from_integer(i)),
                 PolynomialOrInteger::Polynomial(p) => Ok(self.poly == p.poly),
             },
             CompareOp::Ne => match other {
                 PolynomialOrInteger::Integer(i) => Ok(!self.poly.denominator.is_one()
+                    || !self.poly.numerator.is_constant()
                     || self.poly.numerator.get_constant()
                         != self.poly.numerator.ring().element_from_integer(i)),
                 PolynomialOrInteger::Polynomial(p) => Ok(self.poly != p.poly),
@@ -8788,18 +8871,20 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn __add__(&self, rhs: Self) -> Self {
+    pub fn __add__(&self, rhs: Self) -> PyResult<Self> {
+        self.check_ring(&rhs)?;
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: &self.poly + &rhs.poly,
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: &new_self + &new_rhs,
-            }
+            })
         }
     }
 
@@ -8809,18 +8894,20 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn __sub__(&self, rhs: Self) -> Self {
+    pub fn __sub__(&self, rhs: Self) -> PyResult<Self> {
+        self.check_ring(&rhs)?;
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: &self.poly - &rhs.poly,
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: &new_self - &new_rhs,
-            }
+            })
         }
     }
 
@@ -8830,18 +8917,20 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn __mul__(&self, rhs: Self) -> Self {
+    pub fn __mul__(&self, rhs: Self) -> PyResult<Self> {
+        self.check_ring(&rhs)?;
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: &self.poly * &rhs.poly,
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: &new_self * &new_rhs,
-            }
+            })
         }
     }
 
@@ -8851,18 +8940,28 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn __truediv__(&self, rhs: Self) -> Self {
+    ///
+    /// Raises
+    /// ------
+    /// ZeroDivisionError
+    ///     If `rhs` is zero.
+    pub fn __truediv__(&self, rhs: Self) -> PyResult<Self> {
+        self.check_ring(&rhs)?;
+        if rhs.poly.is_zero() {
+            return Err(exceptions::PyZeroDivisionError::new_err("division by zero"));
+        }
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: &self.poly / &rhs.poly,
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: &new_self / &new_rhs,
-            }
+            })
         }
     }
 
@@ -8879,18 +8978,20 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// rhs: FiniteFieldRationalPolynomial
     ///     The right-hand-side operand.
-    pub fn gcd(&self, rhs: Self, py: Python<'_>) -> Self {
+    pub fn gcd(&self, rhs: Self, py: Python<'_>) -> PyResult<Self> {
+        self.check_ring(&rhs)?;
+
         if self.poly.get_variables() == rhs.poly.get_variables() {
-            Self {
+            Ok(Self {
                 poly: detach(py, || self.poly.gcd(&rhs.poly)),
-            }
+            })
         } else {
             let mut new_self = self.poly.clone();
             let mut new_rhs = rhs.poly.clone();
             new_self.unify_variables(&mut new_rhs);
-            Self {
+            Ok(Self {
                 poly: detach(py, || new_self.gcd(&new_rhs)),
-            }
+            })
         }
     }
 
@@ -8952,7 +9053,15 @@ impl PythonFiniteFieldRationalPolynomial {
     /// ----------
     /// x: Expression | None
     ///     The variable with respect to which to perform the partial-fraction decomposition.
-    pub fn apart(&self, x: PythonExpression, py: Python<'_>) -> PyResult<Vec<Self>> {
+    #[pyo3(signature = (x = None))]
+    pub fn apart(&self, x: Option<PythonExpression>, py: Python<'_>) -> PyResult<Vec<Self>> {
+        let Some(x) = x else {
+            return Ok(detach(py, || self.poly.apart_multivariate())
+                .into_iter()
+                .map(|f| Self { poly: f })
+                .collect());
+        };
+
         let id = match x.expr.as_view() {
             AtomView::Var(x) => x.get_symbol(),
             _ => {
@@ -8981,6 +9090,98 @@ impl PythonFiniteFieldRationalPolynomial {
             .collect())
     }
 
+    /// Create a new rational polynomial from a numerator and denominator polynomial.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `num` and `den` have different moduli.
+    /// ZeroDivisionError
+    ///     If `den` is zero.
+    #[new]
+    pub fn __new__(
+        num: &PythonFiniteFieldPolynomial,
+        den: &PythonFiniteFieldPolynomial,
+    ) -> PyResult<Self> {
+        if num.poly.ring() != den.poly.ring() {
+            return Err(exceptions::PyValueError::new_err(
+                "Polynomials have different rings",
+            ));
+        }
+        if den.poly.is_zero() {
+            return Err(exceptions::PyZeroDivisionError::new_err("division by zero"));
+        }
+
+        Ok(Self {
+            poly: RationalPolynomial::from_num_den(
+                num.poly.clone(),
+                den.poly.clone(),
+                num.poly.ring(),
+                true,
+            ),
+        })
+    }
+
+    /// Get the numerator.
+    pub fn numerator(&self) -> PythonFiniteFieldPolynomial {
+        PythonFiniteFieldPolynomial {
+            poly: self.poly.numerator.clone(),
+        }
+    }
+
+    /// Get the denominator.
+    pub fn denominator(&self) -> PythonFiniteFieldPolynomial {
+        PythonFiniteFieldPolynomial {
+            poly: self.poly.denominator.clone(),
+        }
+    }
+
+    /// Evaluate the rational polynomial at point `values`.
+    ///
+    /// Examples
+    /// --------
+    ///
+    /// >>> from symbolica import *
+    /// >>> f = E('(x*y+2*x+x^2)/(x-y)').to_rational_polynomial().to_finite_field(5)
+    /// >>> f.evaluate([2, 4])
+    ///
+    /// Yields `2`.
+    ///
+    /// Parameters
+    /// ----------
+    /// values: Sequence[int]
+    ///     The input value.
+    ///
+    /// Raises
+    /// ------
+    /// ZeroDivisionError
+    ///     If the denominator vanishes at `values`.
+    pub fn evaluate(&self, values: Vec<Integer>) -> PyResult<Integer> {
+        if values.len() != self.poly.get_variables().len() {
+            return Err(exceptions::PyValueError::new_err(format!(
+                "Expected {} values, got {}",
+                self.poly.get_variables().len(),
+                values.len()
+            )));
+        }
+
+        let field = self.poly.numerator.ring();
+        let input = values
+            .into_iter()
+            .map(|x| field.element_from_integer(x))
+            .collect::<Vec<_>>();
+
+        let den = self.poly.denominator.replace_all(&input);
+        if field.is_zero(&den) {
+            return Err(exceptions::PyZeroDivisionError::new_err(
+                "the denominator vanishes at this point",
+            ));
+        }
+        let num = self.poly.numerator.replace_all(&input);
+
+        Ok(field.to_integer(&field.div(&num, &den)))
+    }
+
     /// Parse a rational polynomial from a string.
     /// The list of all the variables must be provided.
     ///
@@ -9004,7 +9205,10 @@ impl PythonFiniteFieldRationalPolynomial {
     /// Raises
     /// ------
     /// ValueError
-    ///     If the input is not a valid Symbolica rational polynomial.
+    ///     If the input is not a valid Symbolica rational polynomial, or if `prime`
+    ///     is not an odd prime.
+    /// ZeroDivisionError
+    ///     If a denominator in the input vanishes modulo `prime`.
     #[pyo3(signature = (arg, vars, prime, default_namespace = None))]
     #[classmethod]
     pub fn parse(
@@ -9037,19 +9241,32 @@ impl PythonFiniteFieldRationalPolynomial {
             var_name_map.push((*v).into());
         }
 
-        if prime < 3 || prime.is_multiple_of(2) {
-            return Err(exceptions::PyValueError::new_err(
-                "FiniteFieldPolynomial requires an odd prime modulus greater than 2",
-            ));
-        }
-
-        let field = Zp64::new(prime);
+        let field = prime_field(prime)?;
         let e = Token::parse(arg, ParseSettings::polynomial())
             .map_err(|e: String| exceptions::PyValueError::new_err(e.to_string()))?
             .to_rational_polynomial(&field, &field, &Arc::new(var_map), &var_name_map)
-            .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+            .map_err(|e| rational_polynomial_parse_error(&e, || vanishing_denominator(prime)))?;
 
         Ok(Self { poly: e })
+    }
+
+    /// Convert the rational polynomial to an expression.
+    ///
+    /// The coefficients are written in the symmetric representation.
+    pub fn to_expression(&self) -> PyResult<PythonExpression> {
+        let field = self.poly.numerator.ring();
+        let poly = RationalPolynomial {
+            numerator: self
+                .poly
+                .numerator
+                .map_coeff(|x| field.to_symmetric_integer(x), Z),
+            denominator: self
+                .poly
+                .denominator
+                .map_coeff(|x| field.to_symmetric_integer(x), Z),
+        };
+
+        Ok(poly.to_expression().into())
     }
 }
 
