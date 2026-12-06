@@ -3,11 +3,14 @@
 //! the work, a replay of part of a call calls the black box for the rest
 //! only, a record of another call is used where its points agree, for every
 //! output type, form of black box, number of cores and lookahead; samples
-//! that cannot be right are rejected before the black box is called.
+//! that cannot be right are rejected before the black box is called. The
+//! progress callback sees the samples left unused at each prime that a call
+//! has left, so it can reject a record of another call after one prime.
 use crate::common::*;
+use std::ops::ControlFlow;
 use symbolica::{
     domains::{factorized_rational_polynomial::FactorizedRationalPolynomial, integer::Integer},
-    poly::reconstruction::{BlackBox, OracleValue, ReplaySample},
+    poly::reconstruction::{BlackBox, OracleValue, Progress, ReplaySample},
 };
 
 type QFactorized = FactorizedRationalPolynomial<IntegerRing, u16>;
@@ -231,6 +234,45 @@ fn without_replay(stats: &ReconstructionStats) -> ReconstructionStats {
     stats
 }
 
+/// What the progress callback of a call saw: `replayed_probes` and
+/// `unused_replay_samples` at each report.
+type Live = Arc<Mutex<Vec<(usize, usize)>>>;
+
+/// `reconstructor` with a progress callback that never stops it and logs
+/// the replay counters that it sees.
+fn watched<T: ReconstructionOutput>(reconstructor: Reconstructor<T>) -> (Reconstructor<T>, Live) {
+    let live = Live::default();
+    let seen = live.clone();
+    let reconstructor = reconstructor.on_progress(move |progress: &Progress<'_, T>| {
+        let stats = progress.stats();
+        seen.lock()
+            .unwrap()
+            .push((stats.replayed_probes, stats.unused_replay_samples));
+        ControlFlow::Continue(())
+    });
+    (reconstructor, live)
+}
+
+/// The counters that `live` logged, which are taken out of it, checked
+/// against those of the call when it returned, `stats`: they only grow, and
+/// up to those.
+#[track_caller]
+fn live_counts(live: &Live, stats: &ReconstructionStats, context: &str) -> Vec<(usize, usize)> {
+    let live = std::mem::take(&mut *live.lock().unwrap());
+    assert!(
+        live.windows(2)
+            .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1),
+        "{context}: {live:?}"
+    );
+    assert!(
+        live.iter().all(|&(replayed, unused)| {
+            replayed <= stats.replayed_probes && unused <= stats.unused_replay_samples
+        }),
+        "{context}: {live:?} {stats:?}"
+    );
+    live
+}
+
 /// Whether the points that a call evaluates depend on the timing of its
 /// threads: speculative points on several cores (see `Lookahead`).
 fn timing_dependent(cores: usize, lookahead: Lookahead) -> bool {
@@ -243,8 +285,10 @@ fn timing_dependent(cores: usize, lookahead: Lookahead) -> bool {
 /// the call with `foreign` settings gives the same result and work, with
 /// black-box calls only at the points without a sample. With `exact`, also
 /// that the calls are exactly those at the points without a sample, as for
-/// a call whose evaluated points do not depend on the timing. Returns the
-/// samples of the foreign call that the last replay did not use.
+/// a call whose evaluated points do not depend on the timing. A progress
+/// callback that never stops a replay changes none of this, and sees no
+/// unused sample in a replay of the call's own record. Returns the samples
+/// of the foreign call that the last replay did not use.
 #[track_caller]
 fn check_replays<T, R>(
     make: impl Fn() -> Reconstructor<T>,
@@ -278,7 +322,7 @@ where
 
     // All of it: no call, no setup.
     let record = new_record();
-    let mut replayed = make().replay(samples.clone());
+    let (mut replayed, live) = watched(make().replay(samples.clone()));
     assert_eq!(run(&mut replayed, &record), expected, "{context}");
     assert_eq!(
         replayed.output_stats(),
@@ -293,6 +337,7 @@ where
         assert_eq!(without_replay(again), without_replay(&stats), "{context}");
         assert_eq!(again.replayed_probes, stats.probes, "{context}");
         assert_eq!(again.unused_replay_samples, 0, "{context}");
+        live_counts(&live, again, context);
         // A second call uses the samples again.
         assert_eq!(run(&mut replayed, &record), expected, "{context}");
         assert_eq!(record.calls.get(), 0, "{context}");
@@ -302,10 +347,11 @@ where
     // The first half: calls for the rest only.
     let half = samples.len() / 2;
     let record = new_record();
-    let mut resumed = make().replay(samples[..half].to_vec());
+    let (mut resumed, live) = watched(make().replay(samples[..half].to_vec()));
     assert_eq!(run(&mut resumed, &record), expected, "{context}");
     assert_eq!(resumed.output_stats(), original.output_stats(), "{context}");
     let again = resumed.stats();
+    let seen = live_counts(&live, again, context);
     calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
     if exact {
         // A sample of a prime whose setup failed answers every point there.
@@ -316,6 +362,10 @@ where
         }
         calls_are_probes(record.calls.get(), stats.probes - again.replayed_probes);
         assert_eq!(again.unused_replay_samples, 0, "{context}");
+        // A record of the same call answers a point by the first report.
+        if half > 0 {
+            assert!(seen.iter().all(|&(replayed, _)| replayed > 0), "{context}");
+        }
         assert!(record.setups.get() <= stats.primes, "{context}");
         assert_eq!(without_replay(again), without_replay(&stats), "{context}");
     }
@@ -330,10 +380,18 @@ where
     let mut mixed = make().replay(foreign_samples.clone());
     assert_eq!(run(&mut mixed, &record), expected, "{context}");
     assert_eq!(mixed.output_stats(), original.output_stats(), "{context}");
-    let again = mixed.stats();
+    let again = mixed.stats().clone();
     calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
     if exact {
-        assert_eq!(without_replay(again), without_replay(&stats), "{context}");
+        assert_eq!(without_replay(&again), without_replay(&stats), "{context}");
+    }
+    // The callback changes nothing, also not the final counts of the replay.
+    if exact {
+        let record = new_record();
+        let (mut watched_mixed, live) = watched(make().replay(foreign_samples.clone()));
+        assert_eq!(run(&mut watched_mixed, &record), expected, "{context}");
+        assert_eq!(watched_mixed.stats(), &again, "{context}");
+        live_counts(&live, &again, context);
     }
     assert!(
         again.unused_replay_samples <= foreign_samples.len(),
@@ -937,4 +995,160 @@ fn a_value_vector_of_another_length_fails_the_call() {
         })
     );
     assert_eq!(record.calls.get(), 1);
+}
+
+/// The progress callback of the recipe of `Reconstructor::replay`: stop the
+/// call when a report shows a record of another call.
+fn reject_foreign<T>(progress: &Progress<'_, T>) -> ControlFlow<()> {
+    let stats = progress.stats();
+    if stats.unused_replay_samples > 0 || stats.replayed_probes == 0 {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
+#[test]
+fn a_record_of_another_call_is_rejected_after_one_prime() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let stopped = |results: &Results<QFraction>| {
+        let stopped = Err(ReconstructionError::Stopped);
+        results
+            .as_ref()
+            .is_ok_and(|results| results.iter().all(|r| *r == stopped))
+    };
+    for form in FORMS {
+        for cores in [1, 4] {
+            for lookahead in [Lookahead::None, Lookahead::Certain] {
+                let context = format!("{form:?}, {cores} cores, {lookahead:?}");
+                let make = || {
+                    settings()
+                        .cores(cores)
+                        .lookahead(lookahead)
+                        .reconstructor::<QFraction>(&Z, vars.clone())
+                };
+                let record = Record::default();
+                let mut full = make();
+                let expected = run_multiple(&mut full, form, &record, &values);
+                let own = record.take();
+                let all_calls = full.stats().probes;
+
+                // The record of another seed has samples at the same primes,
+                // at other points: the first report already counts those of
+                // the first prime, and the last report no more than the call.
+                let record = Record::default();
+                let _ = run_multiple(&mut make().seed(7), form, &record, &values);
+                let foreign = record.take();
+                let record = Record::default();
+                let (mut replayed, live) = watched(make().replay(foreign.clone()));
+                assert_eq!(
+                    run_multiple(&mut replayed, form, &record, &values),
+                    expected,
+                    "{context}"
+                );
+                let seen = live_counts(&live, replayed.stats(), &context);
+                assert!(seen[0].1 > 0, "{context}: {seen:?}");
+                assert!(
+                    seen.last().unwrap().1 <= replayed.stats().unused_replay_samples,
+                    "{context}"
+                );
+
+                // The recipe stops such a call at its first report, after the
+                // first prime, where the black box ran for a few points.
+                let record = Record::default();
+                let mut strict = make().replay(foreign).on_progress(reject_foreign);
+                let results = run_multiple(&mut strict, form, &record, &values);
+                assert!(stopped(&results), "{context}: {results:?}");
+                assert_eq!(strict.stats().primes, 1, "{context}");
+                assert!(record.calls.get() < all_calls, "{context}");
+
+                // So does a record without a sample at the first prime, here
+                // that of the call without the samples of its first prime,
+                // which come first, as many as a call stopped there made.
+                let record = Record::default();
+                let mut first = make().on_progress(|_| ControlFlow::Break(()));
+                let _ = run_multiple(&mut first, form, &record, &values);
+                let later = own[record.calls.get()..].to_vec();
+                assert!(!later.is_empty(), "{context}");
+                let record = Record::default();
+                let mut strict = make().replay(later).on_progress(reject_foreign);
+                let results = run_multiple(&mut strict, form, &record, &values);
+                assert!(stopped(&results), "{context}: {results:?}");
+                assert_eq!(strict.stats().replayed_probes, 0, "{context}");
+
+                // The record of the call itself, whole or of a call that
+                // stopped halfway, is never rejected.
+                for samples in [own.clone(), own[..own.len() / 2].to_vec()] {
+                    let record = Record::default();
+                    let mut strict = make().replay(samples).on_progress(reject_foreign);
+                    assert_eq!(
+                        run_multiple(&mut strict, form, &record, &values),
+                        expected,
+                        "{context}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_of_a_number_at_another_point_is_rejected_after_one_prime() {
+    // x / (y + 1) at two points.
+    let eval = |f: &Zp64, p: &[Element]| {
+        let den = f.add(&p[1], &f.one());
+        (!f.is_zero(&den)).then(|| f.div(&p[0], &den))
+    };
+    let here: [Rational; 2] = [(10i64.pow(15), 7).into(), (1, 3).into()];
+    let there: [Rational; 2] = [(2, 9).into(), 5.into()];
+    for cores in [1, 4] {
+        let context = format!("{cores} cores");
+        let make = |point: &[Rational]| {
+            settings()
+                .cores(cores)
+                .reconstructor::<Rational>(&Q, Arc::new(vec![]))
+                .sample_point(point)
+        };
+        let record = Record::default();
+        let expected = run_single(&mut make(&there), Form::Points, &record, &eval);
+        let foreign = record.take();
+
+        let record = Record::default();
+        let (mut replayed, live) = watched(make(&here).replay(foreign.clone()));
+        let result = run_single(&mut replayed, Form::Points, &record, &eval);
+        assert_ne!(result, expected, "{context}");
+        let seen = live_counts(&live, replayed.stats(), &context);
+        assert!(seen[0].1 > 0, "{context}: {seen:?}");
+        assert_eq!(replayed.stats().unused_replay_samples, foreign.len());
+
+        let record = Record::default();
+        let mut strict = make(&here).replay(foreign).on_progress(reject_foreign);
+        let result = run_single(&mut strict, Form::Points, &record, &eval);
+        assert_eq!(result, Err(ReconstructionError::Stopped), "{context}");
+        // On several cores, the black box ran at the window of primes of the
+        // first one read.
+        assert_eq!(strict.stats().primes, cores, "{context}");
+    }
+}
+
+#[test]
+fn over_a_prime_field_unused_samples_count_when_the_call_returns() {
+    let vars = vars(&["x", "y"]);
+    let field = field();
+    let num = poly(&field, &vars, "x^2+3*y");
+    let den = poly(&field, &vars, "x-y+2");
+    let eval = ratio(&num, &den);
+    let record = Record::default();
+    let make = || settings().reconstructor::<Fraction>(&field, vars.clone());
+    let _ = run_single(&mut make().seed(7), Form::Points, &record, &eval);
+    let foreign = record.take();
+    let record = Record::default();
+    let (mut replayed, live) = watched(make().replay(foreign));
+    run_single(&mut replayed, Form::Points, &record, &eval).unwrap();
+    let seen = live_counts(&live, replayed.stats(), "prime field");
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|&(_, unused)| unused == 0), "{seen:?}");
+    assert!(replayed.stats().unused_replay_samples > 0);
 }

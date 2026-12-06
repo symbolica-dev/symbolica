@@ -23,13 +23,24 @@
 //! In particular, a [`BlackBox::with_state`] black box sets up a prime only
 //! when it evaluates a point there, so not at a prime whose points all come
 //! from the replay.
+//!
+//! A sample can only be used while the call evaluates points at its prime,
+//! and the drivers of Q and of numbers never come back to a prime. So when
+//! such a driver leaves a prime, after its phase there has ended, it closes
+//! the prime ([`Replay::close`]): the samples there that the call did not
+//! use stay unused, and are counted at once. The reports of the progress
+//! callback read that count as `unused_replay_samples` (see
+//! `progress.rs`), so that a callback sees a record of another call after
+//! one prime, rather than when the call returns, which counts every unused
+//! sample, at the primes that the call reached or not. A call over a prime
+//! field has one prime, which no driver closes.
 use super::session::NO_VALUE;
 use super::store::Answer;
 use super::*;
 use crate::domains::finite_field::FiniteFieldCore;
 use std::{
-    collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    collections::{HashMap, HashSet},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 /// What a [`ReplaySample`] recorded.
@@ -65,6 +76,15 @@ struct PrimeSamples {
     /// The samples at points, keyed by the residues of the point, with
     /// their index.
     points: HashMap<Box<[u64]>, (usize, Stored)>,
+}
+
+impl PrimeSamples {
+    /// The indices of the samples of the prime.
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.unusable
+            .into_iter()
+            .chain(self.points.values().map(|&(index, _)| index))
+    }
 }
 
 /// The samples of [`Reconstructor::replay`], by prime, or why they cannot be
@@ -193,6 +213,10 @@ impl Samples {
 pub(super) struct Replay {
     samples: Arc<Samples>,
     used: Box<[AtomicBool]>,
+    /// The primes that the call has left for good (see [`Self::close`]).
+    closed: Mutex<HashSet<u64>>,
+    /// The samples at the primes of `closed` that the call did not use.
+    closed_unused: AtomicUsize,
 }
 
 impl fmt::Debug for Replay {
@@ -214,7 +238,12 @@ impl Replay {
     /// The replay of `samples`, with no sample used yet.
     fn of(samples: Arc<Samples>) -> Self {
         let used = (0..samples.len).map(|_| AtomicBool::new(false)).collect();
-        Self { samples, used }
+        Self {
+            samples,
+            used,
+            closed: Mutex::default(),
+            closed_unused: AtomicUsize::new(0),
+        }
     }
 
     /// The replay of the same samples for a call that starts now, with no
@@ -289,6 +318,36 @@ impl Replay {
                     .collect(),
             ),
         })
+    }
+
+    /// The call has left `prime` for good: it evaluates no more points
+    /// there, so the samples of the prime that it has not used are counted
+    /// in [`Self::closed_unused`]. A prime is counted once, however often it
+    /// is closed.
+    pub(super) fn close(&self, prime: u64) {
+        let Some(samples) = self.samples.primes.get(&prime) else {
+            return;
+        };
+        if !self
+            .closed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(prime)
+        {
+            return;
+        }
+        let unused = samples
+            .indices()
+            .filter(|&index| !self.used[index].load(Ordering::Relaxed))
+            .count();
+        self.closed_unused.fetch_add(unused, Ordering::Relaxed);
+    }
+
+    /// The number of distinct samples at the primes that the call has left
+    /// (see [`Self::close`]) that it did not use: at most [`Self::unused`],
+    /// and final, since the call does not come back to those primes.
+    pub(super) fn closed_unused(&self) -> usize {
+        self.closed_unused.load(Ordering::Relaxed)
     }
 
     /// The number of distinct samples that the call has not used.

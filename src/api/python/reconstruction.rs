@@ -288,10 +288,16 @@ impl Settings {
     }
 
     /// Take the samples of `replay` out of the settings, for
-    /// `reconstruct_multiple` if `multiple` is set (see [`replay_samples`]).
-    fn take_replay(&mut self, py: Python<'_>, multiple: bool) -> PyResult<Vec<ReplaySample>> {
+    /// `reconstruct_multiple` if `multiple` is set, and for a number if
+    /// `number` is set (see [`replay_samples`]).
+    fn take_replay(
+        &mut self,
+        py: Python<'_>,
+        multiple: bool,
+        number: bool,
+    ) -> PyResult<Vec<ReplaySample>> {
         match self.replay.take() {
-            Some(replay) => replay_samples(replay.bind(py), multiple),
+            Some(replay) => replay_samples(replay.bind(py), multiple, number),
             None => Ok(Vec::new()),
         }
     }
@@ -482,7 +488,9 @@ fn function_values(
 /// `value` an int or None, or with `multiple` a list of them or None, as the
 /// black box received and returned them; values are reduced modulo the
 /// prime, as those of the black box are. `(prime, None, None)` marks a prime
-/// at which the black box raised `UnusablePrime`.
+/// at which the black box raised `UnusablePrime`. For a `number`, whose
+/// point is empty, `(prime, value)` is short for `(prime, [], value)`; so
+/// `(prime, None)` is a value None, not an unusable prime.
 ///
 /// # Errors
 ///
@@ -490,12 +498,18 @@ fn function_values(
 /// are not below their prime, and points of another number of coordinates
 /// than the variables, fail the call with ValueError instead (see
 /// [`Reconstructor::replay`]).
-fn replay_samples(replay: &Bound<'_, PyAny>, multiple: bool) -> PyResult<Vec<ReplaySample>> {
-    let form = if multiple {
-        "(prime, point, values) tuples, with values a list or None"
-    } else {
-        "(prime, point, value) tuples, with value an int or None"
+fn replay_samples(
+    replay: &Bound<'_, PyAny>,
+    multiple: bool,
+    number: bool,
+) -> PyResult<Vec<ReplaySample>> {
+    let form = match (number, multiple) {
+        (false, false) => "(prime, point, value) tuples, with value an int or None",
+        (false, true) => "(prime, point, values) tuples, with values a list or None",
+        (true, false) => "(prime, value) tuples, with value an int or None",
+        (true, true) => "(prime, values) tuples, with values a list or None",
     };
+    let lengths = if number { "2 or 3" } else { "3" };
     let entries = replay
         .try_iter()
         .map_err(|_| type_error(replay, &format!("replay must be an iterable of {form}")))?;
@@ -518,22 +532,32 @@ fn replay_samples(replay: &Bound<'_, PyAny>, multiple: bool) -> PyResult<Vec<Rep
                     )
                 })?
                 .collect::<PyResult<Vec<_>>>()?;
-            let [prime, point, value] = <[_; 3]>::try_from(fields)
-                .map_err(|fields| invalid(&format!("has {} entries, not 3", fields.len())))?;
+            let count = fields.len();
+            let mut fields = fields.into_iter();
+            // The point of a number is empty, and may be left out.
+            let (prime, point, value) =
+                match (fields.next(), fields.next(), fields.next(), fields.next()) {
+                    (Some(prime), Some(point), Some(value), None) => (prime, Some(point), value),
+                    (Some(prime), Some(value), None, None) if number => (prime, None, value),
+                    _ => return Err(invalid(&format!("has {count} entries, not {lengths}"))),
+                };
             let prime: u64 = prime
                 .extract()
                 .ok()
                 .filter(|&prime| prime >= 3)
                 .ok_or_else(|| invalid("has no prime: an int of at least 3"))?;
-            if point.is_none() {
-                if !value.is_none() {
-                    return Err(invalid("has no point but a value"));
+            let point: Vec<u64> = match point {
+                None => Vec::new(),
+                Some(point) if point.is_none() => {
+                    if !value.is_none() {
+                        return Err(invalid("has no point but a value"));
+                    }
+                    return Ok(ReplaySample::unusable_prime(prime));
                 }
-                return Ok(ReplaySample::unusable_prime(prime));
-            }
-            let point: Vec<u64> = point
-                .extract()
-                .map_err(|_| invalid("has no point: a list of non-negative ints"))?;
+                Some(point) => point
+                    .extract()
+                    .map_err(|_| invalid("has no point: a list of non-negative ints"))?,
+            };
             if !multiple {
                 let what = "the value of a sample must be an int or None";
                 return Ok(ReplaySample::value(
@@ -770,7 +794,7 @@ where
     let speculative = settings.speculative();
     let threaded = settings.threaded::<T>();
     let progress = settings.take_progress(py)?;
-    let replay = settings.take_replay(py, false)?;
+    let replay = settings.take_replay(py, false, T::NUMBER)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
@@ -854,7 +878,7 @@ where
     let speculative = settings.speculative();
     let threaded = settings.threaded::<T>();
     let progress = settings.take_progress(py)?;
-    let replay = settings.take_replay(py, true)?;
+    let replay = settings.take_replay(py, true, T::NUMBER)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
@@ -925,11 +949,11 @@ fn take_error(error: &ProgressError) -> Option<PyErr> {
 /// [`progress_dict`], with the results made Python objects by `wrap`, and
 /// stops the call with a truthy return value. An exception stops the call as
 /// well, and is kept in the slot, for the caller to raise when the call
-/// returns. Once the callback has stopped the call, it returns `Break`
-/// without calling Python: the session of numbers reports once more after a
-/// stop, and that report must neither reach the callable nor replace the
-/// exception in the slot. The callable runs with the GIL, which the batched
-/// path takes again for it.
+/// returns. Once the callback has stopped the call, the reconstruction does
+/// not call it again (see [`Reconstructor::on_progress`]), so a later report
+/// can neither reach the callable nor replace the exception in the slot.
+/// The callable runs with the GIL, which the batched path takes again for
+/// it.
 ///
 /// With `check_signals`, the callback also stops the call for a signal,
 /// such as the KeyboardInterrupt of Ctrl-C, which it keeps in the slot: the
@@ -949,11 +973,7 @@ where
         return (reconstructor, error);
     }
     let slot = error.clone();
-    let mut stopped = false;
     let reconstructor = reconstructor.on_progress(move |info: &Progress<'_, T>| {
-        if stopped {
-            return ControlFlow::Break(());
-        }
         Python::attach(|py| {
             let signals = if check_signals {
                 py.check_signals()
@@ -975,7 +995,6 @@ where
                         .get_or_insert(exception);
                 }
             }
-            stopped = true;
             ControlFlow::Break(())
         })
     });
@@ -1438,7 +1457,7 @@ progress: Callable[[dict[str, Any]], Any] | None
     raised by `progress` stops it as well, and is re-raised unchanged. A
     `progress` that returns a falsy value changes neither the result nor
     the calls of the black box.
-replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
     (default: None). Each entry is a `(prime, point, value)` tuple or list,
@@ -1452,7 +1471,18 @@ replay: Iterable[tuple[int, list[int] | None, int | None]] | None
     the result. With `return_stats=True`, `replayed_probes` counts the points
     answered from `replay`, included in `probes`, and `unused_replay_samples`
     the entries that were not used: check that it is zero to accept only a
-    record of the same call. The values are reduced modulo the prime, as
+    record of the same call. `progress` sees both counts during the call:
+    `replayed_probes` so far, and over the rationals the entries left unused
+    at the primes that the reconstruction has left, which it never comes
+    back to (over a finite field, a single prime, the count stays 0 until
+    the call returns). So `progress=lambda info:
+    info["unused_replay_samples"] > 0 or info["replayed_probes"] == 0`
+    rejects a record of another call at the first call of `progress`,
+    after one prime, with a ReconstructionError of `kind` "stopped": the
+    second test catches a record without an entry at the first prime. It
+    holds for a non-empty record of a call with the same settings, apart
+    from the limits and `progress`, and not with `lookahead="speculative"`
+    and `n_cores` above 1. The values are reduced modulo the prime, as
     those that the black box returns are, so the raw return values can be
     recorded. Points that are not below their prime, or of another number
     of coordinates than the variables, and two entries at the same point
@@ -1529,7 +1559,7 @@ progress: Callable[[dict[str, Any]], Any] | None
     exception raised by `progress` stops it as well, and is re-raised
     unchanged. A `progress` that returns a falsy value changes neither the
     results nor the calls of the black box.
-replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
     (default: None). Each entry is a `(prime, point, values)` tuple or list,
@@ -1543,7 +1573,18 @@ replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
     the results. With `return_stats=True`, `replayed_probes` counts the points
     answered from `replay`, included in `probes`, and `unused_replay_samples`
     the entries that were not used: check that it is zero to accept only a
-    record of the same call. The values are reduced modulo the prime, as
+    record of the same call. `progress` sees both counts during the call:
+    `replayed_probes` so far, and over the rationals the entries left unused
+    at the primes that the reconstruction has left, which it never comes
+    back to (over a finite field, a single prime, the count stays 0 until
+    the call returns). So `progress=lambda info:
+    info["unused_replay_samples"] > 0 or info["replayed_probes"] == 0`
+    stops the call at the first call of `progress`, after one prime, if the
+    record is one of another call: the second test catches a record without
+    an entry at the first prime. It holds for a non-empty record of a call
+    with the same settings, apart from the limits and `progress`, and not
+    with `lookahead="speculative"` and `n_cores` above 1. The values are
+    reduced modulo the prime, as
     those that the black box returns are, so the raw return values can be
     recorded. Points that are not below their prime, or of another number
     of coordinates than the variables, two entries at the same point with
@@ -2780,13 +2821,16 @@ pub(crate) use number_keywords_doc;
 // `Expression.reconstruct_numbers` (`values`).
 macro_rules! number_replay_doc {
     (value) => {
-        r#"replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+        r#"replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
     Answers of the black box recorded during earlier calls, to resume a call
     that was interrupted or crashed without calling the black box again at
-    their primes (default: None). Each entry is a `(prime, [], value)` tuple
-    or list, with the value that the black box returned at `prime` and the
-    empty point of a number, or `(prime, None, None)` for a prime at which it
-    raised `UnusablePrime`. The primes are the same in every call, so the
+    their primes (default: None). Each entry is a `(prime, value)` tuple or
+    list, with the value that the black box returned at `prime`, or
+    `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+    in the `replay` of `RationalPolynomial.reconstruct`. So `(prime, None)`
+    is a prime at which the black box returned None. The form of that
+    `replay`, `(prime, [], value)` with the empty point of a number, is
+    accepted as well. The primes are the same in every call, so the
     black box is called only at the primes without an entry. The entries must
     be answers of the same black box, which is not checked; entries of other
     primes are not used, and do not change the result. With
@@ -2804,7 +2848,7 @@ macro_rules! number_replay_doc {
             except UnusablePrime:
                 record([prime, None, None])
                 raise
-            record([prime, [], value])
+            record([prime, value])
             return value
 
     and repeat the call with `recorded` as the black box and with
@@ -2812,13 +2856,16 @@ macro_rules! number_replay_doc {
 "#
     };
     (values) => {
-        r#"replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+        r#"replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
     Answers of the black box recorded during earlier calls, to resume a call
     that was interrupted or crashed without calling the black box again at
-    their primes (default: None). Each entry is a `(prime, [], values)` tuple
-    or list, with the list or None that the black box returned at `prime` and
-    the empty point of a number, or `(prime, None, None)` for a prime at
-    which it raised `UnusablePrime`. The primes are the same in every call,
+    their primes (default: None). Each entry is a `(prime, values)` tuple or
+    list, with the list or None that the black box returned at `prime`, or
+    `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+    in the `replay` of `RationalPolynomial.reconstruct_multiple`. So
+    `(prime, None)` is a prime at which the black box returned None. The
+    form of that `replay`, `(prime, [], values)` with the empty point of a
+    number, is accepted as well. The primes are the same in every call,
     so the black box is called only at the primes without an entry. The
     entries must be answers of the same black box, which is not checked;
     entries of other primes are not used, and do not change the results.
@@ -2837,7 +2884,7 @@ macro_rules! number_replay_doc {
             except UnusablePrime:
                 record([prime, None, None])
                 raise
-            record([prime, [], values])
+            record([prime, values])
             return values
 
     and repeat the call with `recorded` as the black box and with

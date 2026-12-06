@@ -166,7 +166,15 @@ assert_type(
     Expression,
 )
 assert_type(
+    Expression.reconstruct_number(lambda p: 1, replay=[(prime, 1), (prime, None)]),
+    Expression,
+)
+assert_type(
     Expression.reconstruct_numbers(numbers, replay=[[prime, [], [1, None]]]),
+    list[Expression | ReconstructionError],
+)
+assert_type(
+    Expression.reconstruct_numbers(numbers, replay=[[prime, [1, None]], [prime, None, None]]),
     list[Expression | ReconstructionError],
 )
 

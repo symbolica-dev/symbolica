@@ -28,6 +28,15 @@ const MAX_VERIFICATION_POINTS: usize = 1 << 16;
 pub(super) const FIELD_ELEMENTS_PER_SAMPLE: u64 = 8;
 
 impl Settings {
+    /// The call has left `prime` for good, after its phase there: count the
+    /// samples of the replay there that it did not use, as the progress
+    /// callback sees them (see `replay.rs`).
+    pub(super) fn leave_prime(&self, prime: u64) {
+        if let Some(replay) = &self.replay {
+            replay.close(prime);
+        }
+    }
+
     /// The degree bound of the first attempt: the initial bound within `max_degree`.
     pub(super) fn starting_degree_bound(&self) -> u16 {
         self.max_degree.map_or(self.initial_degree_bound, |cap| {
