@@ -980,6 +980,76 @@ def test_replay_resumes_a_call_stopped_by_progress(batch):
     assert stats["unused_replay_samples"] == 0
 
 
+def reject_foreign(info):
+    """The `progress` of the recipe of `replay`: stop at a record of another
+    call."""
+    return info["unused_replay_samples"] > 0 or info["replayed_probes"] == 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_progress_rejects_a_record_of_another_call_after_one_prime(batch):
+    run = lambda box, **settings: RationalPolynomial.reconstruct_multiple(
+        box, [x, y], batch=batch, **settings
+    )
+    full = Logged(small_and_large, batch)
+    expected = run(full)
+    other = Logged(small_and_large, batch)
+    run(other, seed=1)
+
+    # `progress` sees the entries of another seed left unused at the first
+    # prime in its first call, and never more than the call returns.
+    seen = []
+    watched = lambda info: seen.append(
+        (info["replayed_probes"], info["unused_replay_samples"])
+    )
+    result, stats = run(
+        Logged(small_and_large, batch),
+        replay=other.samples(),
+        progress=watched,
+        return_stats=True,
+    )
+    assert result == expected
+    assert seen[0][1] > 0
+    assert all(a[0] <= b[0] and a[1] <= b[1] for a, b in zip(seen, seen[1:]))
+    assert seen[-1][1] <= stats["unused_replay_samples"]
+    _, unwatched = run(Logged(small_and_large, batch), replay=other.samples(), return_stats=True)
+    assert unwatched == stats
+
+    # The recipe stops the call after one prime.
+    strict = Logged(small_and_large, batch)
+    partial, stats = run(
+        strict, replay=other.samples(), progress=reject_foreign, return_stats=True
+    )
+    assert all(isinstance(r, ReconstructionError) and r.kind == "stopped" for r in partial)
+    assert stats["primes"] == 1 and 0 < strict.calls < full.calls
+
+    # It accepts the record of the call itself, whole or of a stopped call.
+    stopped = Logged(small_and_large, batch)
+    run(stopped, progress=lambda info: True)
+    for samples in [full.samples(), stopped.samples()]:
+        again = Logged(small_and_large, batch)
+        assert run(again, replay=samples, progress=reject_foreign) == expected
+        assert again.calls == full.calls - len(samples)
+
+
+def test_progress_sees_no_unused_entry_over_a_finite_field():
+    black_box = Recorder()
+    other = Logged(black_box)
+    FiniteFieldRationalPolynomial.reconstruct(other, [x, y], P61, seed=1)
+    seen = []
+    _, stats = FiniteFieldRationalPolynomial.reconstruct(
+        Logged(black_box),
+        [x, y],
+        P61,
+        replay=other.samples(),
+        progress=lambda info: seen.append(info["unused_replay_samples"]),
+        return_stats=True,
+    )
+    # The call has one prime, which it leaves when it returns.
+    assert seen and all(unused == 0 for unused in seen)
+    assert stats["unused_replay_samples"] > 0
+
+
 def test_replay_over_a_finite_field_and_of_polynomials():
     for reconstruct, black_box in [
         (FiniteFieldRationalPolynomial.reconstruct, Recorder()),

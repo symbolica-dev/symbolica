@@ -1438,7 +1438,7 @@ progress: Callable[[dict[str, Any]], Any] | None
     raised by `progress` stops it as well, and is re-raised unchanged. A
     `progress` that returns a falsy value changes neither the result nor
     the calls of the black box.
-replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
     (default: None). Each entry is a `(prime, point, value)` tuple or list,
@@ -1452,7 +1452,18 @@ replay: Iterable[tuple[int, list[int] | None, int | None]] | None
     the result. With `return_stats=True`, `replayed_probes` counts the points
     answered from `replay`, included in `probes`, and `unused_replay_samples`
     the entries that were not used: check that it is zero to accept only a
-    record of the same call. The values are reduced modulo the prime, as
+    record of the same call. `progress` sees both counts during the call:
+    `replayed_probes` so far, and over the rationals the entries left unused
+    at the primes that the reconstruction has left, which it never comes
+    back to (over a finite field, a single prime, the count stays 0 until
+    the call returns). So `progress=lambda info:
+    info["unused_replay_samples"] > 0 or info["replayed_probes"] == 0`
+    rejects a record of another call at the first call of `progress`,
+    after one prime, with a ReconstructionError of `kind` "stopped": the
+    second test catches a record without an entry at the first prime. It
+    holds for a non-empty record of a call with the same settings, apart
+    from the limits and `progress`, and not with `lookahead="speculative"`
+    and `n_cores` above 1. The values are reduced modulo the prime, as
     those that the black box returns are, so the raw return values can be
     recorded. Points that are not below their prime, or of another number
     of coordinates than the variables, and two entries at the same point
@@ -1529,7 +1540,7 @@ progress: Callable[[dict[str, Any]], Any] | None
     exception raised by `progress` stops it as well, and is re-raised
     unchanged. A `progress` that returns a falsy value changes neither the
     results nor the calls of the black box.
-replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
     (default: None). Each entry is a `(prime, point, values)` tuple or list,
@@ -1543,7 +1554,18 @@ replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
     the results. With `return_stats=True`, `replayed_probes` counts the points
     answered from `replay`, included in `probes`, and `unused_replay_samples`
     the entries that were not used: check that it is zero to accept only a
-    record of the same call. The values are reduced modulo the prime, as
+    record of the same call. `progress` sees both counts during the call:
+    `replayed_probes` so far, and over the rationals the entries left unused
+    at the primes that the reconstruction has left, which it never comes
+    back to (over a finite field, a single prime, the count stays 0 until
+    the call returns). So `progress=lambda info:
+    info["unused_replay_samples"] > 0 or info["replayed_probes"] == 0`
+    stops the call at the first call of `progress`, after one prime, if the
+    record is one of another call: the second test catches a record without
+    an entry at the first prime. It holds for a non-empty record of a call
+    with the same settings, apart from the limits and `progress`, and not
+    with `lookahead="speculative"` and `n_cores` above 1. The values are
+    reduced modulo the prime, as
     those that the black box returns are, so the raw return values can be
     recorded. Points that are not below their prime, or of another number
     of coordinates than the variables, two entries at the same point with

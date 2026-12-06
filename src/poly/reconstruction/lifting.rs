@@ -359,6 +359,7 @@ impl<'s> Rounds<'s> {
                         output.image_phase(&field, raw)
                     })?;
                 self.commit(outputs, images, Lifting::commit_image);
+                self.settings.leave_prime(prime);
                 match report(Some(prime), outputs, values, self.unusable) {
                     Err(Error::Interrupted) => {
                         finish(outputs, values, &create, Error::Interrupted);
@@ -397,6 +398,7 @@ impl<'s> Rounds<'s> {
                 |output, raw| output.verification_phase(&field, raw),
             )?;
             self.commit(outputs, checks, Lifting::commit_check);
+            self.settings.leave_prime(prime);
             match report(Some(prime), outputs, values, self.unusable) {
                 Err(Error::Interrupted) => {
                     finish(outputs, values, &create, Error::Interrupted);

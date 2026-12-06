@@ -64,7 +64,8 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
         values,
         progress,
     } = session;
-    let mut reporter = progress.map(|callback| Reporter::new(callback, |_, number| Ok(number)));
+    let mut reporter = progress
+        .map(|callback| Reporter::new(callback, |_, number| Ok(number), settings.replay.clone()));
     let mut report = |prime, outputs: &[Number], values: &dyn Values, unusable| {
         let states = outputs
             .iter()
@@ -143,6 +144,7 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
             Ok(steps) => unusable += usize::from(steps.contains(&Some(true))),
             Err(error) => break Err(error),
         }
+        settings.leave_prime(field.get_prime());
         match report(Some(field.get_prime()), &outputs, values, unusable) {
             Ok(()) => {}
             Err(Error::Interrupted) => {

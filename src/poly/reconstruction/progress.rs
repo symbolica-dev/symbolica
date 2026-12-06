@@ -14,10 +14,13 @@
 //! instead of converting it again.
 //!
 //! A report changes nothing that the reconstruction does: it reads the
-//! outputs, the log of the oracle calls and the number of outputs, and
-//! converts copies of the results. When the callback stops the call, the
-//! report fails with [`Error::Interrupted`], and the driver ends every
-//! output that has not finished with it (see [`Reconstructor::on_progress`]).
+//! outputs, the log of the oracle calls, the number of outputs and the
+//! samples of the replay that the call has left unused at the primes that it
+//! has left (see `replay.rs`), and converts copies of the results. When the
+//! callback stops the call, the report fails with [`Error::Interrupted`],
+//! and the driver ends every output that has not finished with it (see
+//! [`Reconstructor::on_progress`]).
+use super::replay::Replay;
 use super::session::Values;
 use super::*;
 
@@ -75,6 +78,8 @@ pub(super) fn report<'a, R: 'a>(
 pub(super) struct Reporter<'a, T, C> {
     callback: &'a Mutex<Callback<T>>,
     convert: C,
+    /// The replay of the call, if any, for `unused_replay_samples`.
+    replay: Option<Arc<Replay>>,
     /// The converted result of each output that has been reported, by index.
     results: Vec<Option<Result<T>>>,
     /// The outputs that the current report lists as finished.
@@ -87,11 +92,17 @@ pub(super) struct Reporter<'a, T, C> {
 }
 
 impl<'a, T, C> Reporter<'a, T, C> {
-    /// The reports to `callback`, with the conversion `convert`.
-    pub(super) fn new(callback: &'a Mutex<Callback<T>>, convert: C) -> Self {
+    /// The reports to `callback`, with the conversion `convert`, of a call
+    /// with `replay`.
+    pub(super) fn new(
+        callback: &'a Mutex<Callback<T>>,
+        convert: C,
+        replay: Option<Arc<Replay>>,
+    ) -> Self {
         Self {
             callback,
             convert,
+            replay,
             results: Vec::new(),
             finished: Vec::new(),
             done: 0,
@@ -159,6 +170,7 @@ where
             return Ok(());
         }
         stats.add_session(&values.log(), unusable);
+        stats.unused_replay_samples = self.replay.as_ref().map_or(0, |r| r.closed_unused());
         let progress = Progress {
             stats: &stats,
             prime,
