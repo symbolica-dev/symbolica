@@ -1,6 +1,6 @@
 """Check the reconstruction signatures with ty."""
 
-from typing import assert_type
+from typing import Literal, assert_type
 
 from symbolica import (
     E,
@@ -162,5 +162,16 @@ assert_type(
     tuple[list[Expression | ReconstructionError], MultipleStats],
 )
 
-kind: str | None = error.kind
+Kind = Literal[
+    "probe_limit",
+    "attempt_limit",
+    "time_limit",
+    "prime_limit",
+    "degree_limit",
+    "no_values",
+    "not_a_polynomial",
+    "stopped",
+    "unusable_prime",
+]
+assert_type(error.kind, Kind | None)
 stats: MultipleStats | None = error.stats

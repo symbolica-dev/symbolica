@@ -1332,30 +1332,88 @@ def test_numbers_on_several_cores_overlap():
 
 
 @requires_license
-def test_number_exceptions_on_several_cores():
+@pytest.mark.parametrize("lookahead", ["none", "certain", "speculative"])
+def test_number_exceptions_on_several_cores(lookahead):
+    import threading
+    import time
+
+    primes = first_primes(4)
+
     class Stop(Exception):
         pass
 
-    error = Stop()
-    lock = __import__("threading").Lock()
+    # An exception or a wrong type at a prime that is not read is ignored, as
+    # on one core: 1/2 needs two primes.
+    for unread in [Stop("unread"), "not a number"]:
+
+        def black_box(prime):
+            if prime == primes[3]:
+                if isinstance(unread, Exception):
+                    raise unread
+                return unread
+            return number_mod(1, 2, prime)
+
+        assert Expression.reconstruct_number(black_box) == E("1/2")
+        assert Expression.reconstruct_number(black_box, n_cores=4, lookahead=lookahead) == E(
+            "1/2"
+        )
+
+    # The exception of the first prime that is read is raised, as on one core,
+    # also when a later prime raises first; the black box is still called at
+    # the primes that were handed out, and only there.
+    errors = {primes[0]: Stop("first"), primes[1]: Stop("second")}
+    lock = threading.Lock()
     calls = []
 
-    def black_box(prime):
+    def failing(prime):
         with lock:
             calls.append(prime)
-            index = len(calls)
-        # The fourth prime is never read: 1/2 needs two.
-        if index == 4:
-            raise error
+        if prime == primes[0]:
+            time.sleep(0.2)
+        if prime in errors:
+            raise errors[prime]
         return number_mod(1, 2, prime)
 
     with pytest.raises(Stop) as raised:
-        Expression.reconstruct_number(black_box, n_cores=4)
-    assert raised.value is error
-    assert len(calls) == 4
+        Expression.reconstruct_number(failing)
+    assert raised.value is errors[primes[0]] and calls == primes[:1]
+    calls.clear()
+    with pytest.raises(Stop) as raised:
+        Expression.reconstruct_number(failing, n_cores=4, lookahead=lookahead)
+    assert raised.value is errors[primes[0]]
+    assert sorted(calls) == primes[: {"none": 1, "certain": 4, "speculative": 4}[lookahead]]
 
     with pytest.raises(TypeError):
-        Expression.reconstruct_numbers(lambda prime: 1, n_cores=2)
+        Expression.reconstruct_numbers(lambda prime: 1, n_cores=2, lookahead=lookahead)
+
+
+@requires_license
+def test_progress_exception_stops_numbers_on_several_cores():
+    class Stop(Exception):
+        pass
+
+    for n_cores in [1, 4]:
+        error = Stop()
+        calls = []
+
+        def progress(info):
+            calls.append(info["prime"])
+            if len(calls) == 2:
+                raise error
+            # Not called after it stopped the call: this would replace `error`.
+            assert len(calls) < 2
+
+        with pytest.raises(Stop) as raised:
+            Expression.reconstruct_number(inconsistent, n_cores=n_cores, progress=progress)
+        assert raised.value is error and len(calls) == 2
+
+        # Nor after a truthy return value.
+        progress = Progress(lambda info: len(progress.infos) == 2)
+        (stopped,) = Expression.reconstruct_numbers(
+            lambda prime: [inconsistent(prime)], n_cores=n_cores, progress=progress
+        )
+        assert isinstance(stopped, ReconstructionError) and stopped.kind == "stopped"
+        assert len(progress.infos) == 2
 
 
 @requires_license
@@ -1373,3 +1431,18 @@ def test_interrupt_stops_numbers_on_several_cores():
     with pytest.raises(KeyboardInterrupt):
         Expression.reconstruct_number(black_box, n_cores=2, lookahead="none")
     assert len(calls) <= 5
+
+    # A progress callable is not called after the interrupt, so it cannot
+    # replace the KeyboardInterrupt.
+    calls.clear()
+    primes = []
+
+    def progress(info):
+        assert info["prime"] is not None, "called after the interrupt"
+        primes.append(info["prime"])
+
+    with pytest.raises(KeyboardInterrupt):
+        Expression.reconstruct_number(
+            black_box, n_cores=2, lookahead="none", progress=progress
+        )
+    assert len(primes) <= len(calls) <= 5

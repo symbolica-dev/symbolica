@@ -669,38 +669,19 @@ fn fail_batch<V>(py: Python<'_>, error: &PyErr, batch: &Batch<'_>) -> Vec<PyResu
     (0..batch.len()).map(|_| Err(error.clone_ref(py))).collect()
 }
 
-/// The first exception of the black box of a number on several threads.
-type Failure = Mutex<Option<PyErr>>;
-
 /// The oracle of the black box of a number on the worker threads of the
 /// reconstruction, which calls it with the GIL and reads its answers with
-/// `read`. As for batches, the first exception sticks in `failure`: every
-/// later call fails with it, without a call of the black box, and the caller
-/// raises it when the reconstruction returns, also when the reconstruction
-/// did not read the prime at which the black box raised it.
+/// `read`. An exception is the `Err` of its prime: the reconstruction raises
+/// it as [`ReconstructionError::Oracle`] when it reads that prime, and
+/// ignores it at a prime that it does not read, as on one core, so the
+/// outcome does not depend on the number of threads or on their timing.
 fn number_oracle<'a, V: 'a>(
     black_box: &'a Py<PyAny>,
-    failure: &'a Failure,
     read: Read<V>,
 ) -> impl FnMut(&Zp64, &[Element]) -> PyResult<OracleValue<V>> + Clone + Send + 'a {
     move |field: &Zp64, point: &[Element]| {
-        Python::attach(|py| {
-            let lock = || failure.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(error) = &*lock() {
-                return Err(error.clone_ref(py));
-            }
-            let value = evaluate(py, black_box.bind(py), true, field, point, read);
-            if let Err(error) = &value {
-                lock().get_or_insert_with(|| error.clone_ref(py));
-            }
-            value
-        })
+        Python::attach(|py| evaluate(py, black_box.bind(py), true, field, point, read))
     }
-}
-
-/// The exception kept in `failure`, if any.
-fn take_failure(failure: Failure) -> Option<PyErr> {
-    failure.into_inner().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The `kind` of the ReconstructionError of `error`: the name of its variant
@@ -817,14 +798,9 @@ where
         result
     } else if threaded {
         let black_box = black_box.clone().unbind();
-        let failure = Failure::default();
-        let result = detach(py, || {
-            reconstructor.reconstruct(number_oracle(&black_box, &failure, function_value))
-        });
-        if let Some(error) = take_error(&progress_error).or(take_failure(failure)) {
-            return Err(error);
-        }
-        result
+        detach(py, || {
+            reconstructor.reconstruct(number_oracle(&black_box, function_value))
+        })
     } else {
         reconstructor.reconstruct_serial(|field, point| {
             evaluate(py, black_box, T::NUMBER, field, point, function_value)
@@ -906,14 +882,9 @@ where
         result
     } else if threaded {
         let black_box = black_box.clone().unbind();
-        let failure = Failure::default();
-        let result = detach(py, || {
-            reconstructor.reconstruct_multiple(number_oracle(&black_box, &failure, function_values))
-        });
-        if let Some(error) = take_error(&progress_error).or(take_failure(failure)) {
-            return Err(error);
-        }
-        result
+        detach(py, || {
+            reconstructor.reconstruct_multiple(number_oracle(&black_box, function_values))
+        })
     } else {
         reconstructor.reconstruct_multiple_serial(|field, point| {
             evaluate(py, black_box, T::NUMBER, field, point, function_values)
@@ -953,8 +924,11 @@ fn take_error(error: &ProgressError) -> Option<PyErr> {
 /// [`progress_dict`], with the results made Python objects by `wrap`, and
 /// stops the call with a truthy return value. An exception stops the call as
 /// well, and is kept in the slot, for the caller to raise when the call
-/// returns. The callable runs with the GIL, which the batched path takes
-/// again for it.
+/// returns. Once the callback has stopped the call, it returns `Break`
+/// without calling Python: the session of numbers reports once more after a
+/// stop, and that report must neither reach the callable nor replace the
+/// exception in the slot. The callable runs with the GIL, which the batched
+/// path takes again for it.
 ///
 /// With `check_signals`, the callback also stops the call for a signal,
 /// such as the KeyboardInterrupt of Ctrl-C, which it keeps in the slot: the
@@ -974,7 +948,11 @@ where
         return (reconstructor, error);
     }
     let slot = error.clone();
+    let mut stopped = false;
     let reconstructor = reconstructor.on_progress(move |info: &Progress<'_, T>| {
+        if stopped {
+            return ControlFlow::Break(());
+        }
         Python::attach(|py| {
             let signals = if check_signals {
                 py.check_signals()
@@ -988,13 +966,16 @@ where
                 None => Ok(false),
             });
             match stop {
-                Ok(false) => ControlFlow::Continue(()),
-                Ok(true) => ControlFlow::Break(()),
+                Ok(false) => return ControlFlow::Continue(()),
+                Ok(true) => {}
                 Err(exception) => {
-                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(exception);
-                    ControlFlow::Break(())
+                    slot.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert(exception);
                 }
             }
+            stopped = true;
+            ControlFlow::Break(())
         })
     });
     (reconstructor, error)
@@ -2664,16 +2645,15 @@ pub(crate) use finite_field_polynomial_reconstruct_multiple_doc;
 macro_rules! number_calls_doc {
     ($what:literal, $call:literal) => {
         concat!(
-            r#"The black box is called once per prime, at the consecutive primes above
-2^61, in increasing order, and never at an earlier prime again, so it can
-prepare its data for one prime at a time. Each value checks the candidate of
-the earlier primes, which is the result when it agrees; otherwise the value
-joins the Chinese remaindering of the earlier values, and rational number
-reconstruction gives the next candidate. So a number costs two calls when it
-is small, and about one more per 61 bits of `|numerator| * denominator`. The
-values at all primes must be the reductions of the same rationals: otherwise
-no candidate ever agrees, so set `max_primes` or `max_time` for a call that
-must end.
+            r#"The black box is called once per prime, at the consecutive primes above 2^61,
+and the reconstruction reads the values in increasing order of the primes.
+Each value checks the candidate of the earlier primes, which is the result
+when it agrees; otherwise the value joins the Chinese remaindering of the
+earlier values, and rational number reconstruction gives the next candidate.
+So a number costs two calls when it is small, and about one more per 61 bits
+of `|numerator| * denominator`. The values at all primes must be the
+reductions of the same rationals: otherwise no candidate ever agrees, so set
+`max_primes` or `max_time` for a call that must end.
 
 The primes are the same in every call, so the same black box gives the same
 calls and the same result. A wrong result needs a spurious candidate, and then
@@ -2682,18 +2662,21 @@ number, which is very unlikely; another call would repeat it, so check a
 result independently, where needed, against the black box at a prime below
 2^61.
 
-With `n_cores=1`, the black box is called on this thread, one call at a time.
-An exception other than `UnusablePrime` raised by the black box stops the
-reconstruction and is re-raised unchanged, and the black box is not called
-again; a return value of another type raises TypeError in the same way.
-Ctrl-C interrupts the reconstruction between two calls.
+With `n_cores=1`, the black box is called on this thread, one call at a time,
+in increasing order of the primes, and never at an earlier prime again, so it
+can prepare its data for one prime at a time. An exception other than
+`UnusablePrime` raised by the black box stops the reconstruction and is
+re-raised unchanged, and the black box is not called again; a return value of
+another type raises TypeError in the same way. Ctrl-C interrupts the
+reconstruction between two calls.
 
 With `n_cores` above 1, the black box is called at up to `n_cores` primes at
-once, each call on a worker thread of the reconstruction, so it must be
-thread safe. The calls overlap where the black box releases the GIL: while it
-waits for a process pool, while it runs Symbolica code that releases the GIL,
-or on a free-threaded build of Python. With a process pool, the function of
-the workers must be at the top level of a module, so that it can be pickled:
+once, each call on a worker thread of the reconstruction, so it must be thread
+safe, and the calls can start and finish in any order. The calls overlap where
+the black box releases the GIL: while it waits for a process pool, while it
+runs Symbolica code that releases the GIL, or on a free-threaded build of
+Python. With a process pool, the function of the workers must be at the top
+level of a module, so that it can be pickled:
 
     from concurrent.futures import ProcessPoolExecutor
 
@@ -2709,16 +2692,19 @@ the workers must be at the top level of a module, so that it can be pickled:
             r#"
 
 `lookahead` decides at which primes the black box is called before the
-reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
-changes the result or the error; the calls follow from them, and not from the
-timing of the threads. An exception raised by the black box ends the call as
-on one core, also at a prime that the reconstruction would not have read; the
-calls that run at that moment finish first, and the black box is not called
-again. Ctrl-C interrupts the reconstruction once the call that it waits for
-has returned. Worker processes that run only Python code or other programs
+reconstruction reads them (see below). The primes at which it is called follow
+from `n_cores`, `lookahead` and the values read, and not from the timing of
+the threads, and neither `n_cores` nor `lookahead` changes the result or the
+error. An exception raised by the black box, or a return value of another
+type, is an error of its prime, as on one core: the reconstruction raises it
+unchanged when it reads that prime, once the calls that it has started have
+returned, and ignores it at a prime that it does not read. So the black box
+can still be called at up to `n_cores - 1` primes after the prime of an
+exception. Ctrl-C interrupts the reconstruction once the call that it waits
+for has returned. Worker processes that run only Python code or other programs
 need no license; workers that call Symbolica themselves need one, since
-without a license Symbolica runs on one thread per user, across all
-processes, and `n_cores` is then capped at 1.
+without a license Symbolica runs on one thread per user, across all processes,
+and `n_cores` is then capped at 1.
 "#
         )
     };
@@ -2739,6 +2725,9 @@ max_time: float | None
 n_cores: int
     The largest number of primes at which the black box is called at once
     (default: 1), capped by the threads that the license allows. See above.
+    Each of these calls runs on a thread of its own, and unless `lookahead`
+    is "none" or `max_primes` is smaller, the black box is called at least
+    `n_cores` times, so keep it to the calls that can usefully run at once.
 lookahead: str
     At which primes the black box is called before the reconstruction reads
     them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -2795,8 +2784,9 @@ black_box: Callable[[int], int | None]
     the number is known, else 0) and `outputs` (1). A truthy return value
     stops the reconstruction, which then raises ReconstructionError unless
     the number is known. An exception raised by `progress` stops it as well,
-    and is re-raised unchanged. A `progress` that returns a falsy value
-    changes neither the result nor the calls of the black box.
+    and is re-raised unchanged. Once `progress` has stopped the
+    reconstruction, it is not called again. A `progress` that returns a
+    falsy value changes neither the result nor the calls of the black box.
 return_stats: bool
     Also return the statistics of the call (default: False).
 
@@ -2893,8 +2883,9 @@ black_box: Callable[[int], Sequence[int | None] | None]
     finished. A truthy return value stops the reconstruction: the numbers
     that have finished keep their results, and the others get a
     ReconstructionError. An exception raised by `progress` stops it as well,
-    and is re-raised unchanged. A `progress` that returns a falsy value
-    changes neither the results nor the calls of the black box.
+    and is re-raised unchanged. Once `progress` has stopped the
+    reconstruction, it is not called again. A `progress` that returns a
+    falsy value changes neither the results nor the calls of the black box.
 return_stats: bool
     Also return the statistics of the call and of each number (default:
     False).

@@ -1962,7 +1962,17 @@ class ReconstructionError(RuntimeError):
     black box or by `progress` is re-raised unchanged.
     """
 
-    kind: str | None
+    kind: Literal[
+        "probe_limit",
+        "attempt_limit",
+        "time_limit",
+        "prime_limit",
+        "degree_limit",
+        "no_values",
+        "not_a_polynomial",
+        "stopped",
+        "unusable_prime",
+    ] | None
     """
     The reason of the failure: "probe_limit", "attempt_limit", "time_limit",
     "prime_limit", "degree_limit", "no_values", "not_a_polynomial", "stopped"
@@ -2986,16 +2996,15 @@ class Expression:
         all, it raises `UnusablePrime`. Either way the reconstruction moves on to the
         next prime.
 
-        The black box is called once per prime, at the consecutive primes above
-        2^61, in increasing order, and never at an earlier prime again, so it can
-        prepare its data for one prime at a time. Each value checks the candidate of
-        the earlier primes, which is the result when it agrees; otherwise the value
-        joins the Chinese remaindering of the earlier values, and rational number
-        reconstruction gives the next candidate. So a number costs two calls when it
-        is small, and about one more per 61 bits of `|numerator| * denominator`. The
-        values at all primes must be the reductions of the same rationals: otherwise
-        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
-        must end.
+        The black box is called once per prime, at the consecutive primes above 2^61,
+        and the reconstruction reads the values in increasing order of the primes.
+        Each value checks the candidate of the earlier primes, which is the result
+        when it agrees; otherwise the value joins the Chinese remaindering of the
+        earlier values, and rational number reconstruction gives the next candidate.
+        So a number costs two calls when it is small, and about one more per 61 bits
+        of `|numerator| * denominator`. The values at all primes must be the
+        reductions of the same rationals: otherwise no candidate ever agrees, so set
+        `max_primes` or `max_time` for a call that must end.
 
         The primes are the same in every call, so the same black box gives the same
         calls and the same result. A wrong result needs a spurious candidate, and then
@@ -3004,18 +3013,21 @@ class Expression:
         result independently, where needed, against the black box at a prime below
         2^61.
 
-        With `n_cores=1`, the black box is called on this thread, one call at a time.
-        An exception other than `UnusablePrime` raised by the black box stops the
-        reconstruction and is re-raised unchanged, and the black box is not called
-        again; a return value of another type raises TypeError in the same way.
-        Ctrl-C interrupts the reconstruction between two calls.
+        With `n_cores=1`, the black box is called on this thread, one call at a time,
+        in increasing order of the primes, and never at an earlier prime again, so it
+        can prepare its data for one prime at a time. An exception other than
+        `UnusablePrime` raised by the black box stops the reconstruction and is
+        re-raised unchanged, and the black box is not called again; a return value of
+        another type raises TypeError in the same way. Ctrl-C interrupts the
+        reconstruction between two calls.
 
         With `n_cores` above 1, the black box is called at up to `n_cores` primes at
-        once, each call on a worker thread of the reconstruction, so it must be
-        thread safe. The calls overlap where the black box releases the GIL: while it
-        waits for a process pool, while it runs Symbolica code that releases the GIL,
-        or on a free-threaded build of Python. With a process pool, the function of
-        the workers must be at the top level of a module, so that it can be pickled:
+        once, each call on a worker thread of the reconstruction, so it must be thread
+        safe, and the calls can start and finish in any order. The calls overlap where
+        the black box releases the GIL: while it waits for a process pool, while it
+        runs Symbolica code that releases the GIL, or on a free-threaded build of
+        Python. With a process pool, the function of the workers must be at the top
+        level of a module, so that it can be pickled:
 
             from concurrent.futures import ProcessPoolExecutor
 
@@ -3027,16 +3039,19 @@ class Expression:
                     r = Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)
 
         `lookahead` decides at which primes the black box is called before the
-        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
-        changes the result or the error; the calls follow from them, and not from the
-        timing of the threads. An exception raised by the black box ends the call as
-        on one core, also at a prime that the reconstruction would not have read; the
-        calls that run at that moment finish first, and the black box is not called
-        again. Ctrl-C interrupts the reconstruction once the call that it waits for
-        has returned. Worker processes that run only Python code or other programs
+        reconstruction reads them (see below). The primes at which it is called follow
+        from `n_cores`, `lookahead` and the values read, and not from the timing of
+        the threads, and neither `n_cores` nor `lookahead` changes the result or the
+        error. An exception raised by the black box, or a return value of another
+        type, is an error of its prime, as on one core: the reconstruction raises it
+        unchanged when it reads that prime, once the calls that it has started have
+        returned, and ignores it at a prime that it does not read. So the black box
+        can still be called at up to `n_cores - 1` primes after the prime of an
+        exception. Ctrl-C interrupts the reconstruction once the call that it waits
+        for has returned. Worker processes that run only Python code or other programs
         need no license; workers that call Symbolica themselves need one, since
-        without a license Symbolica runs on one thread per user, across all
-        processes, and `n_cores` is then capped at 1.
+        without a license Symbolica runs on one thread per user, across all processes,
+        and `n_cores` is then capped at 1.
 
         Parameters
         ----------
@@ -3052,6 +3067,9 @@ class Expression:
         n_cores: int
             The largest number of primes at which the black box is called at once
             (default: 1), capped by the threads that the license allows. See above.
+            Each of these calls runs on a thread of its own, and unless `lookahead`
+            is "none" or `max_primes` is smaller, the black box is called at least
+            `n_cores` times, so keep it to the calls that can usefully run at once.
         lookahead: str
             At which primes the black box is called before the reconstruction reads
             them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -3073,8 +3091,9 @@ class Expression:
             the number is known, else 0) and `outputs` (1). A truthy return value
             stops the reconstruction, which then raises ReconstructionError unless
             the number is known. An exception raised by `progress` stops it as well,
-            and is re-raised unchanged. A `progress` that returns a falsy value
-            changes neither the result nor the calls of the black box.
+            and is re-raised unchanged. Once `progress` has stopped the
+            reconstruction, it is not called again. A `progress` that returns a
+            falsy value changes neither the result nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -3151,16 +3170,15 @@ class Expression:
         all, it raises `UnusablePrime`. Either way the reconstruction moves on to the
         next prime.
 
-        The black box is called once per prime, at the consecutive primes above
-        2^61, in increasing order, and never at an earlier prime again, so it can
-        prepare its data for one prime at a time. Each value checks the candidate of
-        the earlier primes, which is the result when it agrees; otherwise the value
-        joins the Chinese remaindering of the earlier values, and rational number
-        reconstruction gives the next candidate. So a number costs two calls when it
-        is small, and about one more per 61 bits of `|numerator| * denominator`. The
-        values at all primes must be the reductions of the same rationals: otherwise
-        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
-        must end.
+        The black box is called once per prime, at the consecutive primes above 2^61,
+        and the reconstruction reads the values in increasing order of the primes.
+        Each value checks the candidate of the earlier primes, which is the result
+        when it agrees; otherwise the value joins the Chinese remaindering of the
+        earlier values, and rational number reconstruction gives the next candidate.
+        So a number costs two calls when it is small, and about one more per 61 bits
+        of `|numerator| * denominator`. The values at all primes must be the
+        reductions of the same rationals: otherwise no candidate ever agrees, so set
+        `max_primes` or `max_time` for a call that must end.
 
         The primes are the same in every call, so the same black box gives the same
         calls and the same result. A wrong result needs a spurious candidate, and then
@@ -3169,18 +3187,21 @@ class Expression:
         result independently, where needed, against the black box at a prime below
         2^61.
 
-        With `n_cores=1`, the black box is called on this thread, one call at a time.
-        An exception other than `UnusablePrime` raised by the black box stops the
-        reconstruction and is re-raised unchanged, and the black box is not called
-        again; a return value of another type raises TypeError in the same way.
-        Ctrl-C interrupts the reconstruction between two calls.
+        With `n_cores=1`, the black box is called on this thread, one call at a time,
+        in increasing order of the primes, and never at an earlier prime again, so it
+        can prepare its data for one prime at a time. An exception other than
+        `UnusablePrime` raised by the black box stops the reconstruction and is
+        re-raised unchanged, and the black box is not called again; a return value of
+        another type raises TypeError in the same way. Ctrl-C interrupts the
+        reconstruction between two calls.
 
         With `n_cores` above 1, the black box is called at up to `n_cores` primes at
-        once, each call on a worker thread of the reconstruction, so it must be
-        thread safe. The calls overlap where the black box releases the GIL: while it
-        waits for a process pool, while it runs Symbolica code that releases the GIL,
-        or on a free-threaded build of Python. With a process pool, the function of
-        the workers must be at the top level of a module, so that it can be pickled:
+        once, each call on a worker thread of the reconstruction, so it must be thread
+        safe, and the calls can start and finish in any order. The calls overlap where
+        the black box releases the GIL: while it waits for a process pool, while it
+        runs Symbolica code that releases the GIL, or on a free-threaded build of
+        Python. With a process pool, the function of the workers must be at the top
+        level of a module, so that it can be pickled:
 
             from concurrent.futures import ProcessPoolExecutor
 
@@ -3192,16 +3213,19 @@ class Expression:
                     r = Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)
 
         `lookahead` decides at which primes the black box is called before the
-        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
-        changes the result or the error; the calls follow from them, and not from the
-        timing of the threads. An exception raised by the black box ends the call as
-        on one core, also at a prime that the reconstruction would not have read; the
-        calls that run at that moment finish first, and the black box is not called
-        again. Ctrl-C interrupts the reconstruction once the call that it waits for
-        has returned. Worker processes that run only Python code or other programs
+        reconstruction reads them (see below). The primes at which it is called follow
+        from `n_cores`, `lookahead` and the values read, and not from the timing of
+        the threads, and neither `n_cores` nor `lookahead` changes the result or the
+        error. An exception raised by the black box, or a return value of another
+        type, is an error of its prime, as on one core: the reconstruction raises it
+        unchanged when it reads that prime, once the calls that it has started have
+        returned, and ignores it at a prime that it does not read. So the black box
+        can still be called at up to `n_cores - 1` primes after the prime of an
+        exception. Ctrl-C interrupts the reconstruction once the call that it waits
+        for has returned. Worker processes that run only Python code or other programs
         need no license; workers that call Symbolica themselves need one, since
-        without a license Symbolica runs on one thread per user, across all
-        processes, and `n_cores` is then capped at 1.
+        without a license Symbolica runs on one thread per user, across all processes,
+        and `n_cores` is then capped at 1.
 
         Parameters
         ----------
@@ -3217,6 +3241,9 @@ class Expression:
         n_cores: int
             The largest number of primes at which the black box is called at once
             (default: 1), capped by the threads that the license allows. See above.
+            Each of these calls runs on a thread of its own, and unless `lookahead`
+            is "none" or `max_primes` is smaller, the black box is called at least
+            `n_cores` times, so keep it to the calls that can usefully run at once.
         lookahead: str
             At which primes the black box is called before the reconstruction reads
             them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -3238,8 +3265,9 @@ class Expression:
             the number is known, else 0) and `outputs` (1). A truthy return value
             stops the reconstruction, which then raises ReconstructionError unless
             the number is known. An exception raised by `progress` stops it as well,
-            and is re-raised unchanged. A `progress` that returns a falsy value
-            changes neither the result nor the calls of the black box.
+            and is re-raised unchanged. Once `progress` has stopped the
+            reconstruction, it is not called again. A `progress` that returns a
+            falsy value changes neither the result nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -3318,16 +3346,15 @@ class Expression:
         `output_stats`. A number that fails does not stop the others: its entry of
         the result is the ReconstructionError of its failure, which is not raised.
 
-        The black box is called once per prime, at the consecutive primes above
-        2^61, in increasing order, and never at an earlier prime again, so it can
-        prepare its data for one prime at a time. Each value checks the candidate of
-        the earlier primes, which is the result when it agrees; otherwise the value
-        joins the Chinese remaindering of the earlier values, and rational number
-        reconstruction gives the next candidate. So a number costs two calls when it
-        is small, and about one more per 61 bits of `|numerator| * denominator`. The
-        values at all primes must be the reductions of the same rationals: otherwise
-        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
-        must end.
+        The black box is called once per prime, at the consecutive primes above 2^61,
+        and the reconstruction reads the values in increasing order of the primes.
+        Each value checks the candidate of the earlier primes, which is the result
+        when it agrees; otherwise the value joins the Chinese remaindering of the
+        earlier values, and rational number reconstruction gives the next candidate.
+        So a number costs two calls when it is small, and about one more per 61 bits
+        of `|numerator| * denominator`. The values at all primes must be the
+        reductions of the same rationals: otherwise no candidate ever agrees, so set
+        `max_primes` or `max_time` for a call that must end.
 
         The primes are the same in every call, so the same black box gives the same
         calls and the same result. A wrong result needs a spurious candidate, and then
@@ -3336,18 +3363,21 @@ class Expression:
         result independently, where needed, against the black box at a prime below
         2^61.
 
-        With `n_cores=1`, the black box is called on this thread, one call at a time.
-        An exception other than `UnusablePrime` raised by the black box stops the
-        reconstruction and is re-raised unchanged, and the black box is not called
-        again; a return value of another type raises TypeError in the same way.
-        Ctrl-C interrupts the reconstruction between two calls.
+        With `n_cores=1`, the black box is called on this thread, one call at a time,
+        in increasing order of the primes, and never at an earlier prime again, so it
+        can prepare its data for one prime at a time. An exception other than
+        `UnusablePrime` raised by the black box stops the reconstruction and is
+        re-raised unchanged, and the black box is not called again; a return value of
+        another type raises TypeError in the same way. Ctrl-C interrupts the
+        reconstruction between two calls.
 
         With `n_cores` above 1, the black box is called at up to `n_cores` primes at
-        once, each call on a worker thread of the reconstruction, so it must be
-        thread safe. The calls overlap where the black box releases the GIL: while it
-        waits for a process pool, while it runs Symbolica code that releases the GIL,
-        or on a free-threaded build of Python. With a process pool, the function of
-        the workers must be at the top level of a module, so that it can be pickled:
+        once, each call on a worker thread of the reconstruction, so it must be thread
+        safe, and the calls can start and finish in any order. The calls overlap where
+        the black box releases the GIL: while it waits for a process pool, while it
+        runs Symbolica code that releases the GIL, or on a free-threaded build of
+        Python. With a process pool, the function of the workers must be at the top
+        level of a module, so that it can be pickled:
 
             from concurrent.futures import ProcessPoolExecutor
 
@@ -3359,16 +3389,19 @@ class Expression:
                     r = Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)
 
         `lookahead` decides at which primes the black box is called before the
-        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
-        changes the result or the error; the calls follow from them, and not from the
-        timing of the threads. An exception raised by the black box ends the call as
-        on one core, also at a prime that the reconstruction would not have read; the
-        calls that run at that moment finish first, and the black box is not called
-        again. Ctrl-C interrupts the reconstruction once the call that it waits for
-        has returned. Worker processes that run only Python code or other programs
+        reconstruction reads them (see below). The primes at which it is called follow
+        from `n_cores`, `lookahead` and the values read, and not from the timing of
+        the threads, and neither `n_cores` nor `lookahead` changes the result or the
+        error. An exception raised by the black box, or a return value of another
+        type, is an error of its prime, as on one core: the reconstruction raises it
+        unchanged when it reads that prime, once the calls that it has started have
+        returned, and ignores it at a prime that it does not read. So the black box
+        can still be called at up to `n_cores - 1` primes after the prime of an
+        exception. Ctrl-C interrupts the reconstruction once the call that it waits
+        for has returned. Worker processes that run only Python code or other programs
         need no license; workers that call Symbolica themselves need one, since
-        without a license Symbolica runs on one thread per user, across all
-        processes, and `n_cores` is then capped at 1.
+        without a license Symbolica runs on one thread per user, across all processes,
+        and `n_cores` is then capped at 1.
 
         Parameters
         ----------
@@ -3384,6 +3417,9 @@ class Expression:
         n_cores: int
             The largest number of primes at which the black box is called at once
             (default: 1), capped by the threads that the license allows. See above.
+            Each of these calls runs on a thread of its own, and unless `lookahead`
+            is "none" or `max_primes` is smaller, the black box is called at least
+            `n_cores` times, so keep it to the calls that can usefully run at once.
         lookahead: str
             At which primes the black box is called before the reconstruction reads
             them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -3408,8 +3444,9 @@ class Expression:
             finished. A truthy return value stops the reconstruction: the numbers
             that have finished keep their results, and the others get a
             ReconstructionError. An exception raised by `progress` stops it as well,
-            and is re-raised unchanged. A `progress` that returns a falsy value
-            changes neither the results nor the calls of the black box.
+            and is re-raised unchanged. Once `progress` has stopped the
+            reconstruction, it is not called again. A `progress` that returns a
+            falsy value changes neither the results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each number (default:
             False).
@@ -3486,16 +3523,15 @@ class Expression:
         `output_stats`. A number that fails does not stop the others: its entry of
         the result is the ReconstructionError of its failure, which is not raised.
 
-        The black box is called once per prime, at the consecutive primes above
-        2^61, in increasing order, and never at an earlier prime again, so it can
-        prepare its data for one prime at a time. Each value checks the candidate of
-        the earlier primes, which is the result when it agrees; otherwise the value
-        joins the Chinese remaindering of the earlier values, and rational number
-        reconstruction gives the next candidate. So a number costs two calls when it
-        is small, and about one more per 61 bits of `|numerator| * denominator`. The
-        values at all primes must be the reductions of the same rationals: otherwise
-        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
-        must end.
+        The black box is called once per prime, at the consecutive primes above 2^61,
+        and the reconstruction reads the values in increasing order of the primes.
+        Each value checks the candidate of the earlier primes, which is the result
+        when it agrees; otherwise the value joins the Chinese remaindering of the
+        earlier values, and rational number reconstruction gives the next candidate.
+        So a number costs two calls when it is small, and about one more per 61 bits
+        of `|numerator| * denominator`. The values at all primes must be the
+        reductions of the same rationals: otherwise no candidate ever agrees, so set
+        `max_primes` or `max_time` for a call that must end.
 
         The primes are the same in every call, so the same black box gives the same
         calls and the same result. A wrong result needs a spurious candidate, and then
@@ -3504,18 +3540,21 @@ class Expression:
         result independently, where needed, against the black box at a prime below
         2^61.
 
-        With `n_cores=1`, the black box is called on this thread, one call at a time.
-        An exception other than `UnusablePrime` raised by the black box stops the
-        reconstruction and is re-raised unchanged, and the black box is not called
-        again; a return value of another type raises TypeError in the same way.
-        Ctrl-C interrupts the reconstruction between two calls.
+        With `n_cores=1`, the black box is called on this thread, one call at a time,
+        in increasing order of the primes, and never at an earlier prime again, so it
+        can prepare its data for one prime at a time. An exception other than
+        `UnusablePrime` raised by the black box stops the reconstruction and is
+        re-raised unchanged, and the black box is not called again; a return value of
+        another type raises TypeError in the same way. Ctrl-C interrupts the
+        reconstruction between two calls.
 
         With `n_cores` above 1, the black box is called at up to `n_cores` primes at
-        once, each call on a worker thread of the reconstruction, so it must be
-        thread safe. The calls overlap where the black box releases the GIL: while it
-        waits for a process pool, while it runs Symbolica code that releases the GIL,
-        or on a free-threaded build of Python. With a process pool, the function of
-        the workers must be at the top level of a module, so that it can be pickled:
+        once, each call on a worker thread of the reconstruction, so it must be thread
+        safe, and the calls can start and finish in any order. The calls overlap where
+        the black box releases the GIL: while it waits for a process pool, while it
+        runs Symbolica code that releases the GIL, or on a free-threaded build of
+        Python. With a process pool, the function of the workers must be at the top
+        level of a module, so that it can be pickled:
 
             from concurrent.futures import ProcessPoolExecutor
 
@@ -3527,16 +3566,19 @@ class Expression:
                     r = Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)
 
         `lookahead` decides at which primes the black box is called before the
-        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
-        changes the result or the error; the calls follow from them, and not from the
-        timing of the threads. An exception raised by the black box ends the call as
-        on one core, also at a prime that the reconstruction would not have read; the
-        calls that run at that moment finish first, and the black box is not called
-        again. Ctrl-C interrupts the reconstruction once the call that it waits for
-        has returned. Worker processes that run only Python code or other programs
+        reconstruction reads them (see below). The primes at which it is called follow
+        from `n_cores`, `lookahead` and the values read, and not from the timing of
+        the threads, and neither `n_cores` nor `lookahead` changes the result or the
+        error. An exception raised by the black box, or a return value of another
+        type, is an error of its prime, as on one core: the reconstruction raises it
+        unchanged when it reads that prime, once the calls that it has started have
+        returned, and ignores it at a prime that it does not read. So the black box
+        can still be called at up to `n_cores - 1` primes after the prime of an
+        exception. Ctrl-C interrupts the reconstruction once the call that it waits
+        for has returned. Worker processes that run only Python code or other programs
         need no license; workers that call Symbolica themselves need one, since
-        without a license Symbolica runs on one thread per user, across all
-        processes, and `n_cores` is then capped at 1.
+        without a license Symbolica runs on one thread per user, across all processes,
+        and `n_cores` is then capped at 1.
 
         Parameters
         ----------
@@ -3552,6 +3594,9 @@ class Expression:
         n_cores: int
             The largest number of primes at which the black box is called at once
             (default: 1), capped by the threads that the license allows. See above.
+            Each of these calls runs on a thread of its own, and unless `lookahead`
+            is "none" or `max_primes` is smaller, the black box is called at least
+            `n_cores` times, so keep it to the calls that can usefully run at once.
         lookahead: str
             At which primes the black box is called before the reconstruction reads
             them, with `n_cores` above 1 (default: "certain"). For a call that reads
@@ -3576,8 +3621,9 @@ class Expression:
             finished. A truthy return value stops the reconstruction: the numbers
             that have finished keep their results, and the others get a
             ReconstructionError. An exception raised by `progress` stops it as well,
-            and is re-raised unchanged. A `progress` that returns a falsy value
-            changes neither the results nor the calls of the black box.
+            and is re-raised unchanged. Once `progress` has stopped the
+            reconstruction, it is not called again. A `progress` that returns a
+            falsy value changes neither the results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each number (default:
             False).
