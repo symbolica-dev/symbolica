@@ -242,6 +242,7 @@ impl ReconstructionStats {
         self.cache_hits += image.cache_hits;
         self.univariate_interpolations += image.univariate_interpolations;
         self.degree_interpolations += image.degree_interpolations;
+        self.ben_or_tiwari_interpolations += image.ben_or_tiwari_interpolations;
         self.separation_fallbacks += image.separation_fallbacks;
         self.linear_solves += image.linear_solves;
         self.bma_sequences += image.bma_sequences;
@@ -267,6 +268,7 @@ impl ReconstructionStats {
             cache_hits: _,
             univariate_interpolations: _,
             degree_interpolations: _,
+            ben_or_tiwari_interpolations: _,
             separation_fallbacks: _,
             linear_solves: _,
             bma_sequences: _,

@@ -1002,31 +1002,57 @@ impl Context<'_> {
 /// `map`, so they always describe the same line, and the position in the
 /// stream is kept, so that a check of the line can continue at samples that
 /// its interpolation did not read.
+///
+/// With [`Reconstructor::ben_or_tiwari_lines`], sample `i` is
+/// `start * ratio^i` instead, with `start` and `ratio` the first two elements
+/// of the stream, so that the samples of every line form a geometric
+/// sequence (see [`super::ben_or_tiwari::LineRace`]).
 pub(super) struct LineSamples<M> {
     map: M,
     key: Key,
     field: Zp64,
     /// The number of samples read so far.
     read: u64,
+    /// The `start` and `ratio` of geometric samples, and the next sample.
+    geometric: Option<(Element, Element, Element)>,
 }
 
 impl<M: Fn(Element) -> Vec<Element>> LineSamples<M> {
     /// The samples of the line `t -> map(t)` in the current epoch of `ctx`,
     /// from the first one.
     pub(super) fn new(ctx: &Context<'_>, map: M) -> Self {
+        let key = ctx.line_key(&map);
+        let geometric = ctx.settings.ben_or_tiwari_lines.then(|| {
+            let start = keyed_nonzero(&ctx.field, key, 0);
+            (start, keyed_nonzero(&ctx.field, key, 1), start)
+        });
         Self {
-            key: ctx.line_key(&map),
+            key,
             map,
             field: ctx.field.clone(),
             read: 0,
+            geometric,
         }
     }
 
-    /// The next sample `t`: a uniformly random nonzero field element.
+    /// The next sample `t`: a uniformly random nonzero field element, or the
+    /// next element of the geometric sequence.
     pub(super) fn next_t(&mut self) -> Element {
-        let t = keyed_nonzero(&self.field, self.key, self.read);
+        let t = if let Some((_, ratio, next)) = &mut self.geometric {
+            let t = *next;
+            self.field.mul_assign(next, &*ratio);
+            t
+        } else {
+            keyed_nonzero(&self.field, self.key, self.read)
+        };
         self.read += 1;
         t
+    }
+
+    /// The `start` and `ratio` of the samples `start * ratio^i`, when they
+    /// form a geometric sequence.
+    pub(super) fn geometric(&self) -> Option<(Element, Element)> {
+        self.geometric.map(|(start, ratio, _)| (start, ratio))
     }
 
     /// The point of the line at `t`.
@@ -1043,7 +1069,11 @@ impl<M: Fn(Element) -> Vec<Element>> LineSamples<M> {
     /// [`Self::next_t`] gives at that position, so that the samples a step
     /// will read can be named before it reads them.
     pub(super) fn point_at(&self, index: u64) -> Vec<Element> {
-        self.point(keyed_nonzero(&self.field, self.key, index))
+        self.point(if let Some((start, ratio, _)) = &self.geometric {
+            self.field.mul(start, &self.field.pow(ratio, index))
+        } else {
+            keyed_nonzero(&self.field, self.key, index)
+        })
     }
 }
 
@@ -1156,6 +1186,45 @@ mod tests {
                 let follows = matches!(hook, Hook::DegreeRow | Hook::SparseRow | Hook::LineSolve);
                 assert!(follows || announcing.contains(name), "{name}: {counts:?}");
             }
+        }
+    }
+
+    /// The same with the Ben-Or–Tiwari race on, on sparse functions whose
+    /// univariate steps it finishes early.
+    #[test]
+    fn the_ben_or_tiwari_race_announces_only_points_that_successful_work_reads() {
+        let _ = take_stranded();
+        let (prime, _, _) = SMOOTH_PRIMES.iter().find(|(p, _, _)| *p > 1 << 61).unwrap();
+        let field = Zp64::new(*prime);
+        let xyz = symbol!("x", "y", "z");
+        let int = |e: &str| parse!(e).to_polynomial::<_, u16>(&Z, xyz);
+        let modp = |e: &str| parse!(e).to_polynomial::<_, u16>(&field, xyz);
+        let mut wins = 0;
+        for (n, d) in [
+            ("x*y^30+2*y^3*z^27+5*z^31+x^2", "1"),
+            ("x^25*y+4*z^20+1", "x*y+z+3"),
+        ] {
+            let expected = Fraction::from_num_den(modp(n), modp(d), &field, true);
+            for method in [
+                ReconstructionMethod::Automatic,
+                ReconstructionMethod::HuMonagan,
+                ReconstructionMethod::CuytLee,
+                ReconstructionMethod::CuytLeePruned,
+                ReconstructionMethod::BalancedZippel,
+            ] {
+                let reconstructor = Reconstructor::<Fraction>::new(&field, xyz)
+                    .method(method)
+                    .ben_or_tiwari_race(true)
+                    .ben_or_tiwari_lines(true);
+                let (result, stats) = in_batches(reconstructor, &int(n), &int(d));
+                assert_eq!(result, Ok(expected.clone()), "{method:?}");
+                wins += stats.ben_or_tiwari_interpolations;
+            }
+        }
+        assert!(wins > 0);
+        let counts = take_stranded();
+        for (hook, _, in_success, _) in &counts {
+            assert_eq!(*in_success, 0, "{hook}: {counts:?}");
         }
     }
 }

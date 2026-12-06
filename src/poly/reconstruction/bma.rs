@@ -257,7 +257,7 @@ fn recovery_horizon(lower: usize, limit: usize) -> usize {
 /// recurrence of `terms` terms that predicted the last `stable` of them: one
 /// more sample, `2 * terms + checks` samples, since a recurrence never gets
 /// shorter, and `checks` predicted ones, since each sample adds at most one.
-fn recovery_bound(samples: usize, terms: usize, stable: usize, checks: usize) -> usize {
+pub(super) fn recovery_bound(samples: usize, terms: usize, stable: usize, checks: usize) -> usize {
     (samples + 1)
         .max(terms.saturating_mul(2).saturating_add(checks))
         .max(samples + checks.saturating_sub(stable))

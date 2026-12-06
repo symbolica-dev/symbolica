@@ -22,6 +22,7 @@
 use super::*;
 use super::{
     balanced::{distinct_nonzero, monomial_nodes},
+    ben_or_tiwari::{OnlineBm, Ratio, recover},
     context::{Context, DRAWS_PER_SAMPLE, Hook, LineSamples, univariate_coefficient},
     keys::Role,
 };
@@ -29,7 +30,10 @@ use crate::{
     domains::{Field, Ring, RingOps},
     tensors::matrix::Matrix,
 };
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+};
 
 impl Context<'_> {
     /// Cuyt–Lee, pruned if `prune`, after degree slices along every variable.
@@ -171,6 +175,11 @@ impl Context<'_> {
         let mut lines = HashMap::from([(base.clone(), first)]);
         let mut reconstructed = Vec::new();
         let announcing = self.announcing();
+        let race = self
+            .settings
+            .ben_or_tiwari_race
+            .then_some(self.settings.verification_points);
+        let mut wins = 0;
         // A line solve reads the first samples of its line, one per unknown.
         let unknowns = (num_powers.len() + den_powers.len()) as u64;
         for (side, degree) in [(0, nd), (1, dd)] {
@@ -186,6 +195,8 @@ impl Context<'_> {
                     &bounds[side],
                     0,
                     announcing,
+                    race,
+                    &mut wins,
                     |direction, need| {
                         if !lines.contains_key(direction) {
                             let mut line =
@@ -212,6 +223,7 @@ impl Context<'_> {
                         ))
                     },
                 )?;
+                self.stats.ben_or_tiwari_interpolations += mem::take(&mut wins);
                 let mut homogeneous = self.template.zero();
                 for m in &component {
                     let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
@@ -295,6 +307,11 @@ impl Context<'_> {
             )
         });
         let announcing = self.announcing();
+        let race = self
+            .settings
+            .ben_or_tiwari_race
+            .then_some(self.settings.verification_points);
+        let mut wins = 0;
         for (side, d) in components {
             let template = self.template.clone();
             let component = zippel(
@@ -304,6 +321,8 @@ impl Context<'_> {
                 &bounds[side],
                 self.settings.verification_points,
                 announcing,
+                race,
+                &mut wins,
                 |direction, need| {
                     if !lines.contains_key(direction) {
                         let mut line =
@@ -337,6 +356,7 @@ impl Context<'_> {
                     ))
                 },
             )?;
+            self.stats.ben_or_tiwari_interpolations += mem::take(&mut wins);
             for m in &component {
                 let sum: u32 = m.exponents.iter().skip(1).map(|e| *e as u32).sum();
                 if sum > d as u32 {
@@ -615,6 +635,13 @@ fn zippel_direction(
 /// When `announcing`, the directions that a step will certainly need are
 /// handed to `oracle` with [`Need::Announce`] before the step (see
 /// [`Context::announce`]).
+///
+/// With `race = Some(checks)`, Ben-Or–Tiwari interpolation with `checks`
+/// checks runs next to every Newton interpolation on the same samples, which
+/// are powers of the anchor (see [`super::ben_or_tiwari`]), and finishes a
+/// coefficient when it is ready before Newton interpolation; `wins` counts
+/// those coefficients.
+#[allow(clippy::too_many_arguments)]
 fn zippel(
     template: &Polynomial,
     anchors: &[Element],
@@ -622,6 +649,8 @@ fn zippel(
     bounds: &[u16],
     early_checks: usize,
     announcing: bool,
+    race: Option<usize>,
+    wins: &mut usize,
     mut oracle: impl FnMut(&[Element], Need) -> Result<Element>,
 ) -> Result<Polynomial> {
     let f = template.ring();
@@ -664,6 +693,17 @@ fn zippel(
         let mut solved = template.zero();
         let mut xs = Vec::new();
         let max_width = widths.iter().copied().max().unwrap();
+        // The Ben-Or–Tiwari race of each coefficient, dropped once it cannot
+        // finish before Newton interpolation: after `n` samples at step
+        // `n - 1`, with `2L + checks <= n`, so before step `widths[index]`.
+        let mut ratio = race.map(|_| Ratio::new(f, anchors[variable]));
+        let mut bms: Vec<Option<OnlineBm>> = match race {
+            Some(checks) => widths
+                .iter()
+                .map(|&width| (checks <= width).then(|| OnlineBm::new(f)))
+                .collect(),
+            None => Vec::new(),
+        };
         // The directions of each step announced so far: those of its rows
         // `1..=announced[step]`.
         let mut announced = if announcing {
@@ -678,13 +718,20 @@ fn zippel(
                 // with early checks the step at which its run of vanishing
                 // differences can first reach `early_checks`. Each step has
                 // one row per active coefficient.
+                // A race can first finish at the step of its recovery bound.
                 let last_steps: Vec<usize> = active
                     .iter()
                     .map(|&index| {
-                        if early_checks > 0 {
+                        let newton = if early_checks > 0 {
                             widths[index].min(j - 1 + early_checks - zero_runs[index])
                         } else {
                             widths[index]
+                        };
+                        match (race, bms.get(index)) {
+                            (Some(checks), Some(Some(bm))) => {
+                                newton.min(bm.len() + bm.needed(checks) - 1)
+                            }
+                            _ => newton,
                         }
                     })
                     .collect();
@@ -751,6 +798,34 @@ fn zippel(
                     ex[variable] = lower[index];
                     solved = solved + coefficient * &template.monomial(f.one(), ex);
                     finished[index] = true;
+                } else if let (Some(checks), Some(slot)) = (race, bms.get_mut(index))
+                    && let Some(bm) = slot
+                {
+                    // The samples are `g(x_0 a^j)` with `x_0 = a`, the anchor.
+                    bm.push(f, c);
+                    if 2 * bm.terms() + checks > widths[index] {
+                        *slot = None;
+                    } else if bm.ready(checks) {
+                        let ratio = ratio.as_mut().unwrap();
+                        let terms = recover(
+                            template,
+                            bm,
+                            ratio,
+                            &anchors[variable],
+                            widths[index] as u16,
+                        );
+                        if let Some(terms) = terms {
+                            let mut ex = exponents[index].clone();
+                            for (e, c) in terms {
+                                ex[variable] = lower[index] + e;
+                                solved.append_monomial(c, &ex);
+                            }
+                            finished[index] = true;
+                            *wins += 1;
+                        } else {
+                            *slot = None;
+                        }
+                    }
                 }
             }
             active.retain(|i| !finished[*i]);

@@ -729,6 +729,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         cache_hits,
         univariate_interpolations,
         degree_interpolations,
+        // The Ben-Or–Tiwari race is not available from Python.
+        ben_or_tiwari_interpolations: _,
         separation_fallbacks,
         linear_solves,
         bma_sequences,

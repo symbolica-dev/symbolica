@@ -8,6 +8,7 @@
 //!
 //! The samples along a line come from the stream keyed by the line (see
 //! [`Context::line_key`]), so all interpolations along one line share them.
+use super::ben_or_tiwari::LineRace;
 use super::context::{
     Context, DRAWS_PER_SAMPLE, Hook, LineSamples, evaluate, univariate_coefficient,
 };
@@ -109,6 +110,17 @@ impl Context<'_> {
             .settings
             .degree_race
             .then(|| DegreeRace::new(&dense, self.degree_bound as usize));
+        // On geometric samples (see `LineSamples`), Ben-Or–Tiwari for the
+        // function and its reciprocal.
+        let mut sparse_race = line.geometric().map(|geometric| {
+            LineRace::new(
+                &f,
+                geometric,
+                self.degree_bound,
+                self.settings.verification_points,
+                known,
+            )
+        });
         let samples = (self.degree_bound as usize)
             .saturating_add(self.settings.verification_points)
             .saturating_add(THIELE_EXTRA_SAMPLES)
@@ -134,6 +146,13 @@ impl Context<'_> {
                     .flatten()
                     .map(|race| race.needed(self.settings.verification_points))
                     .fold(checks_missing, usize::min);
+                // The known sample is not on the sequence of the race.
+                let needed = sparse_race
+                    .as_ref()
+                    .and_then(LineRace::needed)
+                    .map_or(needed, |race| {
+                        needed.min(race + usize::from(known.is_some()))
+                    });
                 // A candidate that agrees with a sample is almost surely the
                 // function: a wrong one agrees with a random sample with
                 // probability about its degree over the prime.
@@ -165,6 +184,7 @@ impl Context<'_> {
             // An already reconstructed slice supplies its intersection with
             // this row, so the first sample needs no oracle call.
             let sample = known.take();
+            let index = line.position();
             let t = if let Some((t, _)) = sample {
                 t
             } else {
@@ -206,8 +226,16 @@ impl Context<'_> {
                     true,
                 ));
             }
+            let sparse = if sample.is_none()
+                && let Some(race) = &mut sparse_race
+            {
+                race.add(&self.template, index, y)
+            } else {
+                None
+            };
             let dv = q.evaluate(&t);
-            if !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t) {
+            let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
+            if agrees {
                 checks += 1;
                 if checks == self.settings.verification_points {
                     return Ok(Fraction::from_num_den(
@@ -217,6 +245,21 @@ impl Context<'_> {
                         true,
                     ));
                 }
+            }
+            // Thiele interpolation wins a tie.
+            if let Some((terms, reciprocal)) = sparse {
+                self.stats.ben_or_tiwari_interpolations += 1;
+                let mut h = self.template.zero();
+                let mut ex = vec![0; h.nvars()];
+                for (e, c) in terms {
+                    ex[variable] = e;
+                    h.append_monomial(c, &ex);
+                }
+                let one = self.template.one();
+                let (numerator, denominator) = if reciprocal { (one, h) } else { (h, one) };
+                return Ok(Fraction::from_num_den(numerator, denominator, &f, true));
+            }
+            if agrees {
                 continue;
             }
             checks = 0;

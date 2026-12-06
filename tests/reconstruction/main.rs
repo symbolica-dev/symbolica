@@ -1,5 +1,6 @@
 //! Tests of black-box rational function and polynomial reconstruction
 //! (`symbolica::poly::reconstruction`).
+mod ben_or_tiwari;
 mod bma;
 mod common;
 mod hints;

@@ -1246,6 +1246,7 @@ use std::{
 
 mod automatic;
 mod balanced;
+mod ben_or_tiwari;
 mod black_box;
 mod bma;
 mod context;
@@ -3672,6 +3673,36 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Race Ben-Or–Tiwari sparse interpolation against Newton interpolation
+    /// in every univariate step of the Zippel interpolation of Cuyt–Lee
+    /// (default: false). Experimental.
+    ///
+    /// The samples of a step are powers of an anchor, so an online
+    /// Berlekamp–Massey algorithm on the same samples finds a coefficient
+    /// with `t` terms after about `2 t + verification_points` steps instead
+    /// of its degree plus one; Newton interpolation wins a tie. The sample
+    /// points are unchanged, so the switch only ever removes oracle calls.
+    #[doc(hidden)]
+    pub fn ben_or_tiwari_race(mut self, race: bool) -> Self {
+        self.settings.ben_or_tiwari_race = race;
+        self
+    }
+
+    /// Sample every line at a geometric sequence of points and race
+    /// Ben-Or–Tiwari sparse interpolation of the function and of its
+    /// reciprocal against every Thiele interpolation (default: false).
+    /// Experimental.
+    ///
+    /// A univariate slice that is a polynomial, or one over a polynomial,
+    /// with `t` terms is then found after about `2 t + verification_points`
+    /// samples, whatever its degree, instead of about twice its degree. The
+    /// switch changes the sample points of every line.
+    #[doc(hidden)]
+    pub fn ben_or_tiwari_lines(mut self, lines: bool) -> Self {
+        self.settings.ben_or_tiwari_lines = lines;
+        self
+    }
+
     /// Add a hint: a guess that `factor^power` divides the denominator of the
     /// function (default: no hints). Unlike the other setters, this one
     /// accumulates: every call adds a hint to those before, and the hints apply
@@ -4037,6 +4068,10 @@ struct Settings {
     /// reconstructor.
     deadline: Deadline,
     degree_race: bool,
+    /// See [`Reconstructor::ben_or_tiwari_race`].
+    ben_or_tiwari_race: bool,
+    /// See [`Reconstructor::ben_or_tiwari_lines`].
+    ben_or_tiwari_lines: bool,
     reuse_coefficients: bool,
     reuse_rational_factors: bool,
     reuse_row_support: bool,
@@ -4094,6 +4129,8 @@ impl Default for Settings {
             max_time: None,
             deadline: Deadline::default(),
             degree_race: false,
+            ben_or_tiwari_race: false,
+            ben_or_tiwari_lines: false,
             reuse_coefficients: true,
             reuse_rational_factors: true,
             reuse_row_support: true,
@@ -4421,6 +4458,10 @@ pub struct ReconstructionStats {
     pub univariate_interpolations: usize,
     /// Univariate rows interpolated at degrees learned from an earlier row.
     pub degree_interpolations: usize,
+    /// Univariate polynomials recovered by the Ben-Or–Tiwari race (see
+    /// `Reconstructor::ben_or_tiwari_race`) before the interpolation that
+    /// discovers their degree finished.
+    pub ben_or_tiwari_interpolations: usize,
     /// Rejected separation hypotheses, continued with ordinary balanced Zippel.
     pub separation_fallbacks: usize,
     /// Dense linear systems solved.

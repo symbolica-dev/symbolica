@@ -233,6 +233,8 @@ settings! {
     max_primes: usize,
     max_time: Duration,
     degree_race: bool,
+    ben_or_tiwari_race: bool,
+    ben_or_tiwari_lines: bool,
     reuse_coefficients: bool,
     reuse_rational_factors: bool,
     reuse_row_support: bool,
