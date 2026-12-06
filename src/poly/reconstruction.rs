@@ -388,8 +388,8 @@
 //! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`,
 //! `NotAPolynomial`, `ProbeLimit` or `AttemptLimit`) has it as its result and
 //! does not stop the others, and so has a function that a
-//! [progress callback](#progress-and-early-results) stopped (`Stopped`). An error of the whole call ends it for all
-//! functions, such as an oracle `Err` at a point that a function uses, a
+//! [progress callback](#progress-and-early-results) stopped (`Stopped`). An
+//! error of the whole call ends it for all functions, such as an oracle `Err` at a point that a function uses, a
 //! vector of another length, `UnusablePrime` over `Z_p` or the time limit.
 //!
 //! The points that a function uses and its result depend only on the settings,
@@ -1204,6 +1204,9 @@
 //!   hash of the seed, the prime, its role and the epoch;
 //! - `univariate.rs`: Thiele interpolation \[2, 7\], degree races, rows at learned
 //!   degrees and sparse rows;
+//! - `ben_or_tiwari.rs`: the Ben-Or–Tiwari race against the univariate
+//!   interpolations: an online Berlekamp–Massey, the exponents of the terms
+//!   and the recovery of sparse polynomials;
 //! - `balanced.rs`: balanced Zippel \[3\];
 //! - `cuyt_lee.rs`: Cuyt–Lee with Zippel interpolation \[1, 2, 8\];
 //! - `bma.rs`: `PolynomialBma` and `HuMonagan` \[4, 5\], and the alternation
@@ -3046,8 +3049,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// them (`DegreeLimit`, `NoValues`, `PrimeLimit`, `NotAPolynomial`,
     /// `ProbeLimit`, `AttemptLimit`, and `Stopped` for the functions that had
     /// not finished when the callback of [`on_progress`](Self::on_progress)
-    /// stopped the call). One function that fails does not stop the others. An oracle whose first vector is empty gives `Ok` with no
-    /// results, unless an output hint names a function. Such a call ends at
+    /// stopped the call). One function that fails does not stop the others.
+    /// An oracle whose first vector is empty gives `Ok` with no results, unless an output hint names a function. Such a call ends at
     /// its first value vector; with [`cores`](Self::cores) above one, how many
     /// points the other threads evaluated by then, and so
     /// [`stats`](Self::stats), depends on the timing.
@@ -4330,7 +4333,8 @@ impl<'a, T> Progress<'a, T> {
     /// work of the functions, over Q at the end of the phase. Over a prime
     /// field, a function that has not finished is not counted yet, except in
     /// the counters of the oracle calls (`probes`, `primes`, `used_primes`,
-    /// `unused_probes` and `batches`).
+    /// `unusable_primes`, `unused_probes` and `batches`) and the store hits in
+    /// `cache_hits`.
     pub fn stats(&self) -> &'a ReconstructionStats {
         self.stats
     }
@@ -4458,8 +4462,10 @@ pub struct ReconstructionStats {
     pub univariate_interpolations: usize,
     /// Univariate rows interpolated at degrees learned from an earlier row.
     pub degree_interpolations: usize,
-    /// Univariate polynomials recovered by the Ben-Or–Tiwari race (see
-    /// `Reconstructor::ben_or_tiwari_race`) before the interpolation that
+    /// Univariate polynomials, or reciprocals of polynomials on a line,
+    /// recovered by the Ben-Or–Tiwari race (see
+    /// `Reconstructor::ben_or_tiwari_race` and
+    /// `Reconstructor::ben_or_tiwari_lines`) before the interpolation that
     /// discovers their degree finished.
     pub ben_or_tiwari_interpolations: usize,
     /// Rejected separation hypotheses, continued with ordinary balanced Zippel.
