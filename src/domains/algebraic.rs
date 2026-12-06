@@ -107,29 +107,51 @@ pub trait GaloisField: Field + UniformlySampleableRing {
         coefficient: <Self::Base as SampleableRing>::SamplingPolicy,
     ) -> Self::SamplingPolicy;
 
-    /// Upgrade the field to `GF(p,new_pow)`.
+    /// Construct the field `GF(p,new_pow)`, which contains this field.
+    ///
+    /// Use [`Self::embedding_into`] to map elements between the two fields.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_pow` is not a multiple of [`Self::extension_degree`], since
+    /// `GF(p,new_pow)` then does not contain this field.
     fn upgrade(&self, new_pow: usize) -> AlgebraicExtension<Self::Base>
     where
         Self::Base: PolynomialGCD<u16>,
         <Self::Base as Set>::Element: Copy;
 
-    /// Embed `e` into `larger_field`.
+    /// Compute an embedding of this field into `larger_field`, a Galois field with the same
+    /// prime, such as one returned by [`Self::upgrade`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `larger_field` has a different prime or if its extension degree is not a
+    /// multiple of [`Self::extension_degree`].
+    fn embedding_into(
+        &self,
+        larger_field: &AlgebraicExtension<Self::Base>,
+    ) -> GaloisFieldEmbedding<Self::Base>
+    where
+        Self::Base: PolynomialGCD<u16>,
+        <Self::Base as Set>::Element: Copy;
+
+    /// Map `e` into the larger field of `embedding`.
     fn upgrade_element(
         &self,
         e: &Self::Element,
-        larger_field: &AlgebraicExtension<Self::Base>,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> <AlgebraicExtension<Self::Base> as Set>::Element;
 
-    /// Try to project `e` back into this field.
+    /// Map `e` from the larger field of `embedding` back into this field.
     ///
-    /// Returns `None` if its polynomial representation is not in the image of
-    /// [`Self::upgrade_element`].
+    /// Returns `None` if `e` is not in the image of [`Self::upgrade_element`].
     fn try_downgrade_element(
         &self,
         e: &<AlgebraicExtension<Self::Base> as Set>::Element,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> Option<Self::Element>;
 
-    /// Project `e` back into this field.
+    /// Map `e` from the larger field of `embedding` back into this field.
     ///
     /// # Panics
     ///
@@ -137,8 +159,153 @@ pub trait GaloisField: Field + UniformlySampleableRing {
     fn downgrade_element(
         &self,
         e: &<AlgebraicExtension<Self::Base> as Set>::Element,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> Self::Element {
-        self.try_downgrade_element(e).unwrap()
+        self.try_downgrade_element(e, embedding)
+            .expect("element is not in the image of the smaller field")
+    }
+}
+
+/// An embedding of a Galois field `GF(p,k)` into a larger Galois field `GF(p,m)`, where `k`
+/// divides `m`.
+///
+/// The smaller field is `F_p[t]/(f(t))`. The embedding maps `t` to a root of `f` in the
+/// larger field. Since the larger field is generally defined by a different polynomial,
+/// an element does not keep its polynomial representation.
+///
+/// Create it with [`GaloisField::embedding_into`].
+///
+/// # Examples
+///
+/// ```
+/// use symbolica::domains::algebraic::{AlgebraicExtension, GaloisField};
+/// use symbolica::prelude::*;
+///
+/// let field = AlgebraicExtension::galois_field(Zp::new(5), 2, symbol!("t").into());
+/// let larger = field.upgrade(4);
+/// let embedding = field.embedding_into(&larger);
+///
+/// let t = field.generator();
+/// let t_up = field.upgrade_element(&t, &embedding);
+/// // the image of t satisfies the defining polynomial of the smaller field
+/// let f_t = field.poly().map_coeff(|c| larger.constant(*c), larger.clone())
+///     .replace(0, &t_up);
+/// assert!(f_t.is_zero());
+/// assert_eq!(field.try_downgrade_element(&t_up, &embedding), Some(t));
+/// assert_eq!(field.try_downgrade_element(&larger.generator(), &embedding), None);
+/// ```
+#[derive(Clone)]
+pub struct GaloisFieldEmbedding<B: Ring> {
+    larger_field: AlgebraicExtension<B>,
+    /// The images of the power basis `1, t, ..., t^(k-1)` of the smaller field.
+    basis: Vec<AlgebraicNumber<B>>,
+    /// A `k x m` matrix that maps the coordinates of an element of the image to its
+    /// coordinates in the power basis of the smaller field.
+    left_inverse: Vec<Vec<B::Element>>,
+    /// An `(m-k) x m` matrix whose kernel is the image of the embedding.
+    annihilator: Vec<Vec<B::Element>>,
+}
+
+impl<B: Field> GaloisFieldEmbedding<B> {
+    /// Create the embedding that maps the power basis of the smaller field to `basis`.
+    fn from_basis(larger_field: &AlgebraicExtension<B>, basis: Vec<AlgebraicNumber<B>>) -> Self {
+        let field = larger_field.poly.ring();
+        let k = basis.len();
+        let m = larger_field.poly.degree(0) as usize;
+
+        // Row reduce [M | I], where column i of M holds the coordinates of basis[i]. The first
+        // k rows then give a left inverse of M and the other rows annihilate the image of M.
+        let mut rows: Vec<Vec<B::Element>> = (0..m)
+            .map(|j| {
+                let mut row = vec![field.zero(); k + m];
+                row[k + j] = field.one();
+                row
+            })
+            .collect();
+        for (i, b) in basis.iter().enumerate() {
+            for t in &b.poly {
+                rows[t.exponents.first().map_or(0, |e| *e as usize)][i] = t.coefficient.clone();
+            }
+        }
+
+        for i in 0..k {
+            let pivot = (i..m)
+                .find(|&r| !field.is_zero(&rows[r][i]))
+                .expect("the images of the basis of a field must be linearly independent");
+            rows.swap(i, pivot);
+            let inv = field.inv(&rows[i][i]);
+            for c in &mut rows[i] {
+                *c = field.mul(&*c, &inv);
+            }
+            let pivot_row = rows[i].clone();
+            for (r, row) in rows.iter_mut().enumerate() {
+                if r == i || field.is_zero(&row[i]) {
+                    continue;
+                }
+                let factor = row[i].clone();
+                for (c, p) in row.iter_mut().zip(&pivot_row) {
+                    field.sub_mul_assign(c, p, &factor);
+                }
+            }
+        }
+
+        let mut annihilator: Vec<_> = rows.iter().map(|r| r[k..].to_vec()).collect();
+        let left_inverse = annihilator.drain(..k).collect();
+
+        GaloisFieldEmbedding {
+            larger_field: larger_field.clone(),
+            basis,
+            left_inverse,
+            annihilator,
+        }
+    }
+
+    /// Return the larger field.
+    pub fn larger_field(&self) -> &AlgebraicExtension<B> {
+        &self.larger_field
+    }
+
+    /// Map the coordinates of an element of the smaller field in its power basis to the
+    /// larger field.
+    fn embed(&self, coefficients: &[B::Element]) -> AlgebraicNumber<B> {
+        let field = self.larger_field.poly.ring();
+        let mut poly = self.larger_field.poly.zero();
+        for (c, b) in coefficients.iter().zip(&self.basis) {
+            if !field.is_zero(c) {
+                poly = poly + b.poly.clone().mul_coeff(c.clone());
+            }
+        }
+        AlgebraicNumber { poly }
+    }
+
+    /// Return the coordinates in the power basis of the smaller field of `e`, or `None`
+    /// if `e` is not in the image of the embedding.
+    fn project(&self, e: &AlgebraicNumber<B>) -> Option<Vec<B::Element>> {
+        let field = self.larger_field.poly.ring();
+        if e.poly.ring() != field {
+            return None;
+        }
+
+        let m = self.larger_field.poly.degree(0) as usize;
+        let mut coordinates = vec![field.zero(); m];
+        for t in &e.poly {
+            *coordinates.get_mut(t.exponents.first().map_or(0, |e| *e as usize))? =
+                t.coefficient.clone();
+        }
+
+        let dot = |row: &Vec<B::Element>| {
+            let mut sum = field.zero();
+            for (r, c) in row.iter().zip(&coordinates) {
+                field.add_mul_assign(&mut sum, r, c);
+            }
+            sum
+        };
+
+        if self.annihilator.iter().any(|row| !field.is_zero(&dot(row))) {
+            return None;
+        }
+
+        Some(self.left_inverse.iter().map(dot).collect())
     }
 }
 
@@ -168,17 +335,33 @@ where
         AlgebraicExtension::galois_field(self.clone(), new_pow, PolyVariable::Temporary(0))
     }
 
+    fn embedding_into(
+        &self,
+        larger_field: &AlgebraicExtension<Self::Base>,
+    ) -> GaloisFieldEmbedding<Self::Base>
+    where
+        Self::Base: PolynomialGCD<u16>,
+        <Self::Base as Set>::Element: Copy,
+    {
+        assert!(
+            larger_field.poly.ring() == self,
+            "The larger field must be an extension of this prime field"
+        );
+        GaloisFieldEmbedding::from_basis(larger_field, vec![larger_field.one()])
+    }
+
     fn upgrade_element(
         &self,
         e: &Self::Element,
-        larger_field: &AlgebraicExtension<Self::Base>,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> <AlgebraicExtension<Self::Base> as Set>::Element {
-        larger_field.constant(e.clone())
+        embedding.larger_field.constant(e.clone())
     }
 
     fn try_downgrade_element(
         &self,
         e: &<AlgebraicExtension<Self::Base> as Set>::Element,
+        _embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> Option<Self::Element> {
         (e.poly.ring() == self && e.poly.is_constant()).then(|| e.poly.get_constant())
     }
@@ -474,6 +657,11 @@ where
         Self::Base: PolynomialGCD<u16>,
         <Self::Base as Set>::Element: Copy,
     {
+        let degree = self.extension_degree() as usize;
+        assert!(
+            new_pow % degree == 0,
+            "GF(p,{new_pow}) does not contain GF(p,{degree})"
+        );
         AlgebraicExtension::galois_field(
             self.poly.ring().clone(),
             new_pow,
@@ -481,26 +669,74 @@ where
         )
     }
 
+    fn embedding_into(
+        &self,
+        larger_field: &AlgebraicExtension<Self::Base>,
+    ) -> GaloisFieldEmbedding<Self::Base>
+    where
+        Self::Base: PolynomialGCD<u16>,
+        <Self::Base as Set>::Element: Copy,
+    {
+        let degree = self.extension_degree() as usize;
+        let larger_degree = larger_field.extension_degree() as usize;
+        assert!(
+            larger_field.poly.ring() == self.poly.ring() && larger_degree % degree == 0,
+            "GF(p,{larger_degree}) does not contain GF(p,{degree})"
+        );
+
+        // The generator of this field maps to a root of its defining polynomial f in the
+        // larger field. Since f is irreducible over F_p and its degree divides the degree of
+        // the larger field, f divides x^q-x with q the size of the larger field, so it splits
+        // into distinct linear factors. Check this first, as the root search would not end
+        // otherwise.
+        let f = self
+            .poly
+            .map_coeff(|c| larger_field.constant(c.clone()), larger_field.clone());
+        let x = f.one().mul_exp(&[1]);
+        assert!(
+            x.exp_mod_univariate(larger_field.size().unwrap(), &mut f.clone()) == x,
+            "The defining polynomial {} of the Galois field is not irreducible",
+            self.poly
+        );
+        let linear_factor = f.equal_degree_factorization(1).swap_remove(0);
+        let root = larger_field.neg(&linear_factor.get_constant());
+
+        let mut basis = vec![larger_field.one()];
+        for _ in 1..degree {
+            let next = larger_field.mul(basis.last().unwrap(), &root);
+            basis.push(next);
+        }
+        GaloisFieldEmbedding::from_basis(larger_field, basis)
+    }
+
     fn upgrade_element(
         &self,
         e: &Self::Element,
-        larger_field: &AlgebraicExtension<Self::Base>,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> <AlgebraicExtension<Self::Base> as Set>::Element {
-        larger_field.element_from_polynomial(e.poly.clone())
+        let mut coefficients = vec![self.poly.ring().zero(); self.extension_degree() as usize];
+        for t in &e.poly {
+            coefficients[t.exponents.first().map_or(0, |e| *e as usize)] = t.coefficient.clone();
+        }
+        embedding.embed(&coefficients)
     }
 
     fn try_downgrade_element(
         &self,
         e: &<AlgebraicExtension<Self::Base> as Set>::Element,
+        embedding: &GaloisFieldEmbedding<Self::Base>,
     ) -> Option<Self::Element> {
         if e.poly.ring() != self.poly.ring() {
             return None;
         }
-        if e.poly.is_constant() {
-            return Some(self.constant(e.poly.get_constant()));
+        let coefficients = embedding.project(e)?;
+        let mut poly = self.poly.zero();
+        for (i, c) in coefficients.into_iter().enumerate() {
+            if !self.poly.ring().is_zero(&c) {
+                poly.append_monomial(c, &[i as u16]);
+            }
         }
-        let projected = self.try_element_from_polynomial(e.poly.clone()).ok()?;
-        (projected.poly == e.poly).then_some(projected)
+        Some(AlgebraicNumber { poly })
     }
 }
 

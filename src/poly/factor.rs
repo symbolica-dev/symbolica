@@ -17,7 +17,7 @@ use crate::{
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, Set,
         UniformlySampleableRing,
-        algebraic::{AlgebraicExtension, GaloisField},
+        algebraic::{AlgebraicExtension, GaloisField, GaloisFieldEmbedding},
         finite_field::{
             FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldSamplingPolicy,
             FiniteFieldWorkspace, PrimeIteratorU64, ToFiniteField, Zp,
@@ -5857,6 +5857,7 @@ where
     fn try_recombine_galois_factors(
         &self,
         factors: Vec<MultivariatePolynomial<AlgebraicExtension<F::Base>, E, LexOrder>>,
+        embedding: &GaloisFieldEmbedding<F::Base>,
     ) -> Option<Vec<Self>> {
         let field = factors.first()?.ring().clone();
         let q = self.ring().size()?;
@@ -5920,7 +5921,7 @@ where
                 let coefficients = factor
                     .coefficients
                     .iter()
-                    .map(|coefficient| self.ring().try_downgrade_element(coefficient))
+                    .map(|coefficient| self.ring().try_downgrade_element(coefficient, embedding))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Self::from_parts(
                     coefficients,
@@ -5974,19 +5975,23 @@ where
             if self.ring().size() == Some(tried_points.len().into()) {
                 let field = self
                     .ring()
-                    .upgrade(self.ring().extension_degree().to_u64().unwrap() as usize + 1);
+                    .upgrade(2 * self.ring().extension_degree().to_u64().unwrap() as usize);
+                let embedding = self.ring().embedding_into(&field);
 
                 debug!(
                     "Upgrading to Galois field with exponent {}",
                     field.extension_degree()
                 );
 
-                let s_l = self.map_coeff(|c| self.ring().upgrade_element(c, &field), field.clone());
+                let s_l = self.map_coeff(
+                    |c| self.ring().upgrade_element(c, &embedding),
+                    field.clone(),
+                );
 
                 let facs = s_l.bivariate_factorization(main_var, interpolation_var);
 
                 return self
-                    .try_recombine_galois_factors(facs)
+                    .try_recombine_galois_factors(facs, &embedding)
                     .expect("Galois factors do not descend to the original field");
             }
 
@@ -6473,14 +6478,18 @@ where
                 // the field is too small, upgrade
                 let field = self
                     .ring()
-                    .upgrade(self.ring().extension_degree().to_u64().unwrap() as usize + 1);
+                    .upgrade(2 * self.ring().extension_degree().to_u64().unwrap() as usize);
+                let embedding = self.ring().embedding_into(&field);
 
                 debug!(
                     "Upgrading to Galois field with exponent {}",
                     field.extension_degree()
                 );
 
-                let s_l = self.map_coeff(|c| self.ring().upgrade_element(c, &field), field.clone());
+                let s_l = self.map_coeff(
+                    |c| self.ring().upgrade_element(c, &embedding),
+                    field.clone(),
+                );
 
                 let facs = s_l.multivariate_factorization(
                     order,
@@ -6489,7 +6498,7 @@ where
                 );
 
                 return self
-                    .try_recombine_galois_factors(facs)
+                    .try_recombine_galois_factors(facs, &embedding)
                     .expect("Galois factors do not descend to the original field");
             }
 
@@ -13100,7 +13109,7 @@ mod test {
         atom::AtomCore,
         domains::{
             Field, InternalOrdering, Ring, RingOps,
-            algebraic::AlgebraicExtension,
+            algebraic::{AlgebraicExtension, GaloisField},
             finite_field::{
                 FiniteField, FiniteFieldCore, FiniteFieldElement, PrimeIteratorU64, ToFiniteField,
                 Z2, Zp,
@@ -18045,7 +18054,9 @@ mod test {
         *last = last
             .clone()
             .mul_coeff(field.mul(&field.inv(&alpha), &field.constant(scalar)));
-        let actual = product.try_recombine_galois_factors(upgraded).unwrap();
+        let actual = product
+            .try_recombine_galois_factors(upgraded, &base.embedding_into(&field))
+            .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
             actual
@@ -18075,13 +18086,16 @@ mod test {
         );
         assert!(
             product
-                .try_recombine_galois_factors(vec![factors[0].clone()])
+                .try_recombine_galois_factors(
+                    vec![factors[0].clone()],
+                    &base.embedding_into(&field)
+                )
                 .is_none()
         );
         assert!(
             product
                 .mul_coeff(base.nth(2.into()))
-                .try_recombine_galois_factors(factors)
+                .try_recombine_galois_factors(factors, &base.embedding_into(&field))
                 .is_none()
         );
     }
