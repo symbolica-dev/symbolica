@@ -102,14 +102,21 @@ impl Context<'_> {
         let mut p = dense.zero();
         let mut q = dense.one();
         let mut checks = 0;
+        // The slices of a polynomial output are polynomials: only the rows
+        // with a constant denominator can win, and the reciprocal never.
+        let polynomial = self.settings.polynomial;
+        let max_degree = self.degree_bound as usize;
+        let race_bound = if polynomial {
+            0
+        } else {
+            RACE_MAX_DENOMINATOR_DEGREE.min(max_degree)
+        };
         let mut race = self
             .settings
             .degree_race
-            .then(|| DegreeRace::new(&dense, self.degree_bound as usize));
-        let mut reciprocal_race = self
-            .settings
-            .degree_race
-            .then(|| DegreeRace::new(&dense, self.degree_bound as usize));
+            .then(|| DegreeRace::new(&dense, max_degree, race_bound));
+        let mut reciprocal_race = (self.settings.degree_race && !polynomial)
+            .then(|| DegreeRace::new(&dense, max_degree, race_bound));
         // On geometric samples (see `LineSamples`), Ben-Or–Tiwari for the
         // function and its reciprocal.
         let mut sparse_race = line.geometric().map(|geometric| {
@@ -537,8 +544,8 @@ impl Context<'_> {
 /// After `m` samples, with `M = (x - x_1)...(x - x_m)` and `I` the
 /// interpolating polynomial of the samples, the candidates are rows `(r, t)`
 /// of the extended Euclidean algorithm on `M` and `I` (so `r = t I mod M`)
-/// with `deg t` at most `bound = min(RACE_MAX_DENOMINATOR_DEGREE,
-/// max_degree)` and `deg r > deg t + 1`. A candidate is checked at every
+/// with `deg t` at most `bound` (`min(RACE_MAX_DENOMINATOR_DEGREE,
+/// max_degree)`, or 0 for a polynomial output) and `deg r > deg t + 1`. A candidate is checked at every
 /// later sample and ends the race once it has agreed with `checks` of them:
 /// it wins when `deg r` is at most `max_degree`, and otherwise shows that
 /// the degree bound is too small ([`RaceOutcome::Overflow`]), with the same
@@ -621,12 +628,14 @@ enum RaceState {
 }
 
 impl DegreeRace {
-    fn new(template: &UnivariatePolynomial<Zp64>, max_degree: usize) -> Self {
+    /// A race for numerators up to `max_degree` and denominators up to
+    /// `bound`.
+    fn new(template: &UnivariatePolynomial<Zp64>, max_degree: usize, bound: usize) -> Self {
         Self {
             field: template.coefficient_ring().clone(),
             variable: template.variable.clone(),
             max_degree,
-            bound: RACE_MAX_DENOMINATOR_DEGREE.min(max_degree),
+            bound,
             nodes: Vec::new(),
             values: Vec::new(),
             newton: Vec::new(),
@@ -1229,16 +1238,18 @@ mod tests {
         samples: Vec<(Element, Element)>,
         candidates: Vec<(Poly, Poly, usize)>,
         max_degree: usize,
+        bound: usize,
     }
 
     impl Reference {
-        fn new(template: &Poly, max_degree: usize) -> Self {
+        fn new(template: &Poly, max_degree: usize, bound: usize) -> Self {
             Self {
                 interpolant: template.zero(),
                 modulus: template.one(),
                 samples: Vec::new(),
                 candidates: Vec::new(),
                 max_degree,
+                bound,
             }
         }
 
@@ -1282,7 +1293,7 @@ mod tests {
             self.samples.push((x, y));
             let (mut r0, mut r1) = (self.modulus.clone(), self.interpolant.clone());
             let (mut q0, mut q1) = (self.modulus.zero(), self.modulus.one());
-            while !r1.is_zero() && q1.degree() <= RACE_MAX_DENOMINATOR_DEGREE.min(self.max_degree) {
+            while !r1.is_zero() && q1.degree() <= self.bound {
                 if r1.degree() > q1.degree() + 1
                     && r1.degree() + q1.degree() < self.samples.len()
                     && !self
@@ -1341,13 +1352,35 @@ mod tests {
         samples: usize,
         value: impl Fn(Element) -> Option<Element>,
     ) -> Option<(usize, bool)> {
+        let bound = RACE_MAX_DENOMINATOR_DEGREE.min(max_degree);
+        compare_bounded(
+            f,
+            states,
+            stream,
+            (max_degree, bound),
+            checks,
+            samples,
+            value,
+        )
+    }
+
+    /// [`compare`] with the denominator degree bound `degrees.1`.
+    fn compare_bounded(
+        f: &Zp64,
+        states: &mut [usize; 3],
+        stream: &mut Stream,
+        (max_degree, bound): (usize, usize),
+        checks: usize,
+        samples: usize,
+        value: impl Fn(Element) -> Option<Element>,
+    ) -> Option<(usize, bool)> {
         let template = Poly::new(
             f,
             None,
             Arc::new(crate::poly::PolyVariable::from(crate::symbol!("x"))),
         );
-        let mut race = DegreeRace::new(&template, max_degree);
-        let mut reference = Reference::new(&template, max_degree);
+        let mut race = DegreeRace::new(&template, max_degree, bound);
+        let mut reference = Reference::new(&template, max_degree, bound);
         let mut seen = HashSet::new();
         let mut added = 0;
         for _ in 0..8 * samples {
@@ -1388,7 +1421,8 @@ mod tests {
                 assert_eq!(
                     race.needed(c),
                     reference.needed(c),
-                    "needed({c}) after {added} samples, max degree {max_degree}, checks {checks}"
+                    "needed({c}) after {added} samples, max degree {max_degree}, bound {bound}, \
+                     checks {checks}"
                 );
             }
         }
@@ -1525,5 +1559,59 @@ mod tests {
             }
         }
         assert!(states.iter().all(|&s| s > 250), "{states:?}");
+    }
+
+    /// Small denominator bounds, as for a polynomial output (bound 0), on
+    /// polynomials, rational functions and noise.
+    #[test]
+    fn degree_race_matches_explicit_algorithm_with_small_bounds() {
+        let mut states = [0; 3];
+        let (mut wins, mut overflows) = (0, 0);
+        for prime in [101, 1009, 2305843009213693951] {
+            let f = Zp64::new(prime);
+            let template = Poly::new(
+                &f,
+                None,
+                Arc::new(crate::poly::PolyVariable::from(crate::symbol!("x"))),
+            );
+            let mut stream = Stream(prime ^ 5);
+            for _ in 0..60 {
+                let numerator = (stream.next() % 40) as usize;
+                let denominator = [0, 0, 1, 2, 5][(stream.next() % 5) as usize];
+                let max_degree = [3, 16, 64][(stream.next() % 3) as usize];
+                let bound = [0, 0, 1, 2][(stream.next() % 4) as usize];
+                let checks = (stream.next() % 4) as usize;
+                let n = stream.poly(&template, numerator);
+                let d = stream.poly(&template, denominator);
+                let samples = (numerator + denominator + checks + 10).min(prime as usize / 2);
+                let degrees = (max_degree, bound);
+                let end = compare_bounded(
+                    &f,
+                    &mut states,
+                    &mut stream,
+                    degrees,
+                    checks,
+                    samples,
+                    rational(&f, n, d),
+                );
+                wins += usize::from(end.is_some_and(|(_, win)| win));
+                overflows += usize::from(end.is_some_and(|(_, win)| !win));
+                let mut noise = Stream(stream.next());
+                let values: Vec<_> = (0..1000).map(|_| noise.element(&f)).collect();
+                let index = |x: Element| (f.from_element(&x) % 1000) as usize;
+                compare_bounded(&f, &mut states, &mut stream, degrees, checks, 45, |x| {
+                    Some(values[index(x)])
+                });
+            }
+        }
+        assert!(
+            wins > 30 && overflows > 10,
+            "{wins} wins, {overflows} overflows"
+        );
+        // Rows that are not tight are rarer with few rows.
+        assert!(
+            states[0] > 1000 && states[1] > 20 && states[2] > 50,
+            "{states:?}"
+        );
     }
 }
