@@ -9825,7 +9825,7 @@ class Polynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -9984,8 +9984,8 @@ class Polynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -10139,7 +10139,7 @@ class Polynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10298,8 +10298,8 @@ class Polynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -10453,7 +10453,7 @@ class Polynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10736,7 +10736,7 @@ class Polynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -12587,7 +12587,7 @@ class FiniteFieldPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -12749,8 +12749,8 @@ class FiniteFieldPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -12905,7 +12905,7 @@ class FiniteFieldPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -13067,8 +13067,8 @@ class FiniteFieldPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -13223,7 +13223,7 @@ class FiniteFieldPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -13506,7 +13506,7 @@ class FiniteFieldPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -14135,7 +14135,7 @@ class RationalPolynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -14295,8 +14295,8 @@ class RationalPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -14467,7 +14467,7 @@ class RationalPolynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -14627,8 +14627,8 @@ class RationalPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -14799,7 +14799,7 @@ class RationalPolynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -15107,7 +15107,7 @@ class RationalPolynomial:
         max_attempts: int | None = None,
         max_primes: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -15786,7 +15786,7 @@ class FiniteFieldRationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -15949,8 +15949,8 @@ class FiniteFieldRationalPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -16114,7 +16114,7 @@ class FiniteFieldRationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -16277,8 +16277,8 @@ class FiniteFieldRationalPolynomial:
             reconstruction, so a long step can overrun it.
         degree_race: bool
             Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: False). This can save probes
-            when the two degrees differ a lot.
+            degree on every univariate slice (default: True). This saves probes
+            when the two degrees differ a lot, at the cost of some arithmetic.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -16442,7 +16442,7 @@ class FiniteFieldRationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -16742,7 +16742,7 @@ class FiniteFieldRationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         max_time: float | None = None,
-        degree_race: bool = False,
+        degree_race: bool = True,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,

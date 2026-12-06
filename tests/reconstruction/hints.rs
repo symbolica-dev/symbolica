@@ -140,7 +140,7 @@ fn automatic_probes_for_a_polynomial_with_hints() {
     let smooth = |p: &u64| SMOOTH_PRIMES.iter().any(|(q, _, _)| q == p);
     assert!(calls.keys().any(smooth), "{calls:?}");
     let (plain, _) = assert_reconstructs_over_q(&expected, &settings());
-    assert!(10 * stats.probes < plain.probes, "{stats:?}, {plain:?}");
+    assert!(8 * stats.probes < plain.probes, "{stats:?}, {plain:?}");
 }
 
 #[test]
