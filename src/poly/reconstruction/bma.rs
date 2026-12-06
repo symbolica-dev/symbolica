@@ -35,7 +35,6 @@ use crate::{
         rational_polynomial::FromNumeratorAndDenominator,
     },
     poly::{gcd::HuMonaganKroneckerMap, univariate::DenseFiniteFieldRootContext},
-    utils::resources,
 };
 use std::collections::VecDeque;
 
@@ -511,7 +510,7 @@ impl Context<'_> {
             // shift instead of silently feeding a gapped sequence to BMA.
             samples.push(self.probe(&point)?.ok_or(Error::Unlucky)?);
             if recovery_checkpoint(samples.len()) || samples.len() == limit {
-                resources::checkpoint()?;
+                self.settings.deadline.check()?;
                 match recover(&self.template, &samples, &geometry, &logs, checks) {
                     Recovery::Found(numerator) => {
                         self.stats.bma_sequences += 1;
@@ -769,7 +768,7 @@ impl Context<'_> {
             row.denominator = row.denominator.mul_coeff(scale);
             rows.push(row);
             if recovery_checkpoint(rows.len()) || rows.len() == row_limit {
-                resources::checkpoint()?;
+                self.settings.deadline.check()?;
                 let mut result = [self.template.zero(), self.template.zero()];
                 let mut complete = true;
                 for side in 0..2 {

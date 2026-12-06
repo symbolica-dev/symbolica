@@ -206,6 +206,15 @@ def test_limits_raise_reconstruction_error():
     assert len(black_box.calls) == 3
 
 
+def test_time_limit_raises_reconstruction_error():
+    # A limit of zero has passed before the first black-box call.
+    black_box = Recorder()
+    for batch in (False, True):
+        with pytest.raises(ReconstructionError, match="time limit"):
+            RationalPolynomial.reconstruct(black_box, [x, y], max_time=0.0, batch=batch)
+    assert black_box.calls == []
+
+
 def test_not_a_polynomial_raises_reconstruction_error():
     with pytest.raises(ReconstructionError, match="not a polynomial"):
         Polynomial.reconstruct(Recorder(), [x, y])

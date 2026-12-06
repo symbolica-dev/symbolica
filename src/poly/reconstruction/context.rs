@@ -668,8 +668,8 @@ impl Context<'_> {
     /// point that is not in the cache is a probe of this output, whether the
     /// session calls the oracle for it or reads it from the store of another
     /// output's call, and is checked against `max_probes` and the
-    /// `trial_probe_limit`. The resource budget is checked by the session
-    /// before each oracle call (see `session::Values::value`).
+    /// `trial_probe_limit`. The time limit is checked by the session before
+    /// each oracle call (see `session::Values::value`).
     pub(super) fn probe_raw(&mut self, point: &[Element]) -> Result<Option<Element>> {
         let point = self.original_point(point);
         if let Some(v) = self.cache.get(point.as_ref()) {
@@ -698,11 +698,11 @@ impl Context<'_> {
             .map(|ahead| mem::take(&mut ahead.queue))
             .unwrap_or_default();
         let v = self.black_box.value(&self.field, &point, &mut queue);
-        // A resource limit, a panic on another thread, or the failure of a
+        // The time limit, a panic on another thread, or the failure of a
         // lower output on another lane stops this output before the oracle
         // is called for it, so the point was not consumed; any other answer,
         // errors included, consumed it.
-        let consumed = !matches!(v, Err(Error::ResourceLimit(_) | Error::Stopped));
+        let consumed = !matches!(v, Err(Error::TimeLimit | Error::Stopped));
         if consumed {
             self.stats.probes = self.stats.probes.saturating_add(1);
         }
@@ -1078,11 +1078,7 @@ mod tests {
         num: &MultivariatePolynomial<IntegerRing, u16>,
         den: &MultivariatePolynomial<IntegerRing, u16>,
     ) -> (Result<T, ReconstructionError>, ReconstructionStats) {
-        let limits = ResourceLimits {
-            max_elapsed: Some(Duration::from_secs(60)),
-            ..Default::default()
-        };
-        reconstructor = reconstructor.resource_limits(limits);
+        reconstructor = reconstructor.max_time(Duration::from_secs(60));
         let result = reconstructor.reconstruct(BlackBox::batched(|batch| {
             let field = batch.field();
             let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {

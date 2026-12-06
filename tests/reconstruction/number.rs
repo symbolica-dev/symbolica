@@ -93,7 +93,7 @@ fn cores_and_lookahead_change_only_the_calls_ahead() {
         let mut reconstructor = Rational::reconstructor()
             .cores(cores)
             .lookahead(lookahead)
-            .resource_limits(safety_net());
+            .max_time(safety_net());
         let results = reconstructor.reconstruct_multiple(|field, _| {
             calls.add();
             values(field)
@@ -201,20 +201,17 @@ fn max_primes_and_max_probes_bound_the_calls() {
 }
 
 #[test]
-fn calls_running_at_a_resource_limit_count() {
-    // On 8 cores, a worker that meets the exhausted budget before its next
+fn calls_running_at_the_time_limit_count() {
+    // On 8 cores, a worker that finds the time limit passed before its next
     // call stops the call while other workers still run theirs: those
-    // complete and count. Uneven call times and budgets vary which worker
+    // complete and count. Uneven call times and limits vary which worker
     // meets it first.
     for run in 0..40u64 {
         let calls = Calls::new();
         let mut reconstructor = Rational::reconstructor()
             .cores(8)
             .lookahead(Lookahead::Speculative)
-            .resource_limits(ResourceLimits {
-                max_elapsed: Some(Duration::from_micros(3000 + run * 7919 % 11000)),
-                ..Default::default()
-            });
+            .max_time(Duration::from_micros(3000 + run * 7919 % 11000));
         let result = reconstructor.reconstruct(|field, _| {
             calls.add();
             let hash = (field.get_prime() ^ run.wrapping_mul(0x9e37_79b9_7f4a_7c15))
@@ -223,7 +220,7 @@ fn calls_running_at_a_resource_limit_count() {
             std::thread::sleep(Duration::from_micros(500 + hash % 10_800));
             modulo(&large(), field)
         });
-        assert!(matches!(result, Err(ReconstructionError::ResourceLimit(_))));
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
         assert_eq!(calls.get(), reconstructor.stats().probes, "run {run}");
     }
 }

@@ -21,7 +21,6 @@ use crate::{
         Batch, BlackBox, Lookahead, OracleValue, ReconstructionError, ReconstructionMethod,
         ReconstructionOutput, ReconstructionStats, Reconstructor,
     },
-    utils::resources::ResourceLimits,
 };
 
 /// Python exceptions raised by the reconstruction.
@@ -265,15 +264,12 @@ impl Settings {
             r = r.max_primes(bounded("max_primes", p, usize_max)?);
         }
         if let Some(seconds) = self.max_time {
-            let elapsed = Duration::try_from_secs_f64(seconds).map_err(|_| {
+            let limit = Duration::try_from_secs_f64(seconds).map_err(|_| {
                 exceptions::PyValueError::new_err(format!(
                     "max_time must be a non-negative number of seconds, not {seconds}"
                 ))
             })?;
-            r = r.resource_limits(ResourceLimits {
-                max_elapsed: Some(elapsed),
-                ..Default::default()
-            });
+            r = r.max_time(limit);
         }
         for hint in self.denominator_hints.unwrap_or_default() {
             let (factor, power) = hint.into_factor()?;
@@ -483,9 +479,6 @@ fn into_py_error<E>(error: ReconstructionError<E>, oracle: impl FnOnce(E) -> PyE
             "the black box raised UnusablePrime, but a reconstruction over a finite field \
              has no other prime",
         ),
-        ReconstructionError::ResourceLimit(ref limit) => {
-            errors::ReconstructionError::new_err(format!("{error}: {limit}"))
-        }
         _ => errors::ReconstructionError::new_err(error.to_string()),
     }
 }
@@ -1156,7 +1149,7 @@ max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
 max_time: float | None
-    A time budget in seconds for the whole call (default: none). It is
+    A time limit in seconds for the whole call (default: none). It is
     checked between black-box calls and between the steps of the
     reconstruction, so a long step can overrun it.
 degree_race: bool
@@ -1306,7 +1299,7 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts (default: no limit).
 max_time: float | None
-    A time budget in seconds for the whole call (default: none). It is
+    A time limit in seconds for the whole call (default: none). It is
     checked between black-box calls and between the steps of the
     reconstruction, so a long step can overrun it.
 degree_race: bool
@@ -1446,7 +1439,7 @@ max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
 max_time: float | None
-    A time budget in seconds for the whole call (default: none). It is
+    A time limit in seconds for the whole call (default: none). It is
     checked between black-box calls and between the steps of the
     reconstruction, so a long step can overrun it.
 degree_race: bool
@@ -1579,7 +1572,7 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts (default: no limit).
 max_time: float | None
-    A time budget in seconds for the whole call (default: none). It is
+    A time limit in seconds for the whole call (default: none). It is
     checked between black-box calls and between the steps of the
     reconstruction, so a long step can overrun it.
 degree_race: bool
@@ -1685,7 +1678,7 @@ max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
 max_time: float | None
-    A time budget in seconds for the whole call (default: none), as for
+    A time limit in seconds for the whole call (default: none), as for
     `reconstruct`.
 denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
     Known or suspected factors of the denominators of all functions, as for
@@ -1800,7 +1793,7 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts of each function (default: no limit).
 max_time: float | None
-    A time budget in seconds for the whole call (default: none), as for
+    A time limit in seconds for the whole call (default: none), as for
     `reconstruct`.
 denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
     Known or suspected factors of the denominators of all functions, as for
@@ -1915,7 +1908,7 @@ max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
 max_time: float | None
-    A time budget in seconds for the whole call (default: none), as for
+    A time limit in seconds for the whole call (default: none), as for
     `reconstruct`.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(multiple),
@@ -2009,7 +2002,7 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts of each polynomial (default: no limit).
 max_time: float | None
-    A time budget in seconds for the whole call (default: none), as for
+    A time limit in seconds for the whole call (default: none), as for
     `reconstruct`.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(multiple),

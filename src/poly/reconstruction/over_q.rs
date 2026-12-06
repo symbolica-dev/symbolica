@@ -98,8 +98,8 @@
 //! # Errors
 //!
 //! An oracle error, an inconsistent number of outputs, an empty first value
-//! vector, an output hint for an output beyond the first value vector, or a
-//! resource limit ends the whole session at once (see `Error::ends_session`):
+//! vector, an output hint for an output beyond the first value vector, or the
+//! time limit ends the whole session at once (see `Error::ends_session`):
 //! the oracle is not called again. When the outputs of a phase run on several
 //! lanes, the session reports the error of the lowest output that meets one,
 //! as when they run in turn (see `run_phase`). Every other failure concerns one output,
@@ -109,7 +109,7 @@
 //! # Termination
 //!
 //! The lifting ends with the result, a fatal error, `ProbeLimit` (the budget
-//! is shared by all primes and the checks), a resource limit, or `PrimeLimit`:
+//! is shared by all primes and the checks), the time limit, or `PrimeLimit`:
 //! `max_primes` reached, the smooth primes exhausted, or too many consecutive
 //! failed images or undecided checks. An oracle whose images at different
 //! primes are not reductions of one function over Q never gives a stable
@@ -125,10 +125,7 @@ use super::driver::{add_announced_outputs, run_phase};
 use super::hints::OutputHints;
 use super::session::{Outcome, OutputValues, Values};
 use super::*;
-use crate::{
-    domains::{finite_field::PrimeIteratorU64, integer::IntegerRing},
-    utils::resources,
-};
+use crate::domains::{finite_field::PrimeIteratorU64, integer::IntegerRing};
 use lifting::{History, Lifting};
 use std::collections::HashSet;
 
@@ -143,10 +140,10 @@ const IMAGE_PRIME_START: u64 = 1 << 61;
 /// Candidates are verified modulo primes above this bound.
 const VERIFICATION_PRIME_START: u64 = 1 << 62;
 
-/// Lift the images of the outputs of the oracle `values` to functions over Q,
-/// within the resource scope of the call. The settings have been validated;
-/// they choose the primes, every output has them (see `Settings::for_hints`),
-/// and its own hints from `hints`, by which its values are scaled.
+/// Lift the images of the outputs of the oracle `values` to functions over Q.
+/// The settings have been validated; they choose the primes, every output has
+/// them (see `Settings::for_hints`), and its own hints from `hints`, by which
+/// its values are scaled.
 pub(super) fn reconstruct(
     variables: Arc<Vec<PolyVariable>>,
     values: &mut dyn Values,
@@ -330,7 +327,7 @@ impl<'s> Rounds<'s> {
     ) -> Result<()> {
         let mut history = History::default();
         while outputs.iter().any(Lifting::is_running) {
-            resources::checkpoint()?;
+            self.settings.deadline.check()?;
             if values.outputs().is_none() {
                 history = outputs[0].history();
             }

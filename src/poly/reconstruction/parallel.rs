@@ -23,8 +23,10 @@
 //! are started when points wait and no idle worker can take them, so a call
 //! with few points starts few threads. The lanes of a phase start once the
 //! number of outputs is known, and end with the phase. Every thread runs
-//! inside the caller's resource budget and library unlock, which it
-//! inherits, on a stack of at least [`WORKER_STACK`] (see [`Inherited`]).
+//! with the caller's library unlock, which it inherits, on a stack of at
+//! least [`WORKER_STACK`] (see [`Inherited`]). A worker checks the deadline
+//! of the call before each call of the oracle; a lane checks it in the steps
+//! of its reconstruction, through the settings.
 //!
 //! The threads share `threads` permits to compute: a worker holds one while
 //! it calls the oracle, and a lane holds one while it reconstructs, except
@@ -53,8 +55,8 @@
 //! points that wait are dropped, so no new call starts; on several lanes the
 //! outputs above the failed one stop, and the points that only they asked
 //! for are dropped (see [`Store::fail_from`]). A worker that finds the
-//! resource budget exhausted before a call, a lane whose output meets a
-//! resource limit, or a thread that panics stops the session: every request
+//! deadline passed before a call, a lane whose output meets the time limit,
+//! or a thread that panics stops the session: every request
 //! fails from then on, the workers that are running finish their call and
 //! exit, and a panic is raised again on the calling thread once every thread
 //! has stopped. If the reconstruction itself panics on the calling thread
@@ -64,7 +66,7 @@ use super::context::{self, StrandedCounts};
 use super::session::{OracleLog, Values};
 use super::store::{Answer, Store};
 use super::*;
-use crate::{license::InheritedLibraryUnlock, utils::resources::ResourceBudget};
+use crate::license::InheritedLibraryUnlock;
 use std::{
     any::Any,
     cell::Cell,
@@ -130,11 +132,10 @@ fn spin_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// What the threads of a session, workers and lanes, inherit from the
-/// calling thread: its resource budget and library unlock, a stack of at
-/// least [`WORKER_STACK`], and the counts of points announced in vain of
-/// debug builds (see the tests of `context.rs`), which they hand back.
+/// calling thread: its library unlock, a stack of at least
+/// [`WORKER_STACK`], and the counts of points announced in vain of debug
+/// builds (see the tests of `context.rs`), which they hand back.
 pub(super) struct Inherited {
-    budget: ResourceBudget,
     unlock: InheritedLibraryUnlock,
     stack: usize,
     /// The counts that the threads that have ended hand back.
@@ -142,11 +143,9 @@ pub(super) struct Inherited {
 }
 
 impl Inherited {
-    /// What the threads inherit from the calling thread, which runs in the
-    /// resource budget of the session.
+    /// What the threads inherit from the calling thread.
     pub(super) fn capture() -> Self {
         Self {
-            budget: ResourceBudget::capture_current(),
             unlock: InheritedLibraryUnlock::capture(),
             stack: worker_stack(),
             stranded: Mutex::new(None),
@@ -170,14 +169,12 @@ impl Inherited {
             .expect("cannot start a thread of the reconstruction");
     }
 
-    /// Run `work` on a thread of the session, in the inherited budget and
-    /// unlock, and return its result or its panic, which the caller raises
-    /// again on the calling thread once every thread has stopped.
+    /// Run `work` on a thread of the session, in the inherited unlock, and
+    /// return its result or its panic, which the caller raises again on the
+    /// calling thread once every thread has stopped.
     pub(super) fn run<R>(&self, work: impl FnOnce() -> R) -> std::thread::Result<R> {
         let _unlock = self.unlock.activate();
-        let outcome = self
-            .budget
-            .run_captured(|| panic::catch_unwind(AssertUnwindSafe(work)));
+        let outcome = panic::catch_unwind(AssertUnwindSafe(work));
         let counts = context::take_stranded_counts();
         let mut stranded = self.stranded.lock().unwrap_or_else(PoisonError::into_inner);
         match stranded.as_mut() {
@@ -209,9 +206,9 @@ impl Inherited {
 
 /// What ends a session early, from a thread.
 enum Stop {
-    /// A worker found the resource budget exhausted before a call, or a lane
-    /// within its reconstruction.
-    Limit(ResourceLimitError),
+    /// A worker found the deadline passed before a call, or a lane within
+    /// its reconstruction.
+    TimeLimit,
     /// A thread panicked: the panic is raised again on the calling thread.
     Panic(Box<dyn Any + Send>),
 }
@@ -262,7 +259,7 @@ impl State {
     /// The error of a request once the session has stopped.
     fn stopped(&self) -> Option<Error> {
         match self.stop.as_ref()? {
-            Stop::Limit(error) => Some(Error::ResourceLimit(error.clone())),
+            Stop::TimeLimit => Some(Error::TimeLimit),
             Stop::Panic(_) => Some(Error::Stopped),
         }
     }
@@ -364,6 +361,8 @@ struct Pool<F, V, E> {
     threads: usize,
     /// The lanes of a phase: `threads`, or one for a session of one output.
     lanes: usize,
+    /// Checked by the workers before each call.
+    deadline: Deadline,
     inherited: Inherited,
 }
 
@@ -380,9 +379,9 @@ pub(super) struct Finished<E> {
 /// `store`, while up to `threads` (at least two) worker threads evaluate
 /// them with clones of `oracle`, whose values `answer` turns into answers.
 /// The outputs of each phase run on up to `lanes` lanes, this thread and
-/// threads started for the phase (see `run_phase`). Call within the
-/// resource budget of the session, which the threads inherit. Returns the
-/// result of `session` and the work of the oracle.
+/// threads started for the phase (see `run_phase`). The workers check
+/// `deadline` before each call. Returns the result of `session` and the work
+/// of the oracle.
 ///
 /// # Panics
 ///
@@ -394,6 +393,7 @@ pub(super) fn run<F, V, E, R>(
     threads: usize,
     lanes: usize,
     store: Store,
+    deadline: Deadline,
     answer: fn(V) -> std::result::Result<Answer, E>,
     session: impl FnOnce(&mut dyn Values) -> R,
 ) -> (R, Finished<E>)
@@ -431,6 +431,7 @@ where
         errors: Mutex::new(Vec::new()),
         threads,
         lanes,
+        deadline,
         inherited: Inherited::capture(),
     };
     let result = std::thread::scope(|scope| {
@@ -490,7 +491,7 @@ where
     }
 
     /// Stop the session with `stop`, unless it has stopped already, and wake
-    /// every thread. A panic replaces a resource limit: it is a bug, which
+    /// every thread. A panic replaces the time limit: it is a bug, which
     /// must surface.
     fn stop(&self, state: &mut State, stop: Stop) {
         if !matches!(state.stop, Some(Stop::Panic(_))) {
@@ -562,8 +563,8 @@ where
         errors.len() - 1
     }
 
-    /// The body of a worker thread, in the caller's library unlock and
-    /// resource budget. A panic, of the oracle or of this code, stops the
+    /// The body of a worker thread, in the caller's library unlock. A panic,
+    /// of the oracle or of this code, stops the
     /// session; the worker gives up its claim, so that no lane waits for
     /// it, and its permit.
     fn work(&self) {
@@ -613,8 +614,11 @@ where
                 self.work.notify_one();
             }
 
-            // The budget is checked before every call, as on one thread.
-            let call = resources::checkpoint().map(|()| self.call(&mut oracle, &field, &point));
+            // The deadline is checked before every call, as on one thread.
+            let call = self
+                .deadline
+                .check()
+                .map(|()| self.call(&mut oracle, &field, &point));
 
             state = self.lock();
             state.claimed -= 1;
@@ -622,10 +626,10 @@ where
             let answer = match call {
                 // A worker that cannot call stops the session; the point is
                 // left claimed, since no output can use it any more.
-                Err(limit) => {
+                Err(_) => {
                     held.permit = false;
                     self.give_permit(&mut state);
-                    self.stop(&mut state, Stop::Limit(limit));
+                    self.stop(&mut state, Stop::TimeLimit);
                     return;
                 }
                 Ok(answer) => answer,
@@ -1064,8 +1068,8 @@ where
 
     fn failed(&mut self, output: usize, error: &Error) {
         let mut state = self.pool.lock();
-        if let Error::ResourceLimit(limit) = error {
-            self.pool.stop(&mut state, Stop::Limit(limit.clone()));
+        if *error == Error::TimeLimit {
+            self.pool.stop(&mut state, Stop::TimeLimit);
             return;
         }
         state.store.fail_from(output);

@@ -526,9 +526,13 @@ impl Store {
 }
 
 /// Evaluate every waiting point of `store` in one batch of `oracle`, in the
-/// order of their keys.
-fn evaluate(store: &mut Store, oracle: &mut impl FnMut(&Batch<'_>) -> Vec<Answer>) -> Result<()> {
-    resources::checkpoint()?;
+/// order of their keys, unless `deadline` has passed.
+fn evaluate(
+    store: &mut Store,
+    oracle: &mut impl FnMut(&Batch<'_>) -> Vec<Answer>,
+    deadline: Deadline,
+) -> Result<()> {
+    deadline.check()?;
     let field = store.field().expect("points wait only at a prime").clone();
     let (points, priorities) = store.claim_all();
     let variables = points.first().map_or(0, |point| point.len());
@@ -602,6 +606,8 @@ pub(super) struct BatchedOracle<F> {
     /// The functions of a phase that may run at once: one, or the licensed
     /// cores of a call of several outputs.
     lanes: usize,
+    /// Checked before each batch.
+    deadline: Deadline,
 }
 
 impl<F> BatchedOracle<F>
@@ -609,12 +615,14 @@ where
     F: FnMut(&Batch<'_>) -> Vec<Answer>,
 {
     /// `store` in front of `oracle`, which turns the values of the caller's
-    /// batched oracle into [`Answer`]s, for phases on up to `lanes` lanes.
-    pub(super) fn new(oracle: F, store: Store, lanes: usize) -> Self {
+    /// batched oracle into [`Answer`]s, for phases on up to `lanes` lanes of
+    /// a call that ends at `deadline`.
+    pub(super) fn new(oracle: F, store: Store, lanes: usize, deadline: Deadline) -> Self {
         Self {
             oracle,
             store,
             lanes,
+            deadline,
         }
     }
 
@@ -661,11 +669,13 @@ where
             if state.stop.is_none() {
                 debug_assert!(state.store.waiting(), "a lane waits for a point");
                 let oracle = &mut self.oracle;
-                let evaluated =
-                    panic::catch_unwind(AssertUnwindSafe(|| evaluate(&mut state.store, oracle)));
+                let deadline = self.deadline;
+                let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
+                    evaluate(&mut state.store, oracle, deadline)
+                }));
                 match evaluated {
                     Ok(Ok(())) => {}
-                    // A resource limit before the batch, or a batch without
+                    // The time limit before the batch, or a batch without
                     // its values: every lane that waits fails with it.
                     Ok(Err(error)) => state.stop = Some(error),
                     Err(payload) => {
@@ -700,8 +710,8 @@ where
             self.store.begin_prime(field);
         }
         if !self.store.request(output, point, ahead)? {
-            // A resource limit fails before the oracle sees the point.
-            evaluate(&mut self.store, &mut self.oracle)?;
+            // The time limit fails before the oracle sees the point.
+            evaluate(&mut self.store, &mut self.oracle, self.deadline)?;
         }
         self.store.take(output, point)
     }
@@ -722,7 +732,7 @@ where
         // `Store`).
         self.store.drop_speculative();
         let drained = if self.store.waiting() {
-            evaluate(&mut self.store, &mut self.oracle)
+            evaluate(&mut self.store, &mut self.oracle, self.deadline)
         } else {
             Ok(())
         };
@@ -816,7 +826,7 @@ struct LaneState {
     /// The outputs whose lanes wait for a value. A lane runs one output at a
     /// time, so each appears once.
     waiting: Vec<usize>,
-    /// The error that stops every lane: a resource limit, the error of a
+    /// The error that stops every lane: the time limit, the error of a
     /// batch, or [`Error::Stopped`] after a panic.
     stop: Option<Error>,
     /// The panic of the first lane or batch that panicked, raised again on
@@ -970,7 +980,7 @@ impl Values for BatchLane<'_> {
 
     fn failed(&mut self, output: usize, error: &Error) {
         let mut state = self.lanes.lock();
-        if matches!(error, Error::ResourceLimit(_)) {
+        if *error == Error::TimeLimit {
             self.lanes.stop(&mut state, error.clone());
             return;
         }

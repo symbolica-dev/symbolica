@@ -37,11 +37,11 @@
 //!
 //! All log the oracle calls and the primes at which they were made, for the
 //! statistics of the session: a prime counts once the oracle has been called
-//! at it. All also check the resource budget before each oracle call or
-//! batch, on the thread that makes it. A value that an output reads from its
-//! own cache or from the store costs no check: with many outputs, most points
-//! are read from the store, and a memory budget reads the size of the process
-//! at every check.
+//! at it. All also check the deadline of the call (see
+//! [`Reconstructor::max_time`]) before each oracle call or batch, on the
+//! thread that makes it. A value that an output reads from its own cache or
+//! from the store costs no check: with many outputs, most points are read
+//! from the store.
 //!
 //! [`Values::value`] is the only place where an output waits for the oracle.
 //! An open-loop session, which hands the points to the caller and takes the
@@ -68,7 +68,7 @@ pub(super) trait Values {
     /// [`Error::OutputCount`], [`Error::NoOutputs`] and
     /// [`Error::HintedOutput`], all after an oracle call or, for
     /// `UnusablePrime`, an earlier one at this prime; and
-    /// [`Error::ResourceLimit`] before the oracle is called, in which case the
+    /// [`Error::TimeLimit`] before the oracle is called, in which case the
     /// output has not consumed the point, and so for [`Error::Stopped`] when
     /// a lower output of the phase has failed on another lane (see
     /// [`Self::failed`]) or another thread has panicked.
@@ -158,7 +158,7 @@ pub(super) trait Values {
 
     /// On a lane of [`Self::run_lanes`]: output `output` failed with
     /// `error`, which ends the session, while the other outputs of its phase
-    /// run. A resource limit stops every lane. After any other error, the
+    /// run. The time limit stops every lane. After any other error, the
     /// lower outputs go on and the higher ones stop, as when the outputs run
     /// in turn (see [`Store::fail_from`](super::store::Store::fail_from)).
     fn failed(&mut self, _output: usize, _error: &Error) {}
@@ -236,13 +236,17 @@ impl OracleLog {
 /// session errors already mapped to [`Error`].
 pub(super) struct SingleOracle<F> {
     oracle: F,
+    /// Checked before each call.
+    deadline: Deadline,
     log: OracleLog,
 }
 
 impl<F> SingleOracle<F> {
-    pub(super) fn new(oracle: F) -> Self {
+    /// The oracle `oracle` of a call that ends at `deadline`.
+    pub(super) fn new(oracle: F, deadline: Deadline) -> Self {
         Self {
             oracle,
+            deadline,
             log: OracleLog::default(),
         }
     }
@@ -268,7 +272,7 @@ where
             ahead.is_empty(),
             "the serial oracle evaluates nothing ahead"
         );
-        resources::checkpoint()?;
+        self.deadline.check()?;
         self.log.call(field.get_prime());
         match (self.oracle)(field, point)? {
             OracleValue::Value(value) => Ok(Some(value)),
@@ -366,15 +370,18 @@ pub(super) struct MultipleOracle<F> {
     /// to three times the values; with thousands of outputs that is most of
     /// the memory of the call.
     values: Vec<Box<[u64]>>,
+    /// Checked before each call.
+    deadline: Deadline,
     log: OracleLog,
 }
 
 impl<F> MultipleOracle<F> {
     /// The store in front of `oracle`, for a session whose output hints name
-    /// outputs up to `last_hinted_output`.
-    pub(super) fn new(oracle: F, last_hinted_output: Option<usize>) -> Self {
+    /// outputs up to `last_hinted_output` and that ends at `deadline`.
+    pub(super) fn new(oracle: F, last_hinted_output: Option<usize>, deadline: Deadline) -> Self {
         Self {
             oracle,
+            deadline,
             last_hinted_output,
             outputs: None,
             prime: 0,
@@ -436,7 +443,7 @@ where
             self.log.store_hits += 1;
             return Ok(self.read(row, output));
         }
-        resources::checkpoint()?;
+        self.deadline.check()?;
         self.log.call(prime);
         let values = match (self.oracle)(field, point)? {
             OracleValue::Value(values) => values,
@@ -549,7 +556,7 @@ impl<T> Outcome<T> {
     }
 
     /// Convert every successful result with `convert`. A conversion that
-    /// fails with an error that ends the session, such as a resource limit,
+    /// fails with an error that ends the session, such as the time limit,
     /// ends it; any other failure is the result of that output.
     pub(super) fn map<U>(self, mut convert: impl FnMut(T) -> Result<U>) -> Outcome<U> {
         self.map_indexed(|_, result| convert(result))

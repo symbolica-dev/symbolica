@@ -1,5 +1,5 @@
 //! Settings validation, limits, termination, oracle values and errors,
-//! statistics and resource budgets.
+//! statistics and the time limit.
 use crate::common::*;
 
 fn unexpected(_: &Zp64, _: &[Element]) -> Option<Element> {
@@ -397,7 +397,7 @@ fn statistics_describe_the_last_call_also_after_an_error() {
     assert_eq!(*reconstructor.stats(), ReconstructionStats::default());
     let mut reconstructor = Fraction::reconstructor(&Zp64::new(1_000_003), x)
         .method(HuMonagan)
-        .resource_limits(safety_net());
+        .max_time(safety_net());
     let result = reconstructor.reconstruct(x1);
     assert!(matches!(
         result,
@@ -592,87 +592,62 @@ fn oracle_errors_end_the_call() {
 }
 
 #[test]
-fn resource_budgets_stop_the_reconstruction() {
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+fn a_time_limit_stops_the_reconstruction() {
+    use symbolica::poly::reconstruction::BlackBox;
     let x = vars(&["x"]);
     let field = Zp64::new(1_000_003);
-    // A budget in the settings applies before the first oracle call.
-    let expired = settings().resource_limits(ResourceLimits {
-        max_elapsed: Some(Duration::ZERO),
-        ..Default::default()
-    });
-    let elapsed = |error| {
-        matches!(
-            error,
-            ReconstructionError::ResourceLimit(ResourceLimitError::Elapsed { .. })
-        )
-    };
-    let (result, _) = try_reconstruct::<Fraction, _>(&expired, &field, x.clone(), unexpected);
-    assert!(elapsed(result.unwrap_err()));
-    let (result, _) = try_reconstruct::<QFraction, _>(&expired, &Z, x.clone(), unexpected);
-    assert!(elapsed(result.unwrap_err()));
+    // A limit of zero has passed at the first check, before the first oracle
+    // call: over a prime field and over Q, on one core and on several, with a
+    // batched oracle, and for several functions.
+    for cores in [1, 4] {
+        let expired = settings().cores(cores).max_time(Duration::ZERO);
+        let (result, stats) =
+            try_reconstruct::<Fraction, _>(&expired, &field, x.clone(), unexpected);
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
+        assert_eq!(stats.probes, 0);
+        let (result, _) = try_reconstruct::<QFraction, _>(&expired, &Z, x.clone(), unexpected);
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
+        let mut reconstructor = expired.reconstructor::<Fraction>(&field, x.clone());
+        let result = reconstructor.reconstruct(BlackBox::batched(|_| -> Vec<Option<Element>> {
+            panic!("unexpected batch")
+        }));
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
+        assert_eq!(reconstructor.stats().batches, 0);
+        let mut reconstructor = expired.reconstructor::<Fraction>(&field, x.clone());
+        let result = reconstructor
+            .reconstruct_multiple(|_, _| -> Option<Vec<Option<Element>>> { panic!("unexpected") });
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
+        let mut reconstructor = Rational::reconstructor()
+            .cores(cores)
+            .max_time(Duration::ZERO);
+        let result = reconstructor.reconstruct(|_, _| -> Option<Element> { panic!("unexpected") });
+        assert_eq!(result, Err(ReconstructionError::TimeLimit));
+        assert_eq!(reconstructor.stats().probes, 0);
+    }
 
-    // An enclosing budget applies too: its memory monitor reports too much
-    // memory after the first call.
-    let exceeded = |result| {
-        matches!(
-            result,
-            Err(ReconstructionError::ResourceLimit(
-                ResourceLimitError::Memory {
-                    limit_bytes: 10,
-                    ..
-                }
-            ))
-        )
+    // The clock starts with each call: a reconstructor whose first call ran
+    // out of time succeeds in the next one.
+    let limited = settings().max_time(Duration::from_millis(100));
+    let mut reconstructor = limited.reconstructor::<Fraction>(&field, x.clone());
+    let slow = |f: &Zp64, p: &[Element]| {
+        std::thread::sleep(Duration::from_millis(2));
+        // No function of a low degree takes these values.
+        let hash = (f.from_element(&p[0]) ^ 0x2545_f491).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 20;
+        Some(f.to_element(hash % f.get_prime()))
     };
-    let memory = ResourceLimits {
-        max_process_rss_bytes: Some(10),
-        ..Default::default()
-    };
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = calls.clone();
-    let budget = ResourceBudget::with_memory_monitor(memory, move || {
-        Ok(if observed.load(Ordering::SeqCst) == 0 {
-            0
-        } else {
-            11
-        })
-    });
-    let result = budget.run(|| {
-        let settings = settings().method(BalancedZippel);
-        try_reconstruct::<Fraction, _>(&settings, &field, x.clone(), |f, _| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Some(f.one())
-        })
-        .0
-    });
-    assert!(exceeded(result.map(|_| ())));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    // Over Q one enclosing budget covers all prime images: here it is
-    // exceeded at the second prime.
-    let primes = Arc::new(AtomicUsize::new(0));
-    let last_prime = AtomicU64::new(0);
-    let observed = primes.clone();
-    let budget = ResourceBudget::with_memory_monitor(memory, move || {
-        Ok(if observed.load(Ordering::SeqCst) < 2 {
-            0
-        } else {
-            11
-        })
-    });
-    let result = budget.run(|| {
-        let settings = settings().method(BalancedZippel);
-        try_reconstruct::<QFraction, _>(&settings, &Z, x, |f, _| {
-            if last_prime.swap(f.get_prime(), Ordering::SeqCst) != f.get_prime() {
-                primes.fetch_add(1, Ordering::SeqCst);
-            }
-            Some(f.to_element(3))
-        })
-        .0
-    });
-    assert!(exceeded(result.map(|_| ())));
-    assert_eq!(primes.load(Ordering::SeqCst), 2);
+    let begin = std::time::Instant::now();
+    assert_eq!(
+        reconstructor.reconstruct(slow),
+        Err(ReconstructionError::TimeLimit)
+    );
+    assert!(begin.elapsed() < Duration::from_secs(2));
+    let probes = reconstructor.stats().probes;
+    assert!(probes > 0 && probes <= 51, "{probes}");
+    let (n, d) = (poly(&field, &x, "x+1"), poly(&field, &x, "x-3"));
+    assert_eq!(
+        reconstructor.reconstruct(ratio(&n, &d)),
+        Ok(fraction(&n, &d))
+    );
 }
 
 #[test]

@@ -389,7 +389,7 @@
 //! `NotAPolynomial`, `ProbeLimit` or `AttemptLimit`) has it as its result and
 //! does not stop the others. An error of the whole call ends it for all
 //! functions, such as an oracle `Err` at a point that a function uses, a
-//! vector of another length, `UnusablePrime` over `Z_p` or a resource limit.
+//! vector of another length, `UnusablePrime` over `Z_p` or the time limit.
 //!
 //! The points that a function uses and its result depend only on the settings,
 //! the primes and its own values, not on the other functions or their order
@@ -499,7 +499,7 @@
 //! [`max_probes`](Reconstructor::max_probes) primes, or with an error of the
 //! whole call, such as an oracle `Err` at a prime that it reads. An oracle that
 //! is not the reduction of one number never gives a candidate that agrees, so
-//! set `max_primes` or a time budget for a call that must end.
+//! set `max_primes` or a time limit for a call that must end.
 //!
 //! A number has one point per prime, so [`cores(n)`](Reconstructor::cores)
 //! evaluates a plain closure at up to `n` primes at once, each on a worker
@@ -520,7 +520,7 @@
 //! also after an oracle `Err`, and which primes are handed over follows from
 //! the values read, so unlike for functions every lookahead is deterministic:
 //! `probes`, `used_primes` and `unused_probes` depend on the cores and the
-//! lookahead, but not on the timing, except after a resource limit. The
+//! lookahead, but not on the timing, except after the time limit. The
 //! result, the error and `output_stats` are those of one core. A
 //! [`BlackBox::with_state`] black box runs one prime at a time, so that one
 //! state is alive at a time: its setup may be the whole computation, with
@@ -726,7 +726,7 @@
 //! - with `Speculative` on several cores, which speculative points are
 //!   evaluated, and so `probes` and `unused_probes`;
 //! - after an error of the whole call, such as an oracle `Err` at a point that
-//!   a function uses or a resource limit, and after an empty first vector of
+//!   a function uses or the time limit, and after an empty first vector of
 //!   values: the calls that had started on other threads complete and count,
 //!   so `probes` and `unused_probes` can vary between runs.
 //!
@@ -742,10 +742,10 @@
 //! points of a prime, the outcome does not depend on the timing, but it can
 //! differ from that on one core.
 //!
-//! The workers run with the license of the calling thread and inside the
-//! [resource budget](Reconstructor::resource_limits) of the call, which each
-//! checks before every oracle call: the first that finds it exceeded ends the
-//! call once the calls that run on the other threads have returned. A panic of
+//! The workers run with the license of the calling thread and check the
+//! [time limit](Reconstructor::max_time) of the call before every oracle call:
+//! the first that finds it passed ends the call once the calls that run on the
+//! other threads have returned. A panic of
 //! the oracle on any thread is raised on the calling thread once every thread
 //! has finished its current call, including a panic at a point evaluated ahead
 //! that the per-point oracle on one core would never reach. Each thread has a
@@ -924,13 +924,11 @@
 //! - [`max_probes`](Reconstructor::max_probes) and
 //!   [`max_attempts`](Reconstructor::max_attempts), caps on oracle calls and
 //!   attempts;
-//! - [`resource_limits`](Reconstructor::resource_limits), a time and memory
-//!   budget for the whole call. Enclosing
-//!   [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
-//!   well. Limits are checked between oracle calls and between the steps of the
+//! - [`max_time`](Reconstructor::max_time), a time limit for the whole call.
+//!   It is checked between oracle calls and between the steps of the
 //!   reconstruction, so neither a running oracle call nor a running step is
-//!   interrupted. A long step can overrun the time budget, for example the
-//!   decoding of a BMA sequence of some 10^5 samples, which takes seconds.
+//!   interrupted. A long step can overrun it, for example the decoding of a
+//!   BMA sequence of some 10^5 samples, which takes seconds.
 //!
 //! Over Q, a prime image that fails with `DegreeLimit`, `NoValues` or
 //! [`AttemptLimit`](ReconstructionError::AttemptLimit) is skipped. After four
@@ -941,11 +939,11 @@
 //! declared unusable. An oracle whose images
 //! at different primes are not reductions of one function over Q never yields a
 //! stable candidate; only [`max_primes`](Reconstructor::max_primes),
-//! `max_probes` or the resource limits stop it. One wrong image is enough: a
+//! `max_probes` or the time limit stop it. One wrong image is enough: a
 //! black box that returns a corrupted value modulo one prime, for example
 //! after a fault in a computation or a process pool, makes the Chinese
 //! remaindering combine it with every later image, and no candidate verifies
-//! again. So over Q, set `max_primes` or a time budget for a call that must
+//! again. So over Q, set `max_primes` or a time limit for a call that must
 //! terminate: each image prime adds about 18 decimal digits to the
 //! numerators and denominators of the coefficients that can be recovered,
 //! and each round also takes a verification prime, so twice the number of
@@ -1000,7 +998,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! A [`Reconstructor`] with a time budget and a method, which reports the work
+//! A [`Reconstructor`] with a time limit and a method, which reports the work
 //! of its last call:
 //!
 //! ```
@@ -1008,16 +1006,12 @@
 //! use symbolica::{
 //!     poly::reconstruction::{ReconstructionMethod, Reconstructor},
 //!     prelude::*,
-//!     utils::resources::ResourceLimits,
 //! };
 //!
 //! let vars = symbol!("x", "y");
 //! let mut reconstructor = Reconstructor::new(&Z, vars)
 //!     .method(ReconstructionMethod::BalancedZippel)
-//!     .resource_limits(ResourceLimits {
-//!         max_elapsed: Some(Duration::from_secs(60)),
-//!         ..Default::default()
-//!     });
+//!     .max_time(Duration::from_secs(60));
 //! // f = (x^3 + 12345678901234567890 y) / (x + y + 1). The ring `Z` makes `_`
 //! // the integers: a rational function over Q.
 //! let r: RationalPolynomial<_, u16> = reconstructor.reconstruct(|field, p| {
@@ -1169,7 +1163,6 @@ use crate::{
     },
     license::LicenseManager,
     poly::{IntoVariableMap, PolyVariable, PositiveExponent, polynomial::MultivariatePolynomial},
-    utils::resources::{self, ResourceLimitError, ResourceLimits},
 };
 use std::{
     collections::BTreeMap,
@@ -1177,6 +1170,7 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
 };
 
 mod automatic;
@@ -1686,12 +1680,10 @@ impl BlackBox {
     /// `reconstruct` is: it can own its state, borrow it with `&mut`, or
     /// share it through atomics or a [`Mutex`], but not through an `Rc` or a
     /// shared reference to a `Cell` or `RefCell`. It can hand the points of a
-    /// batch to threads, other processes, a GPU or a cluster. The resource
-    /// budget of [`resource_limits`](Reconstructor::resource_limits) is
-    /// checked before each batch; a long batch can call
-    /// [`checkpoint`](crate::utils::resources::checkpoint) itself, since it
-    /// runs inside the budget. For data that the black box prepares once per
-    /// prime, use [`BlackBox::with_state`] with [`WithState::batched`].
+    /// batch to threads, other processes, a GPU or a cluster. The time limit
+    /// of [`max_time`](Reconstructor::max_time) is checked before each batch,
+    /// not during one. For data that the black box prepares once per prime,
+    /// use [`BlackBox::with_state`] with [`WithState::batched`].
     ///
     /// The result is a `Clone + Send` closure whose value, [`Batched`], tells
     /// the reconstruction to evaluate in batches. Its clones share
@@ -1776,11 +1768,11 @@ impl BlackBox {
     /// when the first point of the prime is evaluated, on one thread, also
     /// on several [`cores`](Reconstructor::cores): no point of the prime is
     /// evaluated before `setup` has returned, and the threads that need the
-    /// state wait for it. `setup` may use threads of its own. The time and
-    /// memory that it takes count against the resource budget of the call
-    /// (see [`resource_limits`](Reconstructor::resource_limits)), as part of
-    /// the oracle call at that point, and a panic of `setup` is raised as a
-    /// panic of the black box is.
+    /// state wait for it. `setup` may use threads of its own. The time that
+    /// it takes counts against the time limit of the call (see
+    /// [`max_time`](Reconstructor::max_time)), as part of the oracle call at
+    /// that point, and a panic of `setup` is raised as a panic of the black
+    /// box is.
     ///
     /// The black box receives the state by shared reference, on every thread
     /// that evaluates points, so `S` must be `Send + Sync`. The oracle is
@@ -2658,7 +2650,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   with `DegreeLimit` (over Q `PrimeLimit`) instead;
     /// - [`ReconstructionError::ProbeLimit`],
     ///   [`ReconstructionError::AttemptLimit`] and
-    ///   [`ReconstructionError::ResourceLimit`] when a limit of the settings
+    ///   [`ReconstructionError::TimeLimit`] when a limit of the settings
     ///   is reached.
     ///
     /// A [`Rational`] number fails only with the errors of the whole call,
@@ -2668,9 +2660,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// Over a prime field the call terminates also without limits. An
     /// explicitly chosen BMA method can take very long before that on an
     /// oracle that does not fit it, see [`ReconstructionMethod::PolynomialBma`];
-    /// `max_probes` or a time budget bounds the work. Over Q, an oracle that is
-    /// not the reduction of one function with rational coefficients may need
-    /// `max_primes` or a resource budget to stop.
+    /// `max_probes` or [`max_time`](Self::max_time) bounds the work. Over Q,
+    /// an oracle that is not the reduction of one function with rational
+    /// coefficients may need `max_primes` or `max_time` to stop.
     ///
     /// # Panics
     ///
@@ -2713,7 +2705,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         if threads < 2 {
             return self.reconstruct_serial(oracle);
         }
-        let settings = self.licensed_settings(threads);
+        let settings = self.call_settings(threads);
         if T::NUMBER {
             let (results, mut oracle_error) = self.run_session_on_prime_window(
                 oracle,
@@ -2750,14 +2742,17 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         }
     }
 
-    /// The settings of a call on `threads` threads, the value of
-    /// [`threads`](Self::threads): with `cores` capped by the license, since
-    /// it also sets how far ahead [`Lookahead::Speculative`] reads, so that a
-    /// call without a license for several threads does exactly what one with
-    /// `cores(1)` does. A count of zero stays, to be rejected as invalid.
-    fn licensed_settings(&self, threads: usize) -> Settings {
+    /// The settings of a call that starts now on `threads` threads, the
+    /// value of [`threads`](Self::threads): with the deadline of
+    /// [`max_time`](Self::max_time) fixed now, and `cores` capped by the
+    /// license, since it also sets how far ahead [`Lookahead::Speculative`]
+    /// reads, so that a call without a license for several threads does
+    /// exactly what one with `cores(1)` does. A count of zero stays, to be
+    /// rejected as invalid.
+    fn call_settings(&self, threads: usize) -> Settings {
         Settings {
             cores: self.settings.cores.min(threads),
+            deadline: Deadline::start(self.settings.max_time),
             ..self.settings.clone()
         }
     }
@@ -2779,14 +2774,18 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         // in that order, so no point is announced ahead.
         let settings = Settings {
             lookahead: Lookahead::None,
+            deadline: Deadline::start(self.settings.max_time),
             ..self.settings.clone()
         };
-        let mut values = session::SingleOracle::new(|field: &Zp64, point: &[Element]| {
-            oracle(field, point).into_result().map_err(|error| {
-                oracle_error = Some(error);
-                Error::Oracle
-            })
-        });
+        let mut values = session::SingleOracle::new(
+            |field: &Zp64, point: &[Element]| {
+                oracle(field, point).into_result().map_err(|error| {
+                    oracle_error = Some(error);
+                    Error::Oracle
+                })
+            },
+            settings.deadline,
+        );
         let results = self.run_session(&mut values, &settings);
         drop(values);
         self.only_result(results)
@@ -2803,7 +2802,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         B: FnMut(&Batch<'_>) -> Vec<O>,
         O: sealed::PointOutput,
     {
-        let settings = self.licensed_settings(self.threads());
+        let settings = self.call_settings(self.threads());
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
             1,
@@ -2881,7 +2880,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   [`max_attempts`](Self::max_attempts) limit each function by itself:
     ///   a point counts for every function that uses it, whether or not
     ///   another function requested it first. [`max_primes`](Self::max_primes)
-    ///   and [`resource_limits`](Self::resource_limits) limit the whole call.
+    ///   and [`max_time`](Self::max_time) limit the whole call.
     /// - Each function is reconstructed times its own denominator hints: those
     ///   of [`denominator_hint`](Self::denominator_hint), which apply to every
     ///   function, and those of
@@ -2895,9 +2894,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   oracle was called at that prime, plus the point. Over a prime field
     ///   they are kept for the whole call, over Q for one phase of a round.
     ///   For example, 10^4 functions with 10^5 points at one prime keep 8 GB.
-    ///   Bound the memory with a budget in
-    ///   [`resource_limits`](Self::resource_limits), or reconstruct the
-    ///   functions in groups.
+    ///   To bound the memory, reconstruct the functions in groups.
     ///
     /// With [`cores`](Self::cores) above one, up to that many functions are
     /// reconstructed at once, with a per-point or a [`BlackBox::batched`]
@@ -2947,8 +2944,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   oracle answered [`OracleValue::UnusablePrime`];
     /// - [`ReconstructionError::BatchValues`] when a [`BlackBox::batched`] oracle
     ///   returned too few or too many value vectors for a batch;
-    /// - [`ReconstructionError::ResourceLimit`] when the resource budget is
-    ///   exhausted;
+    /// - [`ReconstructionError::TimeLimit`] when the time limit has passed;
     /// - when the oracle never returned a value vector, so that the number of
     ///   functions is unknown, the error that ended the reconstruction of the
     ///   first function, such as [`ReconstructionError::NoValues`] over a
@@ -2958,7 +2954,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// that the output hints name when they use it, and meet an oracle `Err`
     /// at a point that they use. When several functions meet such an error,
     /// the call reports that of the function with the lowest index, also on
-    /// several [`cores`](Self::cores), whatever the timing. A resource limit
+    /// several [`cores`](Self::cores), whatever the timing. The time limit
     /// stops every function at once.
     ///
     /// Otherwise each function has its own result: the function, or the error
@@ -3049,7 +3045,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         }
         let settings = Settings {
             multiple: true,
-            ..self.licensed_settings(threads)
+            ..self.call_settings(threads)
         };
         if T::NUMBER {
             let (results, mut oracle_error) =
@@ -3090,6 +3086,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let settings = Settings {
             multiple: true,
             lookahead: Lookahead::None,
+            deadline: Deadline::start(self.settings.max_time),
             ..self.settings.clone()
         };
         let mut values = session::MultipleOracle::new(
@@ -3100,6 +3097,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                 })
             },
             settings.last_hinted_output(),
+            settings.deadline,
         );
         let results = self.run_session(&mut values, &settings);
         drop(values);
@@ -3125,7 +3123,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let lanes = if T::NUMBER { 1 } else { threads };
         let settings = Settings {
             multiple: true,
-            ..self.licensed_settings(threads)
+            ..self.call_settings(threads)
         };
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
@@ -3380,34 +3378,25 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
-    /// Set a cooperative RAM and elapsed-time budget for the whole call (default:
-    /// no limits).
+    /// Set a time limit for the whole call (default: none): each call of
+    /// [`reconstruct`](Self::reconstruct) or
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple) fails with
+    /// [`ReconstructionError::TimeLimit`] once `limit` has passed since it
+    /// started.
     ///
-    /// When it is exceeded, the call fails with
-    /// [`ReconstructionError::ResourceLimit`]. Budgets of enclosing
-    /// [`ResourceBudget`](crate::utils::resources::ResourceBudget) scopes apply as
-    /// well. The budget is checked before each oracle call, before each call
-    /// of a [`BlackBox::batched`] oracle and between the steps of the
-    /// reconstruction, so a running oracle call is not interrupted, and a long
-    /// step, such as decoding a long BMA sequence, can overrun it. A batched
-    /// oracle runs inside the budget and may call
-    /// [`checkpoint`](crate::utils::resources::checkpoint) itself. So may a
-    /// per-point oracle, inside a long computation: the budget is checked
-    /// before each of its calls already, on every thread, so a check at its
-    /// start is redundant, and a [`ResourceLimitError`] that it returns as its
-    /// own `Err` ends the call with [`ReconstructionError::Oracle`], not with
-    /// `ResourceLimit`; match both for one cause, as in
-    /// `Err(ReconstructionError::ResourceLimit(e) | ReconstructionError::Oracle(e))`.
-    /// A memory
-    /// budget reads the size of the process at every check, which costs some
-    /// microseconds. On several [`cores`](Self::cores), every worker thread
-    /// runs inside the budget and checks it before each of its calls; the
-    /// first that finds it exceeded stops the call, and the other workers
-    /// stop after their current call. For
-    /// [`reconstruct_multiple`](Self::reconstruct_multiple) it also bounds the
-    /// oracle values that the call keeps for its functions (see there).
-    pub fn resource_limits(mut self, limits: ResourceLimits) -> Self {
-        self.settings.resource_limits = limits;
+    /// The limit is checked before each oracle call, before each call of a
+    /// [`BlackBox::batched`] oracle and between the steps of the
+    /// reconstruction, so a running oracle call is not interrupted, and a
+    /// long step, such as decoding a BMA sequence of some 10^5 samples, can
+    /// overrun it. On several [`cores`](Self::cores), every worker thread
+    /// checks it before each of its calls; the first that finds it passed
+    /// stops the call, and the other workers stop after their current call.
+    /// A limit of zero fails at the first check, before the oracle is
+    /// called. On `wasm32-unknown-unknown`, which has no clock, a call with a
+    /// time limit fails with [`ReconstructionError::InvalidSettings`] before
+    /// the oracle is called.
+    pub fn max_time(mut self, limit: Duration) -> Self {
+        self.settings.max_time = Some(limit);
         self
     }
 
@@ -3644,25 +3633,25 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
-    /// Run a session with the oracle `values` and `settings`, in the resource
-    /// scope of the settings, and record its statistics. Returns the result of
-    /// each output, or the error that ended the session.
+    /// Run a session with the oracle `values` and `settings`, the settings
+    /// of a call that has started (see [`Self::call_settings`]), and record
+    /// its statistics. Returns the result of each output, or the error that
+    /// ended the session.
     fn run_session(
         &mut self,
         values: &mut dyn session::Values,
         settings: &Settings,
     ) -> Result<Vec<Result<T>>> {
-        let outcome = resources::ResourceBudget::new(settings.resource_limits)
-            .run(|| self.session_outcome(values, settings));
+        let outcome = self.session_outcome(values, settings);
         self.record(outcome, values.outputs(), values.log())
     }
 
     /// [`Self::run_session`] with the per-point `oracle` evaluated on up to
     /// `threads` worker threads, with the points of `store`, at which
     /// `answer` turns its values into answers, and the functions of each
-    /// phase on up to `lanes` lanes (see `parallel.rs`). The threads run in
-    /// the resource scope of the settings. Also returns the error of the
-    /// oracle that ended the session, if any.
+    /// phase on up to `lanes` lanes (see `parallel.rs`). The workers check
+    /// the deadline of the settings before each call. Also returns the error
+    /// of the oracle that ended the session, if any.
     ///
     /// # Panics
     ///
@@ -3681,12 +3670,15 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> V + Clone + Send,
         E: Send,
     {
-        let (outcome, finished) =
-            resources::ResourceBudget::new(settings.resource_limits).run(|| {
-                parallel::run(oracle, threads, lanes, store, answer, |values| {
-                    self.session_outcome(values, settings)
-                })
-            });
+        let (outcome, finished) = parallel::run(
+            oracle,
+            threads,
+            lanes,
+            store,
+            settings.deadline,
+            answer,
+            |values| self.session_outcome(values, settings),
+        );
         let results = self.record(outcome, finished.outputs, finished.log);
         (results, finished.failure)
     }
@@ -3696,9 +3688,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// to `threads` worker threads, whose values `answer` turns into answers
     /// (see `prime_window.rs`): `outputs` is `Some(1)` for
     /// [`reconstruct`](Self::reconstruct) and `None` for
-    /// [`reconstruct_multiple`](Self::reconstruct_multiple). The threads run
-    /// in the resource scope of the settings. Also returns the error of the
-    /// oracle that ended the session, if any.
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple). The workers
+    /// check the deadline of the settings before each call. Also returns the
+    /// error of the oracle that ended the session, if any.
     ///
     /// # Panics
     ///
@@ -3716,17 +3708,15 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         F: FnMut(&Zp64, &[FiniteFieldElement<u64>]) -> V + Clone + Send,
         E: Send,
     {
-        let (outcome, finished) =
-            resources::ResourceBudget::new(settings.resource_limits).run(|| {
-                prime_window::run(
-                    oracle,
-                    threads,
-                    outputs,
-                    settings.last_hinted_output(),
-                    answer,
-                    |values| self.session_outcome(values, settings),
-                )
-            });
+        let (outcome, finished) = prime_window::run(
+            oracle,
+            threads,
+            outputs,
+            settings.last_hinted_output(),
+            settings.deadline,
+            answer,
+            |values| self.session_outcome(values, settings),
+        );
         let results = self.record(outcome, finished.outputs, finished.log);
         (results, finished.failure)
     }
@@ -3764,22 +3754,21 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                 })
                 .collect()
         };
-        let mut values = store::BatchedOracle::new(&mut answers, store, lanes);
+        let mut values = store::BatchedOracle::new(&mut answers, store, lanes, settings.deadline);
         let results = self.run_session(&mut values, settings);
         let failure = values.failure();
         drop(values);
         (results, failure.map(|index| errors.swap_remove(index)))
     }
 
-    /// The outcome of a session with the oracle `values` and `settings`, in
-    /// the current resource scope.
+    /// The outcome of a session with the oracle `values` and `settings`.
     fn session_outcome(
         &self,
         values: &mut dyn session::Values,
         settings: &Settings,
     ) -> session::Outcome<T> {
-        if let Err(error) = resources::checkpoint() {
-            return session::Outcome::failed(error.into());
+        if let Err(error) = settings.deadline.check() {
+            return session::Outcome::failed(error);
         }
         let variables = match &self.variables {
             Ok(variables) => variables.clone(),
@@ -3793,8 +3782,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             values,
         };
         let mut outcome = T::reconstruct_session(&self.ring, session, sealed::Token);
-        if let Err(error) = resources::checkpoint() {
-            outcome.results = Err(error.into());
+        if let Err(error) = settings.deadline.check() {
+            outcome.results = Err(error);
         }
         outcome
     }
@@ -3862,7 +3851,12 @@ struct Settings {
     max_probes: Option<usize>,
     max_attempts: Option<usize>,
     max_primes: Option<usize>,
-    resource_limits: ResourceLimits,
+    max_time: Option<Duration>,
+    /// The moment at which the call ends with [`Error::TimeLimit`], fixed
+    /// from `max_time` when the call starts (see
+    /// [`Reconstructor::call_settings`]); none in the settings of a
+    /// reconstructor.
+    deadline: Deadline,
     degree_race: bool,
     reuse_coefficients: bool,
     reuse_rational_factors: bool,
@@ -3918,7 +3912,8 @@ impl Default for Settings {
             max_probes: None,
             max_attempts: None,
             max_primes: None,
-            resource_limits: ResourceLimits::default(),
+            max_time: None,
+            deadline: Deadline::default(),
             degree_race: false,
             reuse_coefficients: true,
             reuse_rational_factors: true,
@@ -3932,6 +3927,39 @@ impl Default for Settings {
             cores: 1,
             lookahead: Lookahead::Certain,
             sample_point: None,
+        }
+    }
+}
+
+/// The deadline of a call with a [`Reconstructor::max_time`], or none. It is
+/// fixed when the call starts and copied to every place that checks it: the
+/// oracles of the session, the worker threads and the steps of the
+/// reconstruction. Without a time limit no check reads the clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Deadline(Option<Instant>);
+
+impl Deadline {
+    /// The deadline of a call that starts now and may take `max_time`. A
+    /// limit beyond what the clock can represent is no limit.
+    /// `wasm32-unknown-unknown` has no clock: there the call has no deadline,
+    /// and the validation of the settings rejects a time limit before the
+    /// oracle is called (see `Settings::validate_ranges`).
+    fn start(max_time: Option<Duration>) -> Self {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        let deadline = max_time.and_then(|limit| Instant::now().checked_add(limit));
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let deadline = {
+            let _ = max_time;
+            None
+        };
+        Self(deadline)
+    }
+
+    /// Fail with [`Error::TimeLimit`] once the deadline has passed.
+    fn check(self) -> Result<()> {
+        match self.0 {
+            Some(deadline) if Instant::now() >= deadline => Err(Error::TimeLimit),
+            _ => Ok(()),
         }
     }
 }
@@ -4018,8 +4046,9 @@ pub enum ReconstructionMethod {
     /// of exponents in the Kronecker box, which in several variables takes very
     /// long, and the call ends with
     /// [`DegreeLimit`](ReconstructionError::DegreeLimit) (over Q with
-    /// [`PrimeLimit`](ReconstructionError::PrimeLimit)); set `max_probes` or a
-    /// time budget when the oracle may not be a polynomial, or use `Automatic`.
+    /// [`PrimeLimit`](ReconstructionError::PrimeLimit)); set `max_probes` or
+    /// [`max_time`](Reconstructor::max_time) when the oracle may not be a
+    /// polynomial, or use `Automatic`.
     PolynomialBma,
     /// Rational interpolation after the Hu–Monagan sparse GCD. At points where
     /// the other variables follow a geometric progression, the function along
@@ -4158,7 +4187,7 @@ pub struct ReconstructionStats {
     /// up to `cores - 1` with either lookahead (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)). The
     /// count follows from the cores, the lookahead and the primes read, also
-    /// with `Speculative` and after an oracle `Err`; only a resource limit or
+    /// with `Speculative` and after an oracle `Err`; only the time limit or
     /// a panic makes it depend on the timing.
     pub unused_probes: usize,
     /// Calls of a [`BlackBox::batched`] oracle; zero for a per-point oracle and in
@@ -4179,8 +4208,6 @@ pub enum ReconstructionError<E = Infallible> {
     /// [cores](Reconstructor::cores), may have returned the `Err` at a point
     /// evaluated ahead, and been called at other points after that, until the reconstruction needed the value.
     Oracle(E),
-    /// A RAM or elapsed-time budget was exceeded.
-    ResourceLimit(ResourceLimitError),
     /// The variables, field or settings are unusable; the message says why.
     /// Detected before the oracle is called, except for an
     /// [`output_denominator_hint`](Reconstructor::output_denominator_hint)
@@ -4201,6 +4228,9 @@ pub enum ReconstructionError<E = Infallible> {
     /// that fails this way is skipped; four consecutive skipped images fail
     /// with [`PrimeLimit`](Self::PrimeLimit).
     AttemptLimit,
+    /// The time limit of [`max_time`](Reconstructor::max_time) has passed.
+    /// It ends the whole call, for all functions.
+    TimeLimit,
     /// Over Q: another prime would exceed
     /// [`max_primes`](Reconstructor::max_primes), the image primes are
     /// exhausted, four consecutive prime images failed, four consecutive
@@ -4257,12 +4287,11 @@ pub enum ReconstructionError<E = Infallible> {
     },
 }
 
-// The oracle and resource errors are reported by `source`, not repeated here.
+// The oracle error is reported by `source`, not repeated here.
 impl<E> fmt::Display for ReconstructionError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Oracle(_) => f.write_str("the reconstruction oracle failed"),
-            Self::ResourceLimit(_) => f.write_str("reconstruction stopped at a resource limit"),
             Self::InvalidSettings(message) => {
                 write!(f, "invalid reconstruction settings: {message}")
             }
@@ -4271,6 +4300,7 @@ impl<E> fmt::Display for ReconstructionError<E> {
             }
             Self::ProbeLimit => f.write_str("reconstruction reached its probe limit"),
             Self::AttemptLimit => f.write_str("reconstruction reached its attempt limit"),
+            Self::TimeLimit => f.write_str("reconstruction reached its time limit"),
             Self::PrimeLimit => f.write_str(
                 "reconstruction over Q ran out of primes: the prime limit was reached, \
                  no prime is left, four consecutive prime images failed or had no \
@@ -4310,15 +4340,8 @@ impl<E: std::error::Error + 'static> std::error::Error for ReconstructionError<E
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Oracle(error) => Some(error),
-            Self::ResourceLimit(error) => Some(error),
             _ => None,
         }
-    }
-}
-
-impl<E> From<ResourceLimitError> for ReconstructionError<E> {
-    fn from(error: ResourceLimitError) -> Self {
-        Self::ResourceLimit(error)
     }
 }
 
@@ -4329,11 +4352,11 @@ impl<E> ReconstructionError<E> {
     fn map_oracle<F>(self, map: impl FnOnce(E) -> F) -> ReconstructionError<F> {
         match self {
             Self::Oracle(error) => ReconstructionError::Oracle(map(error)),
-            Self::ResourceLimit(error) => ReconstructionError::ResourceLimit(error),
             Self::InvalidSettings(message) => ReconstructionError::InvalidSettings(message),
             Self::UnsupportedField(message) => ReconstructionError::UnsupportedField(message),
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
+            Self::TimeLimit => ReconstructionError::TimeLimit,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
             Self::NoValues => ReconstructionError::NoValues,
@@ -4469,11 +4492,11 @@ enum Error {
     Unlucky,
     TrialLimit,
     Oracle,
-    ResourceLimit(ResourceLimitError),
     InvalidSettings(String),
     UnsupportedField(String),
     ProbeLimit,
     AttemptLimit,
+    TimeLimit,
     PrimeLimit,
     DegreeLimit,
     NoValues,
@@ -4518,15 +4541,15 @@ impl Error {
     /// Whether the error ends the whole call, not only the reconstruction of
     /// the output that met it: the oracle failed or answered inconsistently
     /// and must not be called again, there is nothing to reconstruct, a hint
-    /// names an output that does not exist, or the resource budget, which all
-    /// outputs share, is exhausted.
+    /// names an output that does not exist, or the time limit, which all
+    /// outputs share, has passed.
     fn ends_session(&self) -> bool {
         // An unusable prime ends every output's work at that prime; over Q
         // the round driver catches it and moves on to the next prime.
         matches!(
             self,
             Self::Oracle
-                | Self::ResourceLimit(_)
+                | Self::TimeLimit
                 | Self::UnusablePrime
                 | Self::OutputCount { .. }
                 | Self::NoOutputs
@@ -4554,11 +4577,11 @@ impl Error {
                     .take()
                     .expect("the oracle error is stored before it is reported"),
             ),
-            Self::ResourceLimit(error) => ReconstructionError::ResourceLimit(error),
             Self::InvalidSettings(message) => ReconstructionError::InvalidSettings(message),
             Self::UnsupportedField(message) => ReconstructionError::UnsupportedField(message),
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
+            Self::TimeLimit => ReconstructionError::TimeLimit,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
             Self::NoValues => ReconstructionError::NoValues,
@@ -4588,12 +4611,6 @@ impl Error {
                 unreachable!("a panic, or the error of a lower output, is reported first")
             }
         }
-    }
-}
-
-impl From<ResourceLimitError> for Error {
-    fn from(error: ResourceLimitError) -> Self {
-        Self::ResourceLimit(error)
     }
 }
 

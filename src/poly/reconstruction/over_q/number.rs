@@ -50,8 +50,8 @@ use super::*;
 use crate::domains::{Field, finite_field::ToFiniteField, integer::Integer, rational::Rational};
 use std::collections::VecDeque;
 
-/// Reconstruct the numbers of `session`, within the resource scope of the
-/// call. The settings have not been validated.
+/// Reconstruct the numbers of `session`. The settings have not been
+/// validated.
 pub(in super::super) fn reconstruct(session: Session<'_>) -> Outcome<Rational> {
     let Session {
         variables,
@@ -86,8 +86,8 @@ pub(in super::super) fn reconstruct(session: Session<'_>) -> Outcome<Rational> {
         if !outputs.iter().any(Number::is_running) {
             break Ok(());
         }
-        if let Err(error) = resources::checkpoint() {
-            break Err(error.into());
+        if let Err(error) = settings.deadline.check() {
+            break Err(error);
         }
         // Until the oracle has told the number of outputs, the first one has
         // done what every output would have done.
@@ -278,9 +278,9 @@ impl Number {
             return Ok(None);
         }
         let value = values.value(index, field, point, &mut Vec::new());
-        // As in `Context::probe_raw`: a resource limit or a stop leaves the
+        // As in `Context::probe_raw`: the time limit or a stop leaves the
         // prime unread; any other answer, errors included, reads it.
-        if !matches!(value, Err(Error::ResourceLimit(_) | Error::Stopped)) {
+        if !matches!(value, Err(Error::TimeLimit | Error::Stopped)) {
             let probes = self.stats.probes;
             self.stats.probes += 1;
             self.stats.note_prime(field.get_prime(), probes);

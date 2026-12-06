@@ -9231,7 +9231,7 @@ class Polynomial:
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -9477,7 +9477,7 @@ class Polynomial:
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -9696,7 +9696,7 @@ class Polynomial:
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         batch: bool
             Call the black box once per batch of points, as
@@ -9909,7 +9909,7 @@ class Polynomial:
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         batch: bool
             Call the black box once per batch of points, as
@@ -11720,7 +11720,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None
             The largest number of attempts (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -11970,7 +11970,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None
             The largest number of attempts (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -12188,7 +12188,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None
             The largest number of attempts of each polynomial (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         batch: bool
             Call the black box once per batch of points, as
@@ -12401,7 +12401,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None
             The largest number of attempts of each polynomial (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         batch: bool
             Call the black box once per batch of points, as
@@ -12990,7 +12990,7 @@ class RationalPolynomial:
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -13254,7 +13254,7 @@ class RationalPolynomial:
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -13493,7 +13493,7 @@ class RationalPolynomial:
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominators of all functions, as for
@@ -13731,7 +13731,7 @@ class RationalPolynomial:
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominators of all functions, as for
@@ -14368,7 +14368,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None
             The largest number of attempts (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -14628,7 +14628,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None
             The largest number of attempts (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none). It is
+            A time limit in seconds for the whole call (default: none). It is
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
@@ -14857,7 +14857,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None
             The largest number of attempts of each function (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominators of all functions, as for
@@ -15087,7 +15087,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None
             The largest number of attempts of each function (default: no limit).
         max_time: float | None
-            A time budget in seconds for the whole call (default: none), as for
+            A time limit in seconds for the whole call (default: none), as for
             `reconstruct`.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominators of all functions, as for

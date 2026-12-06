@@ -19,7 +19,6 @@ pub use symbolica::{
         ReconstructionMethod::*, ReconstructionOutput, ReconstructionStats, Reconstructor,
     },
     prelude::*,
-    utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits},
 };
 
 pub type Element = FiniteFieldElement<u64>;
@@ -110,18 +109,35 @@ pub fn q_oracle(
     }
 }
 
-/// A time budget that turns a hang into a failed test.
-pub fn safety_net() -> ResourceLimits {
-    ResourceLimits {
-        max_elapsed: Some(Duration::from_secs(60)),
-        ..Default::default()
-    }
+/// A time limit that turns a hang into a failed test.
+pub fn safety_net() -> Duration {
+    Duration::from_secs(60)
 }
 
-/// Run `body` in a [`ResourceBudget`] with the [`safety_net`], for calls
-/// whose settings cannot carry it, such as the associated functions.
+/// Run `body`, and end the test process if it runs longer than the
+/// [`safety_net`], for calls whose settings cannot carry a time limit, such
+/// as the associated functions. A hang then fails the test run instead of
+/// stalling it.
 pub fn with_safety_net<R>(body: impl FnOnce() -> R) -> R {
-    ResourceBudget::new(safety_net()).run(body)
+    use std::{io::Write, sync::mpsc};
+
+    let (done, finished) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        // `done` is dropped when `body` returns or panics.
+        if let Err(mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(safety_net()) {
+            // Bypass the output capture of the test harness, which the exit
+            // would discard.
+            let _ = writeln!(
+                std::io::stderr(),
+                "a reconstruction ran longer than the safety net of {:?}",
+                safety_net()
+            );
+            std::process::exit(101);
+        }
+    });
+    let result = body();
+    drop(done);
+    result
 }
 
 /// A count of oracle calls, which the clones of an oracle share.
@@ -215,7 +231,7 @@ settings! {
     max_probes: usize,
     max_attempts: usize,
     max_primes: usize,
-    resource_limits: ResourceLimits,
+    max_time: Duration,
     degree_race: bool,
     reuse_coefficients: bool,
     reuse_rational_factors: bool,
@@ -243,7 +259,7 @@ impl Settings {
 
 /// The default settings with the [`safety_net`].
 pub fn settings() -> Settings {
-    Settings::default().resource_limits(safety_net())
+    Settings::default().max_time(safety_net())
 }
 
 /// Reconstruct a `T` with `settings`, and return the result with the
@@ -274,7 +290,7 @@ pub fn reconstruct_as<T: ReconstructionOutput<Ring = Zp64>>(
 ) -> (T, ReconstructionStats) {
     let mut points = HashSet::new();
     let (result, stats) = try_reconstruct(
-        &settings.clone().resource_limits(safety_net()),
+        &settings.clone().max_time(safety_net()),
         field,
         vars.clone(),
         |f, p| {
@@ -385,7 +401,7 @@ pub fn reconstruct_over_q_as<T: ReconstructionOutput>(
     let mut calls = HashMap::new();
     let mut points = HashSet::new();
     let (result, stats) = try_reconstruct(
-        &settings.clone().resource_limits(safety_net()),
+        &settings.clone().max_time(safety_net()),
         ring,
         vars.clone(),
         |f, p| {

@@ -552,7 +552,7 @@ fn rational_in_field<E: PositiveExponent>(
         values.outputs(),
         0,
     )
-    .map_indexed(|index, g| hints.of(index).restore(g))
+    .map_indexed(|index, g| hints.of(index).restore(g, settings.deadline))
 }
 
 /// Reconstruct the outputs of `session` over Q as rational functions with
@@ -576,7 +576,7 @@ fn rational_over_q<E: PositiveExponent>(
         variables, values, ..
     } = session;
     over_q::reconstruct(variables, values, &settings, &hints)
-        .map_indexed(|index, g| hints.of(index).restore(g))
+        .map_indexed(|index, g| hints.of(index).restore(g, settings.deadline))
 }
 
 /// The largest exponent of `E` when it is below [`MAX_DEGREE_BOUND`], the

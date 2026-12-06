@@ -38,7 +38,6 @@ use crate::{
         integer::{IntegerRing, Z},
     },
     poly::{PositiveExponent, factor::Factorize},
-    utils::resources,
 };
 
 /// A hint as given to [`Reconstructor::denominator_hint`] or
@@ -136,12 +135,13 @@ fn invalid(
 
 impl<R: Ring> Hints<R> {
     /// Normalize `raw`, the hints for `output` (`None` for every output), for
-    /// a call in `variables` over `ring`: `reduce` maps a hint to `ring` and
-    /// `associate` normalizes an irreducible factor.
+    /// a call in `variables` over `ring` that ends at `deadline`: `reduce`
+    /// maps a hint to `ring` and `associate` normalizes an irreducible factor.
     fn normalize(
         variables: &Arc<Vec<PolyVariable>>,
         raw: &[RawHint],
         output: Option<usize>,
+        deadline: Deadline,
         reduce: impl Fn(&MultivariatePolynomial<IntegerRing, u16>) -> MultivariatePolynomial<R, u16>,
         associate: impl Fn(MultivariatePolynomial<R, u16>) -> MultivariatePolynomial<R, u16>,
         constant_reason: &str,
@@ -151,7 +151,7 @@ impl<R: Ring> Hints<R> {
     {
         let mut factors: Vec<(MultivariatePolynomial<R, u16>, usize)> = Vec::new();
         for (index, (factor, power)) in raw.iter().enumerate() {
-            resources::checkpoint()?;
+            deadline.check()?;
             let invalid = |why: &str| invalid(index, output, factor, why);
             if *power == 0 {
                 return Err(invalid("has power 0"));
@@ -193,7 +193,7 @@ impl<R: Ring> Hints<R> {
         }
         let hints = Self { factors };
         hints.check_degrees(variables, output)?;
-        resources::checkpoint()?;
+        deadline.check()?;
         Ok(hints)
     }
 
@@ -363,8 +363,13 @@ impl<R: Ring> OutputHints<R> {
 }
 
 impl<R: EuclideanDomain> Hints<R> {
-    /// Restore `f` from the reconstructed hinted function `g`.
-    pub(super) fn restore(&self, g: RationalPolynomial<R, u16>) -> Result<HintedFraction<R>> {
+    /// Restore `f` from the reconstructed hinted function `g`, in a call that
+    /// ends at `deadline`.
+    pub(super) fn restore(
+        &self,
+        g: RationalPolynomial<R, u16>,
+        deadline: Deadline,
+    ) -> Result<HintedFraction<R>> {
         let mut numerator = g.numerator;
         let mut factors = Vec::new();
         if numerator.is_zero() {
@@ -377,7 +382,7 @@ impl<R: EuclideanDomain> Hints<R> {
         for (factor, power) in &self.factors {
             let mut power = *power;
             while power > 0 {
-                resources::checkpoint()?;
+                deadline.check()?;
                 let Some(quotient) = numerator.try_div(factor) else {
                     break;
                 };
@@ -408,6 +413,7 @@ impl OutputHints<Zp64> {
                 variables,
                 raw,
                 output,
+                settings.deadline,
                 |p| p.map_coeff(|c| c.to_finite_field(field), field.clone()),
                 |p| p.make_monic(),
                 "is constant modulo the prime",
@@ -424,6 +430,7 @@ impl OutputHints<IntegerRing> {
                 variables,
                 raw,
                 output,
+                settings.deadline,
                 |p| p.clone(),
                 |p| {
                     let p = p.make_primitive();

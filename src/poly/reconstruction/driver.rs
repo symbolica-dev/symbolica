@@ -7,9 +7,8 @@ use super::hints::Hints;
 use super::keys::{Key, Role};
 use super::session::{OracleLog, OutputValues, Values};
 use super::*;
-use crate::{
-    domains::{finite_field::FiniteFieldCore, rational_polynomial::FromNumeratorAndDenominator},
-    utils::resources,
+use crate::domains::{
+    finite_field::FiniteFieldCore, rational_polynomial::FromNumeratorAndDenominator,
 };
 
 /// Failed attempts with independent random anchors at one degree bound before
@@ -96,6 +95,12 @@ impl Settings {
         }
         if over_q && self.max_primes.is_some_and(|primes| primes < 2) {
             return invalid("max_primes must be at least 2: one image and one check".into());
+        }
+        // The call has no deadline there (see `Deadline::start`).
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) && self.max_time.is_some() {
+            return invalid(
+                "max_time needs a clock, which wasm32-unknown-unknown does not have".into(),
+            );
         }
         Ok(())
     }
@@ -330,7 +335,7 @@ pub(super) fn degree_ceiling(field: &Zp64, variables: usize, settings: &Settings
     Ok(ceiling)
 }
 
-/// Reconstruct in `field` within the current resource scope. The field-independent
+/// Reconstruct in `field`. The field-independent
 /// settings have been validated. `handover` holds the oracle values already
 /// known in this field, which are read instead of calling the oracle again,
 /// and the points announced earlier; the context leaves its own there (see
@@ -837,7 +842,7 @@ impl Context<'_> {
     /// ordinary balanced Zippel within the same attempt, in a new epoch.
     fn attempt(&mut self, ceiling: u16) -> Result<Option<Fraction>> {
         use ReconstructionMethod::*;
-        resources::checkpoint()?;
+        self.settings.deadline.check()?;
         if self
             .settings
             .max_attempts

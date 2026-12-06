@@ -17,16 +17,16 @@
 //! after an error of the oracle. Since the session decides which primes it
 //! hands over from the values it has read alone, the primes at which the
 //! oracle is called, and with them every statistic, do not depend on the
-//! number of threads or on the timing. The exceptions are a resource limit,
+//! number of threads or on the timing. The exceptions are the time limit,
 //! which a worker checks before each call and which stops the session, so
 //! that the primes that wait are dropped, and a panic of the oracle, which
 //! is raised again on the calling thread once every worker has stopped.
 //!
 //! Each worker clones the oracle once, on its own thread, the first time it
 //! evaluates a prime, and keeps the clone for the whole call. Workers are
-//! started when primes wait and no idle worker can take them, and run inside
-//! the caller's resource budget and library unlock, on the stack of the
-//! workers of `parallel.rs` (see [`Inherited`]). The calling thread only
+//! started when primes wait and no idle worker can take them, and run with
+//! the caller's library unlock, on the stack of the workers of `parallel.rs`
+//! (see [`Inherited`]). The calling thread only
 //! reads the answers, and sleeps while it waits.
 //!
 //! The answers are those of a [`Store`](super::store::Store): an output
@@ -67,8 +67,8 @@ struct Call {
 
 /// What ends a session early, from a worker.
 enum Stop {
-    /// A worker found the resource budget exhausted before a call.
-    Limit(ResourceLimitError),
+    /// A worker found the deadline passed before a call.
+    TimeLimit,
     /// The oracle panicked: the panic is raised again on the calling thread.
     Panic(Box<dyn Any + Send>),
 }
@@ -97,7 +97,7 @@ impl State {
     /// The error of a request once the session has stopped.
     fn stopped(&self) -> Option<Error> {
         match self.stop.as_ref()? {
-            Stop::Limit(error) => Some(Error::ResourceLimit(error.clone())),
+            Stop::TimeLimit => Some(Error::TimeLimit),
             Stop::Panic(_) => Some(Error::Stopped),
         }
     }
@@ -118,6 +118,8 @@ struct Window<F, V, E> {
     errors: Mutex<Vec<E>>,
     /// The most workers.
     threads: usize,
+    /// Checked by the workers before each call.
+    deadline: Deadline,
     inherited: Inherited,
 }
 
@@ -126,9 +128,8 @@ struct Window<F, V, E> {
 /// over with clones of `oracle`, whose values `answer` turns into answers.
 /// `outputs` is `Some(1)` for [`Reconstructor::reconstruct`], and `None` for
 /// [`Reconstructor::reconstruct_multiple`], whose first value vector must
-/// include `last_hinted_output`. Call within the resource budget of the
-/// session, which the threads inherit. Returns the result of `session` and
-/// the work of the oracle.
+/// include `last_hinted_output`. The workers check `deadline` before each
+/// call. Returns the result of `session` and the work of the oracle.
 ///
 /// # Panics
 ///
@@ -140,6 +141,7 @@ pub(super) fn run<F, V, E, R>(
     threads: usize,
     outputs: Option<usize>,
     last_hinted_output: Option<usize>,
+    deadline: Deadline,
     answer: fn(V) -> std::result::Result<Answer, E>,
     session: impl FnOnce(&mut dyn Values) -> R,
 ) -> (R, Finished<E>)
@@ -165,6 +167,7 @@ where
         answer,
         errors: Mutex::new(Vec::new()),
         threads,
+        deadline,
         inherited: Inherited::capture(),
     };
     let (result, reader) = std::thread::scope(|scope| {
@@ -196,7 +199,7 @@ where
         panic::resume_unwind(payload);
     }
     let (outputs, store_hits, failure) = reader;
-    // Read once every worker has joined: after a resource limit, the calls
+    // Read once every worker has joined: after the time limit, the calls
     // that were running on other workers have completed and count.
     let log = log(&state.calls, store_hits);
     let mut errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -274,8 +277,7 @@ where
         }
     }
 
-    /// The body of a worker thread, in the caller's library unlock and
-    /// resource budget.
+    /// The body of a worker thread, in the caller's library unlock.
     fn work(&self) {
         // A panic of the oracle is caught at its call; this catches one of
         // this code.
@@ -308,8 +310,8 @@ where
             state.running += 1;
             drop(state);
 
-            // The budget is checked before every call, as on one thread.
-            let call = resources::checkpoint().map(|()| {
+            // The deadline is checked before every call, as on one thread.
+            let call = self.deadline.check().map(|()| {
                 panic::catch_unwind(AssertUnwindSafe(|| {
                     let oracle = oracle.get_or_insert_with(|| {
                         self.oracle
@@ -338,9 +340,9 @@ where
                     self.stop(&mut state, Stop::Panic(payload));
                     return;
                 }
-                Err(limit) => {
+                Err(_) => {
                     state.calls[index].slot = Slot::Waiting;
-                    self.stop(&mut state, Stop::Limit(limit));
+                    self.stop(&mut state, Stop::TimeLimit);
                     return;
                 }
             }

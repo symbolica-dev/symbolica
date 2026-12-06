@@ -1037,12 +1037,7 @@ fn a_time_limit_stops_every_thread() {
     let xyz = vars(&["x", "y", "z"]);
     let (cores, limit) = (4, Duration::from_millis(100));
     let starts = Mutex::new(Vec::new());
-    let settings = Settings::default()
-        .cores(cores)
-        .resource_limits(ResourceLimits {
-            max_elapsed: Some(limit),
-            ..Default::default()
-        });
+    let settings = Settings::default().cores(cores).max_time(limit);
     let mut reconstructor = settings.reconstructor::<Fraction>(&field, xyz.clone());
     let begin = Instant::now();
     let result = reconstructor.reconstruct(|f: &Zp64, p: &[Element]| {
@@ -1059,15 +1054,10 @@ fn a_time_limit_stops_every_thread() {
     });
     let elapsed = begin.elapsed();
     assert!(
-        matches!(
-            result,
-            Err(ReconstructionError::ResourceLimit(
-                ResourceLimitError::Elapsed { .. }
-            ))
-        ),
+        matches!(result, Err(ReconstructionError::TimeLimit)),
         "{result:?}"
     );
-    // A call starts only after a check of the budget, so each thread starts
+    // A call starts only after a check of the limit, so each thread starts
     // at most one call after the deadline, just after its last check.
     let starts = starts.into_inner().unwrap();
     let threads: HashSet<_> = starts.iter().map(|(_, thread)| thread).collect();
@@ -1175,7 +1165,7 @@ fn a_worker_has_the_stack_of_a_main_thread() {
 #[test]
 fn a_stop_on_more_cores_than_the_machine_has_ends_the_call() {
     // The count of cores is taken as it is, up to a thread for every point
-    // that waits. The budget runs out while the calling thread waits for a
+    // that waits. The time runs out while the calling thread waits for a
     // value, with its permit lent to the workers: it must not lend it again
     // while it waits for the last calls.
     let field = field();
@@ -1183,10 +1173,7 @@ fn a_stop_on_more_cores_than_the_machine_has_ends_the_call() {
     for limit in [5, 20] {
         let settings = Settings::default()
             .cores(usize::MAX)
-            .resource_limits(ResourceLimits {
-                max_elapsed: Some(Duration::from_millis(limit)),
-                ..Default::default()
-            });
+            .max_time(Duration::from_millis(limit));
         let mut reconstructor = settings.reconstructor::<Fraction>(&field, xyz.clone());
         let result = reconstructor.reconstruct(|f: &Zp64, p: &[Element]| {
             thread::sleep(Duration::from_millis(1));
@@ -1197,7 +1184,7 @@ fn a_stop_on_more_cores_than_the_machine_has_ends_the_call() {
             Some(f.to_element(hash % f.get_prime()))
         });
         assert!(
-            matches!(result, Err(ReconstructionError::ResourceLimit(_))),
+            matches!(result, Err(ReconstructionError::TimeLimit)),
             "{limit} ms: {result:?}"
         );
     }
@@ -1723,12 +1710,7 @@ fn a_time_limit_stops_every_lane() {
     let field = field();
     let xyz = vars(&["x", "y", "z"]);
     let limit = Duration::from_millis(50);
-    let settings = Settings::default()
-        .cores(4)
-        .resource_limits(ResourceLimits {
-            max_elapsed: Some(limit),
-            ..Default::default()
-        });
+    let settings = Settings::default().cores(4).max_time(limit);
     // No functions of a low degree take these values.
     let noise = |f: &Zp64, p: &[Element]| -> Vectors<&'static str> {
         thread::sleep(Duration::from_millis(1));
@@ -1747,7 +1729,7 @@ fn a_time_limit_stops_every_lane() {
             joint::<Fraction, _>(settings.reconstructor(&field, xyz.clone()), &noise, batches);
         let elapsed = begin.elapsed();
         assert!(
-            matches!(run.result, Err(ReconstructionError::ResourceLimit(_))),
+            matches!(run.result, Err(ReconstructionError::TimeLimit)),
             "{:?}",
             run.result
         );
