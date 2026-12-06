@@ -6314,12 +6314,31 @@ where
         let lcoeff = self.univariate_lcoeff(order[0]);
 
         if lcoeff.is_constant() {
-            // the factors should be properly normalized
+            // The factors are often monic, e.g. when they come from a GCD-free basis, while
+            // their product must have the leading coefficient of self. Move the constant
+            // that is missing into the first factor.
+            let mut factors = factors.to_vec();
+            let mut lcoeff_product = self.ring().one();
+            for f in &factors {
+                let mut lc = f.univariate_lcoeff(order[0]);
+                for (v, p) in sample_points {
+                    if *v != order[0] {
+                        lc = lc.replace(*v, p);
+                    }
+                }
+                self.ring()
+                    .mul_assign(&mut lcoeff_product, &lc.get_constant());
+            }
+            if !self.ring().is_zero(&lcoeff_product) {
+                let scale = self.ring().div(&lcoeff.get_constant(), &lcoeff_product);
+                factors[0] = factors[0].clone().mul_coeff(scale);
+            }
+
             let (mut uni, delta) =
-                Self::univariate_diophantine_field(factors, order, sample_points);
+                Self::univariate_diophantine_field(&factors, order, sample_points);
             return self
                 .multivariate_hensel_lifting(
-                    factors,
+                    &factors,
                     &mut uni,
                     &delta,
                     sample_points,
@@ -14200,6 +14219,51 @@ mod test {
             UnivariateSpecializationFactorization::ReducibleImage
         );
         assert_eq!(polynomial.factor(), vec![(polynomial.clone(), 1)]);
+    }
+
+    #[test]
+    fn finite_field_factorization_with_constant_leading_coefficient_of_lcoeff() {
+        // Reconstructing the leading coefficients lifts a square-free leading coefficient whose
+        // own leading coefficient is a constant other than 1, while the images of its factors
+        // are monic. The lift used to ignore that constant and produced wrong factors, so that
+        // the factorization panicked with "No clean division".
+        let variables = Some(Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]));
+        for (prime, input) in [
+            (
+                7,
+                "2*z+2*y^2*z^3+2*x*z+x*y+x*y*z^3+2*x*y^2*z^3+x*y^3*z^2+4*x^2*z+x^2*z^2+x^2*y\
+             +x^2*y*z^3+4*x^2*y^2*z^2+4*x^2*y^2*z^3+x^2*y^2*z^4+x^2*y^3*z^2+x^3*z^2+2*x^3*y\
+             +2*x^3*y*z^3+4*x^3*y*z^4+4*x^3*y^2*z^2+x^3*y^2*z^4+2*x^3*y^3*z^2+2*x^4*z^2\
+             +4*x^4*y*z^4+x^4*y^2*z^2+2*x^4*y^2*z^4+x^5*y*z^4",
+            ),
+            (
+                2147483647,
+                "1596459995*x*z+1285570048*x*y^2*z+241591660*x*y^2*z^2+1541375676*x*y^4*z^2\
+             +345400283*x^2*y*z+1748245850*x^2*y*z^2+1185077774*x^2*y^3*z\
+             +1825996776*x^2*y^3*z^2+1857517209*x^2*y^5*z^2+594757148*x^3*y^2\
+             +261107167*x^3*y^2*z+1982873124*x^3*y^2*z^2+120802916*x^3*y^4*z\
+             +1249898999*x^3*y^4*z^2+1015681283*x^3*y^6*z^2+1122989716*x^4*y^3\
+             +220547796*x^4*y^3*z+1532388344*x^4*y^3*z^2+1051689344*x^4*y^5*z\
+             +1397963809*x^4*y^5*z^2+531362539*x^5*y^4+1679574832*x^5*y^4*z\
+             +706295388*x^5*y^6*z+648855467*x^6*y^5*z",
+            ),
+        ] {
+            let field = Zp::new(prime);
+            let polynomial = parse!(input).to_polynomial::<_, u16>(&field, variables.clone());
+            for _ in 0..5 {
+                let factors = polynomial.factor();
+                let product = factors
+                    .iter()
+                    .fold(polynomial.one(), |product, (factor, power)| {
+                        product * &factor.pow(*power)
+                    });
+                assert_eq!(product, polynomial);
+            }
+        }
     }
 
     #[test]
