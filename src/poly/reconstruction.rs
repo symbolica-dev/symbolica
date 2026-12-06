@@ -81,8 +81,8 @@
 //! (see [Limits and errors](#limits-and-errors)), known factors of the
 //! denominator (see [Denominator hints](#denominator-hints)) and how the oracle
 //! is evaluated (see [Multi-core evaluation](#multi-core-evaluation)).
-//! [`degree_race`](Reconstructor::degree_race) can save probes when numerator
-//! and denominator degrees differ a lot. One reconstructor serves any number of
+//! [`degree_race`](Reconstructor::degree_race) (on by default) saves probes
+//! when numerator and denominator degrees differ a lot. One reconstructor serves any number of
 //! calls, each with its own oracle.
 //!
 //! # The oracle
@@ -3974,11 +3974,16 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     }
 
     /// Also try rational functions with a much smaller numerator or denominator
-    /// degree on every univariate slice (default: false).
+    /// degree on every univariate slice (default: true).
     ///
     /// The candidates use the same samples as Thiele interpolation, so this
-    /// trades extra arithmetic for fewer oracle calls on slices whose numerator
-    /// and denominator degrees differ a lot.
+    /// trades a little arithmetic for fewer oracle calls on slices whose
+    /// numerator and denominator degrees differ a lot, polynomial slices
+    /// included. A candidate that agrees with its checks but has a degree
+    /// above the current bound also ends the attempt early, so that the
+    /// retry at a larger bound starts sooner. The race only ends a slice
+    /// early and adds no samples of its own; turn it off only to save its
+    /// arithmetic when the oracle is very cheap.
     pub fn degree_race(mut self, race: bool) -> Self {
         self.settings.degree_race = race;
         self
@@ -4461,7 +4466,7 @@ impl Default for Settings {
             max_primes: None,
             max_time: None,
             deadline: Deadline::default(),
-            degree_race: false,
+            degree_race: true,
             ben_or_tiwari_race: false,
             ben_or_tiwari_lines: false,
             reuse_coefficients: true,

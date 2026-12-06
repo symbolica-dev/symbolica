@@ -1727,8 +1727,8 @@ max_time: float | None
     reconstruction, so a long step can overrun it.
 degree_race: bool
     Also try rational functions with a much smaller numerator or denominator
-    degree on every univariate slice (default: False). This can save probes
-    when the two degrees differ a lot.
+    degree on every univariate slice (default: True). This saves probes
+    when the two degrees differ a lot, at the cost of some arithmetic.
 denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
     Known or suspected factors of the denominator, each a polynomial or a
     `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -1879,8 +1879,8 @@ max_time: float | None
     reconstruction, so a long step can overrun it.
 degree_race: bool
     Also try rational functions with a much smaller numerator or denominator
-    degree on every univariate slice (default: False). This can save probes
-    when the two degrees differ a lot.
+    degree on every univariate slice (default: True). This saves probes
+    when the two degrees differ a lot, at the cost of some arithmetic.
 denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
     Known or suspected factors of the denominator, each a polynomial or a
     `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -2021,8 +2021,8 @@ max_time: float | None
     reconstruction, so a long step can overrun it.
 degree_race: bool
     Also try rational functions with a much smaller numerator or denominator
-    degree on every univariate slice (default: False). This can save probes
-    when the two degrees differ a lot.
+    degree on every univariate slice (default: True). This saves probes
+    when the two degrees differ a lot, at the cost of some arithmetic.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(single),
             r#"return_stats: bool
@@ -2156,8 +2156,8 @@ max_time: float | None
     reconstruction, so a long step can overrun it.
 degree_race: bool
     Also try rational functions with a much smaller numerator or denominator
-    degree on every univariate slice (default: False). This can save probes
-    when the two degrees differ a lot.
+    degree on every univariate slice (default: True). This saves probes
+    when the two degrees differ a lot, at the cost of some arithmetic.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(single),
             r#"return_stats: bool
@@ -3010,7 +3010,7 @@ reconstruct_stubs!(
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
-        stub_param!("degree_race", "bool" = "False"),
+        stub_param!("degree_race", "bool" = "True"),
         stub_param!(
             "denominator_hints",
             "typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None" =
@@ -3045,7 +3045,7 @@ reconstruct_stubs!(
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
-        stub_param!("degree_race", "bool" = "False"),
+        stub_param!("degree_race", "bool" = "True"),
         stub_param!(
             "denominator_hints",
             "typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None" =
@@ -3081,7 +3081,7 @@ reconstruct_stubs!(
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
-        stub_param!("degree_race", "bool" = "False"),
+        stub_param!("degree_race", "bool" = "True"),
     ],
     [],
 );
@@ -3107,7 +3107,7 @@ reconstruct_stubs!(
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
-        stub_param!("degree_race", "bool" = "False"),
+        stub_param!("degree_race", "bool" = "True"),
     ],
     [],
 );

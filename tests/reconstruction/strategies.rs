@@ -109,11 +109,12 @@ fn reconstruction_stays_within_known_probe_budgets() {
         // Smirnov–Zeng, arXiv:2409.19099, Eq. (28) in the order (y, d). Their
         // Table 2 has 509 probes for balanced Zippel and 306 with the separated
         // denominator: 31 for the first slice, 62 for the first row, 30 for
-        // each of the 7 other rows and 3 final checks.
-        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippel, 64), 451),
-        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippel, 64).degree_race(true), 448),
-        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippelSeparated, 64), 306),
-        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippelSeparated, 64).degree_race(true), 303),
+        // each of the 7 other rows and 3 final checks. That is without the
+        // degree race, which is on by default and saves a few more.
+        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippel, 64).degree_race(false), 451),
+        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippel, 64), 448),
+        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippelSeparated, 64).degree_race(false), 306),
+        (&["y", "d"], eq28.0, eq28.1, with(BalancedZippelSeparated, 64), 303),
         // Monomial factors are removed before the homogeneous reconstruction.
         (XYZ, "(1+x+y+z)^6", "x^6*y^5*z^4*(1+x*y+y*z+z*x)", with(CuytLeePruned, 32), 500),
         (XYZ, "x^6*y^5*z^4*(1+x*y+y*z+z*x)", "(1+x+y+z)^6", with(CuytLeePruned, 32), 500),

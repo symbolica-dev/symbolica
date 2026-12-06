@@ -162,6 +162,9 @@ fn degree_race_saves_probes_on_unbalanced_slices() {
         ("x^3+5", "x^30+3", 40, 40),
         // `h = x - r` for the first point `r`: the race starts from a zero value.
         ("h", "x^30+5", 40, 45),
+        // Degrees above the initial bound, which the race reports.
+        ("x^50+5", "x^20+3", 16, 80),
+        ("x^20+3", "x^50+5", 16, 80),
     ] {
         let (n, d) = (poly(&field, &extended, num), poly(&field, &extended, den));
         for seed in 0..3 {
