@@ -34,7 +34,6 @@ crate::_inventory::submit! {
         let _ = symbol!(
             "gpl_at_one",
             eval = EvaluationInfo::constant(|tags, bits| {
-                crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
                 if bits < 2 {
                     return Err("endpoint-one GPL precision must be at least two bits".into());
                 }
@@ -188,7 +187,6 @@ impl EndpointOneGplEvaluator {
 
     /// Evaluate once at the given working precision, preserving error radii.
     pub fn evaluate_ball(&self, bits: u32) -> Result<ComplexBall, String> {
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         if bits < 2 {
             return Err("endpoint-one GPL precision must be at least two bits".into());
         }

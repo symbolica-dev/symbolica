@@ -607,17 +607,13 @@ impl EvaluationInfo {
         arguments: &[numerica::domains::float::TrackedComplex],
         working_bits: u32,
     ) -> Result<numerica::domains::float::TrackedComplex, String> {
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-        let result = self
-            .tracked_eval
+        self.tracked_eval
             .as_ref()
             .ok_or_else(|| "No uncertainty-preserving evaluator registered".to_owned())?(
             tags,
             arguments,
             working_bits,
-        )?;
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-        Ok(result)
+        )
     }
 
     /// Register a tagged numeric implementation generator for type `T`.
@@ -648,34 +644,25 @@ impl EvaluationInfo {
         tags: &[AtomView],
         precision: u32,
     ) -> Result<Complex<Float>, String> {
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         if precision == 53
             && self.tag_count == 0
             && let Some(eval) = &self.constant_eval
         {
             if let Some(v) = self.constant_eval_cache.get() {
-                let result = v.clone();
-                crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-                return Ok(result);
+                return Ok(v.clone());
             }
 
             // Evaluate outside of the cell, so that a slow or re-entrant evaluator
             // (e.g. a Python callback that needs the interpreter, or one that refers
             // to its own constant) cannot block or deadlock other threads.
-            // Failed numerical requests can reflect a transient RAM/time budget,
-            // so only a successful value is cached and errors leave the cell empty.
+            // Only a successful value is cached, so errors leave the cell empty.
             let result = eval(&[], 53)?;
-            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
             let _ = self.constant_eval_cache.set(result);
-            let result = self.constant_eval_cache.get().unwrap().clone();
-            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-            return Ok(result);
+            return Ok(self.constant_eval_cache.get().unwrap().clone());
         }
 
         if let Some(eval) = &self.constant_eval {
-            let result = eval(tags, precision)?;
-            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
-            return Ok(result);
+            return eval(tags, precision);
         };
 
         Err("No precision-aware constant evaluator registered".to_owned())

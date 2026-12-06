@@ -12,9 +12,7 @@ fn evaluate(word: &[i8], bits: u32) -> Complex<Float> {
 }
 
 #[test]
-fn batches_use_resource_budgets_without_word_or_precision_count_ceilings() {
-    use crate::utils::resources::{ResourceBudget, ResourceLimits};
-
+fn batches_have_no_word_count_ceiling() {
     let batch = SixthRootHplEvaluator::new(&vec![Vec::new(); 4097]).unwrap();
     let values = batch.evaluate_balls(1, 48).unwrap();
     assert_eq!(values.len(), 4097);
@@ -23,15 +21,6 @@ fn batches_use_resource_budgets_without_word_or_precision_count_ceilings() {
             .iter()
             .all(|value| value.re.is_one() && value.im.is_zero())
     );
-
-    let budget = ResourceBudget::new(ResourceLimits {
-        max_elapsed: Some(std::time::Duration::ZERO),
-        ..Default::default()
-    });
-    let error = budget
-        .run(|| batch.evaluate_balls(1, 1_000_001))
-        .unwrap_err();
-    assert!(error.contains("elapsed time"));
 }
 
 fn close(left: &Complex<Float>, right: &Complex<Float>, bits: u32) {

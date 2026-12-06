@@ -29,10 +29,6 @@ enum Unary {
     Zeta,
 }
 
-fn checkpoint() -> Result<(), String> {
-    crate::utils::resources::checkpoint().map_err(|error| error.to_string())
-}
-
 fn point(value: i64, bits: u32) -> RealBall {
     let rational = Rational::from(value);
     RealBall::from_rational_bounds(&rational, &rational, bits)
@@ -69,7 +65,6 @@ fn checked(ball: ComplexBall, error_quality: ErrorQuality) -> Result<TrackedComp
 }
 
 fn validate(arg: &TrackedComplex, bits: u32) -> Result<(), String> {
-    checkpoint()?;
     if bits < 2 {
         return Err("tracked transcendental evaluation requires at least two working bits".into());
     }
@@ -278,7 +273,6 @@ fn sin_cos_ball(value: &ComplexBall, cosine: bool, bits: u32) -> Result<ComplexB
 }
 
 fn constant(symbol: Symbol, bits: u32) -> Result<TrackedComplex, String> {
-    checkpoint()?;
     if bits < 2 {
         return Err("tracked constants require at least two working bits".into());
     }
@@ -362,7 +356,6 @@ fn gamma_tracked(arg: &TrackedComplex, bits: u32) -> Result<TrackedComplex, Stri
     let mut shifted = arg.ball.clone();
     let mut denominator = Complex::new(point(1, bits), point(0, bits));
     while shifted.re.lower_bound() <= Float::with_val(bits, 1) {
-        checkpoint()?;
         if shifted.contains_zero() {
             return Err("gamma argument enclosure contains a pole".into());
         }
@@ -389,7 +382,6 @@ fn polygamma_tracked(
     let mut shifted = arg.ball.clone();
     let mut correction = Complex::new(point(0, bits), point(0, bits));
     while shifted.re.lower_bound() < Float::with_val(bits, cutoff) {
-        checkpoint()?;
         if shifted.contains_zero() {
             return Err("polygamma argument enclosure contains a pole".into());
         }
@@ -422,7 +414,6 @@ fn polygamma_tracked(
     let mut previous_remainder = None;
     let mut k = 1u32;
     loop {
-        checkpoint()?;
         let twice = k.checked_mul(2).ok_or("polygamma series index overflow")?;
         let bernoulli = super::bernoulli_number(twice);
         let coefficient = if order == 0 {
@@ -539,7 +530,6 @@ fn polylog_half(
     let mut numerator = scale.clone();
     let mut sum = Integer::zero();
     for k in 1..=bits {
-        checkpoint()?;
         numerator >>= 1u32;
         // For k>=2 the denominator is at least 2^order, so every
         // remaining fixed-point term is zero when order exceeds bits.
@@ -619,7 +609,6 @@ fn polylog_tracked(order: i64, arg: &TrackedComplex, bits: u32) -> Result<Tracke
     let mut sum = Complex::new(point(0, bits), point(0, bits));
     let mut n = 1u64;
     loop {
-        checkpoint()?;
         let denominator = Rational::from(Integer::from(n).pow(order as u64));
         let denominator = RealBall::from_rational_bounds(&denominator, &denominator, bits);
         sum += power.clone() / denominator;

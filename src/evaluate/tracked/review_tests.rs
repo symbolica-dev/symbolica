@@ -7,100 +7,22 @@ use crate::{
 };
 
 #[test]
-fn constant_budget_failure_does_not_poison_concurrent_success_cache() {
-    use crate::{
-        atom::EvaluationInfo,
-        utils::resources::{self, ResourceBudget, ResourceLimits},
-    };
+fn constant_callback_failure_is_returned_and_not_cached() {
+    use crate::atom::EvaluationInfo;
     use std::sync::{
-        Arc, Barrier,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     let calls = Arc::new(AtomicUsize::new(0));
     let callback_calls = calls.clone();
-    let info = Arc::new(EvaluationInfo::constant(move |tags, bits| {
-        assert!(tags.is_empty());
-        assert_eq!(bits, 53);
-        callback_calls.fetch_add(1, Ordering::SeqCst);
-        resources::checkpoint().map_err(|error| error.to_string())?;
-        Ok(Complex::new(Float::with_val(bits, 2.5), Float::new(bits)))
-    }));
-    let observations = Arc::new(AtomicUsize::new(0));
-    let budget = ResourceBudget::with_memory_monitor(
-        ResourceLimits {
-            max_process_rss_bytes: Some(1),
-            ..Default::default()
-        },
-        move || {
-            Ok(if observations.fetch_add(1, Ordering::SeqCst) == 0 {
-                0
-            } else {
-                2
-            })
-        },
-    );
-    assert!(budget.run(|| info.evaluate_constant(&[], 53)).is_err());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    let ready = Arc::new(Barrier::new(9));
-    let workers = (0..8)
-        .map(|_| {
-            let info = info.clone();
-            let ready = ready.clone();
-            std::thread::spawn(move || {
-                ready.wait();
-                info.evaluate_constant(&[], 53).unwrap()
-            })
-        })
-        .collect::<Vec<_>>();
-    ready.wait();
-    for worker in workers {
-        assert_eq!(worker.join().unwrap().re, Float::with_val(53, 2.5));
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    let exhausted = ResourceBudget::new(ResourceLimits {
-        max_elapsed: Some(std::time::Duration::ZERO),
-        ..Default::default()
-    });
-    assert!(exhausted.run(|| info.evaluate_constant(&[], 53)).is_err());
-    assert_eq!(
-        info.evaluate_constant(&[], 53).unwrap().re,
-        Float::with_val(53, 2.5)
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn constant_callback_failure_is_not_overwritten_by_a_later_budget_check() {
-    use crate::{
-        atom::EvaluationInfo,
-        utils::resources::{ResourceBudget, ResourceLimits},
-    };
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let failed = Arc::new(AtomicBool::new(false));
-    let callback_calls = calls.clone();
-    let callback_failed = failed.clone();
     let info = EvaluationInfo::constant(move |_, bits| {
         if callback_calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            callback_failed.store(true, Ordering::SeqCst);
             return Err("sentinel: invalid constant source".into());
         }
         Ok(Complex::new(Float::with_val(bits, 2.5), Float::new(bits)))
     });
-    let budget = ResourceBudget::with_memory_monitor(
-        ResourceLimits {
-            max_process_rss_bytes: Some(1),
-            ..Default::default()
-        },
-        move || Ok(if failed.load(Ordering::SeqCst) { 2 } else { 0 }),
-    );
-    let error = budget.run(|| info.evaluate_constant(&[], 53)).unwrap_err();
+    let error = info.evaluate_constant(&[], 53).unwrap_err();
     assert_eq!(error, "sentinel: invalid constant source");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -117,7 +39,6 @@ fn constant_callback_failure_is_not_overwritten_by_a_later_budget_check() {
 #[test]
 fn deep_tracked_functions_use_an_explicit_stack_and_keep_callbacks_lazy() {
     use crate::atom::EvaluationInfo;
-    use crate::utils::resources::{ResourceBudget, ResourceLimits};
 
     let identity = crate::symbol!(
         "tracked_review_deep_identity",
@@ -145,16 +66,6 @@ fn deep_tracked_functions_use_an_explicit_stack_and_keep_callbacks_lazy() {
     assert_eq!(result.ball.re.center, Float::with_val(80, 1));
     assert!(result.ball.re.radius.is_zero());
     assert!(result.precision().imaginary.exact_zero);
-
-    let budget = ResourceBudget::new(ResourceLimits {
-        max_elapsed: Some(std::time::Duration::ZERO),
-        ..Default::default()
-    });
-    let error = budget
-        .run(|| expression.evaluate_tracked(&inputs, 80))
-        .unwrap_err();
-    assert!(error.to_string().contains("elapsed time"));
-    assert!(expression.evaluate_tracked(&inputs, 80).is_ok());
 
     let unavailable = crate::symbol!("tracked_review_unavailable_branch").call(1);
     let conditional = function!(Symbol::IF, 1, 2, unavailable);

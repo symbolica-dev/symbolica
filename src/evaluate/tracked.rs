@@ -46,13 +46,7 @@ fn checked(
     expression: AtomView<'_>,
     value: Result<TrackedComplex, String>,
 ) -> Result<TrackedComplex, EvaluationError> {
-    let value = match value {
-        Ok(value) => value,
-        Err(reason) => {
-            crate::utils::resources::checkpoint().map_err(EvaluationError::ResourceLimit)?;
-            return Err(failure(expression, reason));
-        }
-    };
+    let value = value.map_err(|reason| failure(expression, reason))?;
     if !value.is_finite() {
         return Err(failure(
             expression,
@@ -96,7 +90,6 @@ fn evaluate<'a, A: AtomCore + KeyLookup>(
 ) -> Result<TrackedComplex, EvaluationError> {
     let mut pending = vec![Task::Evaluate(expression)];
     while let Some(task) = pending.pop() {
-        crate::utils::resources::checkpoint().map_err(EvaluationError::ResourceLimit)?;
         match task {
             Task::Evaluate(current) => {
                 if cache.contains_key(&current) {

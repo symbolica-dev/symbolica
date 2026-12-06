@@ -87,7 +87,6 @@ fn validate_sign(sign: i8) -> Result<(), String> {
 type ConstantCache = BTreeMap<(Vec<i8>, u32), Complex<Float>>;
 
 fn evaluate_tracked_constant(tags: &[AtomView], bits: u32) -> Result<TrackedComplex, String> {
-    crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
     let (indices, sign) = parse_tags(tags)?;
     type BallCache = BTreeMap<(Vec<i8>, u32), ComplexBall>;
     static CACHE: OnceLock<Mutex<BallCache>> = OnceLock::new();
@@ -142,7 +141,6 @@ fn parse_tags(tags: &[AtomView]) -> Result<(Vec<i8>, i8), String> {
 }
 
 fn evaluate_constant(tags: &[AtomView], bits: u32) -> Result<Complex<Float>, String> {
-    crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
     let (indices, sign) = parse_tags(tags)?;
     static CACHE: OnceLock<Mutex<ConstantCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -361,9 +359,7 @@ pub struct SixthRootHplEvaluator {
 impl SixthRootHplEvaluator {
     /// Prepare words of weight at most six, sharing their suffix arithmetic.
     pub fn new(words: &[Vec<i8>]) -> Result<Self, String> {
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         for word in words {
-            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
             validate_word(word)?;
         }
         let mut memo = BTreeMap::new();
@@ -420,7 +416,6 @@ impl SixthRootHplEvaluator {
     /// 2^(-bits-32); the returned floats are then rounded to `bits` precision.
     pub fn evaluate(&self, sign: i8, bits: u32) -> Result<Vec<Complex<Float>>, String> {
         validate_sign(sign)?;
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         if bits < 2 {
             return Err("sixth-root HPL precision must be at least two bits".into());
         }
@@ -429,7 +424,6 @@ impl SixthRootHplEvaluator {
         }
         let mut guard = 64;
         loop {
-            crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
             let work = bits.checked_add(guard).ok_or("HPL precision overflow")?;
             let balls = self.evaluate_balls(1, work)?;
             if balls
@@ -461,7 +455,6 @@ impl SixthRootHplEvaluator {
     /// selects the sixth-root endpoint and conjugates the complete enclosure.
     pub fn evaluate_balls(&self, sign: i8, bits: u32) -> Result<Vec<ComplexBall>, String> {
         validate_sign(sign)?;
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         if bits < 2 {
             return Err("sixth-root HPL precision must be at least two bits".into());
         }
@@ -515,7 +508,6 @@ impl SixthRootHplEvaluator {
 }
 
 fn evaluate_gpl_nodes(nodes: &[Node], bits: u32) -> Result<Vec<ComplexBall>, String> {
-    crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
     let weight = nodes.iter().map(|n| n.weight).max().unwrap_or(1);
     let mut n_terms = u64::from(bits).max((4 * weight) as u64);
     // |coefficient_n| <= (n+1)^(weight-1). For n >= 4*weight the
@@ -531,7 +523,6 @@ fn evaluate_gpl_nodes(nodes: &[Node], bits: u32) -> Result<Vec<ComplexBall>, Str
     previous[0].a = scale.clone();
     sums[0].a = scale.clone();
     for n in 1..=n_terms {
-        crate::utils::resources::checkpoint().map_err(|error| error.to_string())?;
         for (offset, node) in nodes.iter().enumerate() {
             let index = offset + 1;
             // b_w(n) = [t^n] G(w;t) / 2^n. For a nonzero first pole a,
