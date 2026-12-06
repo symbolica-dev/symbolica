@@ -49,6 +49,25 @@ pub(crate) const INITIAL_POW_MAP_SIZE: usize = 1000;
 /// Larger images use the sparse per-variable sampler to avoid allocating dense coefficient rows.
 const FUSED_GCD_BOUND_MAX_DEGREE: usize = 9999;
 
+/// Finite fields with fewer elements than this check a multivariate GCD by exact division.
+///
+/// The sparse modular GCD only tests its result at one random point. Over a small field, the
+/// points used to interpolate the result are a large part of the field, so a wrong result
+/// often passes that test. Larger fields keep the cheaper probabilistic test.
+const SMALL_FIELD_GCD_EXACT_CHECK_SIZE: u64 = 1 << 24;
+
+/// Return how often a loop that draws random points from the field of `ring` may restart.
+///
+/// Over a small field there may be no usable point at all, so such a loop must give up
+/// eventually. Over a large field a random point is almost always usable, so many failures
+/// mean that no point is (e.g. `y` and `y^p` take the same value at every point of `F_p`).
+/// Infinite rings have no limit.
+fn sample_restart_limit<R: Ring>(ring: &R) -> usize {
+    ring.size()
+        .and_then(|size| usize::try_from(size).ok())
+        .map_or(usize::MAX, |size| size.saturating_mul(4).min(1024))
+}
+
 /// Largest dense coefficient buffer used for a sampled univariate GCD.
 const DENSE_UNIVARIATE_GCD_MAX_COEFFICIENTS: usize = 4096;
 
@@ -2808,7 +2827,18 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
             .collect::<Vec<_>>();
 
         // find a set of sample points that yield unique coefficients for every coefficient of a term in the shape
+        let max_restarts = sample_restart_limit(a.ring());
+        let mut restarts = 0;
         let (row_sample_values, samples) = 'find_root_sample: loop {
+            restarts += 1;
+            if restarts > max_restarts {
+                // Usually no point can separate the monomials of the shape, so other current
+                // images would fail in the same way. Start from a new original image, so that
+                // the total number of attempts stays linear in the size of the field.
+                debug!("No usable sample point found: field is likely too small");
+                return Err(GCDError::BadOriginalImage);
+            }
+
             for v in &mut cache {
                 for vi in v {
                     *vi = a.ring().zero();
@@ -3041,7 +3071,18 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         let max_terms = shape[*shape_map.last().unwrap()].0.nterms();
 
         // find a set of sample points that yield unique coefficients for every coefficient of a term in the shape
+        let max_restarts = sample_restart_limit(a.ring());
+        let mut restarts = 0;
         let (row_sample_values, samples) = 'find_root_sample: loop {
+            restarts += 1;
+            if restarts > max_restarts {
+                // Usually no point can separate the monomials of the shape, so other current
+                // images would fail in the same way. Start from a new original image, so that
+                // the total number of attempts stays linear in the size of the field.
+                debug!("No usable sample point found: field is likely too small");
+                return Err(GCDError::BadOriginalImage);
+            }
+
             for v in &mut cache {
                 for vi in v {
                     *vi = a.ring().zero();
@@ -3409,6 +3450,98 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
 impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
     MultivariatePolynomial<F, E>
 {
+    /// Test at random points whether `g` divides `a` and `b` in their main variable `vars[0]`.
+    ///
+    /// Let `deg` be the total degree in the other variables. If `g` does not divide `a`, the
+    /// pseudo-remainder of `a` by `g` in `vars[0]` has a nonzero coefficient of degree at most
+    /// `D = deg(a) + (deg_0(a) - deg_0(g) + 1) deg(g)`. At a point where the leading coefficient
+    /// of `g` does not vanish, `g` passes the test only if this coefficient vanishes, which
+    /// happens at no more than a fraction `D/(size-1)` of the nonzero points. Together with
+    /// the point that [`Self::gcd_shape_modular`] already tested, enough points are tested to
+    /// bring the probability that a wrong `g` passes all of them below `2^-24`.
+    ///
+    /// Returns `None` if the field is too small compared to `D` for such a test, or if no test
+    /// points are found at which `g` keeps its degree.
+    fn probabilistic_division_test(
+        a: &Self,
+        b: &Self,
+        g: &Self,
+        vars: &[usize],
+        size: u64,
+    ) -> Option<bool> {
+        let total_degree = |p: &Self| {
+            p.exponents_iter()
+                .map(|e| vars[1..].iter().map(|v| e[*v].to_u32() as u64).sum::<u64>())
+                .max()
+                .unwrap_or(0)
+        };
+        let g_main_degree = g.degree(vars[0]).to_u32() as u64;
+        let g_degree = total_degree(g);
+        let degree = [a, b]
+            .into_iter()
+            .map(|p| {
+                let quotient_degree =
+                    (p.degree(vars[0]).to_u32() as u64 + 1).saturating_sub(g_main_degree);
+                total_degree(p) + quotient_degree * g_degree
+            })
+            .max()
+            .unwrap()
+            .max(1);
+        let ratio = (size - 1) as f64 / degree as f64;
+        if ratio < 16. {
+            return None;
+        }
+        let tests = (24. / ratio.log2()).ceil() as usize - 1;
+        if tests == 0 {
+            return Some(true);
+        }
+
+        let mut rng = rand::rng();
+        let mut cache = (0..a.nvars())
+            .map(|i| {
+                vec![
+                    a.ring().zero();
+                    min(
+                        max(a.degree(i), b.degree(i)).to_u32() as usize + 1,
+                        POW_CACHE_SIZE
+                    )
+                ]
+            })
+            .collect::<Vec<_>>();
+
+        let mut passed = 0;
+        for _ in 0..4 * tests {
+            for c in &mut cache {
+                for ci in c {
+                    *ci = a.ring().zero();
+                }
+            }
+
+            let r: Vec<_> = vars[1..]
+                .iter()
+                .map(|i| (*i, a.ring().sample_uniform_nonzero(&mut rng)))
+                .collect();
+
+            let g1 = g.replace_except(vars[0], &r, &mut cache);
+            if g1.is_zero() || g1.ldegree(vars[0]) != g.degree(vars[0]) {
+                continue;
+            }
+
+            let a1 = a.replace_except(vars[0], &r, &mut cache);
+            let b1 = b.replace_except(vars[0], &r, &mut cache);
+            if a1.try_div(&g1).is_none() || b1.try_div(&g1).is_none() {
+                return Some(false);
+            }
+
+            passed += 1;
+            if passed == tests {
+                return Some(true);
+            }
+        }
+
+        None
+    }
+
     /// Compute the gcd shape of two polynomials in a finite field by filling in random
     /// numbers.
     #[instrument(level = "debug", skip_all)]
@@ -3686,7 +3819,15 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
             }
 
             // do a probabilistic division test
+            let max_restarts = sample_restart_limit(a.ring());
+            let mut restarts = 0;
             let (g1, a1, b1) = loop {
+                restarts += 1;
+                if restarts > max_restarts {
+                    debug!("No test point keeps the degree: field is likely too small");
+                    return None;
+                }
+
                 // store a table for variables raised to a certain power
                 let mut cache = (0..a.nvars())
                     .map(|i| {
@@ -9327,6 +9468,111 @@ impl<E: PositiveExponent> PolynomialGCD<E> for RationalField {
     }
 }
 
+/// Compute the GCD over a Galois field and, if `cofactors` is set, the cofactors.
+///
+/// The sparse modular GCD tests its result at one random point. Over a field with fewer than
+/// [`SMALL_FIELD_GCD_EXACT_CHECK_SIZE`] elements, this function checks the result further:
+/// - If the cofactors are requested, the result must divide both inputs. The quotients are
+///   returned as cofactors, so the check costs nothing extra.
+/// - Otherwise the division is tested at more random points, enough to make an undetected
+///   wrong result about as unlikely as over a large field. If the field is so small compared
+///   to the degrees that random points cannot give that confidence (e.g. a factor `x^p-x` of
+///   the resultant vanishes on the whole field), the result must divide both inputs.
+///
+/// A result that fails the check is recomputed in an extension field.
+fn galois_field_gcd<UField: FiniteFieldWorkspace, F, E: PositiveExponent>(
+    a: &MultivariatePolynomial<F, E>,
+    b: &MultivariatePolynomial<F, E>,
+    vars: &[usize],
+    bounds: &mut [E],
+    mut cofactors: Option<
+        &mut Option<(MultivariatePolynomial<F, E>, MultivariatePolynomial<F, E>)>,
+    >,
+) -> MultivariatePolynomial<F, E>
+where
+    F: GaloisField<Base = FiniteField<UField>> + PolynomialGCD<E>,
+    FiniteField<UField>: FiniteFieldCore<UField> + PolynomialGCD<u16>,
+    <FiniteField<UField> as Set>::Element: Copy,
+    AlgebraicExtension<FiniteField<UField>>: PolynomialGCD<E>,
+{
+    assert!(!a.is_zero() || !b.is_zero());
+    if let Some(c) = cofactors.as_deref_mut() {
+        *c = None;
+    }
+    let gcd = MultivariatePolynomial::gcd_shape_modular(
+        a,
+        b,
+        vars,
+        bounds,
+        &mut bounds
+            .iter()
+            .cloned()
+            .collect::<SmallVec<[E; INLINED_EXPONENTS]>>(),
+    );
+
+    let gcd = gcd.filter(|g| {
+        let size = a.ring().size().unwrap();
+        if size >= Integer::from(SMALL_FIELD_GCD_EXACT_CHECK_SIZE) || g.is_constant() {
+            return true;
+        }
+
+        if cofactors.is_none() {
+            let size = size.to_i64().unwrap() as u64;
+            if let Some(passed) =
+                MultivariatePolynomial::probabilistic_division_test(a, b, g, vars, size)
+            {
+                if !passed {
+                    debug!("GCD candidate {} fails the probabilistic division test", g);
+                }
+                return passed;
+            }
+        }
+
+        if let (Some(qa), Some(qb)) = (a.try_div(g), b.try_div(g)) {
+            if let Some(c) = cofactors.as_deref_mut() {
+                *c = Some((qa, qb));
+            }
+            true
+        } else {
+            debug!("GCD candidate {} does not divide the inputs", g);
+            false
+        }
+    });
+
+    match gcd {
+        Some(x) => x,
+        None => {
+            // upgrade to a Galois field that is large enough
+            // TODO: start at a better bound?
+            // TODO: run with Zp[var]/m_i instead and use CRT
+            let field = a.ring().upgrade(a.ring().extension_degree() as usize + 1);
+            let ag = a.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
+            let bg = b.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
+            let g = PolynomialGCD::gcd(&ag, &bg, vars, bounds);
+
+            // workaround for ICE https://github.com/rust-lang/rust/issues/146965
+            // inline the following call: g.map_coeff(|c| a.ring.downgrade_element(c), a.ring.clone())
+            let mut coefficients = Vec::with_capacity(g.coefficients.len());
+            let mut exponents = Vec::with_capacity(g.exponents.len());
+
+            for m in g.into_iter() {
+                let nc = a.ring().downgrade_element(m.coefficient);
+                if !a.ring().is_zero(&nc) {
+                    coefficients.push(nc);
+                    exponents.extend(m.exponents);
+                }
+            }
+
+            MultivariatePolynomial::from_parts(
+                coefficients,
+                exponents,
+                a.ring().clone(),
+                g.variables().clone(),
+            )
+        }
+    }
+}
+
 impl<UField: FiniteFieldWorkspace, F: GaloisField<Base = FiniteField<UField>>, E: PositiveExponent>
     PolynomialGCD<E> for F
 where
@@ -9350,48 +9596,20 @@ where
         vars: &[usize],
         bounds: &mut [E],
     ) -> MultivariatePolynomial<Self, E> {
-        assert!(!a.is_zero() || !b.is_zero());
-        match MultivariatePolynomial::gcd_shape_modular(
-            a,
-            b,
-            vars,
-            bounds,
-            &mut bounds
-                .iter()
-                .cloned()
-                .collect::<SmallVec<[E; INLINED_EXPONENTS]>>(),
-        ) {
-            Some(x) => x,
-            None => {
-                // upgrade to a Galois field that is large enough
-                // TODO: start at a better bound?
-                // TODO: run with Zp[var]/m_i instead and use CRT
-                let field = a.ring().upgrade(a.ring().extension_degree() as usize + 1);
-                let ag = a.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
-                let bg = b.map_coeff(|c| a.ring().upgrade_element(c, &field), field.clone());
-                let g = PolynomialGCD::gcd(&ag, &bg, vars, bounds);
+        galois_field_gcd(a, b, vars, bounds, None)
+    }
 
-                // workaround for ICE https://github.com/rust-lang/rust/issues/146965
-                // inline the following call: g.map_coeff(|c| a.ring.downgrade_element(c), a.ring.clone())
-                let mut coefficients = Vec::with_capacity(g.coefficients.len());
-                let mut exponents = Vec::with_capacity(g.exponents.len());
-
-                for m in g.into_iter() {
-                    let nc = a.ring().downgrade_element(m.coefficient);
-                    if !a.ring().is_zero(&nc) {
-                        coefficients.push(nc);
-                        exponents.extend(m.exponents);
-                    }
-                }
-
-                MultivariatePolynomial::from_parts(
-                    coefficients,
-                    exponents,
-                    a.ring().clone(),
-                    g.variables().clone(),
-                )
-            }
-        }
+    fn gcd_with_cofactors(
+        a: &MultivariatePolynomial<Self, E>,
+        b: &MultivariatePolynomial<Self, E>,
+        vars: &[usize],
+        bounds: &mut [E],
+        cofactors: &mut Option<(
+            MultivariatePolynomial<Self, E>,
+            MultivariatePolynomial<Self, E>,
+        )>,
+    ) -> MultivariatePolynomial<Self, E> {
+        galois_field_gcd(a, b, vars, bounds, Some(cofactors))
     }
 
     fn get_gcd_var_bounds(
@@ -10795,14 +11013,15 @@ mod tests {
             ))
             .make_monic();
 
-        assert_eq!(
+        // an unlucky random evaluation point gives no image, and the caller then tries again
+        let image = (0..10).find_map(|_| {
             MultivariatePolynomial::<IntegerRing, u8>::hu_monagan_bivariate_image_gcd(
                 &left,
                 &right,
                 (1, 1),
-            ),
-            Some(common_factor.make_monic())
-        );
+            )
+        });
+        assert_eq!(image, Some(common_factor.make_monic()));
     }
 
     #[test]
@@ -13293,8 +13512,8 @@ mod tests {
     }
 
     #[test]
-    fn gcd_with_cofactors_falls_back_to_division() {
-        // finite-field Zippel only performs a probabilistic division test
+    fn gcd_with_cofactors_over_small_field() {
+        // over a small field the GCD is checked by exact division, whose quotients are reused
         let field = Zp::new(1009);
         let common = parse!("(1+x+y^2+z)^3+x*y*z").to_polynomial::<_, u32>(&field, None);
         let variables = common.variables().clone();
@@ -13302,5 +13521,84 @@ mod tests {
         let b = &common * &parse!("y^2*x+z^3+5").to_polynomial::<_, u32>(&field, variables.clone());
         assert_eq!(assert_gcd_with_cofactors(&a, &b), common.clone().make_monic());
         assert_eq!(assert_gcd_with_cofactors(&b, &a), common.make_monic());
+    }
+
+    fn small_field_polynomial(
+        input: &str,
+        field: &Zp,
+        variables: &std::sync::Arc<Vec<PolyVariable>>,
+    ) -> MultivariatePolynomial<Zp, u16> {
+        parse!(input).to_polynomial(field, variables.clone())
+    }
+
+    #[test]
+    fn small_field_gcd_rejects_spurious_factors() {
+        // Mod 7, the resultant of these inputs in y vanishes at four of the six nonzero values
+        // of x, so the sampled degree bounds and images often agree on a wrong common factor.
+        let field = Zp::new(7);
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let n = small_field_polynomial("6*y^2+2*x*y+x^2*y+5*x^3", &field, &variables);
+        let d = small_field_polynomial("1+2*y+x+x*y+2*x*y^2+x^2*y", &field, &variables);
+        let common = small_field_polynomial("x^2-y", &field, &variables);
+        let (a, b) = (&n * &common, &d * &common);
+        for _ in 0..100 {
+            assert!(n.gcd(&d).is_one());
+            assert_eq!(
+                assert_gcd_with_cofactors(&a, &b),
+                common.clone().make_monic()
+            );
+        }
+    }
+
+    #[test]
+    fn small_field_gcd_with_unlucky_field() {
+        // For every x in F_7, x^7-x vanishes and both inputs share the root y = x, so every
+        // evaluation point in F_7 is unlucky and the GCD has to move to an extension field.
+        let field = Zp::new(7);
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let a = small_field_polynomial("(y-x)*(y+1)+x^7-x", &field, &variables);
+        let b = small_field_polynomial("(y-x)*(y+2)+(x^7-x)*y", &field, &variables);
+        let common = small_field_polynomial("x+y+1", &field, &variables);
+        for _ in 0..20 {
+            assert!(a.gcd(&b).is_one());
+            assert_eq!(
+                assert_gcd_with_cofactors(&(&a * &common), &(&b * &common)),
+                common
+            );
+        }
+    }
+
+    #[test]
+    fn small_field_gcd_terminates_without_usable_sample_points() {
+        // Sampling the shape of this GCD mod 5 used to restart forever, because no sample
+        // point gave distinct values for all monomials of a coefficient.
+        let field = Zp::new(5);
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+            PolyVariable::Symbol(crate::symbol!("z")),
+        ]);
+        let a = small_field_polynomial(
+            "2*y^2*z^2+4*y^3*z^3+4*x+3*x*y*z+3*x^2*z^2+x^2*y*z^3+2*x^2*y^2*z^3+4*x^3*z+3*x^4*z^3",
+            &field,
+            &variables,
+        );
+        let b = small_field_polynomial(
+            "2*y^2*z+4*y^3*z^2+2*x+2*x*y+4*x*y*z+4*x*y^2*z+2*x^2*y^2*z+2*x^2*y^2*z^2\
+             +4*x^2*y^3*z^2+2*x^3*z+2*x^3*y*z+2*x^4*y^2*z^2",
+            &field,
+            &variables,
+        );
+        let common = small_field_polynomial("2+4*y*z+2*x^2*z", &field, &variables);
+        for _ in 0..5 {
+            let g = assert_gcd_with_cofactors(&a, &b);
+            assert!(g.try_div(&common).is_some());
+        }
     }
 }
