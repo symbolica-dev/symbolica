@@ -15216,6 +15216,37 @@ class RationalPolynomial:
         ...     return_stats=True)
         >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
         True
+
+        Functions of rational inputs, here the inverse of a matrix whose entries are
+        rational functions. The entries are reduced modulo each prime once; a pole of
+        an entry gives no values, and a prime that divides a denominator of their
+        coefficients is unusable:
+
+        >>> from functools import lru_cache
+        >>> from symbolica import UnusablePrime
+        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
+        >>> @lru_cache(maxsize=1)
+        ... def entries_mod(prime):
+        ...     try:
+        ...         return [e.to_finite_field(prime) for e in entries]
+        ...     except ZeroDivisionError:
+        ...         return None
+        >>> def inverse(prime, point):
+        ...     m = entries_mod(prime)
+        ...     if m is None:
+        ...         raise UnusablePrime
+        ...     try:
+        ...         a, b, c, d = (e.evaluate(point) for e in m)
+        ...     except ZeroDivisionError:
+        ...         return None
+        ...     det = (a * d - b * c) % prime
+        ...     if det == 0:
+        ...         return None
+        ...     inv = pow(det, -1, prime)
+        ...     return [d * inv, -b * inv, -c * inv, a * inv]
+        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
+        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
+        True
         """
 
     @overload
@@ -15523,6 +15554,37 @@ class RationalPolynomial:
         ...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
         ...     return_stats=True)
         >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
+        True
+
+        Functions of rational inputs, here the inverse of a matrix whose entries are
+        rational functions. The entries are reduced modulo each prime once; a pole of
+        an entry gives no values, and a prime that divides a denominator of their
+        coefficients is unusable:
+
+        >>> from functools import lru_cache
+        >>> from symbolica import UnusablePrime
+        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
+        >>> @lru_cache(maxsize=1)
+        ... def entries_mod(prime):
+        ...     try:
+        ...         return [e.to_finite_field(prime) for e in entries]
+        ...     except ZeroDivisionError:
+        ...         return None
+        >>> def inverse(prime, point):
+        ...     m = entries_mod(prime)
+        ...     if m is None:
+        ...         raise UnusablePrime
+        ...     try:
+        ...         a, b, c, d = (e.evaluate(point) for e in m)
+        ...     except ZeroDivisionError:
+        ...         return None
+        ...     det = (a * d - b * c) % prime
+        ...     if det == 0:
+        ...         return None
+        ...     inv = pow(det, -1, prime)
+        ...     return [d * inv, -b * inv, -c * inv, a * inv]
+        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
+        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
         True
         """
 
