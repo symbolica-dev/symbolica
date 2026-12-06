@@ -5,6 +5,7 @@
 use super::context::{Context, Handover};
 use super::hints::Hints;
 use super::keys::{Key, Role};
+use super::progress::{self, Report};
 use super::session::{OracleLog, OutputValues, Values};
 use super::*;
 use crate::domains::{
@@ -290,6 +291,19 @@ impl ReconstructionStats {
         self.factor_hypotheses += factor_hypotheses;
     }
 
+    /// Set the counters of the session from `log`, the oracle calls of the
+    /// session, and `unusable`, the primes that the oracle declared
+    /// unusable, after the work of every output has been added.
+    pub(super) fn add_session(&mut self, log: &OracleLog, unusable: usize) {
+        self.probes = log.calls;
+        self.cache_hits += log.store_hits;
+        self.used_primes.clone_from(&log.used_primes);
+        self.primes = self.used_primes.len();
+        self.unusable_primes = unusable;
+        self.unused_probes = log.unused;
+        self.batches = log.batches;
+    }
+
     /// Record that this output used a point modulo `prime` if its probes grew
     /// from `probes_before`: the primes of one output are those at which it
     /// used a point.
@@ -483,9 +497,12 @@ pub(super) fn add_announced_outputs<O>(
 /// (see [`Values::abandon_prime`]).
 ///
 /// On one lane the outputs run in turn, and an error stops the phase: no
-/// later output calls the oracle at that prime. On several lanes (see
-/// [`Values::lanes`]) they run as [`run_phase_on_lanes`] describes, with
-/// the same outcomes, and the same error when the phase fails.
+/// later output calls the oracle at that prime. After the step of each
+/// output, `after_step`, if given, gets its index, the output and the
+/// oracle, on the calling thread; an error that it returns stops the phase
+/// as one of the step does. On several lanes (see [`Values::lanes`]) they
+/// run as [`run_phase_on_lanes`] describes, with the same outcomes, and the
+/// same error when the phase fails, and `after_step` is not called.
 ///
 /// This is the only loop over the outputs of a phase, over a prime field and
 /// over Q alike.
@@ -494,6 +511,7 @@ pub(super) fn run_phase<O, T>(
     values: &mut dyn Values,
     new_output: &(dyn Fn(usize) -> O + Sync),
     step: impl Fn(usize, &mut O, &mut dyn Values) -> Result<Option<T>> + Sync,
+    mut after_step: Option<&mut dyn FnMut(usize, &O, &dyn Values) -> Result<()>>,
 ) -> Result<Vec<Option<T>>>
 where
     O: PhaseOutput,
@@ -505,7 +523,13 @@ where
     let mut outcomes = Vec::with_capacity(outputs.len());
     let mut index = 0;
     while index < outputs.len() {
-        match step(index, &mut outputs[index], values) {
+        let stepped = step(index, &mut outputs[index], values).and_then(|outcome| {
+            if let Some(after_step) = &mut after_step {
+                after_step(index, &outputs[index], &*values)?;
+            }
+            Ok(outcome)
+        });
+        match stepped {
             Ok(outcome) => outcomes.push(outcome),
             Err(error) => {
                 values.abandon_prime();
@@ -764,14 +788,35 @@ impl<O: PhaseOutput, T> Values for Watch<'_, O, T> {
 /// an error that ends the whole session (see `Error::ends_session`), that of
 /// the lowest output that meets one, after which the later outputs are not
 /// reconstructed; the failure of one output is its result.
+///
+/// With `report`, each output is reported when it has finished, if the
+/// outputs run in turn, and otherwise all of them when the round has ended,
+/// on the calling thread. When the callback stops the call, every output
+/// that has not finished ends with [`Error::Interrupted`], and the round
+/// ends without evaluating anything more.
 pub(super) fn field_round(
     field: &Zp64,
     variables: &Arc<Vec<PolyVariable>>,
     outputs: &mut Vec<FieldOutput>,
     values: &mut dyn Values,
     new_output: &(dyn Fn(usize) -> FieldOutput + Sync),
+    mut report: Option<&mut dyn Report<Fraction>>,
 ) -> Result<()> {
-    run_phase(
+    let prime = Some(field.get_prime());
+    // `run_phase` decides the same way.
+    let in_turn = values.lanes() == 1;
+    let report_each = in_turn && report.is_some();
+    let mut report_output = |index: usize, output: &FieldOutput, values: &dyn Values| {
+        let state = (index, output.result.as_ref(), &output.stats);
+        progress::report(&mut report, prime, std::iter::once(state), false, values, 0)
+    };
+    let after_step: Option<&mut dyn FnMut(usize, &FieldOutput, &dyn Values) -> Result<()>> =
+        if report_each {
+            Some(&mut report_output)
+        } else {
+            None
+        };
+    let round = run_phase(
         outputs,
         values,
         new_output,
@@ -782,8 +827,31 @@ pub(super) fn field_round(
                 Ok(Some(()))
             }
         },
-    )?;
-    Ok(())
+        after_step,
+    );
+    match round {
+        Ok(_) => {}
+        Err(Error::Interrupted) => {
+            add_announced_outputs(outputs, values, new_output);
+            for output in outputs.iter_mut().filter(|output| output.result.is_none()) {
+                output.result = Some(Err(Error::Interrupted));
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    }
+    if in_turn {
+        return Ok(());
+    }
+    // The outputs finished on the lanes; there is nothing left to stop.
+    let states = outputs
+        .iter()
+        .enumerate()
+        .map(|(index, output)| (index, output.result.as_ref(), &output.stats));
+    match progress::report(&mut report, prime, states, true, values, 0) {
+        Ok(()) | Err(Error::Interrupted) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 impl Context<'_> {

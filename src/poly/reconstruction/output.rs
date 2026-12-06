@@ -22,6 +22,7 @@
 //! does not fit fails with `DegreeLimit`.
 use super::driver::{FieldOutput, MAX_DEGREE_BOUND, degree_ceiling, field_round};
 use super::hints::{HintedFraction, OutputHints};
+use super::progress::{Report, Reporter};
 use super::session::{Outcome, Session, check_hinted_outputs};
 use super::*;
 use crate::{
@@ -368,7 +369,11 @@ impl<R: sealed::RationalRing, E: PositiveExponent> ReconstructionOutput
 {
     type Ring = R;
 
-    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+    fn reconstruct_session(
+        ring: &R,
+        session: Session<'_, Self>,
+        token: sealed::Token,
+    ) -> Outcome<Self> {
         R::reconstruct_rational(ring, session, token)
     }
 }
@@ -383,7 +388,11 @@ impl<R: sealed::RationalRing, E: PositiveExponent> ReconstructionOutput
 {
     type Ring = R;
 
-    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+    fn reconstruct_session(
+        ring: &R,
+        session: Session<'_, Self>,
+        token: sealed::Token,
+    ) -> Outcome<Self> {
         R::reconstruct_factorized(ring, session, token)
     }
 }
@@ -398,7 +407,11 @@ impl<R: sealed::PolynomialRing, E: PositiveExponent> ReconstructionOutput
 {
     type Ring = R;
 
-    fn reconstruct_session(ring: &R, session: Session<'_>, token: sealed::Token) -> Outcome<Self> {
+    fn reconstruct_session(
+        ring: &R,
+        session: Session<'_, Self>,
+        token: sealed::Token,
+    ) -> Outcome<Self> {
         R::reconstruct_polynomial(ring, session, token)
     }
 }
@@ -406,49 +419,54 @@ impl<R: sealed::PolynomialRing, E: PositiveExponent> ReconstructionOutput
 impl sealed::RationalRing for Zp64 {
     fn reconstruct_rational<E: PositiveExponent>(
         field: &Zp64,
-        session: Session<'_>,
+        session: Session<'_, RationalPolynomial<Zp64, E>>,
         _: sealed::Token,
     ) -> Outcome<RationalPolynomial<Zp64, E>> {
-        rational_in_field::<E>(field, session, false)
-            .map(|r| fraction_with_exponents(r.into_fraction()))
+        rational_in_field::<E, _>(field, session, false, |r| {
+            fraction_with_exponents(r.into_fraction())
+        })
     }
 
     fn reconstruct_factorized<E: PositiveExponent>(
         field: &Zp64,
-        session: Session<'_>,
+        session: Session<'_, FactorizedRationalPolynomial<Zp64, E>>,
         _: sealed::Token,
     ) -> Outcome<FactorizedRationalPolynomial<Zp64, E>> {
-        rational_in_field::<E>(field, session, false)
-            .map(|r| factorized_with_exponents(r.into_factorized(field)))
+        rational_in_field::<E, _>(field, session, false, |r| {
+            factorized_with_exponents(r.into_factorized(field))
+        })
     }
 }
 
 impl sealed::RationalRing for IntegerRing {
     fn reconstruct_rational<E: PositiveExponent>(
         _: &IntegerRing,
-        session: Session<'_>,
+        session: Session<'_, RationalPolynomial<IntegerRing, E>>,
         _: sealed::Token,
     ) -> Outcome<RationalPolynomial<IntegerRing, E>> {
-        rational_over_q::<E>(session, false).map(|r| fraction_with_exponents(r.into_fraction()))
+        rational_over_q::<E, _>(session, false, |r| {
+            fraction_with_exponents(r.into_fraction())
+        })
     }
 
     fn reconstruct_factorized<E: PositiveExponent>(
         _: &IntegerRing,
-        session: Session<'_>,
+        session: Session<'_, FactorizedRationalPolynomial<IntegerRing, E>>,
         _: sealed::Token,
     ) -> Outcome<FactorizedRationalPolynomial<IntegerRing, E>> {
-        rational_over_q::<E>(session, false)
-            .map(|r| factorized_with_exponents(r.into_factorized(&Z)))
+        rational_over_q::<E, _>(session, false, |r| {
+            factorized_with_exponents(r.into_factorized(&Z))
+        })
     }
 }
 
 impl sealed::PolynomialRing for Zp64 {
     fn reconstruct_polynomial<E: PositiveExponent>(
         field: &Zp64,
-        session: Session<'_>,
+        session: Session<'_, MultivariatePolynomial<Zp64, E>>,
         _: sealed::Token,
     ) -> Outcome<MultivariatePolynomial<Zp64, E>> {
-        rational_in_field::<E>(field, session, true).map(|r| {
+        rational_in_field::<E, _>(field, session, true, |r| {
             // A polynomial output takes no hints, so the fraction is as
             // reconstructed.
             let r = r.into_fraction();
@@ -464,10 +482,10 @@ impl sealed::PolynomialRing for Zp64 {
 impl sealed::PolynomialRing for RationalField {
     fn reconstruct_polynomial<E: PositiveExponent>(
         _: &RationalField,
-        session: Session<'_>,
+        session: Session<'_, MultivariatePolynomial<RationalField, E>>,
         _: sealed::Token,
     ) -> Outcome<MultivariatePolynomial<RationalField, E>> {
-        rational_over_q::<E>(session, true).map(|r| {
+        rational_over_q::<E, _>(session, true, |r| {
             let r = r.into_fraction();
             if !r.denominator.is_constant() {
                 return Err(Error::NotAPolynomial);
@@ -493,8 +511,8 @@ impl sealed::PolynomialRing for RationalField {
 /// are its own settings. The hints of an output that the session does not
 /// have are an error, here when the number of outputs is known in advance,
 /// otherwise once the oracle has told it (see `MultipleOracle`).
-fn prepare<R: Ring, E: PositiveExponent>(
-    session: &Session<'_>,
+fn prepare<R: Ring, E: PositiveExponent, T>(
+    session: &Session<'_, T>,
     polynomial: bool,
     field: Option<&Zp64>,
     normalize: impl Fn(&Settings) -> Result<OutputHints<R>>,
@@ -503,6 +521,7 @@ fn prepare<R: Ring, E: PositiveExponent>(
         variables,
         settings,
         values,
+        ..
     } = session;
     let variables = variables.len();
     let mut settings = settings.for_output(polynomial, exponent_cap::<E>(), field, variables)?;
@@ -521,16 +540,18 @@ fn prepare<R: Ring, E: PositiveExponent>(
 }
 
 /// Reconstruct the outputs of `session` over the prime `field` as rational
-/// functions with `u16` exponents, whose degrees fit in `E`. For a
-/// `polynomial` output, `Automatic` uses `PolynomialBma` where it can run.
-/// With denominator hints, each output reconstructs its function times its
-/// hints, and they are divided out again (see `hints.rs`).
-fn rational_in_field<E: PositiveExponent>(
+/// functions with `u16` exponents, whose degrees fit in `E`, and convert
+/// each with `finish` to the output type `T`. For a `polynomial` output,
+/// `Automatic` uses `PolynomialBma` where it can run. With denominator
+/// hints, each output reconstructs its function times its hints, and they
+/// are divided out again (see `hints.rs`).
+fn rational_in_field<E: PositiveExponent, T>(
     field: &Zp64,
-    session: Session<'_>,
+    session: Session<'_, T>,
     polynomial: bool,
-) -> Outcome<HintedFraction<Zp64>> {
-    let prepared = prepare::<_, E>(&session, polynomial, Some(field), |settings| {
+    finish: impl Fn(HintedFraction<Zp64>) -> Result<T>,
+) -> Outcome<T> {
+    let prepared = prepare::<_, E, _>(&session, polynomial, Some(field), |settings| {
         OutputHints::in_field(field, &session.variables, settings)
     });
     let (settings, hints) = match prepared {
@@ -538,21 +559,52 @@ fn rational_in_field<E: PositiveExponent>(
         Err(error) => return Outcome::failed(error),
     };
     let Session {
-        variables, values, ..
+        variables,
+        values,
+        progress,
+        ..
     } = session;
+    let convert = |index, g| {
+        hints
+            .of(index)
+            .restore(g, settings.deadline)
+            .and_then(&finish)
+    };
+    let mut reporter = progress.map(|callback| Reporter::new(callback, &convert));
     let new_output = |index| {
         let hints = hints.of(index);
         FieldOutput::new(settings.for_hints(!hints.is_empty()), hints.clone())
     };
     let mut outputs = vec![new_output(0)];
-    let session = field_round(field, &variables, &mut outputs, values, &new_output);
+    let session = field_round(
+        field,
+        &variables,
+        &mut outputs,
+        values,
+        &new_output,
+        reporter.as_mut().map(|r| r as &mut dyn Report<Fraction>),
+    );
     Outcome::collect(
         session,
         outputs.into_iter().map(FieldOutput::into_parts),
         values.outputs(),
         0,
     )
-    .map_indexed(|index, g| hints.of(index).restore(g, settings.deadline))
+    .map_indexed(|index, g| converted(&mut reporter, index, g, &convert))
+}
+
+/// The result of output `index`, `g`, converted by `convert`, or the result
+/// that `reporter` converted when it reported the output.
+fn converted<R, T>(
+    reporter: &mut Option<Reporter<'_, T, impl Fn(usize, R) -> Result<T>>>,
+    index: usize,
+    g: R,
+    convert: impl Fn(usize, R) -> Result<T>,
+) -> Result<T> {
+    match reporter.as_mut().and_then(|reporter| reporter.take(index)) {
+        Some(result) => result,
+        None => convert(index, g),
+    }
 }
 
 /// Reconstruct the outputs of `session` over Q as rational functions with
@@ -561,11 +613,12 @@ fn rational_in_field<E: PositiveExponent>(
 /// a polynomial ends the lifting of that output. With denominator hints, each
 /// output lifts its function times its hints, with the hints reduced modulo
 /// each prime, and they are divided out over Z.
-fn rational_over_q<E: PositiveExponent>(
-    session: Session<'_>,
+fn rational_over_q<E: PositiveExponent, T>(
+    session: Session<'_, T>,
     polynomial: bool,
-) -> Outcome<HintedFraction<IntegerRing>> {
-    let prepared = prepare::<_, E>(&session, polynomial, None, |settings| {
+    finish: impl Fn(HintedFraction<IntegerRing>) -> Result<T>,
+) -> Outcome<T> {
+    let prepared = prepare::<_, E, _>(&session, polynomial, None, |settings| {
         OutputHints::over_z(&session.variables, settings)
     });
     let (settings, hints) = match prepared {
@@ -573,10 +626,28 @@ fn rational_over_q<E: PositiveExponent>(
         Err(error) => return Outcome::failed(error),
     };
     let Session {
-        variables, values, ..
+        variables,
+        values,
+        progress,
+        ..
     } = session;
-    over_q::reconstruct(variables, values, &settings, &hints)
-        .map_indexed(|index, g| hints.of(index).restore(g, settings.deadline))
+    let convert = |index, g| {
+        hints
+            .of(index)
+            .restore(g, settings.deadline)
+            .and_then(&finish)
+    };
+    let mut reporter = progress.map(|callback| Reporter::new(callback, &convert));
+    over_q::reconstruct(
+        variables,
+        values,
+        &settings,
+        &hints,
+        reporter
+            .as_mut()
+            .map(|r| r as &mut dyn Report<RationalPolynomial<IntegerRing, u16>>),
+    )
+    .map_indexed(|index, g| converted(&mut reporter, index, g, &convert))
 }
 
 /// The largest exponent of `E` when it is below [`MAX_DEGREE_BOUND`], the
@@ -652,7 +723,7 @@ impl ReconstructionOutput for Rational {
 
     fn reconstruct_session(
         _: &RationalField,
-        session: Session<'_>,
+        session: Session<'_, Self>,
         _: sealed::Token,
     ) -> Outcome<Self> {
         super::over_q::number::reconstruct(session)

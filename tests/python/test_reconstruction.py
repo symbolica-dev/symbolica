@@ -582,3 +582,171 @@ def test_interrupt_stops_the_call(batch):
         else:
             RationalPolynomial.reconstruct(interrupting, [x, y])
     assert len(black_box.calls) <= 6
+
+
+PROGRESS_KEYS = STATS_KEYS | {"prime", "finished", "done", "outputs"}
+
+
+class Progress:
+    """A progress callable that records what it receives, and stops when `stop` holds."""
+
+    def __init__(self, stop=lambda info: False):
+        self.infos = []
+        self.stop = stop
+
+    def __call__(self, info):
+        assert set(info) == PROGRESS_KEYS
+        self.infos.append(info)
+        return self.stop(info)
+
+    def finished(self):
+        return [entry for info in self.infos for entry in info["finished"]]
+
+
+def small_and_large(prime, point):
+    """(x + y) / 2, and 10^40 x / (x - y + 1), whose coefficient needs several primes."""
+    x, y = point
+    den = (x - y + 1) % prime
+    return [
+        (x + y) * pow(2, -1, prime),
+        None if den == 0 else 10**40 * x * pow(den, -1, prime),
+    ]
+
+
+SMALL_AND_LARGE = ["(x+y)/2", "10^40*x/(x-y+1)"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_progress_reports_each_prime_and_the_result(batch):
+    black_box = Recorder()
+    plain = Recorder()
+    progress = Progress()
+    if batch:
+        black_box, plain = BatchRecorder(black_box), BatchRecorder(plain)
+    f, stats = RationalPolynomial.reconstruct(
+        black_box, [x, y], batch=batch, progress=progress, return_stats=True
+    )
+    g, plain_stats = RationalPolynomial.reconstruct(
+        plain, [x, y], batch=batch, return_stats=True
+    )
+    # The callable changes neither the result nor the calls of the black box.
+    assert f == g == hidden()
+    assert stats == plain_stats
+    calls = black_box.calls() if batch else black_box.calls
+    assert calls == (plain.calls() if batch else plain.calls)
+    # A call per phase, at the primes of the call.
+    assert [info["prime"] for info in progress.infos] == stats["used_primes"]
+    assert progress.finished() == [(0, f)]
+    assert progress.infos[-1]["done"] == 1
+    assert all(info["outputs"] == 1 for info in progress.infos)
+    assert progress.infos[-1]["probes"] == stats["probes"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_progress_gives_the_results_of_reconstruct_multiple_early(batch):
+    black_box = BatchRecorder(small_and_large) if batch else small_and_large
+    progress = Progress()
+    results = RationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], batch=batch, n_cores=2 if batch else 1, progress=progress
+    )
+    expected = [E(f).to_rational_polynomial([x, y]) for f in SMALL_AND_LARGE]
+    assert results == expected
+    # The small function first, then the large one, each once.
+    assert progress.finished() == [(0, expected[0]), (1, expected[1])]
+    first = next(i for i, info in enumerate(progress.infos) if info["finished"])
+    assert progress.infos[first]["done"] == 1
+    assert first < len(progress.infos) - 1
+
+    # Over a finite field, a call per function.
+    progress = Progress()
+    results = FiniteFieldRationalPolynomial.reconstruct_multiple(
+        three_functions, [x, y], P61, progress=progress
+    )
+    assert [info["finished"] for info in progress.infos] == [
+        [(i, result)] for i, result in enumerate(results)
+    ]
+    assert all(info["prime"] == P61 for info in progress.infos)
+
+
+def test_progress_reports_failures_as_exceptions():
+    def black_box(prime, point):
+        return three_functions(prime, point)[1:]
+
+    progress = Progress()
+    polynomial, failure = Polynomial.reconstruct_multiple(black_box, [x, y], progress=progress)
+    finished = dict(progress.finished())
+    assert finished[0] == polynomial
+    assert isinstance(finished[1], ReconstructionError)
+    assert str(finished[1]) == str(failure)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_truthy_progress_stops_the_call(batch):
+    calls = []
+
+    def counted(prime, point):
+        calls.append(point)
+        return small_and_large(prime, point)
+
+    black_box = BatchRecorder(counted) if batch else counted
+    progress = Progress(lambda info: info["done"] > 0)
+    small, large = RationalPolynomial.reconstruct_multiple(
+        black_box, [x, y], batch=batch, progress=progress
+    )
+    assert small == E(SMALL_AND_LARGE[0]).to_rational_polynomial([x, y])
+    assert isinstance(large, ReconstructionError)
+    assert "stopped" in str(large)
+    # No call of the black box after the stop.
+    assert progress.infos[-1]["probes"] == len(calls)
+
+    def large(prime, point):
+        return small_and_large(prime, point)[1]
+
+    with pytest.raises(ReconstructionError, match="stopped"):
+        RationalPolynomial.reconstruct(
+            BatchRecorder(large) if batch else large,
+            [x, y],
+            batch=batch,
+            progress=lambda info: True,
+        )
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_progress_exception_propagates_unchanged(batch, multiple):
+    class Stop(Exception):
+        pass
+
+    error = Stop("stop")
+    calls = []
+
+    def black_box(prime, point):
+        calls.append(point)
+        values = small_and_large(prime, point)
+        return values if multiple else values[1]
+
+    calls_at_error = []
+
+    def progress(info):
+        calls_at_error.append(len(calls))
+        raise error
+
+    if batch:
+        black_box = BatchRecorder(black_box)
+    reconstruct = (
+        RationalPolynomial.reconstruct_multiple if multiple else RationalPolynomial.reconstruct
+    )
+    with pytest.raises(Stop) as info:
+        reconstruct(black_box, [x, y], batch=batch, progress=progress)
+    assert info.value is error
+    # The progress callable was called once, and the black box not again.
+    assert calls_at_error == [len(calls)]
+
+
+def test_progress_must_be_callable():
+    black_box = Recorder()
+    with pytest.raises(TypeError, match="progress"):
+        RationalPolynomial.reconstruct(black_box, [x, y], progress=1)
+    with pytest.raises(TypeError, match="progress"):
+        FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], P61, progress="no")
+    assert black_box.calls == []

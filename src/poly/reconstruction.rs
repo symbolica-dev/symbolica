@@ -387,7 +387,8 @@
 //! The call returns one result per function, in order. A function that fails
 //! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`,
 //! `NotAPolynomial`, `ProbeLimit` or `AttemptLimit`) has it as its result and
-//! does not stop the others. An error of the whole call ends it for all
+//! does not stop the others, and so has a function that a
+//! [progress callback](#progress-and-early-results) stopped (`Stopped`). An error of the whole call ends it for all
 //! functions, such as an oracle `Err` at a point that a function uses, a
 //! vector of another length, `UnusablePrime` over `Z_p` or the time limit.
 //!
@@ -930,6 +931,9 @@
 //!   interrupted. A long step can overrun it, for example the decoding of a
 //!   BMA sequence of some 10^5 samples, which takes seconds.
 //!
+//! A [progress callback](#progress-and-early-results) can also stop a call
+//! by a rule of its own, for example when the user cancels it.
+//!
 //! Over Q, a prime image that fails with `DegreeLimit`, `NoValues` or
 //! [`AttemptLimit`](ReconstructionError::AttemptLimit) is skipped. After four
 //! consecutive failed images, or four consecutive verification primes at which
@@ -960,6 +964,69 @@
 //!
 //! [`Reconstructor::reconstruct`] and [`Reconstructor::reconstruct_multiple`]
 //! list the errors that each can return.
+//!
+//! # Progress and early results
+//!
+//! [`on_progress`](Reconstructor::on_progress) sets a callback that the
+//! reconstruction calls on the calling thread between its steps, never per
+//! oracle call: over Q after each phase, once every function has
+//! reconstructed its image modulo an image prime or checked its candidate
+//! modulo a verification prime; for a [`Rational`] number after each prime;
+//! over `Z_p` after each function. It receives a [`Progress`] with the
+//! [statistics](#statistics) of the call so far, the prime of the phase, and
+//! the functions that have finished since its previous call, with their
+//! results. These are the results that the call returns, so a caller of
+//! [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) can use
+//! each function as soon as it is known, and report the progress of a long
+//! call from the oracle calls and primes so far and the number of functions
+//! that have finished.
+//!
+//! The callback stops the call by returning [`ControlFlow::Break`]: the
+//! functions that have finished keep their results, and the others end with
+//! [`ReconstructionError::Stopped`]. An oracle `Err` and the time limit of
+//! [`max_time`](Reconstructor::max_time) stop a call too, but as errors of
+//! the whole call, which returns no results. A callback that never stops
+//! changes neither the results nor the points at which the oracle is called.
+//!
+//! ```
+//! use std::{
+//!     ops::ControlFlow,
+//!     sync::{Arc, Mutex},
+//! };
+//! use symbolica::prelude::*;
+//!
+//! let vars = symbol!("x", "y");
+//! let found = Arc::new(Mutex::new(Vec::new()));
+//! let found_by_callback = found.clone();
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars)
+//!     .on_progress(move |progress| {
+//!         println!(
+//!             "{} functions after {} oracle calls at {} primes",
+//!             progress.done(),
+//!             progress.stats().probes,
+//!             progress.stats().primes
+//!         );
+//!         let mut found = found_by_callback.lock().unwrap();
+//!         found.extend(progress.finished().map(|(index, result)| (index, result.cloned())));
+//!         ControlFlow::Continue(())
+//!     });
+//! // (x + y) / 2 and 10^30 / (x - y); the second needs more primes.
+//! let results = reconstructor.reconstruct_multiple(|field, p| {
+//!     let den = field.sub(&p[0], &p[1]);
+//!     let inverse = (!field.is_zero(&den)).then(|| field.inv(&den))?;
+//!     let half = field.inv(&field.to_element(2));
+//!     let big = field.pow(&field.to_element(10), 30);
+//!     Some(vec![
+//!         Some(field.mul(&field.add(&p[0], &p[1]), &half)),
+//!         Some(field.mul(&big, &inverse)),
+//!     ])
+//! })?;
+//! // The callback saw each result once, as the functions finished.
+//! let found = found.lock().unwrap();
+//! assert_eq!(found[0], (0, results[0].clone()));
+//! assert_eq!(found[1], (1, results[1].clone()));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 //!
 //! # Statistics
 //!
@@ -1127,6 +1194,9 @@
 //! - `driver.rs`: validation, the loop over the outputs of a phase, in turn
 //!   or on lanes, the round of a call over a prime field, the attempt loop,
 //!   degree-bound widening and termination;
+//! - `progress.rs`: the reports of a call to the callback of
+//!   [`Reconstructor::on_progress`], with the results converted when a
+//!   function finishes;
 //! - `context.rs`: sampling, the probe cache, oracle transforms, restoring the
 //!   variable order, verification, and the points that a reconstruction
 //!   announces before it asks for them;
@@ -1169,6 +1239,7 @@ use std::{
     convert::Infallible,
     fmt,
     marker::PhantomData,
+    ops::ControlFlow,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -1186,6 +1257,7 @@ mod output;
 mod over_q;
 mod parallel;
 mod prime_window;
+mod progress;
 mod session;
 mod store;
 mod univariate;
@@ -1302,7 +1374,7 @@ mod sealed {
         /// over `ring`.
         fn reconstruct_rational<E: PositiveExponent>(
             ring: &Self,
-            session: Session<'_>,
+            session: Session<'_, RationalPolynomial<Self, E>>,
             _: Token,
         ) -> Outcome<RationalPolynomial<Self, E>>;
 
@@ -1310,7 +1382,7 @@ mod sealed {
         /// [`FactorizedRationalPolynomial`]s over `ring`.
         fn reconstruct_factorized<E: PositiveExponent>(
             ring: &Self,
-            session: Session<'_>,
+            session: Session<'_, FactorizedRationalPolynomial<Self, E>>,
             _: Token,
         ) -> Outcome<FactorizedRationalPolynomial<Self, E>>;
     }
@@ -1326,7 +1398,7 @@ mod sealed {
         /// over `ring`.
         fn reconstruct_polynomial<E: PositiveExponent>(
             ring: &Self,
-            session: Session<'_>,
+            session: Session<'_, MultivariatePolynomial<Self, E>>,
             _: Token,
         ) -> Outcome<MultivariatePolynomial<Self, E>>;
     }
@@ -1387,7 +1459,7 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
     #[doc(hidden)]
     fn reconstruct_session(
         ring: &Self::Ring,
-        session: session::Session<'_>,
+        session: session::Session<'_, Self>,
         _: sealed::Token,
     ) -> session::Outcome<Self>;
 }
@@ -2493,6 +2565,9 @@ pub struct Reconstructor<T: ReconstructionOutput> {
     stats: ReconstructionStats,
     /// The work of each output of the last call.
     output_stats: Vec<ReconstructionStats>,
+    /// The callback of [`Reconstructor::on_progress`], which the clones
+    /// share.
+    progress: Option<Arc<Mutex<progress::Callback<T>>>>,
 }
 
 // By hand: a derive would require `T: Clone` and `T: Debug`, but no `T` is
@@ -2505,6 +2580,7 @@ impl<T: ReconstructionOutput> Clone for Reconstructor<T> {
             settings: self.settings.clone(),
             stats: self.stats.clone(),
             output_stats: self.output_stats.clone(),
+            progress: self.progress.clone(),
         }
     }
 }
@@ -2521,6 +2597,7 @@ impl<T: ReconstructionOutput> fmt::Debug for Reconstructor<T> {
                 },
             )
             .field("settings", &self.settings)
+            .field("on_progress", &self.progress.is_some())
             .field("stats", &self.stats)
             .field("output_stats", &self.output_stats)
             .finish()
@@ -2584,6 +2661,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             settings: Settings::default(),
             stats: ReconstructionStats::default(),
             output_stats: Vec::new(),
+            progress: None,
         }
     }
 
@@ -2651,7 +2729,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// - [`ReconstructionError::ProbeLimit`],
     ///   [`ReconstructionError::AttemptLimit`] and
     ///   [`ReconstructionError::TimeLimit`] when a limit of the settings
-    ///   is reached.
+    ///   is reached;
+    /// - [`ReconstructionError::Stopped`] when the callback of
+    ///   [`on_progress`](Self::on_progress) stopped the call before the
+    ///   function finished.
     ///
     /// A [`Rational`] number fails only with the errors of the whole call,
     /// `PrimeLimit` and `ProbeLimit` (see
@@ -2948,7 +3029,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// - when the oracle never returned a value vector, so that the number of
     ///   functions is unknown, the error that ended the reconstruction of the
     ///   first function, such as [`ReconstructionError::NoValues`] over a
-    ///   prime field or [`ReconstructionError::PrimeLimit`] over Q.
+    ///   prime field or [`ReconstructionError::PrimeLimit`] over Q, or
+    ///   [`ReconstructionError::Stopped`] when the callback of
+    ///   [`on_progress`](Self::on_progress) stopped the call.
     ///
     /// The functions check the length of a value vector and the functions
     /// that the output hints name when they use it, and meet an oracle `Err`
@@ -2960,8 +3043,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// Otherwise each function has its own result: the function, or the error
     /// of its reconstruction, as [`reconstruct`](Self::reconstruct) describes
     /// them (`DegreeLimit`, `NoValues`, `PrimeLimit`, `NotAPolynomial`,
-    /// `ProbeLimit`, `AttemptLimit`). One function that fails does not stop
-    /// the others. An oracle whose first vector is empty gives `Ok` with no
+    /// `ProbeLimit`, `AttemptLimit`, and `Stopped` for the functions that had
+    /// not finished when the callback of [`on_progress`](Self::on_progress)
+    /// stopped the call). One function that fails does not stop the others. An oracle whose first vector is empty gives `Ok` with no
     /// results, unless an output hint names a function. Such a call ends at
     /// its first value vector; with [`cores`](Self::cores) above one, how many
     /// points the other threads evaluated by then, and so
@@ -3400,6 +3484,106 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Report the progress of each call to `callback`, which can also stop
+    /// the call (default: no callback).
+    ///
+    /// The callback is called on the calling thread, between the steps of
+    /// the reconstruction, never per oracle call:
+    ///
+    /// - over Q, after each phase: once every function has reconstructed its
+    ///   image modulo an image prime, and once every candidate has been
+    ///   checked modulo a verification prime (see
+    ///   [`reconstruct_multiple`](Self::reconstruct_multiple));
+    /// - for a [`Rational`] number, after each prime;
+    /// - over a prime field, after each function, when the functions are
+    ///   reconstructed in turn. On several lanes (see [`cores`](Self::cores))
+    ///   they finish on other threads, and the callback is called once, for
+    ///   all of them, when the last has finished;
+    /// - once more at the end, without a prime, when functions finished
+    ///   without a phase, such as at [`max_primes`](Self::max_primes).
+    ///
+    /// It receives a [`Progress`]: the statistics of the call so far, the
+    /// prime of the phase that has ended, and the functions that have
+    /// finished since the previous call, with their results. These are the
+    /// results that the call returns, so a caller can use them before the
+    /// other functions have finished. A call that fails as a whole, for
+    /// example with [`ReconstructionError::Oracle`] or
+    /// [`ReconstructionError::TimeLimit`], returns no results, also for the
+    /// functions that the callback has seen finished.
+    ///
+    /// When the callback returns [`ControlFlow::Break`], the call stops
+    /// without another oracle call. Every function that has not finished
+    /// then ends with [`ReconstructionError::Stopped`]:
+    /// [`reconstruct`](Self::reconstruct) fails with it, and
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple) returns the
+    /// results of the functions that have finished and this error for the
+    /// others, or fails with it before the oracle has returned a value
+    /// vector, while the number of functions is unknown. A `Break` when
+    /// every function has finished changes nothing. [`stats`](Self::stats)
+    /// and [`output_stats`](Self::output_stats) report the work up to the
+    /// stop. The [time limit](Self::max_time) and an oracle `Err` stop a
+    /// call as well, as errors of the whole call.
+    ///
+    /// A callback that never returns `Break` changes nothing else: the
+    /// results, the points evaluated and the statistics are those of a call
+    /// without it. A panic of the callback is raised from the call, which
+    /// ends.
+    ///
+    /// The reconstructor keeps the callback for all its calls, so it is
+    /// `Send + 'static`, as is the reconstructor itself: it owns its state,
+    /// or shares it through an [`Arc`] (see the example). Clones of the
+    /// reconstructor share the callback and its state, and calls of clones
+    /// on several threads call it in turn; a callback must therefore not
+    /// start a call of a reconstructor that shares it. A later call of this
+    /// setter replaces the callback, of this reconstructor only.
+    ///
+    /// # Examples
+    ///
+    /// Two functions over Q, `1 / (x + y + 1)` and `10^40 x / (x + y + 1)`,
+    /// whose coefficient needs several primes. The callback keeps the
+    /// results as the functions finish, and stops the call after the
+    /// first:
+    ///
+    /// ```
+    /// use std::{
+    ///     ops::ControlFlow,
+    ///     sync::{Arc, Mutex},
+    /// };
+    /// use symbolica::{poly::reconstruction::ReconstructionError, prelude::*};
+    ///
+    /// let vars = symbol!("x", "y");
+    /// let early = Arc::new(Mutex::new(Vec::new()));
+    /// let seen = early.clone();
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars)
+    ///     .on_progress(move |progress| {
+    ///         let mut seen = seen.lock().unwrap();
+    ///         for (index, result) in progress.finished() {
+    ///             seen.push((index, result.cloned()));
+    ///         }
+    ///         if seen.is_empty() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    ///     });
+    /// let results = reconstructor.reconstruct_multiple(|field, p| {
+    ///     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
+    ///     let inverse = (!field.is_zero(&den)).then(|| field.inv(&den))?;
+    ///     let big = field.pow(&field.to_element(10), 40);
+    ///     Some(vec![Some(inverse), Some(field.mul(&field.mul(&big, &p[0]), &inverse))])
+    /// })?;
+    /// let expected: RationalPolynomial<_, u16> =
+    ///     parse!("1/(x+y+1)").to_rational_polynomial(&Q, &Z, vars);
+    /// assert_eq!(results[0], Ok(expected));
+    /// assert_eq!(results[1], Err(ReconstructionError::Stopped));
+    /// // The callback saw the result that the call returned.
+    /// assert_eq!(*early.lock().unwrap(), [(0, results[0].clone())]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn on_progress<F>(mut self, callback: F) -> Self
+    where
+        F: FnMut(&Progress<'_, T>) -> ControlFlow<()> + Send + 'static,
+    {
+        self.progress = Some(Arc::new(Mutex::new(callback)));
+        self
+    }
+
     /// Set the number of threads that may evaluate the oracle at the same
     /// time (default: 1). Must be positive.
     ///
@@ -3780,6 +3964,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             variables,
             settings,
             values,
+            progress: self.progress.as_deref(),
         };
         let mut outcome = T::reconstruct_session(&self.ring, session, sealed::Token);
         if let Err(error) = settings.deadline.check() {
@@ -3822,13 +4007,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         for output in &outputs {
             stats.add_output(output);
         }
-        stats.probes = log.calls;
-        stats.cache_hits += log.store_hits;
-        stats.used_primes = log.used_primes;
-        stats.primes = stats.used_primes.len();
-        stats.unusable_primes = unusable_primes;
-        stats.unused_probes = log.unused;
-        stats.batches = log.batches;
+        stats.add_session(&log, unusable_primes);
         self.stats = stats;
         self.output_stats = outputs;
         results
@@ -4086,6 +4265,100 @@ impl ReconstructionMethod {
     }
 }
 
+/// The progress of a call of [`Reconstructor::reconstruct`] or
+/// [`Reconstructor::reconstruct_multiple`], as the callback of
+/// [`Reconstructor::on_progress`] receives it after a phase or a function
+/// has finished.
+///
+/// It tells the statistics of the call so far, the prime of the phase that
+/// has ended, and the functions that have finished since the previous call
+/// of the callback, with their results: the results that the call returns,
+/// before the other functions have finished. Each function is listed once,
+/// in the call after it finished.
+pub struct Progress<'a, T> {
+    stats: &'a ReconstructionStats,
+    prime: Option<u64>,
+    /// The indices of the outputs that have finished since the previous
+    /// report, in increasing order.
+    finished: &'a [usize],
+    /// The result of each output that has been reported, by index.
+    results: &'a [Option<Result<T>>],
+    done: usize,
+    outputs: Option<usize>,
+}
+
+impl<'a, T> Progress<'a, T> {
+    /// The work of the call so far, as [`Reconstructor::stats`] reports it
+    /// after a call: the oracle calls, primes and batches so far, and the
+    /// work of the functions, over Q at the end of the phase. Over a prime
+    /// field, a function that has not finished is not counted yet, except in
+    /// the counters of the oracle calls (`probes`, `primes`, `used_primes`,
+    /// `unused_probes` and `batches`).
+    pub fn stats(&self) -> &'a ReconstructionStats {
+        self.stats
+    }
+
+    /// The prime of the phase that has ended: over Q an image or a
+    /// verification prime, for a [`Rational`] number the prime that was
+    /// read, and over a prime field its prime. `None` for the functions
+    /// that finished without a phase, for example at
+    /// [`max_primes`](Reconstructor::max_primes).
+    pub fn prime(&self) -> Option<u64> {
+        self.prime
+    }
+
+    /// The functions that have finished since the previous call of the
+    /// callback, in increasing order of their index: the index and the
+    /// result, which is the entry of that function in the results of
+    /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), and
+    /// for [`reconstruct`](Reconstructor::reconstruct) its result. Empty when
+    /// only a phase has ended.
+    pub fn finished(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (usize, std::result::Result<&'a T, ReconstructionError>)> + 'a
+    {
+        let results = self.results;
+        self.finished.iter().map(move |&index| {
+            let result = results[index]
+                .as_ref()
+                .expect("a finished output has a result");
+            (
+                index,
+                result
+                    .as_ref()
+                    .map_err(|error| error.clone().into_output_error()),
+            )
+        })
+    }
+
+    /// The number of functions that have finished so far, including those
+    /// of [`finished`](Self::finished).
+    pub fn done(&self) -> usize {
+        self.done
+    }
+
+    /// The number of functions: one for
+    /// [`reconstruct`](Reconstructor::reconstruct), and for
+    /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) the
+    /// length of the first value vector, or `None` before the oracle has
+    /// returned one.
+    pub fn outputs(&self) -> Option<usize> {
+        self.outputs
+    }
+}
+
+impl<T> fmt::Debug for Progress<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Progress")
+            .field("stats", self.stats)
+            .field("prime", &self.prime)
+            .field("finished", &self.finished)
+            .field("done", &self.done)
+            .field("outputs", &self.outputs)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The work done by a call of [`Reconstructor::reconstruct`] or
 /// [`Reconstructor::reconstruct_multiple`], over a prime field or summed over
 /// all primes over Q: of the whole call in [`Reconstructor::stats`], and of
@@ -4231,6 +4504,12 @@ pub enum ReconstructionError<E = Infallible> {
     /// The time limit of [`max_time`](Reconstructor::max_time) has passed.
     /// It ends the whole call, for all functions.
     TimeLimit,
+    /// The callback of [`on_progress`](Reconstructor::on_progress) returned
+    /// [`ControlFlow::Break`] before this function finished. With
+    /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), the
+    /// functions that had finished keep their results, and the others have
+    /// this error.
+    Stopped,
     /// Over Q: another prime would exceed
     /// [`max_primes`](Reconstructor::max_primes), the image primes are
     /// exhausted, four consecutive prime images failed, four consecutive
@@ -4301,6 +4580,7 @@ impl<E> fmt::Display for ReconstructionError<E> {
             Self::ProbeLimit => f.write_str("reconstruction reached its probe limit"),
             Self::AttemptLimit => f.write_str("reconstruction reached its attempt limit"),
             Self::TimeLimit => f.write_str("reconstruction reached its time limit"),
+            Self::Stopped => f.write_str("reconstruction was stopped by its progress callback"),
             Self::PrimeLimit => f.write_str(
                 "reconstruction over Q ran out of primes: the prime limit was reached, \
                  no prime is left, four consecutive prime images failed or had no \
@@ -4357,6 +4637,7 @@ impl<E> ReconstructionError<E> {
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
             Self::TimeLimit => ReconstructionError::TimeLimit,
+            Self::Stopped => ReconstructionError::Stopped,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
             Self::NoValues => ReconstructionError::NoValues,
@@ -4530,6 +4811,11 @@ enum Error {
     /// reported: the panic is raised again on the calling thread first, and
     /// the error of the lower output is the error of the session.
     Stopped,
+    /// The callback of [`Reconstructor::on_progress`] stopped the call
+    /// before this output finished: [`ReconstructionError::Stopped`]. The
+    /// drivers end every unfinished output with it (see `progress.rs`), so
+    /// it is the error of an output, not of the session.
+    Interrupted,
 }
 
 impl Error {
@@ -4582,6 +4868,7 @@ impl Error {
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
             Self::TimeLimit => ReconstructionError::TimeLimit,
+            Self::Interrupted => ReconstructionError::Stopped,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
             Self::NoValues => ReconstructionError::NoValues,

@@ -9083,6 +9083,7 @@ class Polynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> Polynomial:
         """
@@ -9263,6 +9264,22 @@ class Polynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9294,7 +9311,7 @@ class Polynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -9329,6 +9346,7 @@ class Polynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[Polynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -9509,6 +9527,22 @@ class Polynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9540,7 +9574,7 @@ class Polynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -9575,6 +9609,7 @@ class Polynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[Polynomial | ReconstructionError]:
         """
@@ -9721,6 +9756,24 @@ class Polynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -9753,7 +9806,7 @@ class Polynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -9788,6 +9841,7 @@ class Polynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[Polynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -9934,6 +9988,24 @@ class Polynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -9966,7 +10038,7 @@ class Polynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -11569,6 +11641,7 @@ class FiniteFieldPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldPolynomial:
         """
@@ -11752,6 +11825,22 @@ class FiniteFieldPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -11783,7 +11872,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -11819,6 +11908,7 @@ class FiniteFieldPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -12002,6 +12092,22 @@ class FiniteFieldPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -12033,7 +12139,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -12069,6 +12175,7 @@ class FiniteFieldPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldPolynomial | ReconstructionError]:
         """
@@ -12213,6 +12320,24 @@ class FiniteFieldPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12246,7 +12371,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -12282,6 +12407,7 @@ class FiniteFieldPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -12426,6 +12552,24 @@ class FiniteFieldPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12459,7 +12603,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -12842,6 +12986,7 @@ class RationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> RationalPolynomial:
         """
@@ -13030,6 +13175,22 @@ class RationalPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -13062,7 +13223,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -13106,6 +13267,7 @@ class RationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[RationalPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -13294,6 +13456,22 @@ class RationalPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -13326,7 +13504,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -13371,6 +13549,7 @@ class RationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[RationalPolynomial | ReconstructionError]:
         """
@@ -13529,6 +13708,24 @@ class RationalPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -13562,7 +13759,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -13609,6 +13806,7 @@ class RationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[RationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -13767,6 +13965,24 @@ class RationalPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -13800,7 +14016,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -14217,6 +14433,7 @@ class FiniteFieldRationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldRationalPolynomial:
         """
@@ -14408,6 +14625,22 @@ class FiniteFieldRationalPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -14439,7 +14672,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -14477,6 +14710,7 @@ class FiniteFieldRationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldRationalPolynomial, dict[str, int | list[int] | list[str]]]:
         """
@@ -14668,6 +14902,22 @@ class FiniteFieldRationalPolynomial:
             which the black box may leave out (see above), at the cost of more
             unused points. For a black box that raises no exception (see above), it
             never changes the result. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field once the
+            function has finished. `info` is a dict with the work of the call so
+            far, keyed as with `return_stats`, and with the keys `prime` (the prime
+            of the step, or None), `finished` (a list of `(index, result)` pairs of
+            the functions that have finished since the previous call, here
+            `(0, result)` once the function has finished, with the
+            ReconstructionError of a failure, not raised), `done` (the number of
+            functions that have finished) and `outputs` (the number of functions).
+            A truthy return value stops the reconstruction, which then raises
+            ReconstructionError unless the function has finished. An exception
+            raised by `progress` stops it as well, and is re-raised unchanged. A
+            `progress` that returns a falsy value changes neither the result nor
+            the calls of the black box.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -14699,7 +14949,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -14738,6 +14988,7 @@ class FiniteFieldRationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldRationalPolynomial | ReconstructionError]:
         """
@@ -14893,6 +15144,24 @@ class FiniteFieldRationalPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -14927,7 +15196,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------
@@ -14968,6 +15237,7 @@ class FiniteFieldRationalPolynomial:
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldRationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
         """
@@ -15123,6 +15393,24 @@ class FiniteFieldRationalPolynomial:
             may leave out (see above), at the cost of more unused points. For a
             black box that raises no exception (see above), it never changes the
             results. Ignored without `batch=True`.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` between the steps of the reconstruction,
+            never per point (default: None): over the rationals after the images
+            and after the checks at each prime, over a finite field after each
+            function, or with `n_cores` above 1 once all functions have finished.
+            `info` is a dict with the work of the call so far, keyed as with
+            `return_stats` (without `output_stats`), and with the keys `prime` (the
+            prime of the step, or None), `finished` (a list of `(index, result)`
+            pairs of the functions that have finished since the previous call, with
+            the entry that the returned list will have for each), `done` (the
+            number of functions that have finished) and `outputs` (the number of
+            functions, or None before the black box has returned a list). So the
+            results can be used before the other functions have finished. A truthy
+            return value stops the reconstruction: the functions that have finished
+            keep their results, and the others get a ReconstructionError. An
+            exception raised by `progress` stops it as well, and is re-raised
+            unchanged. A `progress` that returns a falsy value changes neither the
+            results nor the calls of the black box.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -15157,7 +15445,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box, unchanged.
+            Any exception raised by the black box or by `progress`, unchanged.
 
         Examples
         --------

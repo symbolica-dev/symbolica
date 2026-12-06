@@ -44,6 +44,7 @@
 //! over depends only on the values read, so the calls are the same whatever
 //! the timing.
 use super::super::driver::{PhaseOutput, add_announced_outputs, run_phase};
+use super::super::progress::{self, Report, Reporter};
 use super::super::session::Session;
 use super::lifting::MAX_CONSECUTIVE_FAILED_IMAGES;
 use super::*;
@@ -51,13 +52,27 @@ use crate::domains::{Field, finite_field::ToFiniteField, integer::Integer, ratio
 use std::collections::VecDeque;
 
 /// Reconstruct the numbers of `session`. The settings have not been
-/// validated.
-pub(in super::super) fn reconstruct(session: Session<'_>) -> Outcome<Rational> {
+/// validated. With the callback of [`Reconstructor::on_progress`], the
+/// outputs are reported after each prime, and at the end, without a prime,
+/// if outputs finished after the last one; when the callback stops the
+/// call, every output that has not finished ends with
+/// [`Error::Interrupted`].
+pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<Rational> {
     let Session {
         variables,
         settings,
         values,
+        progress,
     } = session;
+    let mut reporter = progress.map(|callback| Reporter::new(callback, |_, number| Ok(number)));
+    let mut report = |prime, outputs: &[Number], values: &dyn Values, unusable| {
+        let states = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| (index, output.result.as_ref(), &output.stats));
+        let mut report = reporter.as_mut().map(|r| r as &mut dyn Report<Rational>);
+        progress::report(&mut report, prime, states, true, values, unusable)
+    };
     debug_assert!(variables.is_empty(), "a number has no variables");
     if let Err(error) = settings.validate_number() {
         return Outcome::failed(error);
@@ -117,14 +132,32 @@ pub(in super::super) fn reconstruct(session: Session<'_>) -> Outcome<Rational> {
             break Ok(());
         };
         read += 1;
-        let steps = run_phase(&mut outputs, values, &create, |index, output, values| {
-            output.step(index, &field, &point, values)
-        });
+        let steps = run_phase(
+            &mut outputs,
+            values,
+            &create,
+            |index, output, values| output.step(index, &field, &point, values),
+            None,
+        );
         match steps {
             Ok(steps) => unusable += usize::from(steps.contains(&Some(true))),
             Err(error) => break Err(error),
         }
+        match report(Some(field.get_prime()), &outputs, values, unusable) {
+            Ok(()) => {}
+            Err(Error::Interrupted) => {
+                finish(&mut outputs, values, &create, Error::Interrupted);
+                break Ok(());
+            }
+            Err(error) => break Err(error),
+        }
     };
+    // The outputs that finished without a prime, at a limit; there is
+    // nothing left to stop.
+    let session = session.and_then(|()| match report(None, &outputs, values, unusable) {
+        Ok(()) | Err(Error::Interrupted) => Ok(()),
+        Err(error) => Err(error),
+    });
     Outcome::collect(
         session,
         outputs.into_iter().map(Number::into_parts),

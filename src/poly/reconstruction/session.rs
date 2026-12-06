@@ -486,13 +486,15 @@ pub(super) fn check_hinted_outputs(
     }
 }
 
-/// One session, as handed to the code of the output type (see
-/// [`ReconstructionOutput`]): the variables, the settings of the call and the
-/// oracle.
-pub struct Session<'a> {
+/// One session, as handed to the code of the output type `T` (see
+/// [`ReconstructionOutput`]): the variables, the settings of the call, the
+/// oracle and the callback of [`Reconstructor::on_progress`], if any (see
+/// `progress.rs`).
+pub struct Session<'a, T> {
     pub(super) variables: Arc<Vec<PolyVariable>>,
     pub(super) settings: &'a Settings,
     pub(super) values: &'a mut dyn Values,
+    pub(super) progress: Option<&'a Mutex<super::progress::Callback<T>>>,
 }
 
 /// The end of a session: the result of every output, or the error that ended
@@ -555,14 +557,10 @@ impl<T> Outcome<T> {
         }
     }
 
-    /// Convert every successful result with `convert`. A conversion that
-    /// fails with an error that ends the session, such as the time limit,
-    /// ends it; any other failure is the result of that output.
-    pub(super) fn map<U>(self, mut convert: impl FnMut(T) -> Result<U>) -> Outcome<U> {
-        self.map_indexed(|_, result| convert(result))
-    }
-
-    /// [`Self::map`], with `convert` also given the index of the output.
+    /// Convert every successful result with `convert`, which also gets the
+    /// index of the output. A conversion that fails with an error that ends
+    /// the session, such as the time limit, ends it; any other failure is
+    /// the result of that output.
     pub(super) fn map_indexed<U>(
         self,
         mut convert: impl FnMut(usize, T) -> Result<U>,

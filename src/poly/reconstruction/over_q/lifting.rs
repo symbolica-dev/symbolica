@@ -276,6 +276,16 @@ impl Lifting {
         }
     }
 
+    /// The result, once the lifting has ended.
+    pub(super) fn result(&self) -> Option<&Result<RationalPolynomial<IntegerRing, u16>>> {
+        self.result.as_ref()
+    }
+
+    /// The work of this output so far.
+    pub(super) fn stats(&self) -> &ReconstructionStats {
+        &self.stats
+    }
+
     /// The result, or `None` when the session ended before this output, and
     /// the work of this output.
     pub(super) fn into_parts(

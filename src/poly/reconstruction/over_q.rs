@@ -123,6 +123,7 @@
 //! image, even after several agreeing ones.
 use super::driver::{add_announced_outputs, run_phase};
 use super::hints::OutputHints;
+use super::progress::{self, Report};
 use super::session::{Outcome, OutputValues, Values};
 use super::*;
 use crate::domains::{finite_field::PrimeIteratorU64, integer::IntegerRing};
@@ -143,12 +144,14 @@ const VERIFICATION_PRIME_START: u64 = 1 << 62;
 /// Lift the images of the outputs of the oracle `values` to functions over Q.
 /// The settings have been validated; they choose the primes, every output has
 /// them (see `Settings::for_hints`), and its own hints from `hints`, by which
-/// its values are scaled.
+/// its values are scaled. With `report`, the outputs are reported after each
+/// phase (see [`Rounds::run`]).
 pub(super) fn reconstruct(
     variables: Arc<Vec<PolyVariable>>,
     values: &mut dyn Values,
     settings: &Settings,
     hints: &OutputHints<IntegerRing>,
+    report: Option<&mut dyn Report<RationalPolynomial<IntegerRing, u16>>>,
 ) -> Outcome<RationalPolynomial<IntegerRing, u16>> {
     let mut rounds = match Rounds::new(variables.len(), settings) {
         Ok(rounds) => rounds,
@@ -164,7 +167,7 @@ pub(super) fn reconstruct(
         )
     };
     let mut outputs = vec![new_output(0, &History::default())];
-    let session = rounds.run(&mut outputs, values, &new_output);
+    let session = rounds.run(&mut outputs, values, &new_output, report);
     Outcome::collect(
         session,
         outputs.into_iter().map(Lifting::into_parts),
@@ -319,13 +322,26 @@ impl<'s> Rounds<'s> {
     /// told their number, from the work of the first one before the current
     /// phase. Fails only with an error that ends the whole session; the
     /// outputs keep their own results.
+    ///
+    /// With `report`, the outputs are reported after each phase, with its
+    /// prime, and at the end, without a prime, if outputs finished after
+    /// the last phase. When the callback stops the call, every output that
+    /// has not finished ends with [`Error::Interrupted`].
     fn run(
         &mut self,
         outputs: &mut Vec<Lifting>,
         values: &mut dyn Values,
         new_output: &(dyn Fn(usize, &History) -> Lifting + Sync),
+        mut report: Option<&mut dyn Report<RationalPolynomial<IntegerRing, u16>>>,
     ) -> Result<()> {
         let mut history = History::default();
+        let mut report = |prime, outputs: &[Lifting], values: &dyn Values, unusable| {
+            let states = outputs
+                .iter()
+                .enumerate()
+                .map(|(index, output)| (index, output.result(), output.stats()));
+            progress::report(&mut report, prime, states, true, values, unusable)
+        };
         while outputs.iter().any(Lifting::is_running) {
             self.settings.deadline.check()?;
             if values.outputs().is_none() {
@@ -343,6 +359,13 @@ impl<'s> Rounds<'s> {
                         output.image_phase(&field, raw)
                     })?;
                 self.commit(outputs, images, Lifting::commit_image);
+                match report(Some(prime), outputs, values, self.unusable) {
+                    Err(Error::Interrupted) => {
+                        finish(outputs, values, &create, Error::Interrupted);
+                        return Ok(());
+                    }
+                    reported => reported?,
+                }
             } else {
                 // The image primes are exhausted, but a candidate needs only
                 // a verification prime: it is still checked in this round.
@@ -374,8 +397,20 @@ impl<'s> Rounds<'s> {
                 |output, raw| output.verification_phase(&field, raw),
             )?;
             self.commit(outputs, checks, Lifting::commit_check);
+            match report(Some(prime), outputs, values, self.unusable) {
+                Err(Error::Interrupted) => {
+                    finish(outputs, values, &create, Error::Interrupted);
+                    return Ok(());
+                }
+                reported => reported?,
+            }
         }
-        Ok(())
+        // The outputs that finished without a phase, at a limit; there is
+        // nothing left to stop.
+        match report(None, outputs, values, self.unusable) {
+            Ok(()) | Err(Error::Interrupted) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     /// Commit the outcome of each output that took part in a phase with
@@ -426,17 +461,23 @@ fn collect_phase<T: Send>(
 ) -> Result<Vec<Option<Step<T>>>> {
     let at_points = values.unusable_at_points();
     // The part of each output, and whether it used a point.
-    let steps = run_phase(outputs, values, new_output, |index, output, values| {
-        if !phase.includes(output) {
-            return Ok(None);
-        }
-        let probes = output.probes();
-        match step(output, &mut OutputValues::new(values, index)) {
-            Ok(outcome) => Ok(Some((Step::Done(outcome), output.probes() > probes))),
-            Err(Error::UnusablePrime) => Ok(Some((Step::Unusable, true))),
-            Err(error) => Err(error),
-        }
-    })?;
+    let steps = run_phase(
+        outputs,
+        values,
+        new_output,
+        |index, output, values| {
+            if !phase.includes(output) {
+                return Ok(None);
+            }
+            let probes = output.probes();
+            match step(output, &mut OutputValues::new(values, index)) {
+                Ok(outcome) => Ok(Some((Step::Done(outcome), output.probes() > probes))),
+                Err(Error::UnusablePrime) => Ok(Some((Step::Unusable, true))),
+                Err(error) => Err(error),
+            }
+        },
+        None,
+    )?;
     let unusable = at_points
         && steps
             .iter()

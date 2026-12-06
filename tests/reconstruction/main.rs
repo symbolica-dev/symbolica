@@ -10,4 +10,5 @@ mod number;
 mod outputs;
 mod over_q;
 mod parallel;
+mod progress;
 mod strategies;

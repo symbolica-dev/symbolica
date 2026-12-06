@@ -10,7 +10,12 @@
 //! without the GIL and takes it again for each batch, so that other Python
 //! threads, such as those that feed a process pool, run in the meantime.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    ops::ControlFlow,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use pyo3::types::{PyList, PyListMethods};
 
@@ -18,8 +23,8 @@ use super::*;
 use crate::{
     domains::{EuclideanDomain, finite_field::FiniteFieldElement},
     poly::reconstruction::{
-        Batch, BlackBox, Lookahead, OracleValue, ReconstructionError, ReconstructionMethod,
-        ReconstructionOutput, ReconstructionStats, Reconstructor,
+        Batch, BlackBox, Lookahead, OracleValue, Progress, ReconstructionError,
+        ReconstructionMethod, ReconstructionOutput, ReconstructionStats, Reconstructor,
     },
 };
 
@@ -174,6 +179,10 @@ pub struct Settings {
     pub batch: bool,
     pub n_cores: i64,
     pub lookahead: String,
+    /// Called with a dict after each phase or function, as
+    /// `progress(info)`; a truthy return value stops the call (see
+    /// [`Reconstructor::on_progress`]).
+    pub progress: Option<Py<PyAny>>,
 }
 
 impl Settings {
@@ -181,6 +190,20 @@ impl Settings {
     /// answer and may leave out the rest (`lookahead="speculative"`).
     fn speculative(&self) -> bool {
         self.lookahead == "speculative"
+    }
+
+    /// Take the progress callable out of the settings.
+    ///
+    /// # Errors
+    ///
+    /// A `TypeError` when it is not callable.
+    fn take_progress(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match self.progress.take() {
+            Some(progress) if !progress.bind(py).is_callable() => Err(
+                exceptions::PyTypeError::new_err("progress must be callable as progress(info)"),
+            ),
+            progress => Ok(progress),
+        }
     }
 
     /// A reconstructor of a `T` in `variables` over `ring` with these
@@ -495,15 +518,18 @@ pub fn reconstruct<T>(
     ring: &T::Ring,
     black_box: &Bound<'_, PyAny>,
     variables: Vec<PythonExpression>,
-    settings: Settings,
+    mut settings: Settings,
+    wrap: Wrap<T>,
 ) -> PyResult<(T, ReconstructionStats)>
 where
-    T: ReconstructionOutput + Send,
+    T: ReconstructionOutput + Clone + Send + 'static,
     T::Ring: Send,
 {
     let batch = settings.batch;
     let speculative = settings.speculative();
-    let mut reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let progress = settings.take_progress(py)?;
+    let reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -521,7 +547,7 @@ where
                 })
             }))
         });
-        if let Some(error) = failure {
+        if let Some(error) = take_error(&progress_error).or(failure) {
             return Err(error);
         }
         result
@@ -530,6 +556,9 @@ where
             evaluate(py, black_box, field, point, function_value)
         })
     };
+    if let Some(error) = take_error(&progress_error) {
+        return Err(error);
+    }
     let stats = reconstructor.stats().clone();
     result
         .map(|r| (r, stats))
@@ -556,15 +585,18 @@ pub fn reconstruct_multiple<T>(
     ring: &T::Ring,
     black_box: &Bound<'_, PyAny>,
     variables: Vec<PythonExpression>,
-    settings: Settings,
+    mut settings: Settings,
+    wrap: Wrap<T>,
 ) -> PyResult<Multiple<T>>
 where
-    T: ReconstructionOutput + Send,
+    T: ReconstructionOutput + Clone + Send + 'static,
     T::Ring: Send,
 {
     let batch = settings.batch;
     let speculative = settings.speculative();
-    let mut reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let progress = settings.take_progress(py)?;
+    let reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -582,7 +614,7 @@ where
                 })
             }))
         });
-        if let Some(error) = failure {
+        if let Some(error) = take_error(&progress_error).or(failure) {
             return Err(error);
         }
         result
@@ -591,12 +623,94 @@ where
             evaluate(py, black_box, field, point, function_values)
         })
     };
+    if let Some(error) = take_error(&progress_error) {
+        return Err(error);
+    }
     let results = result.map_err(|error| into_py_error(error, |error| error))?;
     Ok((
         results,
         reconstructor.stats().clone(),
         reconstructor.output_stats().to_vec(),
     ))
+}
+
+/// The conversion of a result to its Python class.
+pub type Wrap<T> = fn(Python<'_>, T) -> PyResult<Py<PyAny>>;
+
+/// The exception that the progress callback raised, kept until the call
+/// returns.
+type ProgressError = Arc<Mutex<Option<PyErr>>>;
+
+/// The exception that the progress callback raised, if any.
+fn take_error(error: &ProgressError) -> Option<PyErr> {
+    error.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// `reconstructor` with the Python callable `progress`, if any, as its
+/// progress callback (see [`Reconstructor::on_progress`]), and the slot of
+/// the exception that the callable raises. The callable receives the dict of
+/// [`progress_dict`], with the results made Python objects by `wrap`, and
+/// stops the call with a truthy return value. An exception stops the call as
+/// well, and is kept in the slot, for the caller to raise when the call
+/// returns. The callable runs with the GIL, which the batched path takes
+/// again for it.
+fn with_progress<T>(
+    reconstructor: Reconstructor<T>,
+    progress: Option<Py<PyAny>>,
+    wrap: Wrap<T>,
+) -> (Reconstructor<T>, ProgressError)
+where
+    T: ReconstructionOutput + Clone + 'static,
+{
+    let error = ProgressError::default();
+    let Some(progress) = progress else {
+        return (reconstructor, error);
+    };
+    let slot = error.clone();
+    let reconstructor = reconstructor.on_progress(move |info: &Progress<'_, T>| {
+        Python::attach(|py| {
+            let stop = progress_dict(py, info, wrap)
+                .and_then(|info| progress.bind(py).call1((info,)))
+                .and_then(|stop| stop.is_truthy());
+            match stop {
+                Ok(false) => ControlFlow::Continue(()),
+                Ok(true) => ControlFlow::Break(()),
+                Err(exception) => {
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(exception);
+                    ControlFlow::Break(())
+                }
+            }
+        })
+    });
+    (reconstructor, error)
+}
+
+/// The dict that the progress callable receives: the statistics of the call
+/// so far, keyed as by [`stats_dict`], and `prime`, `finished` (a list of
+/// pairs of the index of a function that has finished since the previous
+/// call and its result, made a Python object by `wrap`, or the
+/// ReconstructionError of its failure, not raised), `done` and `outputs`.
+fn progress_dict<'py, T: Clone>(
+    py: Python<'py>,
+    info: &Progress<'_, T>,
+    wrap: Wrap<T>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = stats_dict(py, info.stats())?;
+    dict.set_item("prime", info.prime())?;
+    let finished = PyList::empty(py);
+    for (index, result) in info.finished() {
+        let result = match result {
+            Ok(value) => wrap(py, value.clone())?,
+            Err(error) => into_py_error(error, |never| match never {})
+                .into_value(py)
+                .into_any(),
+        };
+        finished.append((index, result))?;
+    }
+    dict.set_item("finished", finished)?;
+    dict.set_item("done", info.done())?;
+    dict.set_item("outputs", info.outputs())?;
+    Ok(dict)
 }
 
 /// The statistics as a dict keyed by the fields of [`ReconstructionStats`].
@@ -816,6 +930,10 @@ macro_rules! reconstruct_stubs {
                     "lookahead",
                     "typing.Literal[\"none\", \"certain\", \"speculative\"]" = "\"certain\""
                 ),
+                stub_param!(
+                    "progress",
+                    "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+                ),
             ]
         );
         reconstruct_stub!(
@@ -843,6 +961,10 @@ macro_rules! reconstruct_stubs {
                 stub_param!(
                     "lookahead",
                     "typing.Literal[\"none\", \"certain\", \"speculative\"]" = "\"certain\""
+                ),
+                stub_param!(
+                    "progress",
+                    "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
                 ),
             ]
         );
@@ -978,6 +1100,22 @@ lookahead: str
     which the black box may leave out (see above), at the cost of more
     unused points. For a black box that raises no exception (see above), it
     never changes the result. Ignored without `batch=True`.
+progress: Callable[[dict[str, Any]], Any] | None
+    Called as `progress(info)` between the steps of the reconstruction,
+    never per point (default: None): over the rationals after the images
+    and after the checks at each prime, over a finite field once the
+    function has finished. `info` is a dict with the work of the call so
+    far, keyed as with `return_stats`, and with the keys `prime` (the prime
+    of the step, or None), `finished` (a list of `(index, result)` pairs of
+    the functions that have finished since the previous call, here
+    `(0, result)` once the function has finished, with the
+    ReconstructionError of a failure, not raised), `done` (the number of
+    functions that have finished) and `outputs` (the number of functions).
+    A truthy return value stops the reconstruction, which then raises
+    ReconstructionError unless the function has finished. An exception
+    raised by `progress` stops it as well, and is re-raised unchanged. A
+    `progress` that returns a falsy value changes neither the result nor
+    the calls of the black box.
 "#
     };
     (multiple) => {
@@ -1004,6 +1142,24 @@ lookahead: str
     may leave out (see above), at the cost of more unused points. For a
     black box that raises no exception (see above), it never changes the
     results. Ignored without `batch=True`.
+progress: Callable[[dict[str, Any]], Any] | None
+    Called as `progress(info)` between the steps of the reconstruction,
+    never per point (default: None): over the rationals after the images
+    and after the checks at each prime, over a finite field after each
+    function, or with `n_cores` above 1 once all functions have finished.
+    `info` is a dict with the work of the call so far, keyed as with
+    `return_stats` (without `output_stats`), and with the keys `prime` (the
+    prime of the step, or None), `finished` (a list of `(index, result)`
+    pairs of the functions that have finished since the previous call, with
+    the entry that the returned list will have for each), `done` (the
+    number of functions that have finished) and `outputs` (the number of
+    functions, or None before the black box has returned a list). So the
+    results can be used before the other functions have finished. A truthy
+    return value stops the reconstruction: the functions that have finished
+    keep their results, and the others get a ReconstructionError. An
+    exception raised by `progress` stops it as well, and is re-raised
+    unchanged. A `progress` that returns a falsy value changes neither the
+    results nor the calls of the black box.
 "#
     };
 }
@@ -1192,7 +1348,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1341,7 +1497,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1473,7 +1629,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1606,7 +1762,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1716,7 +1872,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1834,7 +1990,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -1934,7 +2090,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
@@ -2031,7 +2187,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, unchanged.
+    Any exception raised by the black box or by `progress`, unchanged.
 
 Examples
 --------
