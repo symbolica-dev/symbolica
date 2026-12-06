@@ -200,31 +200,39 @@ impl Context<'_> {
             }) else {
                 continue;
             };
-            if let Some((p, q)) = race
+            let outcome = race
                 .as_mut()
-                .and_then(|race| race.add(t, y, self.settings.verification_points))
-            {
-                return Ok(Fraction::from_num_den(
-                    embed(&self.template, variable, p),
-                    embed(&self.template, variable, q),
-                    &f,
-                    true,
-                ));
-            }
+                .and_then(|race| race.add(t, y, self.settings.verification_points));
             // The reciprocal covers large denominator degree with a small
             // numerator. Its poles are zeros of the original oracle; skip them
             // without extra calls.
-            if !f.is_zero(&y)
-                && let Some((p, q)) = reciprocal_race
-                    .as_mut()
-                    .and_then(|race| race.add(t, f.inv(&y), self.settings.verification_points))
-            {
-                return Ok(Fraction::from_num_den(
-                    embed(&self.template, variable, q),
-                    embed(&self.template, variable, p),
-                    &f,
+            let (outcome, reciprocal) = match outcome {
+                Some(outcome) => (Some(outcome), false),
+                None if !f.is_zero(&y) => (
+                    reciprocal_race
+                        .as_mut()
+                        .and_then(|race| race.add(t, f.inv(&y), self.settings.verification_points)),
                     true,
-                ));
+                ),
+                None => (None, false),
+            };
+            match outcome {
+                Some(RaceOutcome::Win(p, q)) => {
+                    let (numerator, denominator) = if reciprocal { (q, p) } else { (p, q) };
+                    return Ok(Fraction::from_num_den(
+                        embed(&self.template, variable, numerator),
+                        embed(&self.template, variable, denominator),
+                        &f,
+                        true,
+                    ));
+                }
+                Some(RaceOutcome::Overflow) => {
+                    // As below: only the function's own slices show that the
+                    // bound is too small.
+                    self.degree_overflow |= self.untransformed();
+                    return Err(Error::Unlucky);
+                }
+                None => {}
             }
             let sparse = if sample.is_none()
                 && let Some(race) = &mut sparse_race
@@ -523,16 +531,18 @@ impl Context<'_> {
 }
 
 /// Races Thiele against unbalanced approximants with a small denominator
-/// degree, on the same samples. A winning candidate must fit every stored
-/// sample and `checks` later ones.
+/// degree, on the same samples. A candidate must fit every stored sample and
+/// `checks` later ones.
 ///
 /// After `m` samples, with `M = (x - x_1)...(x - x_m)` and `I` the
 /// interpolating polynomial of the samples, the candidates are rows `(r, t)`
 /// of the extended Euclidean algorithm on `M` and `I` (so `r = t I mod M`)
 /// with `deg t` at most `bound = min(RACE_MAX_DENOMINATOR_DEGREE,
-/// max_degree)`, `deg r` at most `max_degree` and `deg r > deg t + 1`. A
-/// candidate is checked at every later sample and wins once it has agreed
-/// with `checks` of them.
+/// max_degree)` and `deg r > deg t + 1`. A candidate is checked at every
+/// later sample and ends the race once it has agreed with `checks` of them:
+/// it wins when `deg r` is at most `max_degree`, and otherwise shows that
+/// the degree bound is too small ([`RaceOutcome::Overflow`]), with the same
+/// confidence, long before Thiele interpolation exceeds the bound.
 ///
 /// Rerunning that algorithm after every sample costs about `bound * m`
 /// operations per sample. Instead, as long as every row up to degree
@@ -551,16 +561,9 @@ impl Context<'_> {
 /// back to the explicit rows ([`RaceState::Exact`]), which it leaves again
 /// once every row is tight. The candidates, their checks and the winner are
 /// those of the explicit algorithm.
-///
-/// Once nothing is pending and `m >= max_degree + bound + 1`, no candidate
-/// can appear any more: a tight row then has `deg r > max_degree`, and a row
-/// with slack that is in lowest terms was a row of the previous sample with
-/// the same degrees, so it would have been a candidate then. The race
-/// therefore stops ([`RaceState::Done`]). Only a candidate whose denominator
-/// vanishes at a sample, which can never win, is not tracked from then on.
 struct DegreeRace {
     field: Zp64,
-    template: UnivariatePolynomial<Zp64>,
+    variable: Arc<PolyVariable>,
     max_degree: usize,
     bound: usize,
     /// The samples and the coefficients of the interpolant in Newton form:
@@ -570,14 +573,22 @@ struct DegreeRace {
     newton: Vec<Element>,
     state: RaceState,
     /// Scratch space of [`Self::add_tight`].
-    scratch: [Vec<Element>; 3],
+    scratch: [Vec<Element>; 5],
 }
 
-/// A candidate of a [`DegreeRace`] and the samples it agreed with since it
-/// was found.
+/// How a [`DegreeRace`] ends.
+enum RaceOutcome {
+    /// The numerator and denominator of the function.
+    Win(UnivariatePolynomial<Zp64>, UnivariatePolynomial<Zp64>),
+    /// The numerator of the function exceeds the degree bound.
+    Overflow,
+}
+
+/// A candidate of a [`DegreeRace`], as dense coefficients from the constant
+/// term up, and the samples it agreed with since it was found.
 struct Candidate {
-    numerator: UnivariatePolynomial<Zp64>,
-    denominator: UnivariatePolynomial<Zp64>,
+    numerator: Vec<Element>,
+    denominator: Vec<Element>,
     good: usize,
 }
 
@@ -593,21 +604,20 @@ enum RaceState {
         weight: Element,
         fresh: Range<usize>,
     },
-    /// The explicit interpolant, modulus and candidates.
+    /// The explicit interpolant, modulus (dense, from the constant term up)
+    /// and candidates.
     Exact {
-        interpolant: UnivariatePolynomial<Zp64>,
-        modulus: UnivariatePolynomial<Zp64>,
+        interpolant: Vec<Element>,
+        modulus: Vec<Element>,
         candidates: Vec<Candidate>,
     },
-    /// Nothing is pending and no candidate can appear any more.
-    Done,
 }
 
 impl DegreeRace {
     fn new(template: &UnivariatePolynomial<Zp64>, max_degree: usize) -> Self {
         Self {
             field: template.coefficient_ring().clone(),
-            template: template.zero(),
+            variable: template.variable.clone(),
             max_degree,
             bound: RACE_MAX_DENOMINATOR_DEGREE.min(max_degree),
             nodes: Vec::new(),
@@ -630,7 +640,7 @@ impl DegreeRace {
     fn needed(&self, checks: usize) -> usize {
         match &self.state {
             RaceState::Tight { fresh, .. } if !fresh.is_empty() && checks > 0 => checks,
-            RaceState::Tight { .. } | RaceState::Done => checks + 1,
+            RaceState::Tight { .. } => checks + 1,
             RaceState::Exact { candidates, .. } => candidates
                 .iter()
                 .filter(|c| c.good < checks)
@@ -640,46 +650,19 @@ impl DegreeRace {
     }
 
     /// Add the sample `(x, y)`, with `x` distinct from the earlier ones, and
-    /// return the winning candidate, if any.
-    fn add(
-        &mut self,
-        x: Element,
-        y: Element,
-        checks: usize,
-    ) -> Option<(UnivariatePolynomial<Zp64>, UnivariatePolynomial<Zp64>)> {
+    /// return how the race ends, if it does.
+    fn add(&mut self, x: Element, y: Element, checks: usize) -> Option<RaceOutcome> {
         if let RaceState::Tight { .. } = self.state {
             let survivors = self.add_tight(x, y)?;
             self.leave_tight(&survivors);
         }
-        match self.state {
-            RaceState::Exact { .. } => self.add_exact(x, y, checks),
-            _ => None,
-        }
+        self.add_exact(x, y, checks)
     }
 
     /// The candidate rows after `m` samples when the first `levels` rows are
-    /// tight: row `k` has degrees `(m - 1 - k, k)`.
-    fn fresh_rows(max_degree: usize, m: usize, levels: usize) -> Range<usize> {
-        if m == 0 {
-            return 0..0;
-        }
-        // deg r <= max_degree and deg r > deg t + 1.
-        let low = (m - 1).saturating_sub(max_degree);
-        let high = levels.min((m - 1) / 2);
-        low..high.max(low)
-    }
-
-    /// Stop the race when nothing is pending and no candidate can appear.
-    fn stop_if_done(&mut self) {
-        let m = self.nodes.len();
-        let idle = match &self.state {
-            RaceState::Tight { fresh, .. } => fresh.is_empty(),
-            RaceState::Exact { candidates, .. } => candidates.is_empty(),
-            RaceState::Done => true,
-        };
-        if idle && m >= self.max_degree + self.bound + 1 {
-            self.state = RaceState::Done;
-        }
+    /// tight: row `k` has degrees `(m - 1 - k, k)`, and `deg r > deg t + 1`.
+    fn fresh_rows(m: usize, levels: usize) -> Range<usize> {
+        0..levels.min(m.saturating_sub(1) / 2)
     }
 
     /// [`Self::add`] in the tight state. Returns the rows of the candidates
@@ -695,7 +678,9 @@ impl DegreeRace {
             value = f.add(&value, &f.mul(coefficient, &modulus));
             modulus = f.mul(&modulus, &f.sub(&x, node));
         }
-        let c = f.div(&f.sub(&y, &value), &modulus);
+        // The Newton coefficient is c = residual / modulus; its inversion
+        // joins those of the update below.
+        let residual = f.sub(&y, &value);
 
         let RaceState::Tight {
             alpha,
@@ -710,8 +695,9 @@ impl DegreeRace {
         let next_levels = (m + 1).min(self.bound + 1);
         // p_k(x) and s_k(x), with s_k the numerators of the continued
         // fraction (s_0 = 0, s_1 = weight, the same recurrence), and
-        // L_k = c p_k(x) + s_k(x): the new functional at p_k.
-        let [p, s, l] = &mut self.scratch;
+        // L_k = c p_k(x) + s_k(x), the new functional at p_k, times the
+        // modulus at x.
+        let [p, s, l, a, prefix] = &mut self.scratch;
         p.clear();
         s.clear();
         l.clear();
@@ -726,7 +712,11 @@ impl DegreeRace {
             p.push(f.sub(&f.mul(&u, &p[k]), &f.mul(&beta[k], &p[k - 1])));
             s.push(f.sub(&f.mul(&u, &s[k]), &f.mul(&beta[k], &s[k - 1])));
         }
-        l.extend(p.iter().zip(s.iter()).map(|(p, s)| f.add(&f.mul(&c, p), s)));
+        l.extend(
+            p.iter()
+                .zip(s.iter())
+                .map(|(p, s)| f.add(&f.mul(&residual, p), &f.mul(&modulus, s))),
+        );
         // Row k + 1 stays tight exactly when L_k != 0.
         if l[..next_levels].iter().any(|l| f.is_zero(l)) {
             // The candidate of row k fits the sample when L_k = 0 (and its
@@ -739,30 +729,22 @@ impl DegreeRace {
             );
         }
 
-        // A_k = -L_k / L_{k-1} for k = 1..=levels, with one inversion.
-        let mut a = Vec::with_capacity(next_levels + 1);
-        a.push(f.zero());
-        if levels > 0 {
-            let mut prefix = Vec::with_capacity(levels);
-            let mut product = f.one();
-            for l in &l[..levels] {
-                product = f.mul(&product, l);
-                prefix.push(product);
-            }
-            let mut inverse = f.inv(&product);
-            let mut ratios = vec![f.zero(); levels];
-            for k in (0..levels).rev() {
-                // inverse = 1 / (L_0 ... L_k)
-                let inv_k = if k == 0 {
-                    inverse
-                } else {
-                    f.mul(&inverse, &prefix[k - 1])
-                };
-                ratios[k] = f.neg(&f.mul(&l[k + 1], &inv_k));
-                inverse = f.mul(&inverse, &l[k]);
-            }
-            a.extend(ratios);
+        // A_k = -L_k / L_{k-1} for k = 1..=levels and c, with one inversion
+        // (an inversion costs far more than a multiplication).
+        a.clear();
+        a.resize(levels + 1, f.zero());
+        prefix.clear();
+        prefix.push(modulus);
+        for k in 0..levels {
+            prefix.push(f.mul(&prefix[k], &l[k]));
         }
+        // inverse = 1 / (modulus L_0 ... L_{k-1})
+        let mut inverse = f.inv(&prefix[levels]);
+        for k in (0..levels).rev() {
+            a[k + 1] = f.neg(&f.mul(&l[k + 1], &f.mul(&inverse, &prefix[k])));
+            inverse = f.mul(&inverse, &l[k]);
+        }
+        let c = f.mul(&residual, &inverse);
         if next_levels > levels {
             // A new level: p_m = M, extended by p_{m+1} = (z - x) M.
             alpha.push(x);
@@ -779,14 +761,10 @@ impl DegreeRace {
             previous = old;
         }
         *weight = c;
+        *fresh = Self::fresh_rows(m + 1, next_levels);
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
-        let fresh_rows = Self::fresh_rows(self.max_degree, m + 1, next_levels);
-        if let RaceState::Tight { fresh, .. } = &mut self.state {
-            *fresh = fresh_rows;
-        }
-        self.stop_if_done();
         None
     }
 
@@ -794,22 +772,21 @@ impl DegreeRace {
     /// candidates of the rows `survivors`, which fit the sample that is being
     /// added.
     fn leave_tight(&mut self, survivors: &[usize]) {
-        let mut interpolant = self.template.zero();
-        let mut modulus = self.template.one();
+        let f = &self.field;
+        let mut interpolant = Vec::with_capacity(self.nodes.len() + 1);
+        let mut modulus = Vec::with_capacity(self.nodes.len() + 1);
+        modulus.push(f.one());
         for (node, c) in self.nodes.iter().zip(&self.newton) {
-            if !self.field.is_zero(c) {
-                interpolant = &interpolant + &modulus.clone().mul_coeff(c);
-            }
-            modulus = &modulus * &(modulus.monomial(self.field.one(), 1) - modulus.constant(*node));
+            newton_step(f, &mut interpolant, &mut modulus, c, node);
         }
         let mut candidates = Vec::with_capacity(survivors.len());
         if !survivors.is_empty() {
-            euclid(&modulus, &interpolant, self.bound, |r, t| {
+            euclid(f, &modulus, &interpolant, self.bound, |r, t| {
                 // `add_exact` checks them at the sample again and counts it.
-                if survivors.contains(&t.degree()) {
+                if survivors.contains(&degree(t)) {
                     candidates.push(Candidate {
-                        numerator: r.clone(),
-                        denominator: t.clone(),
+                        numerator: r.to_vec(),
+                        denominator: t.to_vec(),
                         good: 0,
                     });
                 }
@@ -823,12 +800,7 @@ impl DegreeRace {
     }
 
     /// [`Self::add`] on the explicit rows.
-    fn add_exact(
-        &mut self,
-        x: Element,
-        y: Element,
-        checks: usize,
-    ) -> Option<(UnivariatePolynomial<Zp64>, UnivariatePolynomial<Zp64>)> {
+    fn add_exact(&mut self, x: Element, y: Element, checks: usize) -> Option<RaceOutcome> {
         let f = self.field.clone();
         let RaceState::Exact {
             interpolant,
@@ -838,9 +810,12 @@ impl DegreeRace {
         else {
             unreachable!()
         };
+        let fits = |candidate: &Candidate, x: &Element, y: &Element| {
+            let d = evaluate_dense(&f, &candidate.denominator, x);
+            !f.is_zero(&d) && evaluate_dense(&f, &candidate.numerator, x) == f.mul(y, &d)
+        };
         candidates.retain_mut(|candidate| {
-            let d = candidate.denominator.evaluate(&x);
-            if f.is_zero(&d) || candidate.numerator.evaluate(&x) != f.mul(&y, &d) {
+            if !fits(candidate, &x, &y) {
                 return false;
             }
             candidate.good += 1;
@@ -848,21 +823,31 @@ impl DegreeRace {
         });
         for candidate in candidates.iter() {
             if candidate.good >= checks
-                && self.nodes.iter().zip(&self.values).all(|(t, v)| {
-                    let d = candidate.denominator.evaluate(t);
-                    !f.is_zero(&d) && candidate.numerator.evaluate(t) == f.mul(v, &d)
-                })
+                && self
+                    .nodes
+                    .iter()
+                    .zip(&self.values)
+                    .all(|(t, v)| fits(candidate, t, v))
             {
-                return Some((candidate.numerator.clone(), candidate.denominator.clone()));
+                return Some(if degree(&candidate.numerator) <= self.max_degree {
+                    let dense = |c: &[Element]| {
+                        UnivariatePolynomial::from_coefficients(
+                            &f,
+                            c.to_vec(),
+                            self.variable.clone(),
+                        )
+                    };
+                    RaceOutcome::Win(dense(&candidate.numerator), dense(&candidate.denominator))
+                } else {
+                    RaceOutcome::Overflow
+                });
             }
         }
-        let c = f.div(&f.sub(&y, &interpolant.evaluate(&x)), &modulus.evaluate(&x));
-        // mul_coeff(0) need not canonicalize the dense representation. Avoid
-        // feeding an all-zero coefficient vector to Euclidean division.
-        if !f.is_zero(&c) {
-            *interpolant = &*interpolant + &modulus.clone().mul_coeff(&c);
-        }
-        *modulus = &*modulus * &(modulus.monomial(f.one(), 1) - modulus.constant(x));
+        let c = f.div(
+            &f.sub(&y, &evaluate_dense(&f, interpolant, &x)),
+            &evaluate_dense(&f, modulus, &x),
+        );
+        newton_step(&f, interpolant, modulus, &c, &x);
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
@@ -870,37 +855,32 @@ impl DegreeRace {
         let levels = m.min(self.bound + 1);
         // The denominators of the rows, while they are those of tight rows.
         let mut tight = Vec::with_capacity(levels + 1);
-        let last = euclid(modulus, interpolant, self.bound, |r, t| {
-            if r.degree() > t.degree() + 1
-                && r.degree() <= self.max_degree
-                && r.degree() + t.degree() < m
+        let last = euclid(&f, modulus, interpolant, self.bound, |r, t| {
+            if degree(r) > degree(t) + 1
+                && degree(r) + degree(t) < m
                 && !candidates.iter().any(|c| {
-                    c.numerator.degree() == r.degree() && c.denominator.degree() == t.degree()
+                    degree(&c.numerator) == degree(r) && degree(&c.denominator) == degree(t)
                 })
             {
                 candidates.push(Candidate {
-                    numerator: r.clone(),
-                    denominator: t.clone(),
+                    numerator: r.to_vec(),
+                    denominator: t.to_vec(),
                     good: 0,
                 });
             }
-            if t.degree() == tight.len() {
-                tight.push(t.clone());
+            if degree(t) == tight.len() {
+                tight.push(t.to_vec());
             }
         });
-        if last.degree() == tight.len() {
+        if degree(&last) == tight.len() {
             tight.push(last);
         }
         // Back to the continued fraction once every row is tight, which
         // leaves only the candidates of this sample.
         if tight.len() == levels + 1 && candidates.iter().all(|c| c.good == 0) {
             let (alpha, beta) = recurrence(&f, &tight);
-            let weight = interpolant
-                .coefficients
-                .get(m - 1)
-                .copied()
-                .unwrap_or(f.zero());
-            let fresh = Self::fresh_rows(self.max_degree, m, levels);
+            let weight = interpolant.get(m - 1).copied().unwrap_or(f.zero());
+            let fresh = Self::fresh_rows(m, levels);
             debug_assert_eq!(candidates.len(), fresh.len());
             self.state = RaceState::Tight {
                 alpha,
@@ -909,46 +889,114 @@ impl DegreeRace {
                 fresh,
             };
         }
-        self.stop_if_done();
         None
     }
 }
 
-/// The bounded extended Euclidean algorithm on `modulus` and `interpolant`:
-/// calls `visit(r, t)` for every row `r = t interpolant mod modulus` with
-/// `r != 0` and `deg t <= bound`, in order, and returns the `t` of the row
-/// that ends it.
-fn euclid(
-    modulus: &UnivariatePolynomial<Zp64>,
-    interpolant: &UnivariatePolynomial<Zp64>,
-    bound: usize,
-    mut visit: impl FnMut(&UnivariatePolynomial<Zp64>, &UnivariatePolynomial<Zp64>),
-) -> UnivariatePolynomial<Zp64> {
-    let (mut r0, mut r1) = (modulus.clone(), interpolant.clone());
-    let (mut q0, mut q1) = (modulus.zero(), modulus.one());
-    while !r1.is_zero() && q1.degree() <= bound {
-        visit(&r1, &q1);
-        let (a, r) = r0.quot_rem(&r1);
-        (r0, r1) = (r1, r);
-        let q = q0 - &a * &q1;
-        (q0, q1) = (q1, q);
+/// The degree of the dense polynomial `p` (0 for zero).
+fn degree(p: &[Element]) -> usize {
+    p.len().saturating_sub(1)
+}
+
+/// The dense polynomial `p` at `x`.
+fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
+    p.iter()
+        .rev()
+        .fold(f.zero(), |value, c| f.add(&f.mul(&value, x), c))
+}
+
+/// Add the sample at `node` with Newton coefficient `c` to the dense
+/// `interpolant` and `modulus`: `interpolant += c modulus`, then
+/// `modulus *= x - node`.
+fn newton_step(
+    f: &Zp64,
+    interpolant: &mut Vec<Element>,
+    modulus: &mut Vec<Element>,
+    c: &Element,
+    node: &Element,
+) {
+    if !f.is_zero(c) {
+        // The modulus is monic of a higher degree, so the sum has its degree.
+        interpolant.resize(modulus.len(), f.zero());
+        for (i, m) in interpolant.iter_mut().zip(modulus.iter()) {
+            *i = f.add(&*i, &f.mul(c, m));
+        }
     }
-    q1
+    modulus.push(f.zero());
+    for k in (0..modulus.len()).rev() {
+        let below = if k > 0 { modulus[k - 1] } else { f.zero() };
+        modulus[k] = f.sub(&below, &f.mul(node, &modulus[k]));
+    }
+}
+
+/// The bounded extended Euclidean algorithm on the dense `modulus` and
+/// `interpolant`, of a lower degree: calls `visit(r, t)` for every row
+/// `r = t interpolant mod modulus` with `r != 0` and `deg t <= bound`, in
+/// order, and returns the `t` of the row that ends it.
+fn euclid(
+    f: &Zp64,
+    modulus: &[Element],
+    interpolant: &[Element],
+    bound: usize,
+    mut visit: impl FnMut(&[Element], &[Element]),
+) -> Vec<Element> {
+    let trim = |p: &mut Vec<Element>| {
+        while p.last().is_some_and(|c| f.is_zero(c)) {
+            p.pop();
+        }
+    };
+    let (mut r0, mut r1) = (modulus.to_vec(), interpolant.to_vec());
+    trim(&mut r1);
+    let (mut t0, mut t1) = (vec![], vec![f.one()]);
+    let mut quotient = vec![];
+    let mut t = vec![];
+    while !r1.is_empty() && degree(&t1) <= bound {
+        visit(&r1, &t1);
+        // r0 = quotient r1 + remainder, the remainder in place of r0.
+        let d = degree(&r1);
+        let inverse = f.inv(&r1[d]);
+        quotient.clear();
+        quotient.resize(r0.len() - d, f.zero());
+        for i in (d..r0.len()).rev() {
+            let q = f.mul(&r0[i], &inverse);
+            if !f.is_zero(&q) {
+                for (j, c) in r1[..d].iter().enumerate() {
+                    r0[i - d + j] = f.sub(&r0[i - d + j], &f.mul(&q, c));
+                }
+            }
+            quotient[i - d] = q;
+        }
+        r0.truncate(d);
+        trim(&mut r0);
+        std::mem::swap(&mut r0, &mut r1);
+        // t = t0 - quotient t1
+        t.clear();
+        t.resize(quotient.len() + t1.len() - 1, f.zero());
+        t[..t0.len()].copy_from_slice(&t0);
+        for (i, q) in quotient.iter().enumerate() {
+            if !f.is_zero(q) {
+                for (j, c) in t1.iter().enumerate() {
+                    t[i + j] = f.sub(&t[i + j], &f.mul(q, c));
+                }
+            }
+        }
+        trim(&mut t);
+        std::mem::swap(&mut t0, &mut t1);
+        std::mem::swap(&mut t1, &mut t);
+    }
+    t1
 }
 
 /// The recurrence `p_{k+1} = (x - alpha_k) p_k - beta_k p_{k-1}` of the
-/// monic multiples `p_k` of `denominators[k]`, of degree `k`.
-fn recurrence(
-    f: &Zp64,
-    denominators: &[UnivariatePolynomial<Zp64>],
-) -> (Vec<Element>, Vec<Element>) {
+/// monic multiples `p_k` of the dense `denominators[k]`, of degree `k`.
+fn recurrence(f: &Zp64, denominators: &[Vec<Element>]) -> (Vec<Element>, Vec<Element>) {
     // The coefficients of x^(k-1) and x^(k-2) of p_k.
     let tops: Vec<[Element; 2]> = denominators
         .iter()
         .enumerate()
         .map(|(k, t)| {
-            let lc = f.inv(&t.coefficients[k]);
-            let at = |i: usize| f.mul(&t.coefficients[i], &lc);
+            let lc = f.inv(&t[k]);
+            let at = |i: usize| f.mul(&t[i], &lc);
             [
                 if k >= 1 { at(k - 1) } else { f.zero() },
                 if k >= 2 { at(k - 2) } else { f.zero() },
@@ -1149,8 +1197,9 @@ mod tests {
 
     type Poly = UnivariatePolynomial<Zp64>;
 
-    /// The degree race as it was before the continued fraction: the bounded
-    /// extended Euclidean algorithm from scratch after every sample.
+    /// The degree race with the bounded extended Euclidean algorithm from
+    /// scratch after every sample, as it was before the continued fraction,
+    /// with candidates above the degree bound that end it as an overflow.
     struct Reference {
         interpolant: Poly,
         modulus: Poly,
@@ -1178,7 +1227,7 @@ mod tests {
                 .fold(checks + 1, usize::min)
         }
 
-        fn add(&mut self, x: Element, y: Element, checks: usize) -> Option<(Poly, Poly)> {
+        fn add(&mut self, x: Element, y: Element, checks: usize) -> Option<Option<(Poly, Poly)>> {
             let f = self.interpolant.coefficient_ring().clone();
             self.candidates.retain_mut(|(p, q, good)| {
                 let d = q.evaluate(&x);
@@ -1195,7 +1244,7 @@ mod tests {
                         !f.is_zero(&d) && p.evaluate(t) == f.mul(v, &d)
                     })
                 {
-                    return Some((p.clone(), q.clone()));
+                    return Some((p.degree() <= self.max_degree).then(|| (p.clone(), q.clone())));
                 }
             }
             let c = f.div(
@@ -1212,7 +1261,6 @@ mod tests {
             let (mut q0, mut q1) = (self.modulus.zero(), self.modulus.one());
             while !r1.is_zero() && q1.degree() <= RACE_MAX_DENOMINATOR_DEGREE.min(self.max_degree) {
                 if r1.degree() > q1.degree() + 1
-                    && r1.degree() <= self.max_degree
                     && r1.degree() + q1.degree() < self.samples.len()
                     && !self
                         .candidates
@@ -1257,18 +1305,19 @@ mod tests {
     }
 
     /// Feed the same samples of `value` to the race and to the reference and
-    /// check that they agree after every sample: the same winner, and the
-    /// same samples still needed. Once the race has stopped, the reference
-    /// can only hold candidates that never win.
+    /// check that they agree after every sample: the same outcome, and the
+    /// same samples still needed. Returns the samples and whether the race
+    /// won, when it ended. Counts the samples added in the tight and in the
+    /// explicit state in `states`.
     fn compare(
         f: &Zp64,
-        states: &mut [usize; 3],
+        states: &mut [usize; 2],
         stream: &mut Stream,
         max_degree: usize,
         checks: usize,
         samples: usize,
         value: impl Fn(Element) -> Option<Element>,
-    ) -> Option<usize> {
+    ) -> Option<(usize, bool)> {
         let template = Poly::new(
             f,
             None,
@@ -1290,49 +1339,30 @@ mod tests {
                 continue;
             };
             added += 1;
-            states[match race.state {
-                RaceState::Tight { .. } => 0,
-                RaceState::Exact { .. } => 1,
-                RaceState::Done => 2,
-            }] += 1;
-            let done = matches!(race.state, RaceState::Done);
+            states[usize::from(matches!(race.state, RaceState::Exact { .. }))] += 1;
             let expected = reference.add(x, y, checks);
-            let got = race.add(x, y, checks);
-            if done {
-                assert!(got.is_none());
-                assert!(expected.is_none(), "a candidate of a stopped race won");
-                continue;
-            }
+            let got = race.add(x, y, checks).map(|outcome| match outcome {
+                RaceOutcome::Win(p, q) => Some((p, q)),
+                RaceOutcome::Overflow => None,
+            });
             assert_eq!(
-                got.as_ref()
-                    .map(|(p, q)| (&p.coefficients, &q.coefficients)),
-                expected
+                got.as_ref().map(|win| win
                     .as_ref()
-                    .map(|(p, q)| (&p.coefficients, &q.coefficients)),
-                "winner after {added} samples"
+                    .map(|(p, q)| (&p.coefficients, &q.coefficients))),
+                expected.as_ref().map(|win| win
+                    .as_ref()
+                    .map(|(p, q)| (&p.coefficients, &q.coefficients))),
+                "outcome after {added} samples"
             );
-            if got.is_some() {
-                return Some(added);
+            if let Some(win) = got {
+                return Some((added, win.is_some()));
             }
-            if !matches!(race.state, RaceState::Done) {
-                for c in 0..=checks + 1 {
-                    assert_eq!(
-                        race.needed(c),
-                        reference.needed(c),
-                        "needed({c}) after {added} samples, max degree {max_degree}, checks {checks}, state {}, candidates {:?}",
-                        match &race.state {
-                            RaceState::Tight { fresh, .. } => format!("tight {fresh:?}"),
-                            RaceState::Exact { candidates, .. } =>
-                                format!("exact {}", candidates.len()),
-                            RaceState::Done => "done".into(),
-                        },
-                        reference
-                            .candidates
-                            .iter()
-                            .map(|(p, q, g)| (p.degree(), q.degree(), *g))
-                            .collect::<Vec<_>>()
-                    );
-                }
+            for c in 0..=checks + 1 {
+                assert_eq!(
+                    race.needed(c),
+                    reference.needed(c),
+                    "needed({c}) after {added} samples, max degree {max_degree}, checks {checks}"
+                );
             }
         }
         None
@@ -1350,9 +1380,9 @@ mod tests {
         }
     }
 
-    /// The race wins exactly when and with what the explicit algorithm
-    /// wins, for rational functions of many degree pairs, degree bounds
-    /// below and above their degrees, and noise.
+    /// The race ends exactly when and how the explicit algorithm ends, for
+    /// rational functions of many degree pairs, degree bounds below and
+    /// above their degrees, and noise.
     #[test]
     fn degree_race_matches_explicit_algorithm() {
         let f = Zp64::new(2305843009213693951);
@@ -1362,8 +1392,8 @@ mod tests {
             Arc::new(crate::poly::PolyVariable::from(crate::symbol!("x"))),
         );
         let mut stream = Stream(1);
-        let mut states = [0; 3];
-        let mut wins = 0;
+        let mut states = [0; 2];
+        let (mut wins, mut overflows) = (0, 0);
         for (numerator, denominator) in [
             (0, 0),
             (3, 0),
@@ -1385,32 +1415,26 @@ mod tests {
                     let n = stream.poly(&template, numerator);
                     let d = stream.poly(&template, denominator);
                     let samples = (numerator + denominator + checks + 12).min(130);
-                    let won = compare(
-                        &f,
-                        &mut states,
-                        &mut stream,
-                        max_degree,
-                        checks,
-                        samples,
-                        rational(&f, n.clone(), d.clone()),
-                    );
-                    wins += usize::from(won.is_some());
-                    // The reciprocal, as the race of the reciprocal sees it.
-                    compare(
-                        &f,
-                        &mut states,
-                        &mut stream,
-                        max_degree,
-                        checks,
-                        samples,
-                        rational(&f, d, n),
-                    );
+                    for (n, d) in [(n.clone(), d.clone()), (d, n)] {
+                        let end = compare(
+                            &f,
+                            &mut states,
+                            &mut stream,
+                            max_degree,
+                            checks,
+                            samples,
+                            rational(&f, n, d),
+                        );
+                        wins += usize::from(end.is_some_and(|(_, win)| win));
+                        overflows += usize::from(end.is_some_and(|(_, win)| !win));
+                    }
                 }
             }
         }
-        assert!(wins > 20, "only {wins} wins");
-        // Samples added in the tight, exact and stopped states.
-        assert!(states.iter().all(|&s| s > 100), "{states:?}");
+        assert!(
+            wins > 40 && overflows > 40,
+            "{wins} wins, {overflows} overflows"
+        );
         // Noise, zero, and values with zeros.
         for max_degree in [5, 64] {
             compare(&f, &mut states, &mut stream, max_degree, 3, 110, |_| {
@@ -1430,13 +1454,14 @@ mod tests {
                 })
             });
         }
+        assert!(states.iter().all(|&s| s > 1000), "{states:?}");
     }
 
     /// On small primes, rows that are not tight and denominators that vanish
     /// at samples are frequent: the explicit fallback keeps the race exact.
     #[test]
     fn degree_race_matches_explicit_algorithm_on_small_primes() {
-        let mut states = [0; 3];
+        let mut states = [0; 2];
         for prime in [101, 257, 1009] {
             let f = Zp64::new(prime);
             let template = Poly::new(
@@ -1469,6 +1494,6 @@ mod tests {
                 });
             }
         }
-        assert!(states.iter().all(|&s| s > 100), "{states:?}");
+        assert!(states.iter().all(|&s| s > 300), "{states:?}");
     }
 }
