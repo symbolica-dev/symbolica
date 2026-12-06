@@ -768,7 +768,10 @@ fn gcd_number_field() {
 #[test]
 fn galois() {
     for j in 1..10 {
-        let _ = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        let field = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        // the defining polynomial must not be a power, e.g. 1+t^2+t^8 = (1+t+t^4)^2
+        let poly = field.poly();
+        assert_eq!(poly.factor(), vec![(poly.clone(), 1)]);
     }
 
     for i in PrimeIteratorU64::new(2).take(20) {

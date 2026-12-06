@@ -5396,6 +5396,10 @@ where
         }
 
         let (f, p) = sf.pop().unwrap();
+        if p > 1 {
+            // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2
+            return false;
+        }
 
         let mut degrees = vec![0; self.nvars()];
         debug!("SFF {} {}", f, p);
