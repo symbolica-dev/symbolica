@@ -1,0 +1,291 @@
+//! The replay of recorded answers of the black box (see
+//! [`Reconstructor::replay`]).
+//!
+//! The samples of a replay are kept as [`Samples`], built once by the setter:
+//! by prime, the samples at points, keyed by their residues, and whether the
+//! whole prime is unusable. A sample that the setter rejects, such as a value
+//! that is not below its prime, is kept as the message of the
+//! `InvalidSettings` error with which every call then fails before the oracle
+//! is called; so is a sample that does not fit the call, such as a point with
+//! another number of coordinates (see [`Replay::check`]).
+//!
+//! Each call has its own [`Replay`], which marks the samples that it used.
+//! The sessions ask it before they would call the oracle, at the one place
+//! where each of them does: [`SingleOracle`](super::session::SingleOracle)
+//! and [`MultipleOracle`](super::session::MultipleOracle) at each request,
+//! the [`Store`](super::store::Store) of the batched oracle and of the pool of
+//! threads when a point enters it, requested or announced, and the window of
+//! numbers (`prime_window.rs`) when a prime is handed over. A point with a
+//! sample is answered at once, as though the oracle had been called there:
+//! it counts in the log as a call, and as `replayed`. So the outputs read the
+//! same values at the same points, and the reconstruction makes the same
+//! requests, as without a replay, and only the black box sees fewer calls.
+//! In particular, a [`BlackBox::with_state`] black box sets up a prime only
+//! when it evaluates a point there, so not at a prime whose points all come
+//! from the replay.
+use super::session::NO_VALUE;
+use super::store::Answer;
+use super::*;
+use crate::domains::finite_field::FiniteFieldCore;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+/// What a [`ReplaySample`] recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Recorded {
+    /// No value at the point: `None` of a function, or `None` instead of the
+    /// value vector of several.
+    NoValue,
+    /// The value of the only function of [`Reconstructor::reconstruct`].
+    Value(u64),
+    /// The values of the functions of
+    /// [`Reconstructor::reconstruct_multiple`], `None` where one has none.
+    Values(Box<[Option<u64>]>),
+    /// The prime is unusable at every point.
+    UnusablePrime,
+}
+
+/// The answer of a sample at a point, with residues below its prime.
+#[derive(Debug, PartialEq, Eq)]
+enum Stored {
+    NoValue,
+    Value(u64),
+    /// One value per function, [`NO_VALUE`] where one has none.
+    Values(Box<[u64]>),
+}
+
+/// The samples of one prime.
+#[derive(Debug, Default)]
+struct PrimeSamples {
+    /// The index of the sample that declares the prime unusable, if any.
+    unusable: Option<usize>,
+    /// The samples at points, keyed by the residues of the point, with
+    /// their index.
+    points: HashMap<Box<[u64]>, (usize, Stored)>,
+}
+
+/// The samples of [`Reconstructor::replay`], by prime, or why they cannot be
+/// used.
+struct Samples {
+    primes: HashMap<u64, PrimeSamples>,
+    /// The number of distinct samples, which index them.
+    len: usize,
+    /// The number of coordinates of the samples at points, if any.
+    coordinates: Option<usize>,
+    /// A sample holds the value of one function.
+    single: bool,
+    /// The length of the value vectors of the samples that hold one.
+    outputs: Option<usize>,
+    /// The message of the `InvalidSettings` error of every call: a sample
+    /// that cannot be right whatever the call.
+    error: Option<String>,
+}
+
+impl fmt::Debug for Samples {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Samples")
+            .field("len", &self.len)
+            .field("primes", &self.primes.len())
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Samples {
+    /// The samples `samples`, with duplicates merged.
+    fn new(samples: impl IntoIterator<Item = ReplaySample>) -> Self {
+        let mut built = Self {
+            primes: HashMap::new(),
+            len: 0,
+            coordinates: None,
+            single: false,
+            outputs: None,
+            error: None,
+        };
+        for (index, sample) in samples.into_iter().enumerate() {
+            if let Err(message) = built.add(sample) {
+                built.error = Some(format!("replay sample {index}: {message}"));
+                break;
+            }
+        }
+        built
+    }
+
+    /// Add `sample`, or say why it is invalid.
+    fn add(&mut self, sample: ReplaySample) -> std::result::Result<(), String> {
+        let ReplaySample {
+            prime,
+            point,
+            value,
+        } = sample;
+        let below = |residue: u64| residue < prime;
+        if let Some(&coordinate) = point.iter().find(|&&c| !below(c)) {
+            return Err(format!(
+                "the coordinate {coordinate} is not below the prime {prime}"
+            ));
+        }
+        let stored = match value {
+            Recorded::UnusablePrime => {
+                let samples = self.primes.entry(prime).or_default();
+                if samples.unusable.is_none() {
+                    samples.unusable = Some(self.len);
+                    self.len += 1;
+                }
+                return Ok(());
+            }
+            Recorded::NoValue => Stored::NoValue,
+            Recorded::Value(value) => {
+                if !below(value) {
+                    return Err(format!("the value {value} is not below the prime {prime}"));
+                }
+                self.single = true;
+                Stored::Value(value)
+            }
+            Recorded::Values(values) => {
+                if let Some(&value) = values.iter().flatten().find(|&&v| !below(v)) {
+                    return Err(format!("the value {value} is not below the prime {prime}"));
+                }
+                match self.outputs {
+                    Some(outputs) if outputs != values.len() => {
+                        return Err(format!(
+                            "{} values, where other samples have {outputs}",
+                            values.len()
+                        ));
+                    }
+                    _ => self.outputs = Some(values.len()),
+                }
+                Stored::Values(values.iter().map(|v| v.unwrap_or(NO_VALUE)).collect())
+            }
+        };
+        match self.coordinates {
+            Some(coordinates) if coordinates != point.len() => {
+                return Err(format!(
+                    "a point of {} coordinates, where other samples have {coordinates}",
+                    point.len()
+                ));
+            }
+            _ => self.coordinates = Some(point.len()),
+        }
+        let samples = self.primes.entry(prime).or_default();
+        match samples.points.get(&point) {
+            Some((_, earlier)) if *earlier == stored => {}
+            Some(_) => {
+                return Err(format!(
+                    "another sample at the same point modulo {prime} has another value"
+                ));
+            }
+            None => {
+                samples.points.insert(point, (self.len, stored));
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The replay of one call: its samples, and which of them it used.
+pub(super) struct Replay {
+    samples: Arc<Samples>,
+    used: Box<[AtomicBool]>,
+}
+
+impl fmt::Debug for Replay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Replay")
+            .field("samples", &self.samples)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Replay {
+    /// The replay of `samples`, with duplicates merged, or `None` when there
+    /// are none.
+    pub(super) fn new(samples: impl IntoIterator<Item = ReplaySample>) -> Option<Self> {
+        let samples = Samples::new(samples);
+        (samples.len > 0 || samples.error.is_some()).then(|| Self::of(Arc::new(samples)))
+    }
+
+    /// The replay of `samples`, with no sample used yet.
+    fn of(samples: Arc<Samples>) -> Self {
+        let used = (0..samples.len).map(|_| AtomicBool::new(false)).collect();
+        Self { samples, used }
+    }
+
+    /// The replay of the same samples for a call that starts now, with no
+    /// sample used yet.
+    pub(super) fn restart(&self) -> Self {
+        Self::of(self.samples.clone())
+    }
+
+    /// Fail with [`Error::InvalidSettings`] when the samples are invalid, or
+    /// do not fit a call whose oracle receives points of `coordinates`
+    /// coordinates and returns value vectors (`multiple`) or single values.
+    pub(super) fn check(&self, coordinates: usize, multiple: bool) -> Result<()> {
+        let samples = &*self.samples;
+        let message = if let Some(error) = &samples.error {
+            error.clone()
+        } else if samples.coordinates.is_some_and(|c| c != coordinates) {
+            format!(
+                "the replay has points of {} coordinates, but the black box receives {coordinates}",
+                samples.coordinates.unwrap_or_default()
+            )
+        } else if multiple && samples.single {
+            "the replay has single values (`ReplaySample::value`), but `reconstruct_multiple` \
+             takes value vectors (`ReplaySample::values`)"
+                .to_owned()
+        } else if !multiple && samples.outputs.is_some() {
+            "the replay has value vectors (`ReplaySample::values`), but `reconstruct` takes \
+             single values (`ReplaySample::value`)"
+                .to_owned()
+        } else {
+            return Ok(());
+        };
+        Err(Error::InvalidSettings(message))
+    }
+
+    /// Mark sample `index` as used.
+    fn use_sample(&self, index: usize) {
+        self.used[index].store(true, Ordering::Relaxed);
+    }
+
+    /// The recorded answer at `point` modulo the prime of `field`, if the
+    /// replay has one, now marked as used: [`Answer::Value`] for a single
+    /// value and [`Answer::Row`] for a value vector, as the oracle's answer
+    /// would be stored.
+    pub(super) fn answer(&self, field: &Zp64, point: &[Element]) -> Option<Answer> {
+        let samples = self.samples.primes.get(&field.get_prime())?;
+        if let Some(index) = samples.unusable {
+            self.use_sample(index);
+            return Some(Answer::UnusablePrime);
+        }
+        let residues: Vec<u64> = point.iter().map(|c| field.from_element(c)).collect();
+        let (index, stored) = samples.points.get(residues.as_slice())?;
+        self.use_sample(*index);
+        Some(match stored {
+            Stored::NoValue => Answer::NoValue,
+            Stored::Value(value) => Answer::Value(field.to_element(*value)),
+            Stored::Values(values) => Answer::Row(
+                values
+                    .iter()
+                    .map(|&value| {
+                        if value == NO_VALUE {
+                            NO_VALUE
+                        } else {
+                            *field.to_element(value).inner()
+                        }
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    /// The number of distinct samples that the call has not used.
+    pub(super) fn unused(&self) -> usize {
+        self.used
+            .iter()
+            .filter(|used| !used.load(Ordering::Relaxed))
+            .count()
+    }
+}

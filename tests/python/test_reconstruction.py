@@ -1,5 +1,7 @@
 """Run against a freshly built extension with pytest."""
 
+import json
+
 import pytest
 
 from symbolica import (
@@ -26,6 +28,8 @@ STATS_KEYS = {
     "unusable_primes",
     "unused_probes",
     "batches",
+    "replayed_probes",
+    "unused_replay_samples",
     "selection_probes",
     "sparse_rows",
     "sparse_row_fallbacks",
@@ -750,3 +754,178 @@ def test_progress_must_be_callable():
     with pytest.raises(TypeError, match="progress"):
         FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], P61, progress="no")
     assert black_box.calls == []
+
+
+class Logged:
+    """A black box that records its answers as JSON lines, as a black box that
+    records them in a file would, and fails after `limit` calls."""
+
+    def __init__(self, black_box, batch=False, limit=None):
+        self.black_box = black_box
+        self.batch = batch
+        self.limit = limit
+        self.lines = []
+        self.calls = 0
+
+    def record(self, entry):
+        self.lines.append(json.dumps(entry))
+
+    def answer(self, prime, point):
+        self.calls += 1
+        if self.limit is not None and self.calls > self.limit:
+            raise RuntimeError("crashed")
+        try:
+            value = self.black_box(prime, point)
+        except UnusablePrime:
+            self.record([prime, None, None])
+            raise
+        self.record([prime, point, value])
+        return value
+
+    def __call__(self, prime, points):
+        if not self.batch:
+            return self.answer(prime, points)
+        return [self.answer(prime, point) for point in points]
+
+    def samples(self):
+        return [json.loads(line) for line in self.lines]
+
+
+def without_replay(stats):
+    return {
+        key: value
+        for key, value in stats.items()
+        if key not in ("replayed_probes", "unused_replay_samples", "batches", "output_stats")
+    }
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_replay_resumes_a_call_without_calling_the_black_box_again(batch, multiple):
+    def black_box(prime, point):
+        values = small_and_large(prime, point)
+        return values if multiple else values[1]
+
+    reconstruct = (
+        RationalPolynomial.reconstruct_multiple if multiple else RationalPolynomial.reconstruct
+    )
+    run = lambda box, **settings: reconstruct(
+        box, [x, y], batch=batch, return_stats=True, **settings
+    )
+
+    first = Logged(black_box, batch)
+    expected, stats = run(first)
+    assert stats["replayed_probes"] == 0 and stats["unused_replay_samples"] == 0
+    assert first.calls == stats["probes"] == len(first.lines)
+
+    # All of it: the black box is not called.
+    again = Logged(black_box, batch)
+    result, replayed = run(again, replay=first.samples())
+    assert result == expected and again.calls == 0
+    assert replayed["replayed_probes"] == stats["probes"]
+    assert replayed["unused_replay_samples"] == 0
+    assert without_replay(replayed) == without_replay(stats)
+    if multiple:
+        assert replayed["output_stats"] == stats["output_stats"]
+
+    # A call that crashed after some calls resumes from its record.
+    crashed = Logged(black_box, batch, limit=7)
+    with pytest.raises(RuntimeError, match="crashed"):
+        run(crashed)
+    resumed = Logged(black_box, batch)
+    result, stats_resumed = run(resumed, replay=crashed.samples())
+    assert result == expected
+    assert stats_resumed["replayed_probes"] == len(crashed.lines) == 7
+    assert resumed.calls == stats["probes"] - 7
+    assert stats_resumed["unused_replay_samples"] == 0
+
+    # The record of another seed matches other points.
+    other = Logged(black_box, batch)
+    run(other, seed=1)
+    mixed = Logged(black_box, batch)
+    result, stats_mixed = run(mixed, replay=other.samples())
+    assert result == expected
+    assert mixed.calls + stats_mixed["replayed_probes"] == stats_mixed["probes"]
+    assert stats_mixed["unused_replay_samples"] > 0
+
+
+def test_replay_over_a_finite_field_and_of_polynomials():
+    for reconstruct, black_box in [
+        (FiniteFieldRationalPolynomial.reconstruct, Recorder()),
+        (FiniteFieldPolynomial.reconstruct, lambda p, pt: (pt[0] ** 5 + 3 * pt[1]) % p),
+    ]:
+        first = Logged(black_box)
+        expected, stats = reconstruct(first, [x, y], P61, return_stats=True)
+        again = Logged(black_box)
+        result, replayed = reconstruct(
+            again, [x, y], P61, replay=first.samples(), return_stats=True
+        )
+        assert result == expected and again.calls == 0
+        assert replayed["replayed_probes"] == stats["probes"]
+    first = Logged(lambda p, pt: [pt[0] * pt[1] % p, pt[0] + 1])
+    expected = Polynomial.reconstruct_multiple(first, [x, y])
+    again = Logged(first.black_box)
+    result = Polynomial.reconstruct_multiple(again, [x, y], replay=first.samples())
+    assert result == expected and again.calls == 0
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_replay_of_an_unusable_prime(batch):
+    primes = []
+
+    def black_box(prime, point):
+        if not primes:
+            primes.append(prime)
+        if prime == primes[0]:
+            raise UnusablePrime()
+        return Recorder()(prime, point)
+
+    first = Logged(black_box, batch)
+    f, stats = RationalPolynomial.reconstruct(first, [x, y], batch=batch, return_stats=True)
+    assert [primes[0], None, None] in first.samples()
+    again = Logged(black_box, batch)
+    g, replayed = RationalPolynomial.reconstruct(
+        again, [x, y], batch=batch, replay=first.samples(), return_stats=True
+    )
+    assert g == f == hidden() and again.calls == 0
+    assert replayed["unusable_primes"] == stats["unusable_primes"] == 1
+    # Tuples serve as well as lists.
+    h = RationalPolynomial.reconstruct(
+        again, [x, y], batch=batch, replay=[tuple(e) for e in first.samples()]
+    )
+    assert h == f and again.calls == 0
+
+
+def test_invalid_replays_raise_before_the_black_box_is_called():
+    black_box = Recorder()
+    p = 2305843009213693967  # the first prime above 2^61
+    for replay, error in [
+        (5, TypeError),
+        ([5], TypeError),
+        ([(p, [1, 2])], ValueError),
+        ([(p, [1, 2], 3, 4)], ValueError),
+        ([(1, [1, 2], 3)], ValueError),
+        ([(p, "ab", 3)], ValueError),
+        ([(p, [1, -2], 3)], ValueError),
+        ([(p, None, 3)], ValueError),
+        ([(p, [1, 2], [3])], TypeError),
+        ([(p, [1, 2], "3")], TypeError),
+        ([(p, [1, p], 3)], ValueError),
+        ([(p, [1, 2, 3], 3)], ValueError),
+        ([(p, [1, 2], 3), (p, [1, 2], 4)], ValueError),
+    ]:
+        with pytest.raises(error):
+            RationalPolynomial.reconstruct(black_box, [x, y], replay=replay)
+    for replay, error in [
+        ([(p, [1, 2], 3)], TypeError),
+        ([(p, [1, 2], [3, "4"])], TypeError),
+        ([(p, [1, 2], [3]), (p, [1, 3], [3, 4])], ValueError),
+    ]:
+        with pytest.raises(error):
+            RationalPolynomial.reconstruct_multiple(
+                lambda prime, point: [black_box(prime, point)], [x, y], replay=replay
+            )
+    assert black_box.calls == []
+    # Values are reduced modulo the prime, as those of the black box are.
+    f = RationalPolynomial.reconstruct(black_box, [x, y], replay=[(p, [1, 2], -1)])
+    assert f == hidden()

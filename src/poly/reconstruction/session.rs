@@ -37,7 +37,9 @@
 //!
 //! All log the oracle calls and the primes at which they were made, for the
 //! statistics of the session: a prime counts once the oracle has been called
-//! at it. All also check the deadline of the call (see
+//! at it. All ask the replay of the call, if any, first (see `replay.rs`):
+//! a point that it answers is logged as a call, and the oracle is not called
+//! there. All also check the deadline of the call (see
 //! [`Reconstructor::max_time`]) before each oracle call or batch, on the
 //! thread that makes it. A value that an output reads from its own cache or
 //! from the store costs no check: with many outputs, most points are read
@@ -50,6 +52,8 @@
 //! The rest of the reconstruction sees a session through [`Session`], and
 //! answers with an [`Outcome`]: one result per output, or the error that ended
 //! the whole session, and the work of every output.
+use super::replay::Replay;
+use super::store::Answer;
 use super::*;
 use crate::domains::finite_field::FiniteFieldCore;
 use std::collections::HashMap;
@@ -216,6 +220,8 @@ pub(super) struct OracleLog {
     pub(super) unused: usize,
     /// Calls of a batched oracle.
     pub(super) batches: usize,
+    /// Calls answered by the replay (see `replay.rs`), included in `calls`.
+    pub(super) replayed: usize,
 }
 
 impl OracleLog {
@@ -230,22 +236,32 @@ impl OracleLog {
             self.used_primes.push(prime);
         }
     }
+
+    /// Log one call modulo `prime` that the replay answered instead of the
+    /// oracle.
+    pub(super) fn replay(&mut self, prime: u64) {
+        self.call(prime);
+        self.replayed += 1;
+    }
 }
 
 /// The oracle of [`Reconstructor::reconstruct`]: one value per call, with
 /// session errors already mapped to [`Error`].
 pub(super) struct SingleOracle<F> {
     oracle: F,
+    /// Answers the points that it has samples of in place of the oracle.
+    replay: Option<Arc<Replay>>,
     /// Checked before each call.
     deadline: Deadline,
     log: OracleLog,
 }
 
 impl<F> SingleOracle<F> {
-    /// The oracle `oracle` of a call that ends at `deadline`.
-    pub(super) fn new(oracle: F, deadline: Deadline) -> Self {
+    /// The oracle `oracle` of a call with `replay` that ends at `deadline`.
+    pub(super) fn new(oracle: F, replay: Option<Arc<Replay>>, deadline: Deadline) -> Self {
         Self {
             oracle,
+            replay,
             deadline,
             log: OracleLog::default(),
         }
@@ -272,9 +288,18 @@ where
             ahead.is_empty(),
             "the serial oracle evaluates nothing ahead"
         );
-        self.deadline.check()?;
-        self.log.call(field.get_prime());
-        match (self.oracle)(field, point)? {
+        let value = match replayed(&self.replay, &mut self.log, field, point) {
+            Some(Answer::Value(value)) => OracleValue::Value(value),
+            Some(Answer::NoValue) => OracleValue::Unusable,
+            Some(Answer::UnusablePrime) => OracleValue::UnusablePrime,
+            Some(_) => unreachable!("the replay of one output holds single values"),
+            None => {
+                self.deadline.check()?;
+                self.log.call(field.get_prime());
+                (self.oracle)(field, point)?
+            }
+        };
+        match value {
             OracleValue::Value(value) => Ok(Some(value)),
             OracleValue::Unusable => Ok(None),
             // The strategies see only values and poles; an unusable prime
@@ -288,9 +313,22 @@ where
     }
 }
 
+/// The answer of `replay`, if any, at `point` modulo the prime of `field`,
+/// logged in `log` as a call that the replay answered.
+fn replayed(
+    replay: &Option<Arc<Replay>>,
+    log: &mut OracleLog,
+    field: &Zp64,
+    point: &[Element],
+) -> Option<Answer> {
+    let answer = replay.as_ref()?.answer(field, point)?;
+    log.replay(field.get_prime());
+    Some(answer)
+}
+
 /// A stored value: the residue of an element (`FiniteFieldElement::inner`),
 /// which is below the prime, or this for no value.
-const NO_VALUE: u64 = u64::MAX;
+pub(super) const NO_VALUE: u64 = u64::MAX;
 
 /// The stored values of a value vector, one per output (see [`NO_VALUE`]).
 #[inline]
@@ -351,6 +389,8 @@ const UNUSABLE_POINT: usize = usize::MAX;
 /// the current prime (see the module documentation).
 pub(super) struct MultipleOracle<F> {
     oracle: F,
+    /// Answers the points that it has samples of in place of the oracle.
+    replay: Option<Arc<Replay>>,
     /// The largest output named by an output hint of the session (see
     /// `Settings::last_hinted_output`), which the first value vector must
     /// include.
@@ -376,11 +416,18 @@ pub(super) struct MultipleOracle<F> {
 }
 
 impl<F> MultipleOracle<F> {
-    /// The store in front of `oracle`, for a session whose output hints name
-    /// outputs up to `last_hinted_output` and that ends at `deadline`.
-    pub(super) fn new(oracle: F, last_hinted_output: Option<usize>, deadline: Deadline) -> Self {
+    /// The store in front of `oracle`, for a session with `replay` whose
+    /// output hints name outputs up to `last_hinted_output` and that ends at
+    /// `deadline`.
+    pub(super) fn new(
+        oracle: F,
+        replay: Option<Arc<Replay>>,
+        last_hinted_output: Option<usize>,
+        deadline: Deadline,
+    ) -> Self {
         Self {
             oracle,
+            replay,
             deadline,
             last_hinted_output,
             outputs: None,
@@ -443,24 +490,38 @@ where
             self.log.store_hits += 1;
             return Ok(self.read(row, output));
         }
-        self.deadline.check()?;
-        self.log.call(prime);
-        let values = match (self.oracle)(field, point)? {
-            OracleValue::Value(values) => values,
-            OracleValue::Unusable => {
+        let answer = match replayed(&self.replay, &mut self.log, field, point) {
+            Some(answer) => answer,
+            None => {
+                self.deadline.check()?;
+                self.log.call(prime);
+                match (self.oracle)(field, point)? {
+                    OracleValue::Value(values) => Answer::row(&values),
+                    OracleValue::Unusable => Answer::NoValue,
+                    OracleValue::UnusablePrime => Answer::UnusablePrime,
+                }
+            }
+        };
+        let values = match answer {
+            Answer::Row(values) => values,
+            Answer::NoValue => {
                 self.rows.insert(point.to_vec(), UNUSABLE_POINT);
                 return Ok(None);
             }
-            OracleValue::UnusablePrime => {
+            Answer::UnusablePrime => {
                 self.unusable = true;
                 return Err(Error::UnusablePrime);
+            }
+            Answer::Value(_) | Answer::Failed(_) => {
+                unreachable!("the oracle of several outputs answers with value vectors")
             }
         };
         check_row(&mut self.outputs, self.last_hinted_output, values.len())?;
         let row = self.values.len();
-        self.values.push(encode_row(&values));
+        let value = decode_value(values[output]);
+        self.values.push(values);
         self.rows.insert(point.to_vec(), row);
-        Ok(values[output])
+        Ok(value)
     }
 
     fn log(&self) -> OracleLog {

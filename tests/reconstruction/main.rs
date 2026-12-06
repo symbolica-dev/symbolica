@@ -12,4 +12,5 @@ mod number;
 mod outputs;
 mod parallel;
 mod progress;
+mod replay;
 mod strategies;

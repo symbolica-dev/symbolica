@@ -29,11 +29,15 @@
 //! (see [`Inherited`]). The calling thread only
 //! reads the answers, and sleeps while it waits.
 //!
+//! A prime that the replay of the call has a sample of is answered from it
+//! when it is handed over, and no worker evaluates it (see `replay.rs`).
+//!
 //! The answers are those of a [`Store`](super::store::Store): an output
 //! checks the length of a value vector when it reads it, and meets an error
 //! of the oracle at a prime that it reads, as with
 //! [`MultipleOracle`](super::session::MultipleOracle).
 use super::parallel::{Finished, Inherited};
+use super::replay::Replay;
 use super::session::{OracleLog, Values, check_row, decode_value};
 use super::store::Answer;
 use super::*;
@@ -59,8 +63,10 @@ enum Slot {
 struct Call {
     prime: u64,
     slot: Slot,
-    /// The oracle has been called at the prime.
+    /// The oracle has been called at the prime, or the replay answered it.
     called: bool,
+    /// The replay answered the prime instead of the oracle.
+    replayed: bool,
     /// An output has read the answer.
     used: bool,
 }
@@ -112,6 +118,9 @@ struct Window<F, V, E> {
     done: Condvar,
     /// The oracle that each worker clones.
     oracle: Mutex<F>,
+    /// Answers the primes that it has samples of when they are handed over,
+    /// in place of the oracle.
+    replay: Option<Arc<Replay>>,
     /// The answer of a value of the oracle, or its error.
     answer: fn(V) -> std::result::Result<Answer, E>,
     /// The errors of the oracle, by the index of [`Answer::Failed`].
@@ -128,8 +137,9 @@ struct Window<F, V, E> {
 /// over with clones of `oracle`, whose values `answer` turns into answers.
 /// `outputs` is `Some(1)` for [`Reconstructor::reconstruct`], and `None` for
 /// [`Reconstructor::reconstruct_multiple`], whose first value vector must
-/// include `last_hinted_output`. The workers check `deadline` before each
-/// call. Returns the result of `session` and the work of the oracle.
+/// include `last_hinted_output`. The primes that `replay` has samples of are
+/// answered from it. The workers check `deadline` before each call. Returns
+/// the result of `session` and the work of the oracle.
 ///
 /// # Panics
 ///
@@ -141,6 +151,7 @@ pub(super) fn run<F, V, E, R>(
     threads: usize,
     outputs: Option<usize>,
     last_hinted_output: Option<usize>,
+    replay: Option<Arc<Replay>>,
     deadline: Deadline,
     answer: fn(V) -> std::result::Result<Answer, E>,
     session: impl FnOnce(&mut dyn Values) -> R,
@@ -164,6 +175,7 @@ where
         work: Condvar::new(),
         done: Condvar::new(),
         oracle: Mutex::new(oracle),
+        replay,
         answer,
         errors: Mutex::new(Vec::new()),
         threads,
@@ -255,13 +267,25 @@ where
                 continue;
             }
             let index = state.calls.len();
+            state.index.insert(prime, index);
+            // A prime of the replay is answered at once.
+            if let Some(answer) = self.replay.as_ref().and_then(|r| r.answer(field, point)) {
+                state.calls.push(Call {
+                    prime,
+                    slot: Slot::Done(Some(answer)),
+                    called: true,
+                    replayed: true,
+                    used: false,
+                });
+                continue;
+            }
             state.calls.push(Call {
                 prime,
                 slot: Slot::Waiting,
                 called: false,
+                replayed: false,
                 used: false,
             });
-            state.index.insert(prime, index);
             state.queue.push_back((index, field.clone(), point.clone()));
         }
         let needed = state.queue.len();
@@ -499,7 +523,11 @@ where
 fn log(calls: &[Call], store_hits: usize) -> OracleLog {
     let mut log = OracleLog::default();
     for call in calls.iter().filter(|call| call.called) {
-        log.call(call.prime);
+        if call.replayed {
+            log.replay(call.prime);
+        } else {
+            log.call(call.prime);
+        }
         log.unused += usize::from(!call.used);
     }
     log.store_hits = store_hits;

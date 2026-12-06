@@ -25,6 +25,7 @@ use crate::{
     poly::reconstruction::{
         Batch, BlackBox, Lookahead, OracleValue, Progress, ReconstructionError,
         ReconstructionMethod, ReconstructionOutput, ReconstructionStats, Reconstructor,
+        ReplaySample,
     },
 };
 
@@ -183,6 +184,9 @@ pub struct Settings {
     /// `progress(info)`; a truthy return value stops the call (see
     /// [`Reconstructor::on_progress`]).
     pub progress: Option<Py<PyAny>>,
+    /// Recorded answers of the black box, an iterable of
+    /// `(prime, point, value)` tuples (see [`replay_samples`]).
+    pub replay: Option<Py<PyAny>>,
 }
 
 impl Settings {
@@ -203,6 +207,15 @@ impl Settings {
                 exceptions::PyTypeError::new_err("progress must be callable as progress(info)"),
             ),
             progress => Ok(progress),
+        }
+    }
+
+    /// Take the samples of `replay` out of the settings, for
+    /// `reconstruct_multiple` if `multiple` is set (see [`replay_samples`]).
+    fn take_replay(&mut self, py: Python<'_>, multiple: bool) -> PyResult<Vec<ReplaySample>> {
+        match self.replay.take() {
+            Some(replay) => replay_samples(replay.bind(py), multiple),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -385,6 +398,89 @@ fn function_values(
         .map(OracleValue::Value)
 }
 
+/// The samples of `replay`, an iterable of `(prime, point, value)`
+/// sequences (see [`Reconstructor::replay`]): `point` a list of ints, and
+/// `value` an int or None, or with `multiple` a list of them or None, as the
+/// black box received and returned them; values are reduced modulo the
+/// prime, as those of the black box are. `(prime, None, None)` marks a prime
+/// at which the black box raised `UnusablePrime`.
+///
+/// # Errors
+///
+/// A TypeError or ValueError for an entry of another form. Coordinates that
+/// are not below their prime, and points of another number of coordinates
+/// than the variables, fail the call with ValueError instead (see
+/// [`Reconstructor::replay`]).
+fn replay_samples(replay: &Bound<'_, PyAny>, multiple: bool) -> PyResult<Vec<ReplaySample>> {
+    let form = if multiple {
+        "(prime, point, values) tuples, with values a list or None"
+    } else {
+        "(prime, point, value) tuples, with value an int or None"
+    };
+    let entries = replay
+        .try_iter()
+        .map_err(|_| type_error(replay, &format!("replay must be an iterable of {form}")))?;
+    entries
+        .enumerate()
+        .map(|(index, entry)| {
+            let entry = entry?;
+            let invalid = |problem: &str| {
+                exceptions::PyValueError::new_err(format!(
+                    "entry {index} of replay {problem}; use {form}, or (prime, None, None) \
+                     for an unusable prime"
+                ))
+            };
+            let fields = entry
+                .try_iter()
+                .map_err(|_| {
+                    type_error(
+                        &entry,
+                        &format!("each entry of replay must be one of {form}"),
+                    )
+                })?
+                .collect::<PyResult<Vec<_>>>()?;
+            let [prime, point, value] = <[_; 3]>::try_from(fields)
+                .map_err(|fields| invalid(&format!("has {} entries, not 3", fields.len())))?;
+            let prime: u64 = prime
+                .extract()
+                .ok()
+                .filter(|&prime| prime >= 3)
+                .ok_or_else(|| invalid("has no prime: an int of at least 3"))?;
+            if point.is_none() {
+                if !value.is_none() {
+                    return Err(invalid("has no point but a value"));
+                }
+                return Ok(ReplaySample::unusable_prime(prime));
+            }
+            let point: Vec<u64> = point
+                .extract()
+                .map_err(|_| invalid("has no point: a list of non-negative ints"))?;
+            if !multiple {
+                let what = "the value of a sample must be an int or None";
+                return Ok(ReplaySample::value(
+                    prime,
+                    point,
+                    residue(&value, prime, what)?,
+                ));
+            }
+            let values = if value.is_none() {
+                None
+            } else {
+                let values = value.try_iter().map_err(|_| {
+                    type_error(&value, "the values of a sample must be a list or None")
+                })?;
+                let what = "each value of a sample must be an int or None";
+                Some(
+                    values
+                        .map(|value| residue(&value?, prime, what))
+                        .collect::<PyResult<_>>()?,
+                )
+            };
+            Ok(ReplaySample::values(prime, point, values))
+        })
+        .collect()
+}
+
 /// Call a per-point black box at `point` modulo the prime of `field`, and
 /// read its answer with `read`. `UnusablePrime` raised by the black box
 /// declares the prime unusable.
@@ -528,7 +624,10 @@ where
     let batch = settings.batch;
     let speculative = settings.speculative();
     let progress = settings.take_progress(py)?;
-    let reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let replay = settings.take_replay(py, false)?;
+    let reconstructor = settings
+        .reconstructor::<T>(ring, black_box, variables)?
+        .replay(replay);
     let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
     let result = if batch {
         let black_box = black_box.clone().unbind();
@@ -595,7 +694,10 @@ where
     let batch = settings.batch;
     let speculative = settings.speculative();
     let progress = settings.take_progress(py)?;
-    let reconstructor = settings.reconstructor::<T>(ring, black_box, variables)?;
+    let replay = settings.take_replay(py, true)?;
+    let reconstructor = settings
+        .reconstructor::<T>(ring, black_box, variables)?
+        .replay(replay);
     let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
     let result = if batch {
         let black_box = black_box.clone().unbind();
@@ -742,6 +844,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         factor_hypotheses,
         unused_probes,
         batches,
+        replayed_probes,
+        unused_replay_samples,
     } = stats;
     let dict = PyDict::new(py);
     dict.set_item(
@@ -760,6 +864,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         ("unusable_primes", unusable_primes),
         ("unused_probes", unused_probes),
         ("batches", batches),
+        ("replayed_probes", replayed_probes),
+        ("unused_replay_samples", unused_replay_samples),
         ("selection_probes", selection_probes),
         ("sparse_rows", sparse_rows),
         ("sparse_row_fallbacks", sparse_row_fallbacks),
@@ -936,6 +1042,10 @@ macro_rules! reconstruct_stubs {
                     "progress",
                     "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
                 ),
+                stub_param!(
+                    "replay",
+                    "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
+                ),
             ]
         );
         reconstruct_stub!(
@@ -967,6 +1077,10 @@ macro_rules! reconstruct_stubs {
                 stub_param!(
                     "progress",
                     "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+                ),
+                stub_param!(
+                    "replay",
+                    "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
                 ),
             ]
         );
@@ -1118,6 +1232,46 @@ progress: Callable[[dict[str, Any]], Any] | None
     raised by `progress` stops it as well, and is re-raised unchanged. A
     `progress` that returns a falsy value changes neither the result nor
     the calls of the black box.
+replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+    Answers of the black box recorded during earlier calls, to resume a
+    call that was interrupted or crashed without evaluating its points again
+    (default: None). Each entry is a `(prime, point, value)` tuple or list,
+    with the point and the value as the black box received and returned
+    them, or `(prime, None, None)` for a prime at which it raised
+    `UnusablePrime`. The sample points follow from the settings, so a call
+    with the settings of the recorded one evaluates the same points: each
+    point is looked up first, and only the points without an entry reach
+    the black box. The entries must be answers of the same black box, which
+    is not checked; entries of other points are not used, and do not change
+    the result. With `return_stats=True`, `replayed_probes` counts the points
+    answered from `replay`, included in `probes`, and `unused_replay_samples`
+    the entries that were not used: check that it is zero to accept only a
+    record of the same call. Points that are not below their prime, or of
+    another number of coordinates than the variables, and two entries at
+    the same point with different values raise ValueError. To record, wrap
+    the black box, here in a file of JSON lines:
+
+        import json
+
+        def record(entry):
+            with open("samples.jsonl", "a") as log:
+                log.write(json.dumps(entry) + "\n")
+
+        def recorded(prime, point):
+            try:
+                value = black_box(prime, point)
+            except UnusablePrime:
+                record([prime, None, None])
+                raise
+            record([prime, point, value])
+            return value
+
+        with open("samples.jsonl") as log:
+            samples = [json.loads(line) for line in log]
+        g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
+
+    A batch black box records the entries of `zip(points, values)`, as it
+    returns them.
 "#
     };
     (multiple) => {
@@ -1162,6 +1316,46 @@ progress: Callable[[dict[str, Any]], Any] | None
     exception raised by `progress` stops it as well, and is re-raised
     unchanged. A `progress` that returns a falsy value changes neither the
     results nor the calls of the black box.
+replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+    Answers of the black box recorded during earlier calls, to resume a
+    call that was interrupted or crashed without evaluating its points again
+    (default: None). Each entry is a `(prime, point, values)` tuple or list,
+    with the point and the values as the black box received and returned
+    them, or `(prime, None, None)` for a prime at which it raised
+    `UnusablePrime`. The sample points follow from the settings, so a call
+    with the settings of the recorded one evaluates the same points: each
+    point is looked up first, and only the points without an entry reach
+    the black box. The entries must be answers of the same black box, which
+    is not checked; entries of other points are not used, and do not change
+    the results. With `return_stats=True`, `replayed_probes` counts the points
+    answered from `replay`, included in `probes`, and `unused_replay_samples`
+    the entries that were not used: check that it is zero to accept only a
+    record of the same call. Points that are not below their prime, or of
+    another number of coordinates than the variables, and two entries at
+    the same point with different values raise ValueError. To record, wrap
+    the black box, here in a file of JSON lines:
+
+        import json
+
+        def record(entry):
+            with open("samples.jsonl", "a") as log:
+                log.write(json.dumps(entry) + "\n")
+
+        def recorded(prime, point):
+            try:
+                value = black_box(prime, point)
+            except UnusablePrime:
+                record([prime, None, None])
+                raise
+            record([prime, point, value])
+            return value
+
+        with open("samples.jsonl") as log:
+            samples = [json.loads(line) for line in log]
+        g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
+
+    A batch black box records the entries of `zip(points, values)`, as it
+    returns them.
 "#
     };
 }
@@ -1176,6 +1370,7 @@ macro_rules! stats_doc {
     primes at which the black box was called, in order), `unusable_primes`
     (those at which it raised UnusablePrime), `batches` (the calls of a batch
     black box), `unused_probes` (points of batches that no attempt used),
+    `replayed_probes` and `unused_replay_samples` (see `replay`),
     `selected_methods` (a list of method names) and more counters.
 "#
     };

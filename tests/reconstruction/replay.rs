@@ -1,0 +1,746 @@
+//! Replaying recorded answers of the black box (`Reconstructor::replay`): a
+//! replay of a whole call calls nothing and changes neither the result nor
+//! the work, a replay of part of a call calls the black box for the rest
+//! only, a record of another call is used where its points agree, for every
+//! output type, form of black box, number of cores and lookahead; samples
+//! that cannot be right are rejected before the black box is called.
+use crate::common::*;
+use symbolica::{
+    domains::{factorized_rational_polynomial::FactorizedRationalPolynomial, integer::Integer},
+    poly::reconstruction::{BlackBox, OracleValue, ReplaySample},
+};
+
+type QFactorized = FactorizedRationalPolynomial<IntegerRing, u16>;
+
+/// The ways to evaluate a black box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// A plain closure.
+    Points,
+    /// `BlackBox::with_state(..).points(..)`.
+    StatePoints,
+    /// `BlackBox::batched`.
+    Batched,
+    /// `BlackBox::with_state(..).batched(..)`.
+    StateBatches,
+}
+
+const FORMS: [Form; 4] = [
+    Form::Points,
+    Form::StatePoints,
+    Form::Batched,
+    Form::StateBatches,
+];
+
+/// The answers that a black box gave, as samples, and its calls and setups.
+#[derive(Default)]
+struct Record {
+    samples: Mutex<Vec<ReplaySample>>,
+    calls: Calls,
+    setups: Calls,
+    /// The primes at which the black box, or the setup of a black box with a
+    /// state, declares the prime unusable.
+    unusable: HashSet<u64>,
+}
+
+impl Record {
+    fn with_unusable(primes: impl IntoIterator<Item = u64>) -> Self {
+        Self {
+            unusable: primes.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+
+    fn push(&self, sample: ReplaySample) {
+        self.samples.lock().unwrap().push(sample);
+    }
+
+    fn take(&self) -> Vec<ReplaySample> {
+        std::mem::take(&mut *self.samples.lock().unwrap())
+    }
+
+    /// The setup of a black box with a state, which records an unusable
+    /// prime.
+    fn setup(&self, field: &Zp64) -> Option<()> {
+        self.setups.add();
+        if self.unusable.contains(&field.get_prime()) {
+            self.push(ReplaySample::unusable_prime(field.get_prime()));
+            return None;
+        }
+        Some(())
+    }
+
+    /// The black box of one function at `point`, which `eval` evaluates.
+    fn single(&self, field: &Zp64, point: &[Element], eval: Single<'_>) -> OracleValue<Element> {
+        self.calls.add();
+        let prime = field.get_prime();
+        if self.unusable.contains(&prime) {
+            self.push(ReplaySample::unusable_prime(prime));
+            return OracleValue::UnusablePrime;
+        }
+        let value = eval(field, point);
+        let residue = value.map(|v| field.from_element(&v));
+        self.push(ReplaySample::value(prime, residues(field, point), residue));
+        value.map_or(OracleValue::Unusable, OracleValue::Value)
+    }
+
+    /// The black box of several functions at `point`, which `eval`
+    /// evaluates.
+    fn multiple(
+        &self,
+        field: &Zp64,
+        point: &[Element],
+        eval: Multiple<'_>,
+    ) -> OracleValue<Vec<Option<Element>>> {
+        self.calls.add();
+        let prime = field.get_prime();
+        if self.unusable.contains(&prime) {
+            self.push(ReplaySample::unusable_prime(prime));
+            return OracleValue::UnusablePrime;
+        }
+        let values = eval(field, point);
+        let residues_of_values = values.as_ref().map(|values| {
+            values
+                .iter()
+                .map(|v| v.map(|v| field.from_element(&v)))
+                .collect()
+        });
+        self.push(ReplaySample::values(
+            prime,
+            residues(field, point),
+            residues_of_values,
+        ));
+        values.map_or(OracleValue::Unusable, OracleValue::Value)
+    }
+}
+
+fn residues(field: &Zp64, point: &[Element]) -> Vec<u64> {
+    point.iter().map(|c| field.from_element(c)).collect()
+}
+
+type Single<'a> = &'a (dyn Fn(&Zp64, &[Element]) -> Option<Element> + Sync);
+type Multiple<'a> = &'a (dyn Fn(&Zp64, &[Element]) -> Option<Vec<Option<Element>>> + Sync);
+
+/// Reconstruct one function with `reconstructor` from the black box `eval`
+/// in `form`, recorded in `record`.
+fn run_single<T: ReconstructionOutput>(
+    reconstructor: &mut Reconstructor<T>,
+    form: Form,
+    record: &Record,
+    eval: Single<'_>,
+) -> Result<T, ReconstructionError> {
+    match form {
+        Form::Points => reconstructor.reconstruct(|f, p| record.single(f, p, eval)),
+        Form::StatePoints => reconstructor.reconstruct(
+            BlackBox::with_state(|f: &Zp64| record.setup(f))
+                .points(|_, f, p| record.single(f, p, eval)),
+        ),
+        Form::Batched => reconstructor.reconstruct(BlackBox::batched(|batch| {
+            let field = batch.field();
+            let points = batch.points();
+            points
+                .map(|p| record.single(field, p, eval))
+                .collect::<Vec<_>>()
+        })),
+        Form::StateBatches => reconstructor.reconstruct(
+            BlackBox::with_state(|f: &Zp64| record.setup(f)).batched(|_, batch| {
+                let field = batch.field();
+                let points = batch.points();
+                points
+                    .map(|p| record.single(field, p, eval))
+                    .collect::<Vec<_>>()
+            }),
+        ),
+    }
+}
+
+/// The results of [`run_multiple`].
+type Results<T> = Result<Vec<Result<T, ReconstructionError>>, ReconstructionError>;
+
+/// Reconstruct several functions with `reconstructor` from the black box
+/// `eval` in `form`, recorded in `record`.
+fn run_multiple<T: ReconstructionOutput>(
+    reconstructor: &mut Reconstructor<T>,
+    form: Form,
+    record: &Record,
+    eval: Multiple<'_>,
+) -> Results<T> {
+    match form {
+        Form::Points => reconstructor.reconstruct_multiple(|f, p| record.multiple(f, p, eval)),
+        Form::StatePoints => reconstructor.reconstruct_multiple(
+            BlackBox::with_state(|f: &Zp64| record.setup(f))
+                .points(|_, f, p| record.multiple(f, p, eval)),
+        ),
+        Form::Batched => reconstructor.reconstruct_multiple(BlackBox::batched(|batch| {
+            let field = batch.field();
+            let points = batch.points();
+            points
+                .map(|p| record.multiple(field, p, eval))
+                .collect::<Vec<_>>()
+        })),
+        Form::StateBatches => reconstructor.reconstruct_multiple(
+            BlackBox::with_state(|f: &Zp64| record.setup(f)).batched(|_, batch| {
+                let field = batch.field();
+                let points = batch.points();
+                points
+                    .map(|p| record.multiple(field, p, eval))
+                    .collect::<Vec<_>>()
+            }),
+        ),
+    }
+}
+
+/// `stats` without the counters of a replay and of batches, which a replay
+/// changes.
+fn without_replay(stats: &ReconstructionStats) -> ReconstructionStats {
+    let mut stats = stats.clone();
+    stats.replayed_probes = 0;
+    stats.unused_replay_samples = 0;
+    stats.batches = 0;
+    stats
+}
+
+/// Whether the points that a call evaluates depend on the timing of its
+/// threads: speculative points on several cores (see `Lookahead`).
+fn timing_dependent(cores: usize, lookahead: Lookahead) -> bool {
+    lookahead == Lookahead::Speculative && cores > 1
+}
+
+/// Record a call of `run` with the reconstructor of `make`, then check that
+/// replaying all of its samples, the first half of them, and the samples of
+/// the call with `foreign` settings gives the same result and work, with
+/// black-box calls only at the points without a sample. With `exact`, also
+/// that the calls are exactly those at the points without a sample, as for
+/// a call whose evaluated points do not depend on the timing. Returns the
+/// samples of the foreign call that the last replay did not use.
+#[track_caller]
+fn check_replays<T, R>(
+    make: impl Fn() -> Reconstructor<T>,
+    foreign: impl Fn() -> Reconstructor<T>,
+    run: impl Fn(&mut Reconstructor<T>, &Record) -> R,
+    unusable: &[u64],
+    exact: bool,
+    context: &str,
+) -> usize
+where
+    T: ReconstructionOutput,
+    R: PartialEq + std::fmt::Debug,
+{
+    // Each point counts as a call of the black box, except where the setup
+    // of a black box with a state declared its prime unusable.
+    let calls_are_probes = |calls: usize, probes: usize| {
+        if unusable.is_empty() {
+            assert_eq!(calls, probes, "{context}");
+        } else {
+            assert!(calls <= probes, "{context}");
+        }
+    };
+    let record = Record::with_unusable(unusable.iter().copied());
+    let mut original = make();
+    let expected = run(&mut original, &record);
+    let samples = record.take();
+    let stats = original.stats().clone();
+    calls_are_probes(record.calls.get(), stats.probes);
+    assert_eq!(stats.replayed_probes, 0, "{context}");
+
+    // All of it: no call, no setup.
+    let record = Record::with_unusable(unusable.iter().copied());
+    let mut replayed = make().replay(samples.clone());
+    assert_eq!(run(&mut replayed, &record), expected, "{context}");
+    assert_eq!(
+        replayed.output_stats(),
+        original.output_stats(),
+        "{context}"
+    );
+    let again = replayed.stats();
+    calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
+    if exact {
+        assert_eq!(record.calls.get(), 0, "{context}");
+        assert_eq!(record.setups.get(), 0, "{context}");
+        assert_eq!(without_replay(again), without_replay(&stats), "{context}");
+        assert_eq!(again.replayed_probes, stats.probes, "{context}");
+        assert_eq!(again.unused_replay_samples, 0, "{context}");
+        // A second call uses the samples again.
+        assert_eq!(run(&mut replayed, &record), expected, "{context}");
+        assert_eq!(record.calls.get(), 0, "{context}");
+        assert_eq!(replayed.stats().unused_replay_samples, 0, "{context}");
+    }
+
+    // The first half: calls for the rest only.
+    let half = samples.len() / 2;
+    let record = Record::with_unusable(unusable.iter().copied());
+    let mut resumed = make().replay(samples[..half].to_vec());
+    assert_eq!(run(&mut resumed, &record), expected, "{context}");
+    assert_eq!(resumed.output_stats(), original.output_stats(), "{context}");
+    let again = resumed.stats();
+    calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
+    if exact {
+        // A sample of an unusable prime answers every point there.
+        if unusable.is_empty() {
+            assert_eq!(again.replayed_probes, half, "{context}");
+        } else {
+            assert!(again.replayed_probes >= half, "{context}");
+        }
+        calls_are_probes(record.calls.get(), stats.probes - again.replayed_probes);
+        assert_eq!(again.unused_replay_samples, 0, "{context}");
+        assert!(record.setups.get() <= stats.primes, "{context}");
+        assert_eq!(without_replay(again), without_replay(&stats), "{context}");
+    }
+
+    // The samples of a call with other settings: the result stands, and the
+    // samples at points of this call save their calls.
+    let record = Record::with_unusable(unusable.iter().copied());
+    let mut other = foreign();
+    run(&mut other, &record);
+    let foreign_samples = record.take();
+    let record = Record::with_unusable(unusable.iter().copied());
+    let mut mixed = make().replay(foreign_samples.clone());
+    assert_eq!(run(&mut mixed, &record), expected, "{context}");
+    assert_eq!(mixed.output_stats(), original.output_stats(), "{context}");
+    let again = mixed.stats();
+    calls_are_probes(record.calls.get() + again.replayed_probes, again.probes);
+    if exact {
+        assert_eq!(without_replay(again), without_replay(&stats), "{context}");
+    }
+    assert!(
+        again.unused_replay_samples <= foreign_samples.len(),
+        "{context}"
+    );
+    again.unused_replay_samples
+}
+
+/// The functions over Q of these tests, in `x` and `y`.
+fn q_functions(vars: &Arc<Vec<PolyVariable>>) -> Vec<QFraction> {
+    vec![
+        q_fraction(vars, "x^2+3*y", "x-y+2"),
+        q_fraction(vars, "100000000000000000000*x*y", "3*x+1"),
+        q_fraction(vars, "0", "1"),
+        q_fraction(vars, "x^3-y/7", "1"),
+    ]
+}
+
+/// The values of `functions` modulo the prime of `field` at `point`.
+fn q_values(
+    functions: &[QFraction],
+) -> impl Fn(&Zp64, &[Element]) -> Option<Vec<Option<Element>>> + Sync + '_ {
+    move |field, point| {
+        Some(
+            functions
+                .iter()
+                .map(|f| {
+                    let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {
+                        p.map_coeff(|c| c.to_finite_field(field), field.clone())
+                    };
+                    let (num, den) = (image(&f.numerator), image(&f.denominator));
+                    ratio(&num, &den)(field, point)
+                })
+                .collect(),
+        )
+    }
+}
+
+#[test]
+fn replays_of_functions_over_q_on_every_path() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let single = |field: &Zp64, point: &[Element]| values(field, point).unwrap()[0];
+    for form in FORMS {
+        for cores in [1, 4] {
+            for lookahead in [Lookahead::None, Lookahead::Certain, Lookahead::Speculative] {
+                let context = format!("{form:?}, {cores} cores, {lookahead:?}");
+                let make = || {
+                    settings()
+                        .cores(cores)
+                        .lookahead(lookahead)
+                        .reconstructor::<QFraction>(&Z, vars.clone())
+                };
+                let foreign = || make().seed(7);
+                let exact = !timing_dependent(cores, lookahead);
+                // The points of another seed are others.
+                let unused = check_replays(
+                    make,
+                    foreign,
+                    |r, record| run_single(r, form, record, &single),
+                    &[],
+                    exact,
+                    &context,
+                );
+                assert!(unused > 0, "{context}");
+                let unused = check_replays(
+                    make,
+                    foreign,
+                    |r, record| run_multiple(r, form, record, &values),
+                    &[],
+                    exact,
+                    &context,
+                );
+                assert!(unused > 0, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn replays_of_every_output_type() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let field = field();
+    let modular = |f: &QFraction| {
+        let image = |p: &MultivariatePolynomial<IntegerRing, u16>| {
+            p.map_coeff(|c| c.to_finite_field(&field), field.clone())
+        };
+        (image(&f.numerator), image(&f.denominator))
+    };
+    let (num, den) = modular(&functions[0]);
+    let fraction_box = ratio(&num, &den);
+    let (poly_num, one) = modular(&functions[3]);
+    let poly_box = ratio(&poly_num, &one);
+    let q_fraction = |f: &Zp64, p: &[Element]| values(f, p).unwrap()[0];
+    let q_poly = |f: &Zp64, p: &[Element]| values(f, p).unwrap()[3];
+    for (form, cores) in [(Form::Points, 1), (Form::StateBatches, 4)] {
+        let context = format!("{form:?}, {cores} cores");
+        let base = || settings().cores(cores);
+        let _ = check_replays(
+            || base().reconstructor::<Fraction>(&field, vars.clone()),
+            || {
+                base()
+                    .seed(7)
+                    .reconstructor::<Fraction>(&field, vars.clone())
+            },
+            |r, record| run_single(r, form, record, &fraction_box),
+            &[],
+            true,
+            &context,
+        );
+        check_replays(
+            || base().reconstructor::<Poly>(&field, vars.clone()),
+            || base().seed(7).reconstructor::<Poly>(&field, vars.clone()),
+            |r, record| run_single(r, form, record, &poly_box),
+            &[],
+            true,
+            &context,
+        );
+        check_replays(
+            || base().reconstructor::<QPoly>(&Q, vars.clone()),
+            || base().seed(7).reconstructor::<QPoly>(&Q, vars.clone()),
+            |r, record| run_single(r, form, record, &q_poly),
+            &[],
+            true,
+            &context,
+        );
+        check_replays(
+            || base().reconstructor::<QFactorized>(&Z, vars.clone()),
+            || {
+                base()
+                    .seed(7)
+                    .reconstructor::<QFactorized>(&Z, vars.clone())
+            },
+            |r, record| run_single(r, form, record, &q_fraction),
+            &[],
+            true,
+            &context,
+        );
+        check_replays(
+            || base().reconstructor::<Fraction>(&field, vars.clone()),
+            || {
+                base()
+                    .seed(7)
+                    .reconstructor::<Fraction>(&field, vars.clone())
+            },
+            |r, record| run_multiple(r, form, record, &|f, p| Some(vec![fraction_box(f, p)])),
+            &[],
+            true,
+            &context,
+        );
+    }
+}
+
+/// `x` modulo the prime of `field`, `None` where its denominator vanishes.
+fn modulo(x: &Rational, field: &Zp64) -> Option<Element> {
+    let den = x.denominator_ref().to_finite_field(field);
+    (!field.is_zero(&den)).then(|| field.div(&x.numerator_ref().to_finite_field(field), &den))
+}
+
+#[test]
+fn replays_of_numbers() {
+    let large = Rational::from((
+        Integer::from(10).pow(60) + Integer::from(1),
+        Integer::from(7).pow(20),
+    ));
+    let numbers = [large.clone(), Rational::from((-5, 4)), Rational::zero()];
+    let single = |f: &Zp64, _: &[Element]| modulo(&large, f);
+    let several = |f: &Zp64, _: &[Element]| Some(numbers.iter().map(|x| modulo(x, f)).collect());
+    for form in FORMS {
+        for cores in [1, 4] {
+            for lookahead in [Lookahead::None, Lookahead::Certain, Lookahead::Speculative] {
+                let context = format!("{form:?}, {cores} cores, {lookahead:?}");
+                let make = || {
+                    settings()
+                        .cores(cores)
+                        .lookahead(lookahead)
+                        .reconstructor::<Rational>(&Q, Arc::new(vec![]))
+                };
+                // The primes of a number are fixed, and so are those that a
+                // window evaluates ahead (see `Lookahead`): every lookahead
+                // replays exactly, and the record of a call with a smaller
+                // limit is used in full.
+                let foreign = || make().max_primes(2);
+                let unused = check_replays(
+                    make,
+                    foreign,
+                    |r, record| run_single(r, form, record, &single),
+                    &[],
+                    true,
+                    &context,
+                );
+                assert_eq!(unused, 0, "{context}");
+                let unused = check_replays(
+                    make,
+                    foreign,
+                    |r, record| run_multiple(r, form, record, &several),
+                    &[],
+                    true,
+                    &context,
+                );
+                assert_eq!(unused, 0, "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_number_at_a_sample_point_replays_its_coordinates() {
+    let point: [Rational; 2] = [(1, 2).into(), 3.into()];
+    // -(x^2 + y/3) at (1/2, 3): -5/4.
+    let eval = |f: &Zp64, p: &[Element]| {
+        let third = f.inv(&f.to_element(3));
+        Some(f.neg(&f.add(&f.mul(&p[0], &p[0]), &f.mul(&p[1], &third))))
+    };
+    let make = || Rational::reconstructor().sample_point(&point);
+    check_replays(
+        make,
+        make,
+        |r, record| run_single(r, Form::Points, record, &eval),
+        &[],
+        true,
+        "sample point",
+    );
+    // Samples without the coordinates do not fit.
+    let mut wrong = make().replay([ReplaySample::value(1 << 62, vec![], Some(1))]);
+    let calls = Calls::new();
+    let result = wrong.reconstruct(|f, p| {
+        calls.add();
+        eval(f, p)
+    });
+    assert!(matches!(
+        result,
+        Err(ReconstructionError::InvalidSettings(_))
+    ));
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn unusable_primes_are_replayed() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let single = |field: &Zp64, point: &[Element]| values(field, point).unwrap()[0];
+    // The first image prime above 2^61 and the first verification prime
+    // above 2^62.
+    let image = PrimeIteratorU64::new(1 << 61).next().unwrap();
+    let check = PrimeIteratorU64::new(1 << 62).next().unwrap();
+    for form in FORMS {
+        for cores in [1, 4] {
+            let context = format!("{form:?}, {cores} cores");
+            let make = || {
+                settings()
+                    .cores(cores)
+                    .reconstructor::<QFraction>(&Z, vars.clone())
+            };
+            let foreign = || make().seed(7);
+            check_replays(
+                make,
+                foreign,
+                |r, record| run_single(r, form, record, &single),
+                &[image, check],
+                true,
+                &context,
+            );
+            check_replays(
+                make,
+                foreign,
+                |r, record| run_multiple(r, form, record, &values),
+                &[image],
+                true,
+                &context,
+            );
+        }
+    }
+    // Over a prime field the call fails as with the black box, without a
+    // call.
+    let field = field();
+    let calls = Calls::new();
+    let mut reconstructor = settings()
+        .reconstructor::<Fraction>(&field, vars.clone())
+        .replay([ReplaySample::unusable_prime(field.get_prime())]);
+    let result = reconstructor.reconstruct(|_, _| {
+        calls.add();
+        Some(field.one())
+    });
+    assert_eq!(result, Err(ReconstructionError::UnusablePrime));
+    assert_eq!(calls.get(), 0);
+    assert_eq!(reconstructor.stats().replayed_probes, 1);
+}
+
+#[test]
+fn duplicate_samples_are_one_and_an_empty_replay_removes_them() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    let record = Record::default();
+    let mut original = settings().reconstructor::<QFraction>(&Z, vars.clone());
+    let expected = run_multiple(&mut original, Form::Points, &record, &values);
+    let samples = record.take();
+    let probes = original.stats().probes;
+
+    let doubled: Vec<_> = samples.iter().chain(&samples).cloned().collect();
+    let record = Record::default();
+    let mut replayed = settings()
+        .reconstructor::<QFraction>(&Z, vars.clone())
+        .replay(doubled);
+    assert_eq!(
+        run_multiple(&mut replayed, Form::Points, &record, &values),
+        expected
+    );
+    assert_eq!(record.calls.get(), 0);
+    assert_eq!(replayed.stats().unused_replay_samples, 0);
+
+    let record = Record::default();
+    let mut removed = settings()
+        .reconstructor::<QFraction>(&Z, vars.clone())
+        .replay(samples)
+        .replay([]);
+    assert_eq!(
+        run_multiple(&mut removed, Form::Points, &record, &values),
+        expected
+    );
+    assert_eq!(record.calls.get(), probes);
+    assert_eq!(removed.stats().replayed_probes, 0);
+}
+
+#[test]
+fn samples_that_cannot_be_right_are_rejected_before_any_call() {
+    let vars = vars(&["x", "y"]);
+    let field = field();
+    let p = field.get_prime();
+    let single = |samples: Vec<ReplaySample>| {
+        let calls = Calls::new();
+        let mut reconstructor = settings()
+            .reconstructor::<Fraction>(&field, vars.clone())
+            .replay(samples);
+        let result = reconstructor.reconstruct(|f, point| {
+            calls.add();
+            Some(f.add(&point[0], &point[1]))
+        });
+        assert_eq!(calls.get(), 0, "{result:?}");
+        assert_eq!(reconstructor.stats().probes, 0);
+        match result {
+            Err(ReconstructionError::InvalidSettings(message)) => message,
+            result => panic!("{result:?}"),
+        }
+    };
+    let multiple = |samples: Vec<ReplaySample>| {
+        let calls = Calls::new();
+        let mut reconstructor = settings()
+            .reconstructor::<Fraction>(&field, vars.clone())
+            .replay(samples);
+        let result = reconstructor.reconstruct_multiple(|f, point| {
+            calls.add();
+            vec![Some(f.add(&point[0], &point[1]))]
+        });
+        assert_eq!(calls.get(), 0, "{result:?}");
+        match result {
+            Err(ReconstructionError::InvalidSettings(message)) => message,
+            result => panic!("{result:?}"),
+        }
+    };
+    let value = |point: Vec<u64>, value: Option<u64>| ReplaySample::value(p, point, value);
+    let values = |point: Vec<u64>, values| ReplaySample::values(p, point, values);
+
+    let message = single(vec![value(vec![1, 2], Some(3)), value(vec![1, 3], Some(p))]);
+    assert!(
+        message.contains("sample 1") && message.contains("value"),
+        "{message}"
+    );
+    single(vec![value(vec![1, p], Some(3))]);
+    single(vec![value(vec![1], Some(3))]);
+    single(vec![
+        value(vec![1, 2], Some(3)),
+        value(vec![1, 2, 3], Some(3)),
+    ]);
+    single(vec![value(vec![1, 2], Some(3)), value(vec![1, 2], Some(4))]);
+    single(vec![values(vec![1, 2], Some(vec![Some(3)]))]);
+    multiple(vec![value(vec![1, 2], Some(3))]);
+    multiple(vec![values(vec![1, 2], Some(vec![Some(p)]))]);
+    multiple(vec![
+        values(vec![1, 2], Some(vec![Some(3)])),
+        values(vec![1, 3], Some(vec![Some(3), None])),
+    ]);
+    // No value and an unusable prime fit both.
+    for samples in [
+        vec![value(vec![1, 2], None)],
+        vec![ReplaySample::unusable_prime(3)],
+    ] {
+        let mut reconstructor = settings()
+            .reconstructor::<Fraction>(&field, vars.clone())
+            .replay(samples.clone());
+        assert!(
+            reconstructor
+                .reconstruct(|f, p| Some(f.add(&p[0], &p[1])))
+                .is_ok()
+        );
+        assert_eq!(reconstructor.stats().unused_replay_samples, 1);
+        let mut reconstructor = settings()
+            .reconstructor::<Fraction>(&field, vars.clone())
+            .replay(samples);
+        let results = reconstructor
+            .reconstruct_multiple(|f, p| vec![Some(f.add(&p[0], &p[1]))])
+            .unwrap();
+        assert!(results[0].is_ok());
+    }
+}
+
+#[test]
+fn a_value_vector_of_another_length_fails_the_call() {
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars);
+    let values = q_values(&functions);
+    // A record of the first three functions only.
+    let short = |f: &Zp64, p: &[Element]| {
+        values(f, p).map(|mut v| {
+            v.pop();
+            v
+        })
+    };
+    let record = Record::default();
+    let mut reconstructor = settings().reconstructor::<QFraction>(&Z, vars.clone());
+    run_multiple(&mut reconstructor, Form::Points, &record, &short).unwrap();
+    let mut samples = record.take();
+    samples.truncate(samples.len() / 2);
+    // The replay sets the number of functions, the black box contradicts it.
+    let record = Record::default();
+    let mut replayed = settings()
+        .reconstructor::<QFraction>(&Z, vars.clone())
+        .replay(samples);
+    let result = run_multiple(&mut replayed, Form::Points, &record, &values);
+    assert_eq!(
+        result,
+        Err(ReconstructionError::OutputCount {
+            expected: 3,
+            found: 4
+        })
+    );
+    assert_eq!(record.calls.get(), 1);
+}

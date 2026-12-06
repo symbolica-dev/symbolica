@@ -1028,6 +1028,101 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Replaying recorded values
+//!
+//! A long call that stopped, at a limit, by a
+//! [progress callback](#progress-and-early-results), an error of the black
+//! box or a crash of the process, can resume without evaluating the black
+//! box again at the points that it had evaluated. The sample points follow
+//! from the settings, the prime and their role, so a second call with the
+//! same settings asks for the same points at the same primes, and
+//! [`Reconstructor::replay`] answers those that a record holds:
+//!
+//! - The black box records its answers as it gives them, for example as a
+//!   line per answer in a file, with the prime, the coordinates of the
+//!   point and the value or values as integers: the residues of
+//!   [`Zp64::from_element`](crate::domains::finite_field::FiniteFieldCore::from_element),
+//!   or [`Batch::residues`] for the points of a batch. It records a prime
+//!   at which it answers [`OracleValue::UnusablePrime`], or at which the
+//!   setup of [`BlackBox::with_state`] returns `None`, as such.
+//! - The next call takes the record as [`ReplaySample`]s. It looks up each
+//!   point that it evaluates, at the request of a function or ahead of it,
+//!   by its prime and coordinates, and only the points without a sample
+//!   reach the black box. A [`BlackBox::with_state`] black box runs its
+//!   setup only at a prime where a point reaches it, so not at the primes
+//!   that the record covers.
+//! - The call returns the result and the error, and has the
+//!   [`output_stats`](Reconstructor::output_stats), of the same call without
+//!   a replay. [`stats`](Reconstructor::stats) counts the points that the
+//!   record answered as `probes` and as `replayed_probes`, and the samples
+//!   that answered no point as `unused_replay_samples`.
+//!
+//! Nothing ties a record to a call: a call uses each sample at a point that
+//! it evaluates, whatever the call that recorded it, and leaves the others
+//! unused. So a record made with other settings, such as another seed or
+//! method, or of a call with other [cores](Reconstructor::cores) or batches,
+//! saves the calls at the points that the two calls share, and changes no
+//! result, provided that its samples are answers of the same black box. A
+//! caller that accepts only a record of the same call checks that
+//! `unused_replay_samples` is zero. With [`Lookahead::Speculative`] on
+//! several cores, which points are evaluated ahead depends on the timing, so
+//! a replay of such a call can leave samples of those unused.
+//!
+//! Two functions from a batched black box with a state, recorded and then
+//! replayed in full:
+//!
+//! ```
+//! use std::sync::Mutex;
+//! use symbolica::{
+//!     poly::reconstruction::{BlackBox, ReplaySample},
+//!     prelude::*,
+//! };
+//!
+//! let vars = symbol!("x", "y");
+//! let (log, setups) = (Mutex::new(Vec::new()), Mutex::new(0));
+//! // x + y and 1 / (x y + 3), with 3 prepared once per prime.
+//! let black_box = || {
+//!     BlackBox::with_state(|field: &Zp64| {
+//!         *setups.lock().unwrap() += 1;
+//!         Some(field.to_element(3))
+//!     })
+//!     .batched(|c, batch| {
+//!         let field = batch.field();
+//!         let values: Vec<Vec<Option<FiniteFieldElement<u64>>>> = batch
+//!             .points()
+//!             .map(|p| {
+//!                 let den = field.add(&field.mul(&p[0], &p[1]), c);
+//!                 vec![Some(field.add(&p[0], &p[1])), (!field.is_zero(&den)).then(|| field.inv(&den))]
+//!             })
+//!             .collect();
+//!         // Record each point with its values, as residues.
+//!         let mut log = log.lock().unwrap();
+//!         let points = batch.residues().chunks_exact(batch.variables());
+//!         for (point, values) in points.zip(&values) {
+//!             let residues = values.iter().map(|v| v.map(|v| field.from_element(&v))).collect();
+//!             log.push(ReplaySample::values(batch.prime(), point, Some(residues)));
+//!         }
+//!         values
+//!     })
+//! };
+//!
+//! let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
+//! let first = reconstructor.reconstruct_multiple(black_box())?;
+//!
+//! let samples = std::mem::take(&mut *log.lock().unwrap());
+//! *setups.lock().unwrap() = 0;
+//! let mut reconstructor = reconstructor.replay(samples);
+//! let replayed = reconstructor.reconstruct_multiple(black_box())?;
+//! assert_eq!(replayed, first);
+//! // Neither the setup nor the black box ran.
+//! assert_eq!(*setups.lock().unwrap(), 0);
+//! assert!(log.lock().unwrap().is_empty());
+//! let stats = reconstructor.stats();
+//! assert_eq!(stats.replayed_probes, stats.probes);
+//! assert_eq!(stats.unused_replay_samples, 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! # Statistics
 //!
 //! After each call, also one that failed, [`Reconstructor::stats`] reports the
@@ -1036,7 +1131,10 @@
 //! `unusable_primes` those that it declared unusable, `attempts` the attempts
 //! and `selected_methods` the method of each image. With points evaluated
 //! ahead, `unused_probes` counts those that no function used (they are included
-//! in `probes`), and `batches` counts the calls of a batched oracle.
+//! in `probes`), and `batches` counts the calls of a batched oracle. With a
+//! [replay](#replaying-recorded-values), `replayed_probes` counts the points
+//! that the samples answered (also included in `probes`), and
+//! `unused_replay_samples` the samples that answered none.
 //! [`Reconstructor::output_stats`] reports the work of each function: the
 //! points that it used, whichever call evaluated them, and so the work of a
 //! reconstruction of that function alone on one core. It differs from `stats`
@@ -1197,6 +1295,9 @@
 //! - `progress.rs`: the reports of a call to the callback of
 //!   [`Reconstructor::on_progress`], with the results converted when a
 //!   function finishes;
+//! - `replay.rs`: the samples of [`Reconstructor::replay`], which the
+//!   sessions, the store and the window of numbers look up before they call
+//!   the oracle;
 //! - `context.rs`: sampling, the probe cache, oracle transforms, restoring the
 //!   variable order, verification, and the points that a reconstruction
 //!   announces before it asks for them;
@@ -1262,6 +1363,7 @@ mod output;
 mod parallel;
 mod prime_window;
 mod progress;
+mod replay;
 mod session;
 mod store;
 mod univariate;
@@ -1840,7 +1942,9 @@ impl BlackBox {
     ///
     /// The reconstruction runs `setup` once for every prime at which it calls
     /// the black box, image and verification primes alike, so the number of
-    /// setups of a call is [`ReconstructionStats::primes`]. It runs lazily,
+    /// setups of a call is [`ReconstructionStats::primes`], less the primes
+    /// whose points all come from the samples of a
+    /// [`replay`](Reconstructor::replay). It runs lazily,
     /// when the first point of the prime is evaluated, on one thread, also
     /// on several [`cores`](Reconstructor::cores): no point of the prime is
     /// evaluated before `setup` has returned, and the threads that need the
@@ -2505,6 +2609,82 @@ pub enum OracleValue<V> {
     UnusablePrime,
 }
 
+/// One recorded answer of a black box, which [`Reconstructor::replay`] gives
+/// to a later call in place of the black box (see
+/// [Replaying recorded values](crate::poly::reconstruction#replaying-recorded-values)):
+/// the value or values at a point modulo a prime, or a prime at which the
+/// black box cannot be evaluated.
+///
+/// The prime, the coordinates of the point and the values are integers, the
+/// residues in `[0, prime)` that
+/// [`Zp64::from_element`](crate::domains::finite_field::FiniteFieldCore::from_element)
+/// gives, as do [`Batch::residues`] and [`Batch::prime`] for the points of a
+/// batch. The point has one coordinate per variable, in the order given to
+/// [`Reconstructor::new`], or for a [`Rational`] number those of
+/// [`sample_point`](Reconstructor::sample_point), none by default.
+///
+/// - [`value`](Self::value) records the answer of a black box of
+///   [`Reconstructor::reconstruct`]: the value, or `None` where it has none
+///   (`None`, or [`OracleValue::Unusable`]).
+/// - [`values`](Self::values) records the answer of a black box of
+///   [`Reconstructor::reconstruct_multiple`]: one value per function, or
+///   `None` instead of the vector where no function has one.
+/// - [`unusable_prime`](Self::unusable_prime) records an
+///   [`OracleValue::UnusablePrime`] answer, or the `None` of the setup of
+///   [`BlackBox::with_state`], for every point of the prime.
+///
+/// An `Err` of the black box has no sample: a call that replays the others
+/// calls the black box there again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplaySample {
+    prime: u64,
+    /// The residues of the coordinates; empty for an unusable prime.
+    point: Box<[u64]>,
+    value: replay::Recorded,
+}
+
+impl ReplaySample {
+    /// The answer of a black box of [`Reconstructor::reconstruct`] at `point`
+    /// modulo `prime`: `value`, or `None` where the function has no value.
+    pub fn value(prime: u64, point: impl Into<Box<[u64]>>, value: Option<u64>) -> Self {
+        Self {
+            prime,
+            point: point.into(),
+            value: value.map_or(replay::Recorded::NoValue, replay::Recorded::Value),
+        }
+    }
+
+    /// The answer of a black box of [`Reconstructor::reconstruct_multiple`]
+    /// at `point` modulo `prime`: a value per function, `None` where one has
+    /// no value, or `None` instead of the vector where none has one.
+    pub fn values(
+        prime: u64,
+        point: impl Into<Box<[u64]>>,
+        values: Option<Vec<Option<u64>>>,
+    ) -> Self {
+        Self {
+            prime,
+            point: point.into(),
+            value: values.map_or(replay::Recorded::NoValue, |values| {
+                replay::Recorded::Values(values.into())
+            }),
+        }
+    }
+
+    /// `prime` cannot be used: the black box answered
+    /// [`OracleValue::UnusablePrime`] there, or the setup of
+    /// [`BlackBox::with_state`] returned `None`. It answers every point of the
+    /// prime, for [`Reconstructor::reconstruct`] and
+    /// [`Reconstructor::reconstruct_multiple`] alike.
+    pub fn unusable_prime(prime: u64) -> Self {
+        Self {
+            prime,
+            point: Box::new([]),
+            value: replay::Recorded::UnusablePrime,
+        }
+    }
+}
+
 /// Reconstructs functions of the output type `T` in fixed variables over a
 /// fixed ring, with configurable settings, and reports the work of its last
 /// call.
@@ -2808,7 +2988,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             oracle,
             threads,
             1,
-            store::Store::single(),
+            store::Store::single(settings.replay.clone()),
             &settings,
             |value: O| store::Answer::of_value(value.into_result()),
         );
@@ -2838,8 +3018,18 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         Settings {
             cores: self.settings.cores.min(threads),
             deadline: Deadline::start(self.settings.max_time),
+            replay: self.call_replay(),
             ..self.settings.clone()
         }
+    }
+
+    /// The replay of a call that starts now, with none of its samples used
+    /// yet, if the settings have one (see [`replay`](Self::replay)).
+    fn call_replay(&self) -> Option<Arc<replay::Replay>> {
+        self.settings
+            .replay
+            .as_ref()
+            .map(|replay| Arc::new(replay.restart()))
     }
 
     /// [`reconstruct`](Self::reconstruct) with an oracle that returns a
@@ -2860,6 +3050,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let settings = Settings {
             lookahead: Lookahead::None,
             deadline: Deadline::start(self.settings.max_time),
+            replay: self.call_replay(),
             ..self.settings.clone()
         };
         let mut values = session::SingleOracle::new(
@@ -2869,6 +3060,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                     Error::Oracle
                 })
             },
+            settings.replay.clone(),
             settings.deadline,
         );
         let results = self.run_session(&mut values, &settings);
@@ -2891,7 +3083,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
             1,
-            store::Store::single(),
+            store::Store::single(settings.replay.clone()),
             &settings,
             |value: O| store::Answer::of_value(value.into_result()),
         );
@@ -3147,7 +3339,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             oracle,
             threads,
             threads,
-            store::Store::multiple(settings.last_hinted_output()),
+            store::Store::multiple(settings.last_hinted_output(), settings.replay.clone()),
             &settings,
             |values: O| store::Answer::of_values(values.into_values()),
         );
@@ -3175,6 +3367,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             multiple: true,
             lookahead: Lookahead::None,
             deadline: Deadline::start(self.settings.max_time),
+            replay: self.call_replay(),
             ..self.settings.clone()
         };
         let mut values = session::MultipleOracle::new(
@@ -3184,6 +3377,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                     Error::Oracle
                 })
             },
+            settings.replay.clone(),
             settings.last_hinted_output(),
             settings.deadline,
         );
@@ -3216,7 +3410,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let (results, mut oracle_error) = self.run_session_in_batches(
             black_box,
             lanes,
-            store::Store::multiple(settings.last_hinted_output()),
+            store::Store::multiple(settings.last_hinted_output(), settings.replay.clone()),
             &settings,
             |values: O| store::Answer::of_values(values.into_values()),
         );
@@ -3265,6 +3459,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// For [`Rational`] numbers, `successful_images` counts the values that
     /// were combined into a candidate, and the counters of the interpolation,
     /// such as `attempts` and `selected_methods`, stay zero.
+    ///
+    /// With a [`replay`](Self::replay), the points that its samples answered
+    /// count as oracle calls in `probes` and the primes, and also in
+    /// `replayed_probes`, so that the black box was called
+    /// `probes - replayed_probes` times; `unused_replay_samples` counts the
+    /// samples that answered no point.
     pub fn stats(&self) -> &ReconstructionStats {
         &self.stats
     }
@@ -3665,6 +3865,98 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Answer the points of `samples`, answers of the black box recorded
+    /// during earlier calls, from the samples instead of calling the black
+    /// box (default: no samples), so that a call that was stopped or crashed
+    /// can resume without evaluating its points again (see
+    /// [Replaying recorded values](crate::poly::reconstruction#replaying-recorded-values)).
+    ///
+    /// Every call of the reconstructor uses the samples, which it keeps until
+    /// a later call of this setter replaces them; an empty `samples` removes
+    /// them. Each point that a call evaluates, at its request or ahead of it,
+    /// is looked up by its prime and coordinates: a sample there gives its
+    /// answer, and only the points without one reach the black box. A
+    /// [`BlackBox::with_state`] black box runs its setup at a prime only when
+    /// a point there reaches it.
+    ///
+    /// The samples must be answers of the same black box: a call does not
+    /// compare them with it. With them, a call returns the result and the
+    /// error, and has the [`output_stats`](Self::output_stats), of the same
+    /// call without them. [`stats`](Self::stats) counts the points that the
+    /// samples answered in `probes`, as calls, and in
+    /// [`replayed_probes`](ReconstructionStats::replayed_probes), so that
+    /// `probes - replayed_probes` black-box calls remain, and counts the
+    /// samples that the call did not use in
+    /// [`unused_replay_samples`](ReconstructionStats::unused_replay_samples).
+    /// Samples recorded with other settings or for another call match some
+    /// points or none, and are otherwise unused. To use only a record of
+    /// the same call, check that the second count is zero.
+    ///
+    /// Samples at the same point with the same answer are one sample. The
+    /// call fails with [`ReconstructionError::InvalidSettings`] before the
+    /// black box is called when a coordinate or a value is not below its
+    /// prime, when two samples at the same point differ, when the points
+    /// have different numbers of coordinates or another number than the
+    /// black box receives, when value vectors have different lengths, and
+    /// when [`ReplaySample::value`] samples are given to
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple) or
+    /// [`ReplaySample::values`] samples to
+    /// [`reconstruct`](Self::reconstruct). A value vector of another length
+    /// than those of the black box fails the call with
+    /// [`ReconstructionError::OutputCount`] as soon as a function uses both.
+    ///
+    /// # Examples
+    ///
+    /// A black box that records its answers, and a call that fails after a
+    /// few of them and resumes:
+    ///
+    /// ```
+    /// use std::sync::Mutex;
+    /// use symbolica::{poly::reconstruction::ReplaySample, prelude::*};
+    ///
+    /// let vars = symbol!("x", "y");
+    /// // (x^2 + y) / (x - y + 1), recorded in `log`; a real black box would
+    /// // append each sample to a file.
+    /// let log = Mutex::new(Vec::new());
+    /// let calls = Mutex::new(0);
+    /// let black_box = |field: &Zp64, p: &[FiniteFieldElement<u64>], limit: usize| {
+    ///     let mut calls = calls.lock().unwrap();
+    ///     *calls += 1;
+    ///     if *calls > limit {
+    ///         return Err(std::io::Error::other("crashed"));
+    ///     }
+    ///     let den = field.add(&field.sub(&p[0], &p[1]), &field.one());
+    ///     let value = (!field.is_zero(&den))
+    ///         .then(|| field.div(&field.add(&field.mul(&p[0], &p[0]), &p[1]), &den));
+    ///     let point: Vec<u64> = p.iter().map(|c| field.from_element(c)).collect();
+    ///     let residue = value.map(|v| field.from_element(&v));
+    ///     log.lock().unwrap().push(ReplaySample::value(field.get_prime(), point, residue));
+    ///     Ok(value)
+    /// };
+    ///
+    /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
+    /// let crashed = reconstructor.reconstruct(|field, p| black_box(field, p, 5));
+    /// assert!(crashed.is_err());
+    ///
+    /// // Resume: the first 5 points come from the log.
+    /// let samples = log.lock().unwrap().clone();
+    /// let mut reconstructor = reconstructor.replay(samples);
+    /// let f = reconstructor.reconstruct(|field, p| black_box(field, p, usize::MAX))?;
+    /// let expected: RationalPolynomial<_, u16> =
+    ///     parse!("(x^2+y)/(x-y+1)").to_rational_polynomial(&Q, &Z, vars);
+    /// assert_eq!(f, expected);
+    /// let stats = reconstructor.stats();
+    /// assert_eq!(stats.replayed_probes, 5);
+    /// assert_eq!(stats.unused_replay_samples, 0);
+    /// // 5 calls and a crash, then the calls of the rest.
+    /// assert_eq!(*calls.lock().unwrap(), 6 + stats.probes - 5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn replay(mut self, samples: impl IntoIterator<Item = ReplaySample>) -> Self {
+        self.settings.replay = replay::Replay::new(samples).map(Arc::new);
+        self
+    }
+
     /// Also try rational functions with a much smaller numerator or denominator
     /// degree on every univariate slice (default: false).
     ///
@@ -3861,7 +4153,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         settings: &Settings,
     ) -> Result<Vec<Result<T>>> {
         let outcome = self.session_outcome(values, settings);
-        self.record(outcome, values.outputs(), values.log())
+        self.record(outcome, values.outputs(), values.log(), settings)
     }
 
     /// [`Self::run_session`] with the per-point `oracle` evaluated on up to
@@ -3897,7 +4189,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             answer,
             |values| self.session_outcome(values, settings),
         );
-        let results = self.record(outcome, finished.outputs, finished.log);
+        let results = self.record(outcome, finished.outputs, finished.log, settings);
         (results, finished.failure)
     }
 
@@ -3931,11 +4223,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             threads,
             outputs,
             settings.last_hinted_output(),
+            settings.replay.clone(),
             settings.deadline,
             answer,
             |values| self.session_outcome(values, settings),
         );
-        let results = self.record(outcome, finished.outputs, finished.log);
+        let results = self.record(outcome, finished.outputs, finished.log, settings);
         (results, finished.failure)
     }
 
@@ -3994,6 +4287,20 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                 return session::Outcome::failed(Error::InvalidSettings(message.clone()));
             }
         };
+        if let Some(replay) = &settings.replay {
+            // The oracle of a number receives the sample point.
+            let coordinates = if T::NUMBER {
+                settings
+                    .sample_point
+                    .as_ref()
+                    .map_or(0, |point| point.len())
+            } else {
+                variables.len()
+            };
+            if let Err(error) = replay.check(coordinates, settings.multiple) {
+                return session::Outcome::failed(error);
+            }
+        }
         let session = session::Session {
             variables,
             settings,
@@ -4007,15 +4314,16 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         outcome
     }
 
-    /// Record the statistics of a session that ended with `outcome`, whose
-    /// oracle told `outputs_known` outputs and made the calls of `log`.
-    /// Returns the result of each output, or the error that ended the
-    /// session.
+    /// Record the statistics of a session with `settings` that ended with
+    /// `outcome`, whose oracle told `outputs_known` outputs and made the
+    /// calls of `log`. Returns the result of each output, or the error that
+    /// ended the session.
     fn record(
         &mut self,
         outcome: session::Outcome<T>,
         outputs_known: Option<usize>,
         log: session::OracleLog,
+        settings: &Settings,
     ) -> Result<Vec<Result<T>>> {
         let session::Outcome {
             mut results,
@@ -4042,6 +4350,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             stats.add_output(output);
         }
         stats.add_session(&log, unusable_primes);
+        stats.unused_replay_samples = settings.replay.as_ref().map_or(0, |r| r.unused());
         self.stats = stats;
         self.output_stats = outputs;
         results
@@ -4114,6 +4423,11 @@ struct Settings {
     /// The point of [`Reconstructor::sample_point`], for a [`Rational`]
     /// output.
     sample_point: Option<Arc<[Rational]>>,
+    /// The samples of [`Reconstructor::replay`]. A call takes a replay of
+    /// its own, which marks the samples that it uses (see
+    /// [`Reconstructor::call_replay`]); this one, of the reconstructor,
+    /// stays unused.
+    replay: Option<Arc<replay::Replay>>,
 }
 
 impl Default for Settings {
@@ -4146,6 +4460,7 @@ impl Default for Settings {
             cores: 1,
             lookahead: Lookahead::Certain,
             sample_point: None,
+            replay: None,
         }
     }
 }
@@ -4407,7 +4722,8 @@ impl<T> fmt::Debug for Progress<'_, T> {
 /// add up).
 ///
 /// `selected_methods`, `probes`, `poles`, `attempts`, `primes`, `used_primes`,
-/// `unusable_primes`, `unused_probes` and `batches` are meant for users. The
+/// `unusable_primes`, `unused_probes`, `batches`, `replayed_probes` and
+/// `unused_replay_samples` are meant for users. The
 /// other counters describe internal strategies and may change between
 /// versions. The counters of the lifting to Q are zero over a prime field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -4423,7 +4739,9 @@ pub struct ReconstructionStats {
     /// [`BlackBox::batched`] oracle or several [cores](Reconstructor::cores),
     /// the points evaluated, including `unused_probes`. For one
     /// function of [`Reconstructor::output_stats`], the distinct points it
-    /// used, whether the oracle was called for it or not.
+    /// used, whether the oracle was called for it or not. With a
+    /// [`replay`](Reconstructor::replay), including the points that its
+    /// samples answered (`replayed_probes`).
     pub probes: usize,
     /// Points used without a value: the oracle returned none, or a
     /// denominator hint vanishes at the point. In [`Reconstructor::stats`] of
@@ -4513,6 +4831,17 @@ pub struct ReconstructionStats {
     /// Calls of a [`BlackBox::batched`] oracle; zero for a per-point oracle and in
     /// [`Reconstructor::output_stats`].
     pub batches: usize,
+    /// Points that the samples of [`Reconstructor::replay`] answered
+    /// instead of the black box; included in `probes`, so that the black box
+    /// was called `probes - replayed_probes` times. Zero in
+    /// [`Reconstructor::output_stats`].
+    pub replayed_probes: usize,
+    /// Samples of [`Reconstructor::replay`] that the call did not use,
+    /// counting samples at the same point with the same answer once: zero
+    /// when every sample answered a point of the call. Set when the call
+    /// returns; zero in the statistics of a [`Progress`] and in
+    /// [`Reconstructor::output_stats`].
+    pub unused_replay_samples: usize,
 }
 
 /// The reasons a reconstruction fails. `E` is the error type of a fallible
