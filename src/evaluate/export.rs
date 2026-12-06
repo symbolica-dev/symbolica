@@ -2753,12 +2753,18 @@ impl<T: ExportNumber + Scalar> ProgramView<'_, T> {
                     }
 
                     macro_rules! mul_complex {
-                        ($i: expr, $real: expr) => {
+                        ($i: expr, $real: expr, $acc_real: expr) => {
                             match asm_flavour {
                                 InlineASM::X64 => {
                                     if $real {
                                         *out += &format!(
                                             "\t\t\"mulpd %%xmm{0}, %%xmm1\\n\\t\"\n",
+                                            $i + 1
+                                        );
+                                    } else if $acc_real {
+                                        *out += &format!(
+                                            "\t\t\"unpcklpd %%xmm1, %%xmm1\\n\\t\"
+\t\t\"mulpd %%xmm{0}, %%xmm1\\n\\t\"\n",
                                             $i + 1
                                         );
                                     } else {
@@ -2782,6 +2788,13 @@ impl<T: ExportNumber + Scalar> ProgramView<'_, T> {
                                         );
                                         *out +=
                                             &format!("\t\t\"vxorpd %%ymm1, %%ymm1, %%ymm1\\n\\t\""); // im = 0
+                                    } else if $acc_real {
+                                        *out += &format!(
+                                            "\t\t\"vmulpd %%ymm0, %%ymm{1}, %%ymm1\\n\\t\"
+\t\t\"vmulpd %%ymm0, %%ymm{0}, %%ymm0\\n\\t\"\n",
+                                            2 * $i,
+                                            2 * $i + 1,
+                                        );
                                     } else {
                                         *out += &format!(
                                             "\t\t\"vmulpd %%ymm0, %%ymm{0}, %%ymm14\\n\\t\"
@@ -2802,6 +2815,13 @@ impl<T: ExportNumber + Scalar> ProgramView<'_, T> {
                                             2 * ($i + 1)
                                         );
                                         *out += &format!("\t\t\"fmov d3, xzr\\n\\t\""); // im = 0
+                                    } else if $acc_real {
+                                        *out += &format!(
+                                            "\t\t\"fmul d3, d{0}, d2\\n\\t\"
+\t\t\"fmul d2, d{1}, d2\\n\\t\"\n",
+                                            2 * ($i + 1) + 1,
+                                            2 * ($i + 1),
+                                        );
                                     } else {
                                         *out += &format!(
                                             "
@@ -2832,7 +2852,7 @@ impl<T: ExportNumber + Scalar> ProgramView<'_, T> {
 
                         for i in 1..a.len() {
                             // optimized complex multiplication
-                            mul_complex!(i, i < num_real_args);
+                            mul_complex!(i, i < num_real_args, i == num_real_args);
                         }
                     } else {
                         load_complex!(0, a[0]);
@@ -2840,7 +2860,7 @@ impl<T: ExportNumber + Scalar> ProgramView<'_, T> {
                         // load multiplications one after the other
                         for (i, r) in a.iter().enumerate().skip(1) {
                             load_complex!(1, *r);
-                            mul_complex!(1, i < num_real_args);
+                            mul_complex!(1, i < num_real_args, i == num_real_args);
                         }
                     }
 
