@@ -14187,7 +14187,13 @@ mod test {
 
     #[test]
     fn repeated_univariate_specialization_is_classified_as_reducible() {
-        let polynomial = parse!("x^2+2*x+y^2+z^2-1").to_polynomial::<_, u8>(&Z, None);
+        // fix the variable order: specializing every variable but x gives (x+1)^2
+        let variables = Some(Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]));
+        let polynomial = parse!("x^2+2*x+y^2+z^2-1").to_polynomial::<_, u8>(&Z, variables);
 
         assert_eq!(
             polynomial.univariate_specialization_factorization(&[2, 2, 2]),
@@ -17182,6 +17188,7 @@ mod test {
 
     #[test]
     fn quadratic_factorization_reconstructs_nonunit_leading_coefficients() {
+        let _lock = GLOBAL_FACTOR_SETTINGS_LOCK.lock().unwrap();
         let vars = Some(Arc::new(vec![
             symbol!("x").into(),
             symbol!("u").into(),
