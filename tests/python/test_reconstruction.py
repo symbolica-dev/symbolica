@@ -782,9 +782,12 @@ class Logged:
         self.record([prime, point, value])
         return value
 
-    def __call__(self, prime, points):
+    def __call__(self, prime, points, required=None):
         if not self.batch:
             return self.answer(prime, points)
+        # A speculative batch black box answers the required points only.
+        if required is not None:
+            points = points[:required]
         return [self.answer(prime, point) for point in points]
 
     def samples(self):
@@ -847,6 +850,43 @@ def test_replay_resumes_a_call_without_calling_the_black_box_again(batch, multip
     assert result == expected
     assert mixed.calls + stats_mixed["replayed_probes"] == stats_mixed["probes"]
     assert stats_mixed["unused_replay_samples"] > 0
+
+
+@pytest.mark.parametrize("lookahead", ["certain", "speculative"])
+def test_replay_of_batches_on_several_cores(lookahead):
+    run = lambda box, **settings: RationalPolynomial.reconstruct_multiple(
+        box, [x, y], batch=True, n_cores=2, lookahead=lookahead, return_stats=True, **settings
+    )
+    first = Logged(small_and_large, batch=True)
+    expected, stats = run(first)
+    assert first.calls == stats["probes"]
+    again = Logged(small_and_large, batch=True)
+    result, replayed = run(again, replay=first.samples())
+    assert result == expected
+    assert again.calls + replayed["replayed_probes"] == replayed["probes"]
+    if lookahead == "certain":
+        assert again.calls == 0 and replayed["unused_replay_samples"] == 0
+        assert without_replay(replayed) == without_replay(stats)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_replay_resumes_a_call_stopped_by_progress(batch):
+    run = lambda box, **settings: RationalPolynomial.reconstruct_multiple(
+        box, [x, y], batch=batch, **settings
+    )
+    full = Logged(small_and_large, batch)
+    expected = run(full)
+    # Stop at the first report, after the first prime.
+    stopped = Logged(small_and_large, batch)
+    partial = run(stopped, progress=lambda info: True)
+    assert any(isinstance(r, ReconstructionError) for r in partial)
+    assert 0 < stopped.calls < full.calls
+    resumed = Logged(small_and_large, batch)
+    result, stats = run(resumed, replay=stopped.samples(), return_stats=True)
+    assert result == expected
+    assert resumed.calls == full.calls - stopped.calls
+    assert stats["replayed_probes"] == stopped.calls
+    assert stats["unused_replay_samples"] == 0
 
 
 def test_replay_over_a_finite_field_and_of_polynomials():
@@ -920,6 +960,7 @@ def test_invalid_replays_raise_before_the_black_box_is_called():
         ([(p, [1, 2], 3)], TypeError),
         ([(p, [1, 2], [3, "4"])], TypeError),
         ([(p, [1, 2], [3]), (p, [1, 3], [3, 4])], ValueError),
+        ([(p, [1, 2], [])], ValueError),
     ]:
         with pytest.raises(error):
             RationalPolynomial.reconstruct_multiple(

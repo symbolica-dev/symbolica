@@ -9295,10 +9295,12 @@ class Polynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -9317,10 +9319,15 @@ class Polynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9600,10 +9607,12 @@ class Polynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -9622,10 +9631,15 @@ class Polynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -9873,10 +9887,13 @@ class Polynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -9895,10 +9912,15 @@ class Polynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -10146,10 +10168,13 @@ class Polynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -10168,10 +10193,15 @@ class Polynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12022,10 +12052,12 @@ class FiniteFieldPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -12044,10 +12076,15 @@ class FiniteFieldPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -12331,10 +12368,12 @@ class FiniteFieldPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -12353,10 +12392,15 @@ class FiniteFieldPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -12603,10 +12647,13 @@ class FiniteFieldPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -12625,10 +12672,15 @@ class FiniteFieldPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -12876,10 +12928,13 @@ class FiniteFieldPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -12898,10 +12953,15 @@ class FiniteFieldPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each polynomial (default:
             False).
@@ -13538,10 +13598,12 @@ class RationalPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -13560,10 +13622,15 @@ class RationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -13861,10 +13928,12 @@ class RationalPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -13883,10 +13952,15 @@ class RationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -14157,10 +14231,13 @@ class RationalPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -14179,10 +14256,15 @@ class RationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -14455,10 +14537,13 @@ class RationalPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -14477,10 +14562,15 @@ class RationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -15154,10 +15244,12 @@ class FiniteFieldRationalPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -15176,10 +15268,15 @@ class FiniteFieldRationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -15473,10 +15570,12 @@ class FiniteFieldRationalPolynomial:
             the result. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, and two entries at the same point
+            with different values raise ValueError. To record, wrap the black box,
+            here in a file of JSON lines:
 
                 import json
 
@@ -15495,10 +15594,15 @@ class FiniteFieldRationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call (default: False).
 
@@ -15759,10 +15863,13 @@ class FiniteFieldRationalPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -15781,10 +15888,15 @@ class FiniteFieldRationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
@@ -16049,10 +16161,13 @@ class FiniteFieldRationalPolynomial:
             the results. With `return_stats=True`, `replayed_probes` counts the points
             answered from `replay`, included in `probes`, and `unused_replay_samples`
             the entries that were not used: check that it is zero to accept only a
-            record of the same call. Points that are not below their prime, or of
-            another number of coordinates than the variables, and two entries at
-            the same point with different values raise ValueError. To record, wrap
-            the black box, here in a file of JSON lines:
+            record of the same call. The values are reduced modulo the prime, as
+            those that the black box returns are, so the raw return values can be
+            recorded. Points that are not below their prime, or of another number
+            of coordinates than the variables, two entries at the same point with
+            different values, and lists of values of different lengths or of none
+            raise ValueError. To record, wrap the black box, here in a file of JSON
+            lines:
 
                 import json
 
@@ -16071,10 +16186,15 @@ class FiniteFieldRationalPolynomial:
 
                 with open("samples.jsonl") as log:
                     samples = [json.loads(line) for line in log]
-                g = RationalPolynomial.reconstruct_multiple(recorded, [x, y], replay=samples)
 
-            A batch black box records the entries of `zip(points, values)`, as it
-            returns them.
+            and repeat the call with `recorded` as the black box and with
+            `replay=samples`. A batch black box records the entries of
+            `zip(points, values)` for the values that it returns, which with
+            `lookahead="speculative"` can be fewer than the points, and
+            `[prime, None, None]` when it raises `UnusablePrime`. An entry
+            `(prime, None, None)` answers the points of the prime that have no
+            entry of their own, so a black box that returned values at some points
+            of a prime before it raised `UnusablePrime` is replayed as it ran.
         return_stats: bool
             Also return the statistics of the call and of each function (default:
             False).
