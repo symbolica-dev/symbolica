@@ -1941,7 +1941,41 @@ class IncompleteCoverage(SolveError):
     """The requested conclusion cannot be established for all relevant cases."""
 
 class ReconstructionError(RuntimeError):
-    """A rational-function or polynomial reconstruction failed or reached a limit."""
+    """
+    A reconstruction of a rational function, a polynomial or a number failed or
+    reached a limit.
+
+    Every ReconstructionError that Symbolica raises, or returns as an entry of
+    the list of `reconstruct_multiple`, `reconstruct_numbers` or of the
+    `finished` entries of `progress`, has two attributes:
+
+    - `kind`: the reason, a str that names the variant of the Rust
+      `ReconstructionError`: "probe_limit", "attempt_limit", "time_limit",
+      "prime_limit", "degree_limit", "no_values", "not_a_polynomial", "stopped"
+      (by `progress`) or "unusable_prime" (over a finite field).
+    - `stats`: for a raised error, the work of the call until it failed, as a
+      dict in the form that `return_stats=True` returns, also without
+      `return_stats`; None for the entries of a list, whose work is in
+      `output_stats`.
+
+    Invalid settings raise ValueError instead, and an exception raised by the
+    black box or by `progress` is re-raised unchanged.
+    """
+
+    kind: str | None
+    """
+    The reason of the failure: "probe_limit", "attempt_limit", "time_limit",
+    "prime_limit", "degree_limit", "no_values", "not_a_polynomial", "stopped"
+    or "unusable_prime". None for an instance that Symbolica did not create.
+    """
+
+    stats: dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]] | None
+    """
+    The work of the call that raised the error, as `return_stats=True` would
+    have returned it with the result, with `output_stats` for the calls that
+    reconstruct several functions or numbers. None for an error that is an
+    entry of a list of results, or that Symbolica did not create.
+    """
 
 class UnusablePrime(Exception):
     """Raised by the black box of a reconstruction when it cannot evaluate the function modulo the current prime at any point, for example because it divides by a number that this prime divides. Over the rationals the reconstruction moves on to the next prime; over a finite field it fails with ReconstructionError."""
@@ -2921,6 +2955,672 @@ class Expression:
         ----------
         factors: Iterable[Expression | int | float | complex | Float | ComplexFloat | Decimal]
             The factors to multiply. An empty iterable gives `1`.
+        """
+
+    @overload
+    @classmethod
+    def reconstruct_number(
+        _cls,
+        black_box: Callable[[int], int | None],
+        *,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        n_cores: int = 1,
+        lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
+        return_stats: Literal[False] = False,
+    ) -> Expression:
+        """
+        Reconstruct a rational number from its values modulo primes, given by a black
+        box.
+
+        Use it for a number that is expensive to compute over the rationals but cheap
+        modulo a prime, such as a determinant, a component of the solution of a linear
+        system, or the value of a function at a rational point. The cost is counted in
+        calls of the black box, one per prime.
+
+        `black_box(prime)` returns the number modulo `prime`: an int (any int: it is
+        reduced modulo `prime`, negative values are allowed), or None where the number
+        has no value modulo `prime`, for example where its computation would divide by
+        a multiple of `prime`. Where it cannot compute the number modulo `prime` at
+        all, it raises `UnusablePrime`. Either way the reconstruction moves on to the
+        next prime.
+
+        The black box is called once per prime, at the consecutive primes above
+        2^61, in increasing order, and never at an earlier prime again, so it can
+        prepare its data for one prime at a time. Each value checks the candidate of
+        the earlier primes, which is the result when it agrees; otherwise the value
+        joins the Chinese remaindering of the earlier values, and rational number
+        reconstruction gives the next candidate. So a number costs two calls when it
+        is small, and about one more per 61 bits of `|numerator| * denominator`. The
+        values at all primes must be the reductions of the same rationals: otherwise
+        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
+        must end.
+
+        The primes are the same in every call, so the same black box gives the same
+        calls and the same result. A wrong result needs a spurious candidate, and then
+        a prime of the check that divides the numerator of its difference with the
+        number, which is very unlikely; another call would repeat it, so check a
+        result independently, where needed, against the black box at a prime below
+        2^61.
+
+        With `n_cores=1`, the black box is called on this thread, one call at a time.
+        An exception other than `UnusablePrime` raised by the black box stops the
+        reconstruction and is re-raised unchanged, and the black box is not called
+        again; a return value of another type raises TypeError in the same way.
+        Ctrl-C interrupts the reconstruction between two calls.
+
+        With `n_cores` above 1, the black box is called at up to `n_cores` primes at
+        once, each call on a worker thread of the reconstruction, so it must be
+        thread safe. The calls overlap where the black box releases the GIL: while it
+        waits for a process pool, while it runs Symbolica code that releases the GIL,
+        or on a free-threaded build of Python. With a process pool, the function of
+        the workers must be at the top level of a module, so that it can be pickled:
+
+            from concurrent.futures import ProcessPoolExecutor
+
+            def f(prime):
+                ...  # the number modulo prime, as without n_cores
+
+            if __name__ == "__main__":
+                with ProcessPoolExecutor(8) as pool:
+                    r = Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)
+
+        `lookahead` decides at which primes the black box is called before the
+        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
+        changes the result or the error; the calls follow from them, and not from the
+        timing of the threads. An exception raised by the black box ends the call as
+        on one core, also at a prime that the reconstruction would not have read; the
+        calls that run at that moment finish first, and the black box is not called
+        again. Ctrl-C interrupts the reconstruction once the call that it waits for
+        has returned. Worker processes that run only Python code or other programs
+        need no license; workers that call Symbolica themselves need one, since
+        without a license Symbolica runs on one thread per user, across all
+        processes, and `n_cores` is then capped at 1.
+
+        Parameters
+        ----------
+        black_box: Callable[[int], int | None]
+            Computes the number modulo a prime, see above.
+        max_primes: int | None
+            The largest number of primes, and so of calls of the black box, also with
+            `n_cores` above 1 (default: no limit). At least 2: one value and one
+            check.
+        max_time: float | None
+            A time limit in seconds for the whole call (default: none). It is checked
+            between the calls of the black box, so a long call can overrun it.
+        n_cores: int
+            The largest number of primes at which the black box is called at once
+            (default: 1), capped by the threads that the license allows. See above.
+        lookahead: str
+            At which primes the black box is called before the reconstruction reads
+            them, with `n_cores` above 1 (default: "certain"). For a call that reads
+            `J` primes: "certain" calls it at windows of `n_cores` primes, the next
+            window once the reconstruction reads its first prime, which makes
+            `n_cores * ceil(J / n_cores)` calls; "speculative", before the
+            reconstruction reads a prime, also at the `n_cores - 1` primes after it,
+            so that a slow call holds back no other, which makes `J + n_cores - 1`
+            calls; "none" only at the prime that the reconstruction reads, one call
+            at a time, `J` calls.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` on this thread after each prime that the
+            reconstruction reads, and at the end if the reconstruction ended without
+            a prime, at `max_primes` (default: None). `info` is a dict with the work
+            of the call so far, keyed as with `return_stats`, and with the keys
+            `prime` (the prime that was read, or None), `finished` (a list of
+            `(index, result)` pairs, here `(0, result)` once the number is known,
+            with the ReconstructionError of a failure, not raised), `done` (1 once
+            the number is known, else 0) and `outputs` (1). A truthy return value
+            stops the reconstruction, which then raises ReconstructionError unless
+            the number is known. An exception raised by `progress` stops it as well,
+            and is re-raised unchanged. A `progress` that returns a falsy value
+            changes neither the result nor the calls of the black box.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        Expression | tuple[Expression, dict[str, int | list[int] | list[str]]]
+            The number, as an Expression.
+            With `return_stats=True`, a tuple of the number and a dict with the work
+            of the call, keyed as for `RationalPolynomial.reconstruct`: `probes` (the
+            calls of the black box), `primes` and `used_primes` (the primes at which
+            it was called), `unusable_primes` (those at which it raised
+            UnusablePrime), `poles` (the calls that returned None),
+            `successful_images` (the values combined into a candidate) and
+            `unused_probes` (with `n_cores` above 1, the calls at primes that the
+            reconstruction did not read, included in `probes`). The counters of the
+            interpolation of functions are zero.
+
+        Raises
+        ------
+        ValueError
+            If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+            unknown `lookahead`.
+        ReconstructionError
+            If the reconstruction fails: the black box returned None at 4 primes in
+            a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
+            reached (all with `kind` "prime_limit"), `max_time` is exceeded
+            ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+            the work of the call.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box or by `progress`, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+        >>> r = Expression.reconstruct_number(black_box)
+        >>> r == E('22/7-1/3')
+        True
+        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+        >>> stats['probes']  # a value and its check
+        2
+        """
+
+    @overload
+    @classmethod
+    def reconstruct_number(
+        _cls,
+        black_box: Callable[[int], int | None],
+        *,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        n_cores: int = 1,
+        lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
+        return_stats: Literal[True],
+    ) -> tuple[Expression, dict[str, int | list[int] | list[str]]]:
+        """
+        Reconstruct a rational number from its values modulo primes, given by a black
+        box.
+
+        Use it for a number that is expensive to compute over the rationals but cheap
+        modulo a prime, such as a determinant, a component of the solution of a linear
+        system, or the value of a function at a rational point. The cost is counted in
+        calls of the black box, one per prime.
+
+        `black_box(prime)` returns the number modulo `prime`: an int (any int: it is
+        reduced modulo `prime`, negative values are allowed), or None where the number
+        has no value modulo `prime`, for example where its computation would divide by
+        a multiple of `prime`. Where it cannot compute the number modulo `prime` at
+        all, it raises `UnusablePrime`. Either way the reconstruction moves on to the
+        next prime.
+
+        The black box is called once per prime, at the consecutive primes above
+        2^61, in increasing order, and never at an earlier prime again, so it can
+        prepare its data for one prime at a time. Each value checks the candidate of
+        the earlier primes, which is the result when it agrees; otherwise the value
+        joins the Chinese remaindering of the earlier values, and rational number
+        reconstruction gives the next candidate. So a number costs two calls when it
+        is small, and about one more per 61 bits of `|numerator| * denominator`. The
+        values at all primes must be the reductions of the same rationals: otherwise
+        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
+        must end.
+
+        The primes are the same in every call, so the same black box gives the same
+        calls and the same result. A wrong result needs a spurious candidate, and then
+        a prime of the check that divides the numerator of its difference with the
+        number, which is very unlikely; another call would repeat it, so check a
+        result independently, where needed, against the black box at a prime below
+        2^61.
+
+        With `n_cores=1`, the black box is called on this thread, one call at a time.
+        An exception other than `UnusablePrime` raised by the black box stops the
+        reconstruction and is re-raised unchanged, and the black box is not called
+        again; a return value of another type raises TypeError in the same way.
+        Ctrl-C interrupts the reconstruction between two calls.
+
+        With `n_cores` above 1, the black box is called at up to `n_cores` primes at
+        once, each call on a worker thread of the reconstruction, so it must be
+        thread safe. The calls overlap where the black box releases the GIL: while it
+        waits for a process pool, while it runs Symbolica code that releases the GIL,
+        or on a free-threaded build of Python. With a process pool, the function of
+        the workers must be at the top level of a module, so that it can be pickled:
+
+            from concurrent.futures import ProcessPoolExecutor
+
+            def f(prime):
+                ...  # the number modulo prime, as without n_cores
+
+            if __name__ == "__main__":
+                with ProcessPoolExecutor(8) as pool:
+                    r = Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)
+
+        `lookahead` decides at which primes the black box is called before the
+        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
+        changes the result or the error; the calls follow from them, and not from the
+        timing of the threads. An exception raised by the black box ends the call as
+        on one core, also at a prime that the reconstruction would not have read; the
+        calls that run at that moment finish first, and the black box is not called
+        again. Ctrl-C interrupts the reconstruction once the call that it waits for
+        has returned. Worker processes that run only Python code or other programs
+        need no license; workers that call Symbolica themselves need one, since
+        without a license Symbolica runs on one thread per user, across all
+        processes, and `n_cores` is then capped at 1.
+
+        Parameters
+        ----------
+        black_box: Callable[[int], int | None]
+            Computes the number modulo a prime, see above.
+        max_primes: int | None
+            The largest number of primes, and so of calls of the black box, also with
+            `n_cores` above 1 (default: no limit). At least 2: one value and one
+            check.
+        max_time: float | None
+            A time limit in seconds for the whole call (default: none). It is checked
+            between the calls of the black box, so a long call can overrun it.
+        n_cores: int
+            The largest number of primes at which the black box is called at once
+            (default: 1), capped by the threads that the license allows. See above.
+        lookahead: str
+            At which primes the black box is called before the reconstruction reads
+            them, with `n_cores` above 1 (default: "certain"). For a call that reads
+            `J` primes: "certain" calls it at windows of `n_cores` primes, the next
+            window once the reconstruction reads its first prime, which makes
+            `n_cores * ceil(J / n_cores)` calls; "speculative", before the
+            reconstruction reads a prime, also at the `n_cores - 1` primes after it,
+            so that a slow call holds back no other, which makes `J + n_cores - 1`
+            calls; "none" only at the prime that the reconstruction reads, one call
+            at a time, `J` calls.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` on this thread after each prime that the
+            reconstruction reads, and at the end if the reconstruction ended without
+            a prime, at `max_primes` (default: None). `info` is a dict with the work
+            of the call so far, keyed as with `return_stats`, and with the keys
+            `prime` (the prime that was read, or None), `finished` (a list of
+            `(index, result)` pairs, here `(0, result)` once the number is known,
+            with the ReconstructionError of a failure, not raised), `done` (1 once
+            the number is known, else 0) and `outputs` (1). A truthy return value
+            stops the reconstruction, which then raises ReconstructionError unless
+            the number is known. An exception raised by `progress` stops it as well,
+            and is re-raised unchanged. A `progress` that returns a falsy value
+            changes neither the result nor the calls of the black box.
+        return_stats: bool
+            Also return the statistics of the call (default: False).
+
+        Returns
+        -------
+        Expression | tuple[Expression, dict[str, int | list[int] | list[str]]]
+            The number, as an Expression.
+            With `return_stats=True`, a tuple of the number and a dict with the work
+            of the call, keyed as for `RationalPolynomial.reconstruct`: `probes` (the
+            calls of the black box), `primes` and `used_primes` (the primes at which
+            it was called), `unusable_primes` (those at which it raised
+            UnusablePrime), `poles` (the calls that returned None),
+            `successful_images` (the values combined into a candidate) and
+            `unused_probes` (with `n_cores` above 1, the calls at primes that the
+            reconstruction did not read, included in `probes`). The counters of the
+            interpolation of functions are zero.
+
+        Raises
+        ------
+        ValueError
+            If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+            unknown `lookahead`.
+        ReconstructionError
+            If the reconstruction fails: the black box returned None at 4 primes in
+            a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
+            reached (all with `kind` "prime_limit"), `max_time` is exceeded
+            ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+            the work of the call.
+        TypeError
+            If the black box is not callable or returns something else than an int
+            or None.
+        Exception
+            Any exception raised by the black box or by `progress`, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+        >>> r = Expression.reconstruct_number(black_box)
+        >>> r == E('22/7-1/3')
+        True
+        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+        >>> stats['probes']  # a value and its check
+        2
+        """
+
+    @overload
+    @classmethod
+    def reconstruct_numbers(
+        _cls,
+        black_box: Callable[[int], Sequence[int | None] | None],
+        *,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        n_cores: int = 1,
+        lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
+        return_stats: Literal[False] = False,
+    ) -> list[Expression | ReconstructionError]:
+        """
+        Reconstruct several rational numbers from their values modulo primes, given by
+        one black box that computes them all.
+
+        `black_box(prime)` returns a list with each number modulo `prime`, each an int
+        or None as for `reconstruct_number`, or None where no number has a value. The
+        first list sets the count of the numbers, and every later list must have the
+        same length. Where the black box cannot compute the numbers modulo `prime` at
+        all, it raises `UnusablePrime`, and the reconstruction moves on to the next
+        prime.
+
+        The numbers share the calls of the black box: it is called once per prime,
+        until every number is known, so the call costs the calls of its costliest
+        number. Each number gets the result that `reconstruct_number` would give it
+        alone, unless a limit of the whole call intervenes, and its work alone in
+        `output_stats`. A number that fails does not stop the others: its entry of
+        the result is the ReconstructionError of its failure, which is not raised.
+
+        The black box is called once per prime, at the consecutive primes above
+        2^61, in increasing order, and never at an earlier prime again, so it can
+        prepare its data for one prime at a time. Each value checks the candidate of
+        the earlier primes, which is the result when it agrees; otherwise the value
+        joins the Chinese remaindering of the earlier values, and rational number
+        reconstruction gives the next candidate. So a number costs two calls when it
+        is small, and about one more per 61 bits of `|numerator| * denominator`. The
+        values at all primes must be the reductions of the same rationals: otherwise
+        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
+        must end.
+
+        The primes are the same in every call, so the same black box gives the same
+        calls and the same result. A wrong result needs a spurious candidate, and then
+        a prime of the check that divides the numerator of its difference with the
+        number, which is very unlikely; another call would repeat it, so check a
+        result independently, where needed, against the black box at a prime below
+        2^61.
+
+        With `n_cores=1`, the black box is called on this thread, one call at a time.
+        An exception other than `UnusablePrime` raised by the black box stops the
+        reconstruction and is re-raised unchanged, and the black box is not called
+        again; a return value of another type raises TypeError in the same way.
+        Ctrl-C interrupts the reconstruction between two calls.
+
+        With `n_cores` above 1, the black box is called at up to `n_cores` primes at
+        once, each call on a worker thread of the reconstruction, so it must be
+        thread safe. The calls overlap where the black box releases the GIL: while it
+        waits for a process pool, while it runs Symbolica code that releases the GIL,
+        or on a free-threaded build of Python. With a process pool, the function of
+        the workers must be at the top level of a module, so that it can be pickled:
+
+            from concurrent.futures import ProcessPoolExecutor
+
+            def f(prime):
+                ...  # the list of the numbers modulo prime, as without n_cores
+
+            if __name__ == "__main__":
+                with ProcessPoolExecutor(8) as pool:
+                    r = Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)
+
+        `lookahead` decides at which primes the black box is called before the
+        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
+        changes the result or the error; the calls follow from them, and not from the
+        timing of the threads. An exception raised by the black box ends the call as
+        on one core, also at a prime that the reconstruction would not have read; the
+        calls that run at that moment finish first, and the black box is not called
+        again. Ctrl-C interrupts the reconstruction once the call that it waits for
+        has returned. Worker processes that run only Python code or other programs
+        need no license; workers that call Symbolica themselves need one, since
+        without a license Symbolica runs on one thread per user, across all
+        processes, and `n_cores` is then capped at 1.
+
+        Parameters
+        ----------
+        black_box: Callable[[int], Sequence[int | None] | None]
+            Computes every number modulo a prime, see above.
+        max_primes: int | None
+            The largest number of primes, and so of calls of the black box, also with
+            `n_cores` above 1 (default: no limit). At least 2: one value and one
+            check.
+        max_time: float | None
+            A time limit in seconds for the whole call (default: none). It is checked
+            between the calls of the black box, so a long call can overrun it.
+        n_cores: int
+            The largest number of primes at which the black box is called at once
+            (default: 1), capped by the threads that the license allows. See above.
+        lookahead: str
+            At which primes the black box is called before the reconstruction reads
+            them, with `n_cores` above 1 (default: "certain"). For a call that reads
+            `J` primes: "certain" calls it at windows of `n_cores` primes, the next
+            window once the reconstruction reads its first prime, which makes
+            `n_cores * ceil(J / n_cores)` calls; "speculative", before the
+            reconstruction reads a prime, also at the `n_cores - 1` primes after it,
+            so that a slow call holds back no other, which makes `J + n_cores - 1`
+            calls; "none" only at the prime that the reconstruction reads, one call
+            at a time, `J` calls.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` on this thread after each prime that the
+            reconstruction reads, and at the end if numbers ended without a prime, at
+            `max_primes` (default: None). `info` is a dict with the work of the call
+            so far, keyed as with `return_stats` (without `output_stats`), and with
+            the keys `prime` (the prime that was read, or None), `finished` (a list
+            of `(index, result)` pairs of the numbers that have finished since the
+            previous call, with the entry that the returned list will have for
+            each), `done` (the count of the numbers that have finished) and
+            `outputs` (the count of the numbers, or None before the black box has
+            returned a list). So the numbers can be used before the others have
+            finished. A truthy return value stops the reconstruction: the numbers
+            that have finished keep their results, and the others get a
+            ReconstructionError. An exception raised by `progress` stops it as well,
+            and is re-raised unchanged. A `progress` that returns a falsy value
+            changes neither the results nor the calls of the black box.
+        return_stats: bool
+            Also return the statistics of the call and of each number (default:
+            False).
+
+        Returns
+        -------
+        list[Expression | ReconstructionError] | tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]
+            A list with an entry per number, in the order of the lists of the black
+            box: the number, as an Expression, or the ReconstructionError of its
+            failure.
+            With `return_stats=True`, a tuple of the list and a dict with the work of
+            the call, keyed as for `reconstruct_number`, and with the key
+            `output_stats`: a list with a dict per number, of the same form, with the
+            work of that number alone.
+
+        Raises
+        ------
+        ValueError
+            If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+            unknown `lookahead`. Also if the black box returns lists of different
+            lengths.
+        ReconstructionError
+            If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+            returns a list of values; the error is then that of the first number.
+            Its `stats` holds the work of the call.
+        TypeError
+            If the black box is not callable or returns something else than a list
+            of ints or None, or None.
+        Exception
+            Any exception raised by the black box or by `progress`, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     third = pow(3, -1, prime)
+        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+        >>> a, b, c = Expression.reconstruct_numbers(black_box)
+        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+        True
+        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
+        ([2, 2, 4], 4)
+        """
+
+    @overload
+    @classmethod
+    def reconstruct_numbers(
+        _cls,
+        black_box: Callable[[int], Sequence[int | None] | None],
+        *,
+        max_primes: int | None = None,
+        max_time: float | None = None,
+        n_cores: int = 1,
+        lookahead: Literal["none", "certain", "speculative"] = "certain",
+        progress: Callable[[dict[str, Any]], Any] | None = None,
+        return_stats: Literal[True],
+    ) -> tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
+        """
+        Reconstruct several rational numbers from their values modulo primes, given by
+        one black box that computes them all.
+
+        `black_box(prime)` returns a list with each number modulo `prime`, each an int
+        or None as for `reconstruct_number`, or None where no number has a value. The
+        first list sets the count of the numbers, and every later list must have the
+        same length. Where the black box cannot compute the numbers modulo `prime` at
+        all, it raises `UnusablePrime`, and the reconstruction moves on to the next
+        prime.
+
+        The numbers share the calls of the black box: it is called once per prime,
+        until every number is known, so the call costs the calls of its costliest
+        number. Each number gets the result that `reconstruct_number` would give it
+        alone, unless a limit of the whole call intervenes, and its work alone in
+        `output_stats`. A number that fails does not stop the others: its entry of
+        the result is the ReconstructionError of its failure, which is not raised.
+
+        The black box is called once per prime, at the consecutive primes above
+        2^61, in increasing order, and never at an earlier prime again, so it can
+        prepare its data for one prime at a time. Each value checks the candidate of
+        the earlier primes, which is the result when it agrees; otherwise the value
+        joins the Chinese remaindering of the earlier values, and rational number
+        reconstruction gives the next candidate. So a number costs two calls when it
+        is small, and about one more per 61 bits of `|numerator| * denominator`. The
+        values at all primes must be the reductions of the same rationals: otherwise
+        no candidate ever agrees, so set `max_primes` or `max_time` for a call that
+        must end.
+
+        The primes are the same in every call, so the same black box gives the same
+        calls and the same result. A wrong result needs a spurious candidate, and then
+        a prime of the check that divides the numerator of its difference with the
+        number, which is very unlikely; another call would repeat it, so check a
+        result independently, where needed, against the black box at a prime below
+        2^61.
+
+        With `n_cores=1`, the black box is called on this thread, one call at a time.
+        An exception other than `UnusablePrime` raised by the black box stops the
+        reconstruction and is re-raised unchanged, and the black box is not called
+        again; a return value of another type raises TypeError in the same way.
+        Ctrl-C interrupts the reconstruction between two calls.
+
+        With `n_cores` above 1, the black box is called at up to `n_cores` primes at
+        once, each call on a worker thread of the reconstruction, so it must be
+        thread safe. The calls overlap where the black box releases the GIL: while it
+        waits for a process pool, while it runs Symbolica code that releases the GIL,
+        or on a free-threaded build of Python. With a process pool, the function of
+        the workers must be at the top level of a module, so that it can be pickled:
+
+            from concurrent.futures import ProcessPoolExecutor
+
+            def f(prime):
+                ...  # the list of the numbers modulo prime, as without n_cores
+
+            if __name__ == "__main__":
+                with ProcessPoolExecutor(8) as pool:
+                    r = Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)
+
+        `lookahead` decides at which primes the black box is called before the
+        reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
+        changes the result or the error; the calls follow from them, and not from the
+        timing of the threads. An exception raised by the black box ends the call as
+        on one core, also at a prime that the reconstruction would not have read; the
+        calls that run at that moment finish first, and the black box is not called
+        again. Ctrl-C interrupts the reconstruction once the call that it waits for
+        has returned. Worker processes that run only Python code or other programs
+        need no license; workers that call Symbolica themselves need one, since
+        without a license Symbolica runs on one thread per user, across all
+        processes, and `n_cores` is then capped at 1.
+
+        Parameters
+        ----------
+        black_box: Callable[[int], Sequence[int | None] | None]
+            Computes every number modulo a prime, see above.
+        max_primes: int | None
+            The largest number of primes, and so of calls of the black box, also with
+            `n_cores` above 1 (default: no limit). At least 2: one value and one
+            check.
+        max_time: float | None
+            A time limit in seconds for the whole call (default: none). It is checked
+            between the calls of the black box, so a long call can overrun it.
+        n_cores: int
+            The largest number of primes at which the black box is called at once
+            (default: 1), capped by the threads that the license allows. See above.
+        lookahead: str
+            At which primes the black box is called before the reconstruction reads
+            them, with `n_cores` above 1 (default: "certain"). For a call that reads
+            `J` primes: "certain" calls it at windows of `n_cores` primes, the next
+            window once the reconstruction reads its first prime, which makes
+            `n_cores * ceil(J / n_cores)` calls; "speculative", before the
+            reconstruction reads a prime, also at the `n_cores - 1` primes after it,
+            so that a slow call holds back no other, which makes `J + n_cores - 1`
+            calls; "none" only at the prime that the reconstruction reads, one call
+            at a time, `J` calls.
+        progress: Callable[[dict[str, Any]], Any] | None
+            Called as `progress(info)` on this thread after each prime that the
+            reconstruction reads, and at the end if numbers ended without a prime, at
+            `max_primes` (default: None). `info` is a dict with the work of the call
+            so far, keyed as with `return_stats` (without `output_stats`), and with
+            the keys `prime` (the prime that was read, or None), `finished` (a list
+            of `(index, result)` pairs of the numbers that have finished since the
+            previous call, with the entry that the returned list will have for
+            each), `done` (the count of the numbers that have finished) and
+            `outputs` (the count of the numbers, or None before the black box has
+            returned a list). So the numbers can be used before the others have
+            finished. A truthy return value stops the reconstruction: the numbers
+            that have finished keep their results, and the others get a
+            ReconstructionError. An exception raised by `progress` stops it as well,
+            and is re-raised unchanged. A `progress` that returns a falsy value
+            changes neither the results nor the calls of the black box.
+        return_stats: bool
+            Also return the statistics of the call and of each number (default:
+            False).
+
+        Returns
+        -------
+        list[Expression | ReconstructionError] | tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]
+            A list with an entry per number, in the order of the lists of the black
+            box: the number, as an Expression, or the ReconstructionError of its
+            failure.
+            With `return_stats=True`, a tuple of the list and a dict with the work of
+            the call, keyed as for `reconstruct_number`, and with the key
+            `output_stats`: a list with a dict per number, of the same form, with the
+            work of that number alone.
+
+        Raises
+        ------
+        ValueError
+            If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+            unknown `lookahead`. Also if the black box returns lists of different
+            lengths.
+        ReconstructionError
+            If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+            returns a list of values; the error is then that of the first number.
+            Its `stats` holds the work of the call.
+        TypeError
+            If the black box is not callable or returns something else than a list
+            of ints or None, or None.
+        Exception
+            Any exception raised by the black box or by `progress`, unchanged.
+
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     third = pow(3, -1, prime)
+        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+        >>> a, b, c = Expression.reconstruct_numbers(black_box)
+        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+        True
+        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
+        ([2, 2, 4], 4)
         """
 
     @classmethod
@@ -9356,6 +10056,8 @@ class Polynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the primes run out, the function is not a polynomial,
             or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -9668,6 +10370,8 @@ class Polynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the primes run out, the function is not a polynomial,
             or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -9949,6 +10653,8 @@ class Polynomial:
         ReconstructionError
             If `max_time` is exceeded, or the black box never returns a list of
             values; the error is then that of the first polynomial.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -10230,6 +10936,8 @@ class Polynomial:
         ReconstructionError
             If `max_time` is exceeded, or the black box never returns a list of
             values; the error is then that of the first polynomial.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -12113,6 +12821,8 @@ class FiniteFieldPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the function is not a polynomial,
             the black box raises UnusablePrime, or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -12429,6 +13139,8 @@ class FiniteFieldPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the function is not a polynomial,
             the black box raises UnusablePrime, or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -12710,6 +13422,8 @@ class FiniteFieldPolynomial:
             If the black box raises UnusablePrime, `max_time` is exceeded, or the
             black box never returns a list of values; the error is then that of the
             first polynomial.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -12991,6 +13705,8 @@ class FiniteFieldPolynomial:
             If the black box raises UnusablePrime, `max_time` is exceeded, or the
             black box never returns a list of values; the error is then that of the
             first polynomial.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -13660,6 +14376,8 @@ class RationalPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the primes run out,
             or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -13990,6 +14708,8 @@ class RationalPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values, the primes run out,
             or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -14294,6 +15014,8 @@ class RationalPolynomial:
         ReconstructionError
             If `max_time` is exceeded, or the black box never returns a list of
             values; the error is then that of the first function.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -14600,6 +15322,8 @@ class RationalPolynomial:
         ReconstructionError
             If `max_time` is exceeded, or the black box never returns a list of
             values; the error is then that of the first function.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -15305,6 +16029,8 @@ class FiniteFieldRationalPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values,
             the black box raises UnusablePrime, or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -15631,6 +16357,8 @@ class FiniteFieldRationalPolynomial:
             If the reconstruction fails: no candidate verifies up to the largest
             degree bound, the black box gives no values,
             the black box raises UnusablePrime, or a limit of the settings is reached.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
@@ -15927,6 +16655,8 @@ class FiniteFieldRationalPolynomial:
             If the black box raises UnusablePrime, `max_time` is exceeded, or the
             black box never returns a list of values; the error is then that of the
             first function.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
@@ -16225,6 +16955,8 @@ class FiniteFieldRationalPolynomial:
             If the black box raises UnusablePrime, `max_time` is exceeded, or the
             black box never returns a list of values; the error is then that of the
             first function.
+            Its `kind` says why, and its `stats` holds the work of the call (see
+            ReconstructionError).
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).

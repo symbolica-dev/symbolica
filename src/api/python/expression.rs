@@ -4100,6 +4100,74 @@ impl PythonExpression {
         Ok(detach(py, || Atom::product(&factors)).into())
     }
 
+    #[doc = reconstruction::number_reconstruct_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_number(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings =
+            reconstruction::Settings::number(max_primes, max_time, n_cores, lookahead, progress);
+        let (number, stats) = reconstruction::reconstruct::<Rational>(
+            py,
+            &Q,
+            &black_box,
+            vec![],
+            settings,
+            |py, number| PythonExpression::from(Atom::num(number)).into_py_any(py),
+        )?;
+        reconstruction::output(
+            py,
+            PythonExpression::from(Atom::num(number)),
+            &stats,
+            return_stats,
+        )
+    }
+
+    #[doc = reconstruction::number_reconstruct_multiple_doc!()]
+    #[gen_stub(skip)]
+    #[classmethod]
+    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, return_stats = false))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconstruct_numbers(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        black_box: Bound<'_, PyAny>,
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+        return_stats: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let settings =
+            reconstruction::Settings::number(max_primes, max_time, n_cores, lookahead, progress);
+        let results = reconstruction::reconstruct_multiple::<Rational>(
+            py,
+            &Q,
+            &black_box,
+            vec![],
+            settings,
+            |py, number| PythonExpression::from(Atom::num(number)).into_py_any(py),
+        )?;
+        reconstruction::multiple_output(
+            py,
+            results,
+            |number| PythonExpression::from(Atom::num(number)),
+            return_stats,
+        )
+    }
+
     /// Euler's number `e`, approximately `2.7182`.
     #[classattr]
     #[pyo3(name = "E")]

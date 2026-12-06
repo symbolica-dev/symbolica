@@ -1,6 +1,7 @@
 //! Shared code of the `reconstruct` and `reconstruct_multiple` class methods
-//! of the polynomial classes: the black-box wrappers, the settings, the
-//! statistics and the errors. The reconstruction itself is
+//! of the polynomial classes, and of `Expression.reconstruct_number` and
+//! `Expression.reconstruct_numbers`: the black-box wrappers, the settings,
+//! the statistics and the errors. The reconstruction itself is
 //! [`crate::poly::reconstruction`].
 //!
 //! A per-point black box is called one call at a time, on this thread,
@@ -9,6 +10,13 @@
 //! (`batch=True`) is called through [`BlackBox::batched`]: the reconstruction runs
 //! without the GIL and takes it again for each batch, so that other Python
 //! threads, such as those that feed a process pool, run in the meantime.
+//!
+//! The black box of a number is the exception: it is called once per prime,
+//! with the whole computation at that prime, so with `n_cores` above one it
+//! is called at several primes at once, from the worker threads of the
+//! reconstruction (see `prime_window.rs`). The calls then overlap wherever
+//! the black box releases the GIL, for example while it waits for a process
+//! pool, or on a free-threaded interpreter.
 
 use std::{
     collections::BTreeMap,
@@ -36,8 +44,35 @@ pub mod errors {
         symbolica,
         ReconstructionError,
         pyo3::exceptions::PyRuntimeError,
-        "A rational-function or polynomial reconstruction failed or reached a limit."
+        "A reconstruction of a rational function, a polynomial or a number failed or \
+         reached a limit.\n\n\
+         Every ReconstructionError that Symbolica raises, or returns as an entry of the list \
+         of `reconstruct_multiple`, `reconstruct_numbers` or of the `finished` entries of \
+         `progress`, has two attributes:\n\n\
+         - `kind`: the reason, a str that names the variant of the Rust \
+         `ReconstructionError`: \"probe_limit\", \"attempt_limit\", \"time_limit\", \
+         \"prime_limit\", \"degree_limit\", \"no_values\", \"not_a_polynomial\", \
+         \"stopped\" (by `progress`) or \"unusable_prime\" (over a finite field).\n\
+         - `stats`: for a raised error, the work of the call until it failed, as a dict \
+         in the form that `return_stats=True` returns, also without `return_stats`; None for \
+         the entries of a list, whose work is in `output_stats`.\n\n\
+         Invalid settings raise ValueError instead, and an exception raised by the black box \
+         or by `progress` is re-raised unchanged."
     );
+
+    /// The ReconstructionError class, with the attributes `kind` and `stats`
+    /// that every instance raised or returned by Symbolica sets, None for an
+    /// instance created otherwise.
+    pub fn reconstruction_error_type(
+        py: pyo3::Python<'_>,
+    ) -> pyo3::PyResult<pyo3::Bound<'_, pyo3::types::PyType>> {
+        use pyo3::types::PyAnyMethods;
+        let class = py.get_type::<ReconstructionError>();
+        class.setattr("kind", py.None())?;
+        class.setattr("stats", py.None())?;
+        Ok(class)
+    }
+
     create_exception!(
         symbolica,
         UnusablePrime,
@@ -159,7 +194,9 @@ fn bounded<T: TryFrom<i64>>(name: &str, value: i64, max: u64) -> PyResult<T> {
 }
 
 /// The keyword arguments of the `reconstruct` and `reconstruct_multiple`
-/// class methods. `None` keeps the default of [`Reconstructor`].
+/// class methods, and those of `Expression.reconstruct_number` and
+/// `Expression.reconstruct_numbers` (see [`Settings::number`]). `None` keeps
+/// the default of [`Reconstructor`].
 pub struct Settings {
     pub method: String,
     pub seed: Option<u64>,
@@ -190,6 +227,45 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The settings of `Expression.reconstruct_number` and
+    /// `Expression.reconstruct_numbers`: the defaults of the functions for
+    /// the settings that a number ignores (see
+    /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    pub fn number(
+        max_primes: Option<i64>,
+        max_time: Option<f64>,
+        n_cores: i64,
+        lookahead: &str,
+        progress: Option<Py<PyAny>>,
+    ) -> Self {
+        Self {
+            method: "automatic".to_owned(),
+            seed: None,
+            verification_points: 3,
+            initial_degree_bound: None,
+            max_degree: None,
+            bma_degree_bounds: None,
+            max_probes: None,
+            max_attempts: None,
+            max_primes,
+            max_time,
+            degree_race: false,
+            denominator_hints: None,
+            output_denominator_hints: None,
+            batch: false,
+            n_cores,
+            lookahead: lookahead.to_owned(),
+            progress,
+            replay: None,
+        }
+    }
+
+    /// Whether the black box of a number is called on the worker threads of
+    /// the reconstruction, at several primes at once.
+    fn threaded<T: ReconstructionOutput>(&self) -> bool {
+        T::NUMBER && !self.batch && self.n_cores > 1
+    }
+
     /// Whether a batch black box receives the number of points that it must
     /// answer and may leave out the rest (`lookahead="speculative"`).
     fn speculative(&self) -> bool {
@@ -228,15 +304,15 @@ impl Settings {
         variables: Vec<PythonExpression>,
     ) -> PyResult<Reconstructor<T>> {
         if !black_box.is_callable() {
-            return Err(exceptions::PyTypeError::new_err(
-                if self.batch && self.speculative() {
-                    "black_box must be callable as black_box(prime, points, required)"
-                } else if self.batch {
-                    "black_box must be callable as black_box(prime, points)"
-                } else {
-                    "black_box must be callable as black_box(prime, point)"
-                },
-            ));
+            return Err(exceptions::PyTypeError::new_err(if T::NUMBER {
+                "black_box must be callable as black_box(prime)"
+            } else if self.batch && self.speculative() {
+                "black_box must be callable as black_box(prime, points, required)"
+            } else if self.batch {
+                "black_box must be callable as black_box(prime, points)"
+            } else {
+                "black_box must be callable as black_box(prime, point)"
+            }));
         }
         let variables = variables
             .into_iter()
@@ -248,14 +324,16 @@ impl Settings {
             .collect::<PyResult<Vec<PolyVariable>>>()?;
         // A per-point black box runs on this thread, one call at a time,
         // since every call needs the interpreter; asking for more cores
-        // without batches is a mistake, not a request to ignore.
+        // without batches is a mistake, not a request to ignore. The black
+        // box of a number is called once per prime, at several primes at
+        // once on several cores (see the module documentation).
         if self.n_cores < 1 {
             return Err(exceptions::PyValueError::new_err(format!(
                 "n_cores must be a positive integer, not {}",
                 self.n_cores
             )));
         }
-        if self.n_cores > 1 && !self.batch {
+        if self.n_cores > 1 && !self.batch && !T::NUMBER {
             return Err(exceptions::PyValueError::new_err(
                 "n_cores above 1 needs batch=True: a per-point black box is called one call at \
                  a time, on this thread; with batch=True it receives batches of points, which \
@@ -481,20 +559,30 @@ fn replay_samples(replay: &Bound<'_, PyAny>, multiple: bool) -> PyResult<Vec<Rep
         .collect()
 }
 
+/// The reading of the answer of a black box at one point.
+type Read<V> = fn(&Bound<'_, PyAny>, &Zp64) -> PyResult<OracleValue<V>>;
+
 /// Call a per-point black box at `point` modulo the prime of `field`, and
-/// read its answer with `read`. `UnusablePrime` raised by the black box
-/// declares the prime unusable.
+/// read its answer with `read`. The black box of a `number` is called with
+/// the prime alone. `UnusablePrime` raised by the black box declares the
+/// prime unusable.
 fn evaluate<V>(
     py: Python<'_>,
     black_box: &Bound<'_, PyAny>,
+    number: bool,
     field: &Zp64,
     point: &[Element],
-    read: fn(&Bound<'_, PyAny>, &Zp64) -> PyResult<OracleValue<V>>,
+    read: Read<V>,
 ) -> PyResult<OracleValue<V>> {
     py.check_signals()?;
     let prime = field.get_prime();
-    let point: Vec<u64> = point.iter().map(|c| field.from_element(c)).collect();
-    match black_box.call1((prime, point)) {
+    let value = if number {
+        black_box.call1((prime,))
+    } else {
+        let point: Vec<u64> = point.iter().map(|c| field.from_element(c)).collect();
+        black_box.call1((prime, point))
+    };
+    match value {
         Ok(value) => read(&value, field),
         Err(error) if error.is_instance_of::<errors::UnusablePrime>(py) => {
             Ok(OracleValue::UnusablePrime)
@@ -581,24 +669,98 @@ fn fail_batch<V>(py: Python<'_>, error: &PyErr, batch: &Batch<'_>) -> Vec<PyResu
     (0..batch.len()).map(|_| Err(error.clone_ref(py))).collect()
 }
 
-/// The Python exception of a failed reconstruction, with `oracle` that of an
-/// error of the black box.
-fn into_py_error<E>(error: ReconstructionError<E>, oracle: impl FnOnce(E) -> PyErr) -> PyErr {
+/// The first exception of the black box of a number on several threads.
+type Failure = Mutex<Option<PyErr>>;
+
+/// The oracle of the black box of a number on the worker threads of the
+/// reconstruction, which calls it with the GIL and reads its answers with
+/// `read`. As for batches, the first exception sticks in `failure`: every
+/// later call fails with it, without a call of the black box, and the caller
+/// raises it when the reconstruction returns, also when the reconstruction
+/// did not read the prime at which the black box raised it.
+fn number_oracle<'a, V: 'a>(
+    black_box: &'a Py<PyAny>,
+    failure: &'a Failure,
+    read: Read<V>,
+) -> impl FnMut(&Zp64, &[Element]) -> PyResult<OracleValue<V>> + Clone + Send + 'a {
+    move |field: &Zp64, point: &[Element]| {
+        Python::attach(|py| {
+            let lock = || failure.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(error) = &*lock() {
+                return Err(error.clone_ref(py));
+            }
+            let value = evaluate(py, black_box.bind(py), true, field, point, read);
+            if let Err(error) = &value {
+                lock().get_or_insert_with(|| error.clone_ref(py));
+            }
+            value
+        })
+    }
+}
+
+/// The exception kept in `failure`, if any.
+fn take_failure(failure: Failure) -> Option<PyErr> {
+    failure.into_inner().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `kind` of the ReconstructionError of `error`: the name of its variant
+/// in snake case.
+fn error_kind<E>(error: &ReconstructionError<E>) -> &'static str {
     match error {
-        ReconstructionError::Oracle(error) => oracle(error),
+        ReconstructionError::Oracle(_) => "oracle",
+        ReconstructionError::InvalidSettings(_) => "invalid_settings",
+        ReconstructionError::UnsupportedField(_) => "unsupported_field",
+        ReconstructionError::ProbeLimit => "probe_limit",
+        ReconstructionError::AttemptLimit => "attempt_limit",
+        ReconstructionError::TimeLimit => "time_limit",
+        ReconstructionError::Stopped => "stopped",
+        ReconstructionError::PrimeLimit => "prime_limit",
+        ReconstructionError::DegreeLimit => "degree_limit",
+        ReconstructionError::NoValues => "no_values",
+        ReconstructionError::NotAPolynomial => "not_a_polynomial",
+        ReconstructionError::OutputCount { .. } => "output_count",
+        ReconstructionError::UnusablePrime => "unusable_prime",
+        ReconstructionError::BatchValues { .. } => "batch_values",
+    }
+}
+
+/// The Python exception of a failed reconstruction, with `oracle` that of an
+/// error of the black box. A ReconstructionError gets the attributes `kind`
+/// and `stats`, the statistics of a call that raises it, or None for an
+/// error that is an entry of a list.
+fn into_py_error<E>(
+    py: Python<'_>,
+    error: ReconstructionError<E>,
+    stats: Option<Bound<'_, PyDict>>,
+    oracle: impl FnOnce(E) -> PyErr,
+) -> PyErr {
+    let kind = error_kind(&error);
+    let message = match error {
+        ReconstructionError::Oracle(error) => return oracle(error),
         ReconstructionError::InvalidSettings(_)
         | ReconstructionError::UnsupportedField(_)
         | ReconstructionError::BatchValues { .. } => {
-            exceptions::PyValueError::new_err(error.to_string())
+            return exceptions::PyValueError::new_err(error.to_string());
         }
-        ReconstructionError::OutputCount { expected, found } => exceptions::PyValueError::new_err(
-            format!("the black box returned {found} values where it returned {expected} before"),
-        ),
-        ReconstructionError::UnusablePrime => errors::ReconstructionError::new_err(
-            "the black box raised UnusablePrime, but a reconstruction over a finite field \
-             has no other prime",
-        ),
-        _ => errors::ReconstructionError::new_err(error.to_string()),
+        ReconstructionError::OutputCount { expected, found } => {
+            return exceptions::PyValueError::new_err(format!(
+                "the black box returned {found} values where it returned {expected} before"
+            ));
+        }
+        ReconstructionError::UnusablePrime => "the black box raised UnusablePrime, but a \
+                                               reconstruction over a finite field has no \
+                                               other prime"
+            .to_owned(),
+        error => error.to_string(),
+    };
+    let exception = errors::ReconstructionError::new_err(message);
+    let value = exception.value(py);
+    match value
+        .setattr(intern!(py, "kind"), kind)
+        .and_then(|()| value.setattr(intern!(py, "stats"), stats))
+    {
+        Ok(()) => exception,
+        Err(error) => error,
     }
 }
 
@@ -608,7 +770,8 @@ fn into_py_error<E>(error: ReconstructionError<E>, oracle: impl FnOnce(E) -> PyE
 /// # Errors
 ///
 /// The Python exception of invalid settings, of a failed reconstruction (see
-/// `into_py_error`), or that the black box raised.
+/// `into_py_error`), with the statistics of the call, or that the black box
+/// raised.
 pub fn reconstruct<T>(
     py: Python<'_>,
     ring: &T::Ring,
@@ -623,12 +786,14 @@ where
 {
     let batch = settings.batch;
     let speculative = settings.speculative();
+    let threaded = settings.threaded::<T>();
     let progress = settings.take_progress(py)?;
     let replay = settings.take_replay(py, false)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
-    let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
+    let (mut reconstructor, progress_error) =
+        with_progress(reconstructor, progress, wrap, threaded);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -650,18 +815,34 @@ where
             return Err(error);
         }
         result
+    } else if threaded {
+        let black_box = black_box.clone().unbind();
+        let failure = Failure::default();
+        let result = detach(py, || {
+            reconstructor.reconstruct(number_oracle(&black_box, &failure, function_value))
+        });
+        if let Some(error) = take_error(&progress_error).or(take_failure(failure)) {
+            return Err(error);
+        }
+        result
     } else {
         reconstructor.reconstruct_serial(|field, point| {
-            evaluate(py, black_box, field, point, function_value)
+            evaluate(py, black_box, T::NUMBER, field, point, function_value)
         })
     };
     if let Some(error) = take_error(&progress_error) {
         return Err(error);
     }
     let stats = reconstructor.stats().clone();
-    result
-        .map(|r| (r, stats))
-        .map_err(|error| into_py_error(error, |error| error))
+    match result {
+        Ok(result) => Ok((result, stats)),
+        Err(error) => Err(into_py_error(
+            py,
+            error,
+            Some(stats_dict(py, &stats)?),
+            |error| error,
+        )),
+    }
 }
 
 /// The results of `reconstruct_multiple`, one per function, with the
@@ -677,8 +858,9 @@ pub type Multiple<T> = (
 ///
 /// # Errors
 ///
-/// As [`reconstruct`], for the errors that end the whole call; the failure of
-/// one function is its entry of the results.
+/// As [`reconstruct`], for the errors that end the whole call, with the
+/// statistics of the call and of each function; the failure of one function
+/// is its entry of the results.
 pub fn reconstruct_multiple<T>(
     py: Python<'_>,
     ring: &T::Ring,
@@ -693,12 +875,14 @@ where
 {
     let batch = settings.batch;
     let speculative = settings.speculative();
+    let threaded = settings.threaded::<T>();
     let progress = settings.take_progress(py)?;
     let replay = settings.take_replay(py, true)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
-    let (mut reconstructor, progress_error) = with_progress(reconstructor, progress, wrap);
+    let (mut reconstructor, progress_error) =
+        with_progress(reconstructor, progress, wrap, threaded);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -720,20 +904,35 @@ where
             return Err(error);
         }
         result
+    } else if threaded {
+        let black_box = black_box.clone().unbind();
+        let failure = Failure::default();
+        let result = detach(py, || {
+            reconstructor.reconstruct_multiple(number_oracle(&black_box, &failure, function_values))
+        });
+        if let Some(error) = take_error(&progress_error).or(take_failure(failure)) {
+            return Err(error);
+        }
+        result
     } else {
         reconstructor.reconstruct_multiple_serial(|field, point| {
-            evaluate(py, black_box, field, point, function_values)
+            evaluate(py, black_box, T::NUMBER, field, point, function_values)
         })
     };
     if let Some(error) = take_error(&progress_error) {
         return Err(error);
     }
-    let results = result.map_err(|error| into_py_error(error, |error| error))?;
-    Ok((
-        results,
-        reconstructor.stats().clone(),
-        reconstructor.output_stats().to_vec(),
-    ))
+    let stats = reconstructor.stats().clone();
+    let output_stats = reconstructor.output_stats().to_vec();
+    match result {
+        Ok(results) => Ok((results, stats, output_stats)),
+        Err(error) => Err(into_py_error(
+            py,
+            error,
+            Some(multiple_stats_dict(py, &stats, &output_stats)?),
+            |error| error,
+        )),
+    }
 }
 
 /// The conversion of a result to its Python class.
@@ -756,24 +955,38 @@ fn take_error(error: &ProgressError) -> Option<PyErr> {
 /// well, and is kept in the slot, for the caller to raise when the call
 /// returns. The callable runs with the GIL, which the batched path takes
 /// again for it.
+///
+/// With `check_signals`, the callback also stops the call for a signal,
+/// such as the KeyboardInterrupt of Ctrl-C, which it keeps in the slot: the
+/// black box of a number on several threads is not called on this thread,
+/// which alone handles signals, so the check runs after each prime instead.
 fn with_progress<T>(
     reconstructor: Reconstructor<T>,
     progress: Option<Py<PyAny>>,
     wrap: Wrap<T>,
+    check_signals: bool,
 ) -> (Reconstructor<T>, ProgressError)
 where
     T: ReconstructionOutput + Clone + 'static,
 {
     let error = ProgressError::default();
-    let Some(progress) = progress else {
+    if progress.is_none() && !check_signals {
         return (reconstructor, error);
-    };
+    }
     let slot = error.clone();
     let reconstructor = reconstructor.on_progress(move |info: &Progress<'_, T>| {
         Python::attach(|py| {
-            let stop = progress_dict(py, info, wrap)
-                .and_then(|info| progress.bind(py).call1((info,)))
-                .and_then(|stop| stop.is_truthy());
+            let signals = if check_signals {
+                py.check_signals()
+            } else {
+                Ok(())
+            };
+            let stop = signals.and_then(|()| match &progress {
+                Some(progress) => progress_dict(py, info, wrap)
+                    .and_then(|info| progress.bind(py).call1((info,)))
+                    .and_then(|stop| stop.is_truthy()),
+                None => Ok(false),
+            });
             match stop {
                 Ok(false) => ControlFlow::Continue(()),
                 Ok(true) => ControlFlow::Break(()),
@@ -803,7 +1016,7 @@ fn progress_dict<'py, T: Clone>(
     for (index, result) in info.finished() {
         let result = match result {
             Ok(value) => wrap(py, value.clone())?,
-            Err(error) => into_py_error(error, |never| match never {})
+            Err(error) => into_py_error(py, error, None, |never| match never {})
                 .into_value(py)
                 .into_any(),
         };
@@ -887,6 +1100,22 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
     Ok(dict)
 }
 
+/// The statistics of a call of `reconstruct_multiple` as a dict, keyed as by
+/// [`stats_dict`], with those of each function under `output_stats`.
+fn multiple_stats_dict<'py>(
+    py: Python<'py>,
+    stats: &ReconstructionStats,
+    output_stats: &[ReconstructionStats],
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = stats_dict(py, stats)?;
+    let output_stats = output_stats
+        .iter()
+        .map(|stats| stats_dict(py, stats))
+        .collect::<PyResult<Vec<_>>>()?;
+    dict.set_item("output_stats", output_stats)?;
+    Ok(dict)
+}
+
 /// The result, or the result and the statistics when `return_stats` is set.
 pub fn output<'py, T: IntoPyObject<'py>>(
     py: Python<'py>,
@@ -916,17 +1145,12 @@ pub fn multiple_output<'py, T, W: IntoPyObject<'py>>(
         match result {
             Ok(value) => list.append(wrap(value))?,
             Err(error) => {
-                list.append(into_py_error(error, |never| match never {}).into_value(py))?
+                list.append(into_py_error(py, error, None, |never| match never {}).into_value(py))?
             }
         }
     }
     if return_stats {
-        let dict = stats_dict(py, &stats)?;
-        let output_stats = output_stats
-            .iter()
-            .map(|stats| stats_dict(py, stats))
-            .collect::<PyResult<Vec<_>>>()?;
-        dict.set_item("output_stats", output_stats)?;
+        let dict = multiple_stats_dict(py, &stats, &output_stats)?;
         (list, dict).into_py_any(py)
     } else {
         list.into_py_any(py)
@@ -1556,6 +1780,8 @@ ReconstructionError
     If the reconstruction fails: no candidate verifies up to the largest
     degree bound, the black box gives no values, the primes run out,
     or a limit of the settings is reached.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
@@ -1705,6 +1931,8 @@ ReconstructionError
     If the reconstruction fails: no candidate verifies up to the largest
     degree bound, the black box gives no values,
     the black box raises UnusablePrime, or a limit of the settings is reached.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
@@ -1837,6 +2065,8 @@ ReconstructionError
     If the reconstruction fails: no candidate verifies up to the largest
     degree bound, the black box gives no values, the primes run out, the function is not a polynomial,
     or a limit of the settings is reached.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
@@ -1970,6 +2200,8 @@ ReconstructionError
     If the reconstruction fails: no candidate verifies up to the largest
     degree bound, the black box gives no values, the function is not a polynomial,
     the black box raises UnusablePrime, or a limit of the settings is reached.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
@@ -2080,6 +2312,8 @@ ValueError
 ReconstructionError
     If `max_time` is exceeded, or the black box never returns a list of
     values; the error is then that of the first function.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
@@ -2198,6 +2432,8 @@ ReconstructionError
     If the black box raises UnusablePrime, `max_time` is exceeded, or the
     black box never returns a list of values; the error is then that of the
     first function.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
@@ -2298,6 +2534,8 @@ ValueError
 ReconstructionError
     If `max_time` is exceeded, or the black box never returns a list of
     values; the error is then that of the first polynomial.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
@@ -2395,6 +2633,8 @@ ReconstructionError
     If the black box raises UnusablePrime, `max_time` is exceeded, or the
     black box never returns a list of values; the error is then that of the
     first polynomial.
+    Its `kind` says why, and its `stats` holds the work of the call (see
+    ReconstructionError).
 TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
@@ -2416,6 +2656,346 @@ True"#
     };
 }
 pub(crate) use finite_field_polynomial_reconstruct_multiple_doc;
+
+// The paragraphs of the docstrings of `Expression.reconstruct_number` and
+// `Expression.reconstruct_numbers` on the primes and the calls of the black
+// box, with `$what` what the black box computes and `$call` the call of the
+// recipe.
+macro_rules! number_calls_doc {
+    ($what:literal, $call:literal) => {
+        concat!(
+            r#"The black box is called once per prime, at the consecutive primes above
+2^61, in increasing order, and never at an earlier prime again, so it can
+prepare its data for one prime at a time. Each value checks the candidate of
+the earlier primes, which is the result when it agrees; otherwise the value
+joins the Chinese remaindering of the earlier values, and rational number
+reconstruction gives the next candidate. So a number costs two calls when it
+is small, and about one more per 61 bits of `|numerator| * denominator`. The
+values at all primes must be the reductions of the same rationals: otherwise
+no candidate ever agrees, so set `max_primes` or `max_time` for a call that
+must end.
+
+The primes are the same in every call, so the same black box gives the same
+calls and the same result. A wrong result needs a spurious candidate, and then
+a prime of the check that divides the numerator of its difference with the
+number, which is very unlikely; another call would repeat it, so check a
+result independently, where needed, against the black box at a prime below
+2^61.
+
+With `n_cores=1`, the black box is called on this thread, one call at a time.
+An exception other than `UnusablePrime` raised by the black box stops the
+reconstruction and is re-raised unchanged, and the black box is not called
+again; a return value of another type raises TypeError in the same way.
+Ctrl-C interrupts the reconstruction between two calls.
+
+With `n_cores` above 1, the black box is called at up to `n_cores` primes at
+once, each call on a worker thread of the reconstruction, so it must be
+thread safe. The calls overlap where the black box releases the GIL: while it
+waits for a process pool, while it runs Symbolica code that releases the GIL,
+or on a free-threaded build of Python. With a process pool, the function of
+the workers must be at the top level of a module, so that it can be pickled:
+
+    from concurrent.futures import ProcessPoolExecutor
+
+    def f(prime):
+        ...  # "#,
+            $what,
+            r#" modulo prime, as without n_cores
+
+    if __name__ == "__main__":
+        with ProcessPoolExecutor(8) as pool:
+            r = "#,
+            $call,
+            r#"
+
+`lookahead` decides at which primes the black box is called before the
+reconstruction reads them (see below). Neither `n_cores` nor `lookahead`
+changes the result or the error; the calls follow from them, and not from the
+timing of the threads. An exception raised by the black box ends the call as
+on one core, also at a prime that the reconstruction would not have read; the
+calls that run at that moment finish first, and the black box is not called
+again. Ctrl-C interrupts the reconstruction once the call that it waits for
+has returned. Worker processes that run only Python code or other programs
+need no license; workers that call Symbolica themselves need one, since
+without a license Symbolica runs on one thread per user, across all
+processes, and `n_cores` is then capped at 1.
+"#
+        )
+    };
+}
+pub(crate) use number_calls_doc;
+
+// The keywords of `Expression.reconstruct_number` and
+// `Expression.reconstruct_numbers` that both share.
+macro_rules! number_keywords_doc {
+    () => {
+        r#"max_primes: int | None
+    The largest number of primes, and so of calls of the black box, also with
+    `n_cores` above 1 (default: no limit). At least 2: one value and one
+    check.
+max_time: float | None
+    A time limit in seconds for the whole call (default: none). It is checked
+    between the calls of the black box, so a long call can overrun it.
+n_cores: int
+    The largest number of primes at which the black box is called at once
+    (default: 1), capped by the threads that the license allows. See above.
+lookahead: str
+    At which primes the black box is called before the reconstruction reads
+    them, with `n_cores` above 1 (default: "certain"). For a call that reads
+    `J` primes: "certain" calls it at windows of `n_cores` primes, the next
+    window once the reconstruction reads its first prime, which makes
+    `n_cores * ceil(J / n_cores)` calls; "speculative", before the
+    reconstruction reads a prime, also at the `n_cores - 1` primes after it,
+    so that a slow call holds back no other, which makes `J + n_cores - 1`
+    calls; "none" only at the prime that the reconstruction reads, one call
+    at a time, `J` calls.
+"#
+    };
+}
+pub(crate) use number_keywords_doc;
+
+macro_rules! number_reconstruct_doc {
+    () => {
+        concat!(
+            r#"Reconstruct a rational number from its values modulo primes, given by a black
+box.
+
+Use it for a number that is expensive to compute over the rationals but cheap
+modulo a prime, such as a determinant, a component of the solution of a linear
+system, or the value of a function at a rational point. The cost is counted in
+calls of the black box, one per prime.
+
+`black_box(prime)` returns the number modulo `prime`: an int (any int: it is
+reduced modulo `prime`, negative values are allowed), or None where the number
+has no value modulo `prime`, for example where its computation would divide by
+a multiple of `prime`. Where it cannot compute the number modulo `prime` at
+all, it raises `UnusablePrime`. Either way the reconstruction moves on to the
+next prime.
+
+"#,
+            $crate::api::python::reconstruction::number_calls_doc!(
+                "the number",
+                "Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)"
+            ),
+            r#"
+Parameters
+----------
+black_box: Callable[[int], int | None]
+    Computes the number modulo a prime, see above.
+"#,
+            $crate::api::python::reconstruction::number_keywords_doc!(),
+            r#"progress: Callable[[dict[str, Any]], Any] | None
+    Called as `progress(info)` on this thread after each prime that the
+    reconstruction reads, and at the end if the reconstruction ended without
+    a prime, at `max_primes` (default: None). `info` is a dict with the work
+    of the call so far, keyed as with `return_stats`, and with the keys
+    `prime` (the prime that was read, or None), `finished` (a list of
+    `(index, result)` pairs, here `(0, result)` once the number is known,
+    with the ReconstructionError of a failure, not raised), `done` (1 once
+    the number is known, else 0) and `outputs` (1). A truthy return value
+    stops the reconstruction, which then raises ReconstructionError unless
+    the number is known. An exception raised by `progress` stops it as well,
+    and is re-raised unchanged. A `progress` that returns a falsy value
+    changes neither the result nor the calls of the black box.
+return_stats: bool
+    Also return the statistics of the call (default: False).
+
+Returns
+-------
+Expression | tuple[Expression, dict[str, int | list[int] | list[str]]]
+    The number, as an Expression.
+    With `return_stats=True`, a tuple of the number and a dict with the work
+    of the call, keyed as for `RationalPolynomial.reconstruct`: `probes` (the
+    calls of the black box), `primes` and `used_primes` (the primes at which
+    it was called), `unusable_primes` (those at which it raised
+    UnusablePrime), `poles` (the calls that returned None),
+    `successful_images` (the values combined into a candidate) and
+    `unused_probes` (with `n_cores` above 1, the calls at primes that the
+    reconstruction did not read, included in `probes`). The counters of the
+    interpolation of functions are zero.
+
+Raises
+------
+ValueError
+    If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+    unknown `lookahead`.
+ReconstructionError
+    If the reconstruction fails: the black box returned None at 4 primes in
+    a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
+    reached (all with `kind` "prime_limit"), `max_time` is exceeded
+    ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+    the work of the call.
+TypeError
+    If the black box is not callable or returns something else than an int
+    or None.
+Exception
+    Any exception raised by the black box or by `progress`, unchanged.
+
+Examples
+--------
+>>> from symbolica import E, Expression
+>>> def black_box(prime):
+...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+>>> r = Expression.reconstruct_number(black_box)
+>>> r == E('22/7-1/3')
+True
+>>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+>>> stats['probes']  # a value and its check
+2"#
+        )
+    };
+}
+pub(crate) use number_reconstruct_doc;
+
+macro_rules! number_reconstruct_multiple_doc {
+    () => {
+        concat!(
+            r#"Reconstruct several rational numbers from their values modulo primes, given by
+one black box that computes them all.
+
+`black_box(prime)` returns a list with each number modulo `prime`, each an int
+or None as for `reconstruct_number`, or None where no number has a value. The
+first list sets the count of the numbers, and every later list must have the
+same length. Where the black box cannot compute the numbers modulo `prime` at
+all, it raises `UnusablePrime`, and the reconstruction moves on to the next
+prime.
+
+The numbers share the calls of the black box: it is called once per prime,
+until every number is known, so the call costs the calls of its costliest
+number. Each number gets the result that `reconstruct_number` would give it
+alone, unless a limit of the whole call intervenes, and its work alone in
+`output_stats`. A number that fails does not stop the others: its entry of
+the result is the ReconstructionError of its failure, which is not raised.
+
+"#,
+            $crate::api::python::reconstruction::number_calls_doc!(
+                "the list of the numbers",
+                "Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)"
+            ),
+            r#"
+Parameters
+----------
+black_box: Callable[[int], Sequence[int | None] | None]
+    Computes every number modulo a prime, see above.
+"#,
+            $crate::api::python::reconstruction::number_keywords_doc!(),
+            r#"progress: Callable[[dict[str, Any]], Any] | None
+    Called as `progress(info)` on this thread after each prime that the
+    reconstruction reads, and at the end if numbers ended without a prime, at
+    `max_primes` (default: None). `info` is a dict with the work of the call
+    so far, keyed as with `return_stats` (without `output_stats`), and with
+    the keys `prime` (the prime that was read, or None), `finished` (a list
+    of `(index, result)` pairs of the numbers that have finished since the
+    previous call, with the entry that the returned list will have for
+    each), `done` (the count of the numbers that have finished) and
+    `outputs` (the count of the numbers, or None before the black box has
+    returned a list). So the numbers can be used before the others have
+    finished. A truthy return value stops the reconstruction: the numbers
+    that have finished keep their results, and the others get a
+    ReconstructionError. An exception raised by `progress` stops it as well,
+    and is re-raised unchanged. A `progress` that returns a falsy value
+    changes neither the results nor the calls of the black box.
+return_stats: bool
+    Also return the statistics of the call and of each number (default:
+    False).
+
+Returns
+-------
+list[Expression | ReconstructionError] | tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]
+    A list with an entry per number, in the order of the lists of the black
+    box: the number, as an Expression, or the ReconstructionError of its
+    failure.
+    With `return_stats=True`, a tuple of the list and a dict with the work of
+    the call, keyed as for `reconstruct_number`, and with the key
+    `output_stats`: a list with a dict per number, of the same form, with the
+    work of that number alone.
+
+Raises
+------
+ValueError
+    If a setting is invalid: `max_primes` below 2, `n_cores` below 1 or an
+    unknown `lookahead`. Also if the black box returns lists of different
+    lengths.
+ReconstructionError
+    If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+    returns a list of values; the error is then that of the first number.
+    Its `stats` holds the work of the call.
+TypeError
+    If the black box is not callable or returns something else than a list
+    of ints or None, or None.
+Exception
+    Any exception raised by the black box or by `progress`, unchanged.
+
+Examples
+--------
+>>> from symbolica import E, Expression
+>>> def black_box(prime):
+...     third = pow(3, -1, prime)
+...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+>>> a, b, c = Expression.reconstruct_numbers(black_box)
+>>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+True
+>>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+>>> [s['probes'] for s in stats['output_stats']], stats['probes']
+([2, 2, 4], 4)"#
+        )
+    };
+}
+pub(crate) use number_reconstruct_multiple_doc;
+
+#[cfg(feature = "python_stubgen")]
+reconstruct_stub!(
+    PythonExpression,
+    "reconstruct_number",
+    "Expression",
+    "tuple[Expression, dict[str, int | list[int] | list[str]]]",
+    number_reconstruct_doc!(),
+    [
+        stub_param!(
+            "black_box",
+            PositionalOrKeyword,
+            "typing.Callable[[int], int | None]"
+        ),
+        stub_param!("max_primes", "int | None" = "None"),
+        stub_param!("max_time", "float | None" = "None"),
+        stub_param!("n_cores", "int" = "1"),
+        stub_param!(
+            "lookahead",
+            "typing.Literal[\"none\", \"certain\", \"speculative\"]" = "\"certain\""
+        ),
+        stub_param!(
+            "progress",
+            "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+        ),
+    ]
+);
+
+#[cfg(feature = "python_stubgen")]
+reconstruct_stub!(
+    PythonExpression,
+    "reconstruct_numbers",
+    "list[Expression | ReconstructionError]",
+    "tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]",
+    number_reconstruct_multiple_doc!(),
+    [
+        stub_param!(
+            "black_box",
+            PositionalOrKeyword,
+            "typing.Callable[[int], typing.Sequence[int | None] | None]"
+        ),
+        stub_param!("max_primes", "int | None" = "None"),
+        stub_param!("max_time", "float | None" = "None"),
+        stub_param!("n_cores", "int" = "1"),
+        stub_param!(
+            "lookahead",
+            "typing.Literal[\"none\", \"certain\", \"speculative\"]" = "\"certain\""
+        ),
+        stub_param!(
+            "progress",
+            "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+        ),
+    ]
+);
 
 #[cfg(feature = "python_stubgen")]
 reconstruct_stubs!(

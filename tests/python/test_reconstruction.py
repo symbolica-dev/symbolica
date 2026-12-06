@@ -205,25 +205,106 @@ def test_invalid_fields_and_variables_raise_value_error():
 def test_limits_raise_reconstruction_error():
     assert issubclass(ReconstructionError, RuntimeError)
     black_box = Recorder()
-    with pytest.raises(ReconstructionError):
+    with pytest.raises(ReconstructionError) as info:
         RationalPolynomial.reconstruct(black_box, [x, y], max_probes=3)
     assert len(black_box.calls) == 3
+    # The kind of the error, and the work of the failed call.
+    assert info.value.kind == "probe_limit"
+    assert set(info.value.stats) == STATS_KEYS
+    assert info.value.stats["probes"] == 3
+
+    calls = []
+
+    def large(prime, point):
+        calls.append(point)
+        return small_and_large(prime, point)[1]
+
+    with pytest.raises(ReconstructionError) as info:
+        RationalPolynomial.reconstruct(large, [x, y], max_primes=2)
+    assert info.value.kind == "prime_limit"
+    assert info.value.stats["probes"] == len(calls) > 0
+    assert info.value.stats["primes"] == 2
+
+    # The degree of HIDDEN exceeds 1.
+    with pytest.raises(ReconstructionError) as info:
+        FiniteFieldRationalPolynomial.reconstruct(Recorder(), [x, y], P61, max_degree=1)
+    assert info.value.kind == "degree_limit"
+    with pytest.raises(ReconstructionError) as info:
+        FiniteFieldRationalPolynomial.reconstruct(
+            Recorder(), [x, y], P61, max_attempts=1, max_degree=1
+        )
+    assert info.value.kind == "attempt_limit"
+    with pytest.raises(ReconstructionError) as info:
+        FiniteFieldRationalPolynomial.reconstruct(
+            lambda prime, point: None, [x, y], P61, max_degree=1
+        )
+    assert info.value.kind == "no_values"
+
+
+def test_reconstruction_errors_made_elsewhere_have_no_kind_or_stats():
+    import pickle
+
+    error = ReconstructionError("made in Python")
+    assert error.kind is None and error.stats is None
+    # The attributes survive pickling.
+    with pytest.raises(ReconstructionError) as info:
+        RationalPolynomial.reconstruct(Recorder(), [x, y], max_probes=3)
+    copy = pickle.loads(pickle.dumps(info.value))
+    assert (copy.kind, copy.stats, str(copy)) == (
+        info.value.kind,
+        info.value.stats,
+        str(info.value),
+    )
 
 
 def test_time_limit_raises_reconstruction_error():
     # A limit of zero has passed before the first black-box call.
     black_box = Recorder()
     for batch in (False, True):
-        with pytest.raises(ReconstructionError, match="time limit"):
+        with pytest.raises(ReconstructionError, match="time limit") as info:
             RationalPolynomial.reconstruct(black_box, [x, y], max_time=0.0, batch=batch)
+        assert info.value.kind == "time_limit"
+        assert info.value.stats["probes"] == 0
+        # With several functions, the error has the work of each as well.
+        with pytest.raises(ReconstructionError, match="time limit") as info:
+            RationalPolynomial.reconstruct_multiple(
+                lambda prime, point: [black_box(prime, point)], [x, y], max_time=0.0, batch=batch
+            )
+        assert info.value.kind == "time_limit"
+        assert set(info.value.stats) == STATS_KEYS | {"output_stats"}
     assert black_box.calls == []
 
 
+def test_a_time_limit_keeps_the_work_of_the_call():
+    import time
+
+    black_box = Recorder()
+
+    def slow(prime, point):
+        # The time limit passes during the fifth call.
+        if len(black_box.calls) == 4:
+            time.sleep(0.2)
+        return black_box(prime, point)
+
+    with pytest.raises(ReconstructionError) as info:
+        RationalPolynomial.reconstruct_multiple(
+            lambda prime, point: [slow(prime, point)], [x, y], max_time=0.1
+        )
+    assert info.value.kind == "time_limit"
+    stats = info.value.stats
+    assert stats["probes"] == len(black_box.calls) == 5
+    assert len(stats["output_stats"]) == 1
+    assert stats["output_stats"][0]["probes"] == stats["probes"]
+
+
 def test_not_a_polynomial_raises_reconstruction_error():
-    with pytest.raises(ReconstructionError, match="not a polynomial"):
+    with pytest.raises(ReconstructionError, match="not a polynomial") as info:
         Polynomial.reconstruct(Recorder(), [x, y])
-    with pytest.raises(ReconstructionError, match="not a polynomial"):
+    assert info.value.kind == "not_a_polynomial"
+    assert info.value.stats["probes"] > 0
+    with pytest.raises(ReconstructionError, match="not a polynomial") as info:
         FiniteFieldPolynomial.reconstruct(Recorder(), [x, y], P61)
+    assert info.value.kind == "not_a_polynomial"
 
 
 def test_return_stats():
@@ -413,6 +494,9 @@ def test_reconstruct_multiple_keeps_the_failures_of_single_functions():
     assert polynomial == E("x^3*y+1").to_polynomial(vars=[x, y])
     assert isinstance(failure, ReconstructionError)
     assert "not a polynomial" in str(failure)
+    # An entry of the list has a kind; its work is in output_stats.
+    assert failure.kind == "not_a_polynomial"
+    assert failure.stats is None
 
     lengths = iter([2, 2, 1])
     with pytest.raises(ValueError):
@@ -476,8 +560,10 @@ def test_unusable_prime(batch):
 
     # A finite field has no other prime.
     primes.clear()
-    with pytest.raises(ReconstructionError, match="UnusablePrime"):
+    with pytest.raises(ReconstructionError, match="UnusablePrime") as info:
         FiniteFieldRationalPolynomial.reconstruct(wrap(black_box), [x, y], P61, batch=batch)
+    assert info.value.kind == "unusable_prime"
+    assert info.value.stats["probes"] >= 1
 
 
 def test_batch_errors():
@@ -682,6 +768,8 @@ def test_progress_reports_failures_as_exceptions():
     assert finished[0] == polynomial
     assert isinstance(finished[1], ReconstructionError)
     assert str(finished[1]) == str(failure)
+    assert finished[1].kind == failure.kind == "not_a_polynomial"
+    assert finished[1].stats is None
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -700,19 +788,22 @@ def test_a_truthy_progress_stops_the_call(batch):
     assert small == E(SMALL_AND_LARGE[0]).to_rational_polynomial([x, y])
     assert isinstance(large, ReconstructionError)
     assert "stopped" in str(large)
+    assert large.kind == "stopped"
     # No call of the black box after the stop.
     assert progress.infos[-1]["probes"] == len(calls)
 
     def large(prime, point):
         return small_and_large(prime, point)[1]
 
-    with pytest.raises(ReconstructionError, match="stopped"):
+    with pytest.raises(ReconstructionError, match="stopped") as info:
         RationalPolynomial.reconstruct(
             BatchRecorder(large) if batch else large,
             [x, y],
             batch=batch,
             progress=lambda info: True,
         )
+    assert info.value.kind == "stopped"
+    assert info.value.stats["primes"] == 1
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -970,3 +1061,315 @@ def test_invalid_replays_raise_before_the_black_box_is_called():
     # Values are reduced modulo the prime, as those of the black box are.
     f = RationalPolynomial.reconstruct(black_box, [x, y], replay=[(p, [1, 2], -1)])
     assert f == hidden()
+
+
+# Rational numbers.
+
+from symbolica import Expression  # noqa: E402
+
+from threading_helpers import requires_license  # noqa: E402
+
+def number_mod(numerator, denominator, prime):
+    return numerator * pow(denominator, -1, prime) % prime
+
+
+class NumberRecorder:
+    """A black box of the numbers `values`, pairs of a numerator and a
+    denominator, that records the primes of its calls."""
+
+    def __init__(self, *values, single=True):
+        self.values = values
+        self.single = single
+        self.primes = []
+
+    def __call__(self, prime):
+        assert isinstance(prime, int) and prime > 2**61
+        self.primes.append(prime)
+        numbers = [number_mod(n, d, prime) for n, d in self.values]
+        return numbers[0] if self.single else numbers
+
+
+def inconsistent(prime):
+    """A black box that is not the reduction of one number (unlike `prime %
+    q`, which is that of `-q * (prime // q)` while `prime // q` stays)."""
+    return prime * 7919 % 1000003
+
+
+def test_number():
+    black_box = NumberRecorder((22 * 3 - 7, 21))
+    r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+    assert isinstance(r, Expression)
+    assert r == E("59/21")
+    # A value and its check, at increasing primes.
+    assert stats["probes"] == 2 == len(black_box.primes)
+    assert stats["used_primes"] == black_box.primes
+    assert black_box.primes == sorted(black_box.primes)
+    assert set(stats) == STATS_KEYS
+    assert stats["attempts"] == 0 and stats["selected_methods"] == []
+
+    for n, d in [(0, 1), (-1, 1), (-(10**50) - 3, 7), (2**200 + 1, 3**90), (1, 2**100)]:
+        assert Expression.reconstruct_number(NumberRecorder((n, d))) == Expression.num(n) / d
+    # A large number needs more primes: about one per 61 bits.
+    _, stats = Expression.reconstruct_number(
+        NumberRecorder((2**200 + 1, 3**90)), return_stats=True
+    )
+    assert 6 <= stats["probes"] <= 9
+    # Any int is reduced modulo the prime.
+    assert Expression.reconstruct_number(lambda prime: -3 - 5 * prime) == E("-3")
+
+
+def test_number_calls_are_deterministic():
+    first, second = NumberRecorder((10**40, 7)), NumberRecorder((10**40, 7))
+    assert Expression.reconstruct_number(first) == Expression.reconstruct_number(second)
+    assert first.primes == second.primes
+
+
+def test_number_none_and_unusable_primes():
+    seen = []
+
+    def black_box(prime):
+        seen.append(prime)
+        if len(seen) == 1:
+            raise UnusablePrime
+        if len(seen) == 2:
+            return None
+        return number_mod(5, 3, prime)
+
+    r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+    assert r == E("5/3")
+    assert stats["unusable_primes"] == 1 and stats["poles"] == 1
+    assert stats["probes"] == 4
+
+    # Four primes in a row without a value end the call.
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_number(lambda prime: None)
+    assert info.value.kind == "prime_limit"
+    assert info.value.stats["poles"] == info.value.stats["probes"] == 4
+
+    def unusable(prime):
+        raise UnusablePrime
+
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_number(unusable)
+    assert info.value.kind == "prime_limit"
+    assert info.value.stats["unusable_primes"] == 8
+
+
+def test_number_limits_and_errors():
+    # An inconsistent black box never gives a result.
+    random = inconsistent
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_number(random, max_primes=5)
+    assert info.value.kind == "prime_limit"
+    assert info.value.stats["probes"] == 5 == info.value.stats["primes"]
+
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_number(random, max_time=0.0)
+    assert info.value.kind == "time_limit"
+    assert info.value.stats["probes"] == 0
+
+    class Stop(Exception):
+        pass
+
+    error = Stop()
+    calls = []
+
+    def failing(prime):
+        calls.append(prime)
+        raise error
+
+    with pytest.raises(Stop) as raised:
+        Expression.reconstruct_number(failing)
+    assert raised.value is error and len(calls) == 1
+
+    with pytest.raises(TypeError, match="int or None"):
+        Expression.reconstruct_number(lambda prime: "1")
+    with pytest.raises(TypeError, match="black_box\\(prime\\)"):
+        Expression.reconstruct_number(1)
+    for settings in [
+        dict(max_primes=1),
+        dict(max_primes=-1),
+        dict(n_cores=0),
+        dict(lookahead="always"),
+        dict(max_time=-1.0),
+    ]:
+        with pytest.raises(ValueError):
+            Expression.reconstruct_number(random, **settings)
+        with pytest.raises(ValueError):
+            Expression.reconstruct_numbers(lambda prime: [random(prime)], **settings)
+    with pytest.raises(TypeError):
+        Expression.reconstruct_number(random, seed=1)
+
+
+def test_numbers():
+    values = [(1, 3), (-5, 2), (10**40, 3), (0, 1)]
+    black_box = NumberRecorder(*values, single=False)
+    numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+    assert numbers == [Expression.num(n) / d for n, d in values]
+    # Each number has the work of a call of its own.
+    assert set(stats) == STATS_KEYS | {"output_stats"}
+    for (n, d), output_stats in zip(values, stats["output_stats"]):
+        _, alone = Expression.reconstruct_number(NumberRecorder((n, d)), return_stats=True)
+        assert output_stats == alone
+    assert stats["probes"] == len(black_box.primes) == max(
+        s["probes"] for s in stats["output_stats"]
+    )
+    assert Expression.reconstruct_numbers(lambda prime: []) == []
+
+
+def test_numbers_keep_the_failures_of_single_numbers():
+    def black_box(prime):
+        return [number_mod(2, 3, prime), None, inconsistent(prime)]
+
+    small, none, never = Expression.reconstruct_numbers(black_box, max_primes=6)
+    assert small == E("2/3")
+    assert isinstance(none, ReconstructionError) and none.kind == "prime_limit"
+    assert isinstance(never, ReconstructionError) and never.kind == "prime_limit"
+    assert none.stats is None and never.stats is None
+
+    with pytest.raises(ValueError, match="values"):
+        lengths = iter([2, 1])
+        Expression.reconstruct_numbers(lambda prime: [1, 2][: next(lengths, 2)])
+    # A black box without values: the error of the first number.
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_numbers(lambda prime: None)
+    assert info.value.kind == "prime_limit"
+    assert info.value.stats["output_stats"][0]["poles"] == 4
+
+
+def test_number_progress():
+    progress = Progress()
+    black_box = NumberRecorder((10**40, 7))
+    r, stats = Expression.reconstruct_number(black_box, progress=progress, return_stats=True)
+    assert r == E("10^40/7")
+    assert [info["prime"] for info in progress.infos] == black_box.primes
+    assert progress.finished() == [(0, r)]
+    assert progress.infos[-1]["probes"] == stats["probes"]
+
+    # A truthy return value stops the call.
+    progress = Progress(lambda info: True)
+    with pytest.raises(ReconstructionError) as info:
+        Expression.reconstruct_number(NumberRecorder((10**40, 7)), progress=progress)
+    assert info.value.kind == "stopped" and info.value.stats["probes"] == 1
+
+    progress = Progress(lambda info: info["done"] > 0)
+    small, large = Expression.reconstruct_numbers(
+        NumberRecorder((1, 2), (10**40, 7), single=False), progress=progress
+    )
+    assert small == E("1/2")
+    assert isinstance(large, ReconstructionError) and large.kind == "stopped"
+    assert progress.finished()[0] == (0, small)
+
+
+@requires_license
+@pytest.mark.parametrize("lookahead", ["none", "certain", "speculative"])
+@pytest.mark.parametrize("n_cores", [2, 3])
+def test_numbers_on_several_cores(n_cores, lookahead):
+    import threading
+
+    values = [(1, 3), (2**200 + 1, 3**90)]
+    serial = NumberRecorder(*values, single=False)
+    expected, serial_stats = Expression.reconstruct_numbers(serial, return_stats=True)
+    lock = threading.Lock()
+    threads = set()
+    black_box = NumberRecorder(*values, single=False)
+
+    def recorded(prime):
+        with lock:
+            threads.add(threading.get_ident())
+            return black_box(prime)
+
+    numbers, stats = Expression.reconstruct_numbers(
+        recorded, n_cores=n_cores, lookahead=lookahead, return_stats=True
+    )
+    assert numbers == expected
+    assert stats["output_stats"] == serial_stats["output_stats"]
+    # The black box is called on worker threads, at the primes of one core and a
+    # few more, each once.
+    assert threading.get_ident() not in threads
+    j = len(serial.primes)
+    calls = {
+        "none": j,
+        "certain": n_cores * -(-j // n_cores),
+        "speculative": j + n_cores - 1,
+    }[lookahead]
+    assert sorted(black_box.primes) == first_primes(calls)
+    assert stats["probes"] == calls
+    assert stats["unused_probes"] == calls - j
+    # And the same for a single number.
+    r = Expression.reconstruct_number(
+        lambda prime: recorded(prime)[1], n_cores=n_cores, lookahead=lookahead
+    )
+    assert r == expected[1]
+
+
+def first_primes(count):
+    """The first `count` primes of the sequence of numbers."""
+    primes = []
+
+    def recorded(prime):
+        primes.append(prime)
+        return inconsistent(prime)
+
+    with pytest.raises(ReconstructionError):
+        Expression.reconstruct_number(recorded, max_primes=count)
+    return primes
+
+
+@requires_license
+def test_numbers_on_several_cores_overlap():
+    import threading
+
+    # The calls of a window wait for each other: they only return if they
+    # overlap.
+    barrier = threading.Barrier(4, timeout=30)
+
+    def black_box(prime):
+        barrier.wait()
+        return number_mod(3, 4, prime)
+
+    assert Expression.reconstruct_number(black_box, n_cores=4) == E("3/4")
+
+
+@requires_license
+def test_number_exceptions_on_several_cores():
+    class Stop(Exception):
+        pass
+
+    error = Stop()
+    lock = __import__("threading").Lock()
+    calls = []
+
+    def black_box(prime):
+        with lock:
+            calls.append(prime)
+            index = len(calls)
+        # The fourth prime is never read: 1/2 needs two.
+        if index == 4:
+            raise error
+        return number_mod(1, 2, prime)
+
+    with pytest.raises(Stop) as raised:
+        Expression.reconstruct_number(black_box, n_cores=4)
+    assert raised.value is error
+    assert len(calls) == 4
+
+    with pytest.raises(TypeError):
+        Expression.reconstruct_numbers(lambda prime: 1, n_cores=2)
+
+
+@requires_license
+def test_interrupt_stops_numbers_on_several_cores():
+    import _thread
+
+    calls = []
+
+    def black_box(prime):
+        calls.append(prime)
+        if len(calls) == 3:
+            _thread.interrupt_main()
+        return inconsistent(prime)
+
+    with pytest.raises(KeyboardInterrupt):
+        Expression.reconstruct_number(black_box, n_cores=2, lookahead="none")
+    assert len(calls) <= 5
