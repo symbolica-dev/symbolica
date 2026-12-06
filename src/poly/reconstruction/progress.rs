@@ -4,8 +4,8 @@
 //! thread, through [`Report`]: the round over a prime field after each
 //! output that ran in turn, and once the round has ended for the outputs
 //! that ran on lanes (see `driver::field_round`); the lifting to Q after
-//! each phase (see `over_q.rs`); the numbers after each prime (see
-//! `over_q/number.rs`); and each of them once more at the end for outputs
+//! each phase (see `lifting.rs`); the numbers after each prime (see
+//! `lifting/number.rs`); and each of them once more at the end for outputs
 //! that finished without a phase, such as at `max_primes`. The drivers work
 //! with the results of the kernel, which the output type converts to its own
 //! type only at the end (see `output.rs`). So [`Reporter`] converts the

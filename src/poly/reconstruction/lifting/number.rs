@@ -3,7 +3,7 @@
 //! [Rational numbers](crate::poly::reconstruction#rational-numbers)).
 //!
 //! A number has no variables, so there is nothing to interpolate: the value
-//! modulo a prime is the image. The round driver of `over_q.rs` does not fit
+//! modulo a prime is the image. The round driver of `lifting.rs` does not fit
 //! it. Its image phase verifies each image at fresh points, of which a number
 //! has one per prime, and its checks use a separate prime per round, which a
 //! number would spend a call on and throw away when the candidate is wrong.
@@ -46,7 +46,7 @@
 use super::super::driver::{PhaseOutput, add_announced_outputs, run_phase};
 use super::super::progress::{self, Report, Reporter};
 use super::super::session::Session;
-use super::lifting::MAX_CONSECUTIVE_FAILED_IMAGES;
+use super::functions::MAX_CONSECUTIVE_FAILED_IMAGES;
 use super::*;
 use crate::domains::{Field, finite_field::ToFiniteField, integer::Integer, rational::Rational};
 use std::collections::VecDeque;

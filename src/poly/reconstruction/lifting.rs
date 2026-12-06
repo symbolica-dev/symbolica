@@ -64,7 +64,7 @@
 //! has returned its first value vector, and take part in the same phase. Until
 //! then the oracle has had no value for any output, so the first output has
 //! done what every output would have done, and the others start from its work
-//! before the phase ([`lifting::History`]).
+//! before the phase ([`functions::History`]).
 //!
 //! A prime counts, towards `max_primes` and in the statistics, once the oracle
 //! has been called at it; `max_primes` is checked before each prime is drawn.
@@ -93,7 +93,7 @@
 //! would alone. So each output meets the same primes and points as it would
 //! alone, whatever the other outputs meet. After
 //! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] unusable primes in a row an output
-//! fails with `PrimeLimit`; the count belongs to the output (see [`lifting`]).
+//! fails with `PrimeLimit`; the count belongs to the output (see [`functions`]).
 //!
 //! # Errors
 //!
@@ -103,7 +103,7 @@
 //! the oracle is not called again. When the outputs of a phase run on several
 //! lanes, the session reports the error of the lowest output that meets one,
 //! as when they run in turn (see `run_phase`). Every other failure concerns one output,
-//! which skips the prime or ends its lifting (see [`lifting`]), and the other
+//! which skips the prime or ends its lifting (see [`functions`]), and the other
 //! outputs go on. With a single output, its failure is the error of the call.
 //!
 //! # Termination
@@ -118,7 +118,7 @@
 //! # Heuristics
 //!
 //! The guess margin, the factor-search thresholds and the factor acceptance
-//! threshold are tuned empirically; their constants are in [`lifting`] and in
+//! threshold are tuned empirically; their constants are in [`functions`] and in
 //! [`content_factors`]. A support mismatch always restarts from the newest
 //! image, even after several agreeing ones.
 use super::driver::{add_announced_outputs, run_phase};
@@ -127,11 +127,11 @@ use super::progress::{self, Report};
 use super::session::{Outcome, OutputValues, Values};
 use super::*;
 use crate::domains::{finite_field::PrimeIteratorU64, integer::IntegerRing};
-use lifting::{History, Lifting};
+use functions::{History, Lifting};
 use std::collections::HashSet;
 
 mod content_factors;
-mod lifting;
+mod functions;
 pub(super) mod number;
 mod support_reuse;
 

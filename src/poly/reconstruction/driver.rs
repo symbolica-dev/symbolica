@@ -61,7 +61,7 @@ impl Settings {
     }
 
     /// Check the settings of a call that reconstructs rational numbers (see
-    /// `over_q/number.rs`). The settings that a number ignores are checked
+    /// `lifting/number.rs`). The settings that a number ignores are checked
     /// for their ranges all the same, so that a reconstructor is valid or
     /// not whatever it reconstructs; the denominator hints, which a number
     /// cannot use, are rejected.

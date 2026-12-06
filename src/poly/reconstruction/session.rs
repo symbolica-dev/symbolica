@@ -103,7 +103,7 @@ pub(super) trait Values {
     /// Start evaluating the oracle at each of `primes`, a prime field with
     /// its point, before an output asks for the value there: the primes that
     /// a session of rational numbers will or may read next, in the order in
-    /// which it reads them (see `over_q/number.rs`). Only the session that
+    /// which it reads them (see `lifting/number.rs`). Only the session that
     /// evaluates a number at several primes at once does so (see
     /// `prime_window.rs`); every other session evaluates the oracle when an
     /// output asks, and ignores this.

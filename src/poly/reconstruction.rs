@@ -1212,12 +1212,12 @@
 //!   reconstruction after removing shared univariate factors;
 //! - `hints.rs`: denominator hints: their normalization, the hinted oracle, the
 //!   raised degree bounds and the division of the hints out of the result;
-//! - `over_q.rs`: lifting to Q in rounds of an image prime and a verification
-//!   prime, shared by all outputs; `over_q/lifting.rs` holds the state of one
+//! - `lifting.rs`: lifting to Q in rounds of an image prime and a verification
+//!   prime, shared by all outputs; `lifting/functions.rs` holds the state of one
 //!   output between primes, its Chinese remaindering and rational
-//!   reconstruction \[6\]; `over_q/support_reuse.rs` reconstructs later
-//!   images from the learned support, and `over_q/content_factors.rs` removes
-//!   small univariate factors; `over_q/number.rs` lifts rational numbers,
+//!   reconstruction \[6\]; `lifting/support_reuse.rs` reconstructs later
+//!   images from the learned support, and `lifting/content_factors.rs` removes
+//!   small univariate factors; `lifting/number.rs` lifts rational numbers,
 //!   with one sequence of primes that are images and checks at once.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
@@ -1254,8 +1254,8 @@ mod cuyt_lee;
 mod driver;
 mod hints;
 mod keys;
+mod lifting;
 mod output;
-mod over_q;
 mod parallel;
 mod prime_window;
 mod progress;
@@ -3898,7 +3898,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         (results, finished.failure)
     }
 
-    /// [`Self::run_session`] for a session of numbers (see `over_q/number.rs`)
+    /// [`Self::run_session`] for a session of numbers (see `lifting/number.rs`)
     /// with the per-point `oracle` evaluated at several primes at once on up
     /// to `threads` worker threads, whose values `answer` turns into answers
     /// (see `prime_window.rs`): `outputs` is `Some(1)` for

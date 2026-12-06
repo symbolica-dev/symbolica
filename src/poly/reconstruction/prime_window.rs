@@ -3,7 +3,7 @@
 //!
 //! A number has one point per prime, so the pool of `parallel.rs`, which
 //! evaluates the points of one prime at a time, would have nothing to do in
-//! parallel. Here the session of numbers (`over_q/number.rs`) hands over
+//! parallel. Here the session of numbers (`lifting/number.rs`) hands over
 //! the primes that it will or may read next, with their points (see
 //! [`Values::evaluate_ahead`]), at most `threads` of them beyond the last
 //! one it has read, and up to `threads` worker threads call the oracle at

@@ -638,7 +638,7 @@ fn rational_over_q<E: PositiveExponent, T>(
             .and_then(&finish)
     };
     let mut reporter = progress.map(|callback| Reporter::new(callback, &convert));
-    over_q::reconstruct(
+    lifting::reconstruct(
         variables,
         values,
         &settings,
@@ -715,7 +715,7 @@ impl sealed::Sealed for Rational {}
 
 /// A rational number has no variables: its oracle receives an empty point,
 /// or the point of [`Reconstructor::sample_point`], and the values modulo
-/// primes are lifted to Q directly (see `over_q/number.rs`).
+/// primes are lifted to Q directly (see `lifting/number.rs`).
 impl ReconstructionOutput for Rational {
     type Ring = RationalField;
 
@@ -726,7 +726,7 @@ impl ReconstructionOutput for Rational {
         session: Session<'_, Self>,
         _: sealed::Token,
     ) -> Outcome<Self> {
-        super::over_q::number::reconstruct(session)
+        super::lifting::number::reconstruct(session)
     }
 }
 
