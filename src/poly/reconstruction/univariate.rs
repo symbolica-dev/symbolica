@@ -272,14 +272,22 @@ impl Context<'_> {
                 }
                 None => {}
             }
+            let sparse = if sample.is_none()
+                && let Some(race) = &mut sparse_race
+            {
+                race.add(&self.template, index, y)
+            } else {
+                None
+            };
             let dv = q.evaluate(&t);
             let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
             // Division-free reciprocal differences (arXiv:2409.08757, Eqs. (6)-(7)).
             // Keeping b = numerator/denominator replaces one inversion per
             // previous node with a single final inversion. Check intermediate
             // zero denominators exactly as in the ordinary Thiele recurrence.
+            // Skip them when the sparse race wins on this sample.
             let mut difference = None;
-            if !agrees {
+            if !agrees && sparse.is_none() {
                 let mut numerator = y;
                 let mut denominator = f.one();
                 let mut valid = true;
@@ -303,13 +311,6 @@ impl Context<'_> {
             if let (Some(race), Some(i)) = (&mut reciprocal_race, pending[1]) {
                 race.finish(t, RaceValue::Reciprocal(y), inverses.get(i));
             }
-            let sparse = if sample.is_none()
-                && let Some(race) = &mut sparse_race
-            {
-                race.add(&self.template, index, y)
-            } else {
-                None
-            };
             if agrees {
                 checks += 1;
                 if checks == self.settings.verification_points {

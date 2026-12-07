@@ -4226,7 +4226,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// interpolation. A slice has many candidates, though, so where a wrong
     /// one could pass a check with a noticeable chance (a prime that is
     /// small compared to the degree bound, as below about 2^28 with three
-    /// verification points or 2^54 with one), the candidates need more
+    /// verification points or 2^54 with one at the largest degree bound, and
+    /// below lower primes at smaller bounds), the candidates need more
     /// checks, enough to make a wrong one at most as likely to pass as a
     /// wrong Thiele interpolant, and on a field that is too small for that
     /// the race stops. Turn it off to save its arithmetic when the oracle is
