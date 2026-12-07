@@ -117,6 +117,10 @@ impl Context<'_> {
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
         let mut reciprocal_race = (self.settings.degree_race && !polynomial)
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
+        // The candidates that the races hold at a sample (see `race_checks`).
+        let race_candidates = (race_bound + 1) * (1 + usize::from(reciprocal_race.is_some()));
+        let prime = f.get_prime();
+        let verification_points = self.settings.verification_points;
         // On geometric samples (see `LineSamples`), Ben-Or–Tiwari for the
         // function and its reciprocal.
         let mut sparse_race = line.geometric().map(|geometric| {
@@ -138,32 +142,53 @@ impl Context<'_> {
         let mut announced = 0;
         let mut speculated = 0;
         for _ in 0..samples {
+            // The checks of a race candidate at the next sample. On a field
+            // too small for the races to be trusted, they stop.
+            let race_checks = if race.is_some() || reciprocal_race.is_some() {
+                let checks = race_checks(
+                    prime,
+                    max_degree,
+                    race_candidates,
+                    seen.len(),
+                    verification_points,
+                );
+                if checks.is_none() {
+                    race = None;
+                    reciprocal_race = None;
+                }
+                checks.unwrap_or(verification_points)
+            } else {
+                verification_points
+            };
             if self.announcing() {
                 // The interpolation ends only after `verification_points`
                 // agreeing samples in a row, after a first node; a race only
-                // after its candidate has agreed as often. The samples it
-                // therefore still reads, besides a known one, are announced.
+                // after its candidate has agreed `race_checks` times. The
+                // samples it therefore still reads, besides a known one, are
+                // announced.
                 let checks_missing = if nodes.is_empty() {
-                    self.settings.verification_points + 1
+                    verification_points + 1
                 } else {
-                    self.settings.verification_points - checks
+                    verification_points - checks
                 };
-                let needed = [&race, &reciprocal_race]
+                let race_needed = [&race, &reciprocal_race]
                     .into_iter()
                     .flatten()
-                    .map(|race| race.needed(self.settings.verification_points))
-                    .fold(checks_missing, usize::min);
+                    .map(|race| race.needed(race_checks))
+                    .min();
+                let needed = race_needed.map_or(checks_missing, |race| race.min(checks_missing));
                 // The known sample is not on the sequence of the race.
-                let needed = sparse_race
+                let sparse_needed = sparse_race
                     .as_ref()
                     .and_then(LineRace::needed)
-                    .map_or(needed, |race| {
-                        needed.min(race + usize::from(known.is_some()))
-                    });
+                    .map(|race| race + usize::from(known.is_some()));
+                let needed = sparse_needed.map_or(needed, |race| needed.min(race));
                 // A candidate that agrees with a sample is almost surely the
                 // function: a wrong one agrees with a random sample with
                 // probability about its degree over the prime.
-                let agreeing = needed < self.settings.verification_points;
+                let agreeing = checks_missing < verification_points
+                    || race_needed.is_some_and(|race| race < race_checks)
+                    || sparse_needed.is_some_and(|race| race < verification_points);
                 let needed = needed - usize::from(known.is_some());
                 let read = line.position();
                 let to = (read + needed as u64).min(reads);
@@ -207,22 +232,28 @@ impl Context<'_> {
             }) else {
                 continue;
             };
-            let outcome = race
-                .as_mut()
-                .and_then(|race| race.add(t, y, self.settings.verification_points));
+            // The races, then Thiele interpolation. Their inversions are
+            // joined into one (Montgomery's trick): an inversion costs far
+            // more than a multiplication.
+            let mut inverses = Inverses::new(&f);
+            let mut outcome = None;
+            let mut pending = [None, None];
+            if let Some(race) = &mut race {
+                match race.begin(t, RaceValue::Plain(y), race_checks) {
+                    Begun::Pending(product) => pending[0] = Some(inverses.push(product)),
+                    Begun::Done(done) => outcome = done,
+                }
+            }
             // The reciprocal covers large denominator degree with a small
             // numerator. Its poles are zeros of the original oracle; skip them
             // without extra calls.
-            let (outcome, reciprocal) = match outcome {
-                Some(outcome) => (Some(outcome), false),
-                None if !f.is_zero(&y) => (
-                    reciprocal_race
-                        .as_mut()
-                        .and_then(|race| race.add(t, f.inv(&y), self.settings.verification_points)),
-                    true,
-                ),
-                None => (None, false),
-            };
+            let reciprocal = outcome.is_none() && !f.is_zero(&y);
+            if reciprocal && let Some(race) = &mut reciprocal_race {
+                match race.begin(t, RaceValue::Reciprocal(y), race_checks) {
+                    Begun::Pending(product) => pending[1] = Some(inverses.push(product)),
+                    Begun::Done(done) => outcome = done,
+                }
+            }
             match outcome {
                 Some(RaceOutcome::Win(p, q)) => {
                     let (numerator, denominator) = if reciprocal { (q, p) } else { (p, q) };
@@ -241,6 +272,37 @@ impl Context<'_> {
                 }
                 None => {}
             }
+            let dv = q.evaluate(&t);
+            let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
+            // Division-free reciprocal differences (arXiv:2409.08757, Eqs. (6)-(7)).
+            // Keeping b = numerator/denominator replaces one inversion per
+            // previous node with a single final inversion. Check intermediate
+            // zero denominators exactly as in the ordinary Thiele recurrence.
+            let mut difference = None;
+            if !agrees {
+                let mut numerator = y;
+                let mut denominator = f.one();
+                let mut valid = true;
+                for (x, a) in nodes.iter().zip(&differences) {
+                    let den = f.sub(&numerator, &f.mul(a, &denominator));
+                    if f.is_zero(&den) {
+                        valid = false;
+                        break;
+                    }
+                    numerator = f.mul(&f.sub(&t, x), &denominator);
+                    denominator = den;
+                }
+                if valid {
+                    difference = Some((numerator, inverses.push(denominator)));
+                }
+            }
+            inverses.invert();
+            if let (Some(race), Some(i)) = (&mut race, pending[0]) {
+                race.finish(t, RaceValue::Plain(y), inverses.get(i));
+            }
+            if let (Some(race), Some(i)) = (&mut reciprocal_race, pending[1]) {
+                race.finish(t, RaceValue::Reciprocal(y), inverses.get(i));
+            }
             let sparse = if sample.is_none()
                 && let Some(race) = &mut sparse_race
             {
@@ -248,8 +310,6 @@ impl Context<'_> {
             } else {
                 None
             };
-            let dv = q.evaluate(&t);
-            let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
             if agrees {
                 checks += 1;
                 if checks == self.settings.verification_points {
@@ -278,26 +338,10 @@ impl Context<'_> {
                 continue;
             }
             checks = 0;
-            // Division-free reciprocal differences (arXiv:2409.08757, Eqs. (6)-(7)).
-            // Keeping b = numerator/denominator replaces one inversion per
-            // previous node with a single final inversion. Check intermediate
-            // zero denominators exactly as in the ordinary Thiele recurrence.
-            let mut numerator = y;
-            let mut denominator = f.one();
-            let mut valid = true;
-            for (x, a) in nodes.iter().zip(&differences) {
-                let den = f.sub(&numerator, &f.mul(a, &denominator));
-                if f.is_zero(&den) {
-                    valid = false;
-                    break;
-                }
-                numerator = f.mul(&f.sub(&t, x), &denominator);
-                denominator = den;
-            }
-            if !valid {
+            let Some((numerator, i)) = difference else {
                 continue;
-            }
-            let b = f.div(&numerator, &denominator);
+            };
+            let b = f.mul(&numerator, &inverses.get(i));
             if nodes.is_empty() {
                 p = dense.constant(b);
             } else {
@@ -537,6 +581,52 @@ impl Context<'_> {
     }
 }
 
+/// The agreeing samples that a candidate of the degree races of a slice needs
+/// before it ends them, at a sample after `samples` distinct sample points of
+/// the slice, with at most `candidates` candidates of the races at a sample,
+/// slice degrees up to `degree` and `checks` verification points; `None` when
+/// the field is too small for the races to be trusted.
+///
+/// A wrong candidate `(r, t)` of `f = N / D` fits the `m` samples it was
+/// found from, with `deg r + deg t < m`, so `r D - N t`, of a degree at most
+/// `max(deg r + deg D, deg N + deg t)`, has fewer than
+/// `max(deg D - deg t, deg N - deg r) <= degree` roots besides them. It
+/// therefore agrees with a fresh sample with probability `q <= degree /
+/// (p - samples)` (Schwartz–Zippel), as does a wrong Thiele interpolant.
+/// Thiele interpolation tests one interpolant at a sample, the races up to
+/// `candidates`, so with `k` checks the chance that a wrong one passes is
+/// about `candidates q^k` against `q^checks`. The races take the fewest
+/// extra checks `e` with `candidates q^e <= 1`, which at most matches that
+/// of Thiele interpolation, unless `candidates q^checks` is below 2^-32
+/// already, as at every prime above about 2^28 with three verification
+/// points, or 2^54 with one, whatever the degree bound (at most 32767). A
+/// single candidate needs no extra check. The powers of two above `degree`
+/// and `candidates`, and below `p - samples`, make the bound conservative
+/// and its arithmetic exact (and so the same on every platform).
+fn race_checks(
+    prime: u64,
+    degree: usize,
+    candidates: usize,
+    samples: usize,
+    checks: usize,
+) -> Option<usize> {
+    let ceil_log2 = |n: usize| (n.max(1) as u64).next_power_of_two().ilog2() as u64;
+    let k = ceil_log2(candidates);
+    if k == 0 {
+        return Some(checks);
+    }
+    let rest = prime.saturating_sub(samples as u64);
+    // q <= 2^-s
+    let s = (rest.max(1).ilog2() as u64).checked_sub(ceil_log2(degree))?;
+    if s == 0 {
+        return None;
+    }
+    if s.saturating_mul(checks as u64) >= k + 32 {
+        return Some(checks);
+    }
+    Some(checks + k.div_ceil(s) as usize)
+}
+
 /// Races Thiele against unbalanced approximants with a small denominator
 /// degree, on the same samples. A candidate must fit every stored sample and
 /// `checks` later ones.
@@ -583,8 +673,39 @@ struct DegreeRace {
     values: Vec<Element>,
     newton: Vec<Element>,
     state: RaceState,
-    /// Scratch space of [`Self::add_tight`].
-    scratch: [Vec<Element>; 5],
+    /// Scratch space of [`Self::begin_tight`] and [`Self::finish`].
+    scratch: [Vec<Element>; 4],
+    coefficients: Vec<Element>,
+    /// What [`Self::begin_tight`] leaves for [`Self::finish`].
+    pending: Pending,
+}
+
+/// The value of a sample of a [`DegreeRace`].
+#[derive(Clone, Copy)]
+enum RaceValue {
+    Plain(Element),
+    /// The race sees `1 / y`, for a nonzero `y`.
+    Reciprocal(Element),
+}
+
+/// How [`DegreeRace::begin`] adds a sample.
+enum Begun {
+    /// The race stays tight: [`DegreeRace::finish`] completes the sample
+    /// with the inverse of this element.
+    Pending(Element),
+    /// The sample is added, and the race ends if this says so.
+    Done(Option<RaceOutcome>),
+}
+
+/// See [`DegreeRace::begin_tight`].
+#[derive(Clone, Copy)]
+struct Pending {
+    /// `y - I(x)`, times `y` for a reciprocal value `1 / y`.
+    residual: Element,
+    /// `M(x)`, unscaled.
+    modulus: Element,
+    live: usize,
+    next_levels: usize,
 }
 
 /// How a [`DegreeRace`] ends.
@@ -647,6 +768,13 @@ impl DegreeRace {
                 gap: false,
             },
             scratch: Default::default(),
+            coefficients: Vec::new(),
+            pending: Pending {
+                residual: template.coefficient_ring().zero(),
+                modulus: template.coefficient_ring().zero(),
+                live: 0,
+                next_levels: 0,
+            },
         }
     }
 
@@ -668,12 +796,35 @@ impl DegreeRace {
 
     /// Add the sample `(x, y)`, with `x` distinct from the earlier ones, and
     /// return how the race ends, if it does.
+    #[cfg(test)]
     fn add(&mut self, x: Element, y: Element, checks: usize) -> Option<RaceOutcome> {
-        if let RaceState::Tight { .. } = self.state {
-            let survivors = self.add_tight(x, y)?;
-            self.leave_tight(&survivors);
+        match self.begin(x, RaceValue::Plain(y), checks) {
+            Begun::Pending(product) => {
+                let inverse = self.field.inv(&product);
+                self.finish(x, RaceValue::Plain(y), inverse);
+                None
+            }
+            Begun::Done(outcome) => outcome,
         }
-        self.add_exact(x, y, checks)
+    }
+
+    /// Start to add the sample at `x`, distinct from the earlier ones, with
+    /// the value `value`. In the tight state the sample cannot end the race,
+    /// and [`Self::finish`] completes it with the inverse of the element
+    /// that this returns, so that the caller can join the inversion with
+    /// others (an inversion costs far more than a multiplication).
+    fn begin(&mut self, x: Element, value: RaceValue, checks: usize) -> Begun {
+        if let RaceState::Tight { .. } = self.state {
+            match self.begin_tight(x, value) {
+                Ok(product) => return Begun::Pending(product),
+                Err(survivors) => self.leave_tight(&survivors),
+            }
+        }
+        let y = match value {
+            RaceValue::Plain(y) => y,
+            RaceValue::Reciprocal(y) => self.field.inv(&y),
+        };
+        Begun::Done(self.add_exact(x, y, checks))
     }
 
     /// The candidate rows after `m` samples when the first `levels` rows are
@@ -682,22 +833,37 @@ impl DegreeRace {
         0..levels.min(m.saturating_sub(1) / 2)
     }
 
-    /// [`Self::add`] in the tight state. Returns the rows of the candidates
-    /// that fit the sample when a row is no longer tight, and leaves the
-    /// state for [`Self::leave_tight`]; otherwise updates it.
-    fn add_tight(&mut self, x: Element, y: Element) -> Option<Vec<usize>> {
+    /// The first half of [`Self::begin`] in the tight state. Returns the
+    /// rows of the candidates that fit the sample when a row is no longer
+    /// tight, and leaves the state for [`Self::leave_tight`]; otherwise the
+    /// element whose inverse [`Self::finish`] needs.
+    ///
+    /// For a reciprocal value `1 / y`, the residual `1 / y - I(x)` and the
+    /// modulus `M(x)` are both multiplied by `y`. That scales every `L_k`
+    /// by `y` and leaves their zeros and ratios alone, so `1 / y` follows
+    /// from the joint inversion too.
+    fn begin_tight(
+        &mut self,
+        x: Element,
+        value: RaceValue,
+    ) -> std::result::Result<Element, Vec<usize>> {
         let f = &self.field;
         let m = self.nodes.len();
         // The interpolant and the modulus at x, from the Newton form.
-        let mut value = f.zero();
+        let mut interpolant = f.zero();
         let mut modulus = f.one();
         for (node, coefficient) in self.nodes.iter().zip(&self.newton) {
-            value = f.add(&value, &f.mul(coefficient, &modulus));
+            interpolant = f.add(&interpolant, &f.mul(coefficient, &modulus));
             modulus = f.mul(&modulus, &f.sub(&x, node));
         }
-        // The Newton coefficient is c = residual / modulus; its inversion
-        // joins those of the update below.
-        let residual = f.sub(&y, &value);
+        // The Newton coefficient is c = residual / modulus.
+        let (residual, scaled) = match value {
+            RaceValue::Plain(y) => (f.sub(&y, &interpolant), modulus),
+            RaceValue::Reciprocal(y) => (
+                f.sub(&f.one(), &f.mul(&interpolant, &y)),
+                f.mul(&modulus, &y),
+            ),
+        };
 
         let RaceState::Tight {
             alpha,
@@ -719,7 +885,7 @@ impl DegreeRace {
         // fraction (s_0 = 0, s_1 = weight, the same recurrence), and
         // L_k = c p_k(x) + s_k(x), the new functional at p_k, times the
         // modulus at x.
-        let [p, s, l, a, prefix] = &mut self.scratch;
+        let [p, s, l, prefix] = &mut self.scratch;
         p.clear();
         s.clear();
         l.clear();
@@ -737,7 +903,7 @@ impl DegreeRace {
         l.extend(
             p.iter()
                 .zip(s.iter())
-                .map(|(p, s)| f.add(&f.mul(&residual, p), &f.mul(&modulus, s))),
+                .map(|(p, s)| f.add(&f.mul(&residual, p), &f.mul(&scaled, s))),
         );
         // Row k + 1 stays tight exactly when L_k != 0, and row k fits the
         // sample when L_k = 0 (and its denominator does not vanish there).
@@ -750,28 +916,64 @@ impl DegreeRace {
             None if !*gap => next_levels,
             // A new gap, at a row that is no candidate.
             Some(k) if !*gap && !fresh.contains(&k) && fits(k) => k,
-            _ => return Some(fresh.clone().filter(|&k| fits(k)).collect()),
+            _ => return Err(fresh.clone().filter(|&k| fits(k)).collect()),
         };
-        *gap = live < next_levels || *gap;
-
-        // A_k = -L_k / L_{k-1} for the rows that remain (A_live = 0 at a gap)
-        // and c, with one inversion (an inversion costs far more than a
-        // multiplication).
+        // A_k = -L_k / L_{k-1} for the rows that remain (A_live = 0 at a
+        // gap) and c need the inverse of modulus L_0 ... L_{known - 1}.
         let known = live.min(levels);
-        a.clear();
-        a.resize(known + 1, f.zero());
         prefix.clear();
-        prefix.push(modulus);
+        prefix.push(scaled);
         for k in 0..known {
             prefix.push(f.mul(&prefix[k], &l[k]));
         }
+        self.pending = Pending {
+            residual,
+            modulus,
+            live,
+            next_levels,
+        };
+        Ok(prefix[known])
+    }
+
+    /// Complete [`Self::begin`] in the tight state, with `inverse` the
+    /// inverse of the element that it returned.
+    fn finish(&mut self, x: Element, value: RaceValue, mut inverse: Element) {
+        let f = &self.field;
+        let m = self.nodes.len();
+        let Pending {
+            residual,
+            modulus,
+            live,
+            next_levels,
+        } = self.pending;
+        let RaceState::Tight {
+            alpha,
+            beta,
+            weight,
+            fresh,
+            gap,
+        } = &mut self.state
+        else {
+            unreachable!()
+        };
+        let levels = alpha.len();
+        *gap = live < next_levels || *gap;
+        let known = live.min(levels);
+        let [_, _, l, prefix] = &mut self.scratch;
+        let a = &mut self.coefficients;
+        a.clear();
+        a.resize(known + 1, f.zero());
         // inverse = 1 / (modulus L_0 ... L_{k-1})
-        let mut inverse = f.inv(&prefix[known]);
         for k in (0..known).rev() {
             a[k + 1] = f.neg(&f.mul(&l[k + 1], &f.mul(&inverse, &prefix[k])));
             inverse = f.mul(&inverse, &l[k]);
         }
         let c = f.mul(&residual, &inverse);
+        let y = match value {
+            RaceValue::Plain(y) => y,
+            // inverse = 1 / (M(x) y)
+            RaceValue::Reciprocal(_) => f.mul(&modulus, &inverse),
+        };
         alpha.truncate(live);
         beta.truncate(live);
         if live > levels {
@@ -794,7 +996,6 @@ impl DegreeRace {
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
-        None
     }
 
     /// Switch from the tight state to the explicit rows, keeping the
@@ -926,6 +1127,55 @@ impl DegreeRace {
             };
         }
         None
+    }
+}
+
+/// Up to three nonzero elements, inverted together with Montgomery's trick:
+/// one inversion and three multiplications per further element.
+struct Inverses<'a> {
+    field: &'a Zp64,
+    values: [Element; 3],
+    len: usize,
+}
+
+impl<'a> Inverses<'a> {
+    fn new(field: &'a Zp64) -> Self {
+        Self {
+            field,
+            values: [field.zero(); 3],
+            len: 0,
+        }
+    }
+
+    /// Add `x`, whose inverse [`Self::get`] returns at the returned index
+    /// after [`Self::invert`].
+    fn push(&mut self, x: Element) -> usize {
+        self.values[self.len] = x;
+        self.len += 1;
+        self.len - 1
+    }
+
+    fn invert(&mut self) {
+        let f = self.field;
+        let n = self.len;
+        if n == 0 {
+            return;
+        }
+        let mut prefix = self.values;
+        for i in 1..n {
+            prefix[i] = f.mul(&prefix[i - 1], &self.values[i]);
+        }
+        let mut inverse = f.inv(&prefix[n - 1]);
+        for i in (1..n).rev() {
+            let value = self.values[i];
+            self.values[i] = f.mul(&inverse, &prefix[i - 1]);
+            inverse = f.mul(&inverse, &value);
+        }
+        self.values[0] = inverse;
+    }
+
+    fn get(&self, i: usize) -> Element {
+        self.values[i]
     }
 }
 
@@ -1613,5 +1863,110 @@ mod tests {
             states[0] > 1000 && states[1] > 20 && states[2] > 50,
             "{states:?}"
         );
+    }
+
+    /// A reciprocal value `1 / y`, which joins the inversion of the race,
+    /// gives the same race as the inverted sample, and the joint inversion
+    /// gives the inverses one at a time.
+    #[test]
+    fn degree_race_takes_reciprocal_values() {
+        for prime in [101, 1009, 2305843009213693951] {
+            let f = Zp64::new(prime);
+            let template = Poly::new(
+                &f,
+                None,
+                Arc::new(crate::poly::PolyVariable::from(crate::symbol!("x"))),
+            );
+            let mut stream = Stream(prime ^ 11);
+            let (mut steps, mut ends) = (0, 0);
+            for _ in 0..40 {
+                let numerator = (stream.next() % 12) as usize;
+                let denominator = (stream.next() % 30) as usize;
+                let max_degree = [8, 40][(stream.next() % 2) as usize];
+                let checks = 1 + (stream.next() % 3) as usize;
+                let value = rational(
+                    &f,
+                    stream.poly(&template, numerator),
+                    stream.poly(&template, denominator),
+                );
+                let bound = RACE_MAX_DENOMINATOR_DEGREE.min(max_degree);
+                let mut plain = DegreeRace::new(&template, max_degree, bound);
+                let mut joined = DegreeRace::new(&template, max_degree, bound);
+                let mut seen = HashSet::new();
+                for _ in 0..(prime as usize / 2).min(120) {
+                    let x = stream.element(&f);
+                    if !seen.insert(x) {
+                        continue;
+                    }
+                    let Some(y) = value(x).filter(|y| !f.is_zero(y)) else {
+                        continue;
+                    };
+                    steps += 1;
+                    let expected = plain.add(x, f.inv(&y), checks);
+                    let other = stream.element(&f);
+                    let other = if f.is_zero(&other) { f.one() } else { other };
+                    let got = match joined.begin(x, RaceValue::Reciprocal(y), checks) {
+                        Begun::Pending(product) => {
+                            let mut inverses = Inverses::new(&f);
+                            let i = inverses.push(other);
+                            let j = inverses.push(product);
+                            inverses.invert();
+                            assert_eq!(inverses.get(i), f.inv(&other));
+                            assert_eq!(inverses.get(j), f.inv(&product));
+                            joined.finish(x, RaceValue::Reciprocal(y), inverses.get(j));
+                            None
+                        }
+                        Begun::Done(outcome) => outcome,
+                    };
+                    assert_eq!(
+                        (&joined.nodes, &joined.values, &joined.newton),
+                        (&plain.nodes, &plain.values, &plain.newton)
+                    );
+                    let coefficients = |outcome: &Option<RaceOutcome>| match outcome {
+                        Some(RaceOutcome::Win(p, q)) => {
+                            Some(Some((p.coefficients.clone(), q.coefficients.clone())))
+                        }
+                        Some(RaceOutcome::Overflow) => Some(None),
+                        None => None,
+                    };
+                    assert_eq!(coefficients(&got), coefficients(&expected));
+                    if got.is_some() {
+                        ends += 1;
+                        break;
+                    }
+                }
+            }
+            assert!(steps > 400 && ends > 10, "{steps} steps, {ends} ends");
+        }
+    }
+
+    /// The checks of a race candidate: those of Thiele interpolation on a
+    /// large prime or with a single candidate, more on a small prime, more
+    /// with more samples, and none at all on a tiny one.
+    #[test]
+    fn race_checks_grow_on_small_primes() {
+        let large = 2305843009213693951;
+        for checks in [1, 3] {
+            for degree in [1, 32, 128, 32767] {
+                assert_eq!(race_checks(large, degree, 66, 1000, checks), Some(checks));
+            }
+        }
+        assert_eq!(race_checks(101, 32, 1, 50, 1), Some(1));
+        // q <= 2^-3 (2^6 / 2^9) and 66 candidates, below 2^7: three more.
+        assert_eq!(race_checks(1009, 64, 66, 10, 1), Some(4));
+        assert_eq!(race_checks(1009, 64, 66, 10, 3), Some(6));
+        assert_eq!(race_checks(65521, 8, 18, 10, 3), Some(4));
+        assert_eq!(race_checks(65521, 8, 18, 10, 5), Some(5));
+        assert_eq!(race_checks(1 << 31, 128, 66, 10, 1), Some(2));
+        assert_eq!(race_checks(1 << 31, 128, 66, 10, 3), Some(3));
+        assert_eq!(race_checks(101, 32, 66, 10, 1), Some(8));
+        assert_eq!(race_checks(101, 64, 66, 10, 1), None);
+        let mut last = Some(1);
+        for samples in 0..101 {
+            let k = race_checks(101, 8, 18, samples, 1);
+            assert!(k.unwrap_or(usize::MAX) >= last.unwrap_or(usize::MAX));
+            last = k;
+        }
+        assert_eq!(last, None);
     }
 }
