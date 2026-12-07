@@ -4269,11 +4269,15 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// larger bound starts sooner. The race only ends a slice early and adds
     /// no samples of its own. Each candidate needs as many agreeing samples
     /// ([`verification_points`](Self::verification_points)) as Thiele
-    /// interpolation, but a slice has many candidates, so on a very small
-    /// prime with a single verification point a wrong one is more likely to
-    /// pass than a wrong Thiele interpolant, which costs a retry or, if it
-    /// also passes the final check, gives a wrong result. Turn it off in
-    /// that case, or to save its arithmetic when the oracle is very cheap.
+    /// interpolation. A slice has many candidates, though, so where a wrong
+    /// one could pass a check with a noticeable chance (a prime that is
+    /// small compared to the degree bound, as below about 2^28 with three
+    /// verification points or 2^54 with one at the largest degree bound, and
+    /// below lower primes at smaller bounds), the candidates need more
+    /// checks, enough to make a wrong one at most as likely to pass as a
+    /// wrong Thiele interpolant, and on a field that is too small for that
+    /// the race stops. Turn it off to save its arithmetic when the oracle is
+    /// very cheap.
     pub fn degree_race(mut self, race: bool) -> Self {
         self.settings.degree_race = race;
         self
