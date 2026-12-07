@@ -19,7 +19,9 @@
 //! has left (see `replay.rs`), and converts copies of the results. When the
 //! callback stops the call, the report fails with [`Error::Interrupted`],
 //! and the driver ends every output that has not finished with it (see
-//! [`Reconstructor::on_progress`]).
+//! [`Reconstructor::on_progress`]). Every later report fails the same way
+//! without calling the callback, so that the callback is never called after
+//! it stopped the call, whatever the driver does next.
 use super::replay::Replay;
 use super::session::Values;
 use super::*;
@@ -45,7 +47,8 @@ pub(super) trait Report<R> {
     /// The callback is called when outputs have finished since the previous
     /// report or a phase has ended (`prime` is set). Fails with
     /// [`Error::Interrupted`] when the callback returns
-    /// [`ControlFlow::Break`], and with an error that ends the session when
+    /// [`ControlFlow::Break`], and so, without calling it, does every report
+    /// after that; and with an error that ends the session when
     /// the conversion of a result meets one, such as the time limit.
     fn report(
         &mut self,
@@ -80,6 +83,8 @@ pub(super) struct Reporter<'a, T, C> {
     convert: C,
     /// The replay of the call, if any, for `unused_replay_samples`.
     replay: Option<Arc<Replay>>,
+    /// The callback has stopped the call.
+    stopped: bool,
     /// The converted result of each output that has been reported, by index.
     results: Vec<Option<Result<T>>>,
     /// The outputs that the current report lists as finished.
@@ -103,6 +108,7 @@ impl<'a, T, C> Reporter<'a, T, C> {
             callback,
             convert,
             replay,
+            stopped: false,
             results: Vec::new(),
             finished: Vec::new(),
             done: 0,
@@ -134,6 +140,9 @@ where
         values: &dyn Values,
         unusable: usize,
     ) -> Result<()> {
+        if self.stopped {
+            return Err(Error::Interrupted);
+        }
         self.finished.clear();
         let mut stats = if complete {
             ReconstructionStats::default()
@@ -183,7 +192,10 @@ where
         let flow = (self.callback.lock().unwrap_or_else(PoisonError::into_inner))(&progress);
         match flow {
             ControlFlow::Continue(()) => Ok(()),
-            ControlFlow::Break(()) => Err(Error::Interrupted),
+            ControlFlow::Break(()) => {
+                self.stopped = true;
+                Err(Error::Interrupted)
+            }
         }
     }
 }

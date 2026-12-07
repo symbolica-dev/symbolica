@@ -4010,7 +4010,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// results of the functions that have finished and this error for the
     /// others, or fails with it before the oracle has returned a value
     /// vector, while the number of functions is unknown. A `Break` when
-    /// every function has finished changes nothing. [`stats`](Self::stats)
+    /// every function has finished changes nothing. The callback is not
+    /// called again in that call. [`stats`](Self::stats)
     /// and [`output_stats`](Self::output_stats) report the work up to the
     /// stop. The [time limit](Self::max_time) and an oracle `Err` stop a
     /// call as well, as errors of the whole call.

@@ -925,11 +925,11 @@ fn take_error(error: &ProgressError) -> Option<PyErr> {
 /// [`progress_dict`], with the results made Python objects by `wrap`, and
 /// stops the call with a truthy return value. An exception stops the call as
 /// well, and is kept in the slot, for the caller to raise when the call
-/// returns. Once the callback has stopped the call, it returns `Break`
-/// without calling Python: the session of numbers reports once more after a
-/// stop, and that report must neither reach the callable nor replace the
-/// exception in the slot. The callable runs with the GIL, which the batched
-/// path takes again for it.
+/// returns. Once the callback has stopped the call, the reconstruction does
+/// not call it again (see [`Reconstructor::on_progress`]), so a later report
+/// can neither reach the callable nor replace the exception in the slot.
+/// The callable runs with the GIL, which the batched path takes again for
+/// it.
 ///
 /// With `check_signals`, the callback also stops the call for a signal,
 /// such as the KeyboardInterrupt of Ctrl-C, which it keeps in the slot: the
@@ -949,11 +949,7 @@ where
         return (reconstructor, error);
     }
     let slot = error.clone();
-    let mut stopped = false;
     let reconstructor = reconstructor.on_progress(move |info: &Progress<'_, T>| {
-        if stopped {
-            return ControlFlow::Break(());
-        }
         Python::attach(|py| {
             let signals = if check_signals {
                 py.check_signals()
@@ -975,7 +971,6 @@ where
                         .get_or_insert(exception);
                 }
             }
-            stopped = true;
             ControlFlow::Break(())
         })
     });
