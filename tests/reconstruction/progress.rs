@@ -599,10 +599,14 @@ fn the_callback_is_not_called_after_it_stopped_the_call() {
                 let mut reconstructor = QFraction::reconstructor(&Z, &vars)
                     .cores(cores)
                     .on_progress(callback);
-                multiple(&mut reconstructor, form, |field, point| {
+                let results = multiple(&mut reconstructor, form, |field, point| {
                     q_values(&functions, field, point)
                 })
                 .unwrap();
+                assert!(
+                    results.contains(&Err(ReconstructionError::Stopped)),
+                    "{context}"
+                );
                 assert_eq!(calls.load(Relaxed), k, "{context}");
                 let (calls, callback) = stop_at(k);
                 let mut reconstructor = Fraction::reconstructor(&field, &vars)
@@ -612,7 +616,8 @@ fn the_callback_is_not_called_after_it_stopped_the_call() {
                     zp_values(&zp_functions, field, point)
                 })
                 .unwrap();
-                // On several lanes the round reports once.
+                // On several lanes the round reports once, possibly after
+                // all functions are done, so a stop need not end any of them.
                 let called = calls.load(Relaxed);
                 assert!(1 <= called && called <= k, "{context}");
             }
