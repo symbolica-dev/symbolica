@@ -17,7 +17,7 @@ use crate::{
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, Set,
         UniformlySampleableRing,
-        algebraic::{AlgebraicExtension, GaloisField},
+        algebraic::{AlgebraicExtension, GaloisField, GaloisFieldEmbedding},
         finite_field::{
             FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldSamplingPolicy,
             FiniteFieldWorkspace, PrimeIteratorU64, ToFiniteField, Zp,
@@ -2779,16 +2779,27 @@ pub trait Factorize: Sized {
     /// Perform a square-free factorization.
     /// The output is `a_1^e1*...*a_n^e_n`
     /// where each `a_i` is relative prime.
+    ///
+    /// The constant factor, if present, is the first entry and has multiplicity 1,
+    /// so a polynomial is square free if and only if all multiplicities are 1.
+    /// Several nonconstant entries may have the same multiplicity. The
+    /// factorization of zero is empty.
     fn square_free_factorization(&self) -> Vec<(Self, usize)>;
     /// Factor a polynomial over its coefficient ring.
+    ///
+    /// The constant factor, if present, is the first entry and has multiplicity 1.
+    /// The factorization of zero is empty.
     fn factor(&self) -> Vec<(Self, usize)>;
-    /// Return whether the polynomial is irreducible over its coefficient ring.
+    /// Return whether the polynomial is irreducible over its coefficient ring:
+    /// it is not zero, not a unit, and not the product of two non-units.
     fn is_irreducible(&self) -> bool;
 }
 
 impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
     /// Assemble normalized sub-results. Constants are raised to their multiplicities
     /// before being combined, and never participate in the nonconstant factor list.
+    /// The combined constant is the first entry and has multiplicity 1, which every
+    /// [Factorize] implementation relies on.
     fn collect_factorization(&self, mut factors: Vec<(Self, usize)>) -> Vec<(Self, usize)> {
         if self.is_zero() {
             return vec![];
@@ -5028,13 +5039,41 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<IntegerRing, E, L
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible in `Z[x_1,...,x_n]`.
+    ///
+    /// A polynomial is irreducible if it is not zero, not a unit (`1` or `-1`), and
+    /// not the product of two non-units. A constant is therefore irreducible exactly
+    /// when its absolute value is prime (for integers above 64 bits this uses a
+    /// probabilistic primality test), and a nonconstant polynomial is irreducible
+    /// exactly when it is primitive, i.e., its content is `1` or `-1`, and
+    /// irreducible over `Q`. For example, `2*x+2 = 2*(x+1)` is reducible over `Z`.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_zero() {
+            return false;
+        }
+        if self.is_constant() {
+            return self.get_constant().abs().is_prime(24);
+        }
+
+        let sf = self.square_free_factorization();
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, multiplicity)| *multiplicity > 1) {
             return false;
         }
 
-        let (f, _) = sf.pop().unwrap();
+        let mut nonconstant = None;
+        for (factor, _) in sf {
+            if factor.is_constant() {
+                let content = factor.get_constant();
+                if !content.is_one() && content != Integer::from(-1) {
+                    // a non-unit content
+                    return false;
+                }
+            } else if nonconstant.replace(factor).is_some() {
+                return false;
+            }
+        }
+        let f = nonconstant.unwrap();
 
         let mut degrees = vec![0; self.nvars()];
         let mut var_count = 0;
@@ -5173,7 +5212,13 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<RationalField, E,
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over `Q`. Nonzero constants
+    /// are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         let c = self.content();
 
         let stripped = self.map_coeff(
@@ -5283,9 +5328,22 @@ impl<E: PositiveExponent> Factorize
         self.collect_monic_factorization(full_factors)
     }
 
+    /// Return whether the polynomial is irreducible over the number field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         // TODO: improve
-        self.factor().len() == 1
+        let factors = self.factor();
+        // a constant entry always has multiplicity 1
+        factors.iter().all(|(_, multiplicity)| *multiplicity == 1)
+            && factors
+                .iter()
+                .filter(|(factor, _)| !factor.is_constant())
+                .count()
+                == 1
     }
 }
 
@@ -5300,6 +5358,10 @@ where
     AlgebraicExtension<<F as GaloisField>::Base>: PolynomialGCD<E>,
 {
     fn square_free_factorization(&self) -> Vec<(Self, usize)> {
+        if self.is_zero() {
+            return vec![];
+        }
+
         let c = self.lcoeff();
         let stripped = self.clone().make_monic();
 
@@ -5389,13 +5451,28 @@ where
         self.collect_monic_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over the finite field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_constant() {
             return false;
         }
 
-        let (f, p) = sf.pop().unwrap();
+        let sf = self.square_free_factorization();
+        // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2, is reducible.
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, p)| *p > 1) {
+            return false;
+        }
+
+        // the leading coefficient is a unit and does not count as a factor
+        let mut nonconstant = sf.into_iter().filter(|(f, _)| !f.is_constant());
+        let Some((f, p)) = nonconstant.next() else {
+            return false;
+        };
+        if nonconstant.next().is_some() {
+            return false;
+        }
 
         let mut degrees = vec![0; self.nvars()];
         debug!("SFF {} {}", f, p);
@@ -5495,10 +5572,20 @@ where
         }
 
         // take the pth root
-        // the coefficients remain unchanged, since x^1/p = x
         // since the derivative in every var is 0, all powers are divisible by p
         let p = self.ring().characteristic().to_u64().unwrap() as usize;
         let mut b = f.clone();
+
+        // in GF(p^k), the pth root of a coefficient c is c^(p^(k-1)),
+        // which is c itself only in the prime field
+        let extension_degree = self.ring().extension_degree();
+        if extension_degree > 1 {
+            for c in &mut b.coefficients {
+                for _ in 1..extension_degree {
+                    *c = self.ring().pow(c, p as u64);
+                }
+            }
+        }
         for es in b.exponents_iter_mut() {
             for e in es {
                 if e.is_zero() {
@@ -5698,7 +5785,11 @@ where
             if random_poly.degree(var) == E::zero() {
                 continue;
             }
-            *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            // In characteristic 2 the splitting map below is the additive trace, so a monic
+            // random polynomial x+c could never separate two roots a and b with Tr(a+b) = 0.
+            if self.ring().characteristic() != 2 {
+                *random_poly.coefficients.last_mut().unwrap() = self.ring().one();
+            }
 
             let g = random_poly.gcd(&s);
 
@@ -5857,6 +5948,7 @@ where
     fn try_recombine_galois_factors(
         &self,
         factors: Vec<MultivariatePolynomial<AlgebraicExtension<F::Base>, E, LexOrder>>,
+        embedding: &GaloisFieldEmbedding<F::Base>,
     ) -> Option<Vec<Self>> {
         let field = factors.first()?.ring().clone();
         let q = self.ring().size()?;
@@ -5920,7 +6012,7 @@ where
                 let coefficients = factor
                     .coefficients
                     .iter()
-                    .map(|coefficient| self.ring().try_downgrade_element(coefficient))
+                    .map(|coefficient| self.ring().try_downgrade_element(coefficient, embedding))
                     .collect::<Option<Vec<_>>>()?;
                 Some(Self::from_parts(
                     coefficients,
@@ -5974,19 +6066,23 @@ where
             if self.ring().size() == Some(tried_points.len().into()) {
                 let field = self
                     .ring()
-                    .upgrade(self.ring().extension_degree().to_u64().unwrap() as usize + 1);
+                    .upgrade(2 * self.ring().extension_degree().to_u64().unwrap() as usize);
+                let embedding = self.ring().embedding_into(&field);
 
                 debug!(
                     "Upgrading to Galois field with exponent {}",
                     field.extension_degree()
                 );
 
-                let s_l = self.map_coeff(|c| self.ring().upgrade_element(c, &field), field.clone());
+                let s_l = self.map_coeff(
+                    |c| self.ring().upgrade_element(c, &embedding),
+                    field.clone(),
+                );
 
                 let facs = s_l.bivariate_factorization(main_var, interpolation_var);
 
                 return self
-                    .try_recombine_galois_factors(facs)
+                    .try_recombine_galois_factors(facs, &embedding)
                     .expect("Galois factors do not descend to the original field");
             }
 
@@ -6192,10 +6288,15 @@ where
                     poly_eval = poly_eval.replace(*v, p);
                 }
             }
-            let mut sqf = poly_eval.square_free_factorization();
-            // Scalar units do not affect whether the nonconstant image is square-free.
-            sqf.retain(|(factor, _)| !factor.is_constant());
-            if sqf.len() != 1 || sqf[0].1 != 1 {
+            // A constant image lost `var`, so the sample is unusable. Otherwise only the
+            // multiplicities matter: the square-free factorization may split the image into
+            // several coprime factors (e.g. a common monomial), and a unit has power one.
+            if poly_eval.is_constant()
+                || poly_eval
+                    .square_free_factorization()
+                    .iter()
+                    .any(|(_, m)| *m != 1)
+            {
                 debug!("Polynomial is not square free: {}", poly_eval);
                 return Err(main_bivariate_factors.len());
             }
@@ -6314,12 +6415,31 @@ where
         let lcoeff = self.univariate_lcoeff(order[0]);
 
         if lcoeff.is_constant() {
-            // the factors should be properly normalized
+            // The factors are often monic, e.g. when they come from a GCD-free basis, while
+            // their product must have the leading coefficient of self. Move the constant
+            // that is missing into the first factor.
+            let mut factors = factors.to_vec();
+            let mut lcoeff_product = self.ring().one();
+            for f in &factors {
+                let mut lc = f.univariate_lcoeff(order[0]);
+                for (v, p) in sample_points {
+                    if *v != order[0] {
+                        lc = lc.replace(*v, p);
+                    }
+                }
+                self.ring()
+                    .mul_assign(&mut lcoeff_product, &lc.get_constant());
+            }
+            if !self.ring().is_zero(&lcoeff_product) {
+                let scale = self.ring().div(&lcoeff.get_constant(), &lcoeff_product);
+                factors[0] = factors[0].clone().mul_coeff(scale);
+            }
+
             let (mut uni, delta) =
-                Self::univariate_diophantine_field(factors, order, sample_points);
+                Self::univariate_diophantine_field(&factors, order, sample_points);
             return self
                 .multivariate_hensel_lifting(
-                    factors,
+                    &factors,
                     &mut uni,
                     &delta,
                     sample_points,
@@ -6454,14 +6574,18 @@ where
                 // the field is too small, upgrade
                 let field = self
                     .ring()
-                    .upgrade(self.ring().extension_degree().to_u64().unwrap() as usize + 1);
+                    .upgrade(2 * self.ring().extension_degree().to_u64().unwrap() as usize);
+                let embedding = self.ring().embedding_into(&field);
 
                 debug!(
                     "Upgrading to Galois field with exponent {}",
                     field.extension_degree()
                 );
 
-                let s_l = self.map_coeff(|c| self.ring().upgrade_element(c, &field), field.clone());
+                let s_l = self.map_coeff(
+                    |c| self.ring().upgrade_element(c, &embedding),
+                    field.clone(),
+                );
 
                 let facs = s_l.multivariate_factorization(
                     order,
@@ -6470,7 +6594,7 @@ where
                 );
 
                 return self
-                    .try_recombine_galois_factors(facs)
+                    .try_recombine_galois_factors(facs, &embedding)
                     .expect("Galois factors do not descend to the original field");
             }
 
@@ -11430,9 +11554,15 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
             }
             debug!("Content-free lcsqf {}", lcoeff_square_free_pp);
 
-            let mut sqf = poly_eval.square_free_factorization();
-            sqf.retain(|(factor, _)| !factor.is_constant());
-            if sqf.len() != 1 || sqf[0].1 != 1 {
+            // A constant image lost `var`, so the sample is unusable. Otherwise only the
+            // multiplicities matter: the square-free factorization may split the image into
+            // several coprime factors (e.g. a common monomial), and a unit has power one.
+            if poly_eval.is_constant()
+                || poly_eval
+                    .square_free_factorization()
+                    .iter()
+                    .any(|(_, m)| *m != 1)
+            {
                 debug!("Polynomial is not square free: {}", poly_eval);
                 return Err(main_bivariate_factors.len());
             }
@@ -13099,10 +13229,10 @@ mod test {
         atom::AtomCore,
         domains::{
             Field, InternalOrdering, Ring, RingOps,
-            algebraic::AlgebraicExtension,
+            algebraic::{AlgebraicExtension, GaloisField},
             finite_field::{
                 FiniteField, FiniteFieldCore, FiniteFieldElement, PrimeIteratorU64, ToFiniteField,
-                Z2, Zp,
+                Z2, Zp, Zp64,
             },
             integer::{Integer, IntegerRing, Z},
             rational::Q,
@@ -14187,13 +14317,64 @@ mod test {
 
     #[test]
     fn repeated_univariate_specialization_is_classified_as_reducible() {
-        let polynomial = parse!("x^2+2*x+y^2+z^2-1").to_polynomial::<_, u8>(&Z, None);
+        // fix the variable order: specializing every variable but x gives (x+1)^2
+        let variables = Some(Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]));
+        let polynomial = parse!("x^2+2*x+y^2+z^2-1").to_polynomial::<_, u8>(&Z, variables);
 
         assert_eq!(
             polynomial.univariate_specialization_factorization(&[2, 2, 2]),
             UnivariateSpecializationFactorization::ReducibleImage
         );
         assert_eq!(polynomial.factor(), vec![(polynomial.clone(), 1)]);
+    }
+
+    #[test]
+    fn finite_field_factorization_with_constant_leading_coefficient_of_lcoeff() {
+        // Reconstructing the leading coefficients lifts a square-free leading coefficient whose
+        // own leading coefficient is a constant other than 1, while the images of its factors
+        // are monic. The lift used to ignore that constant and produced wrong factors, so that
+        // the factorization panicked with "No clean division".
+        let variables = Some(Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]));
+        for (prime, input) in [
+            (
+                7,
+                "2*z+2*y^2*z^3+2*x*z+x*y+x*y*z^3+2*x*y^2*z^3+x*y^3*z^2+4*x^2*z+x^2*z^2+x^2*y\
+             +x^2*y*z^3+4*x^2*y^2*z^2+4*x^2*y^2*z^3+x^2*y^2*z^4+x^2*y^3*z^2+x^3*z^2+2*x^3*y\
+             +2*x^3*y*z^3+4*x^3*y*z^4+4*x^3*y^2*z^2+x^3*y^2*z^4+2*x^3*y^3*z^2+2*x^4*z^2\
+             +4*x^4*y*z^4+x^4*y^2*z^2+2*x^4*y^2*z^4+x^5*y*z^4",
+            ),
+            (
+                2147483647,
+                "1596459995*x*z+1285570048*x*y^2*z+241591660*x*y^2*z^2+1541375676*x*y^4*z^2\
+             +345400283*x^2*y*z+1748245850*x^2*y*z^2+1185077774*x^2*y^3*z\
+             +1825996776*x^2*y^3*z^2+1857517209*x^2*y^5*z^2+594757148*x^3*y^2\
+             +261107167*x^3*y^2*z+1982873124*x^3*y^2*z^2+120802916*x^3*y^4*z\
+             +1249898999*x^3*y^4*z^2+1015681283*x^3*y^6*z^2+1122989716*x^4*y^3\
+             +220547796*x^4*y^3*z+1532388344*x^4*y^3*z^2+1051689344*x^4*y^5*z\
+             +1397963809*x^4*y^5*z^2+531362539*x^5*y^4+1679574832*x^5*y^4*z\
+             +706295388*x^5*y^6*z+648855467*x^6*y^5*z",
+            ),
+        ] {
+            let field = Zp::new(prime);
+            let polynomial = parse!(input).to_polynomial::<_, u16>(&field, variables.clone());
+            for _ in 0..5 {
+                let factors = polynomial.factor();
+                let product = factors
+                    .iter()
+                    .fold(polynomial.one(), |product, (factor, power)| {
+                        product * &factor.pow(*power)
+                    });
+                assert_eq!(product, polynomial);
+            }
+        }
     }
 
     #[test]
@@ -17182,6 +17363,7 @@ mod test {
 
     #[test]
     fn quadratic_factorization_reconstructs_nonunit_leading_coefficients() {
+        let _lock = GLOBAL_FACTOR_SETTINGS_LOCK.lock().unwrap();
         let vars = Some(Arc::new(vec![
             symbol!("x").into(),
             symbol!("u").into(),
@@ -17992,7 +18174,9 @@ mod test {
         *last = last
             .clone()
             .mul_coeff(field.mul(&field.inv(&alpha), &field.constant(scalar)));
-        let actual = product.try_recombine_galois_factors(upgraded).unwrap();
+        let actual = product
+            .try_recombine_galois_factors(upgraded, &base.embedding_into(&field))
+            .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(
             actual
@@ -18022,13 +18206,16 @@ mod test {
         );
         assert!(
             product
-                .try_recombine_galois_factors(vec![factors[0].clone()])
+                .try_recombine_galois_factors(
+                    vec![factors[0].clone()],
+                    &base.embedding_into(&field)
+                )
                 .is_none()
         );
         assert!(
             product
                 .mul_coeff(base.nth(2.into()))
-                .try_recombine_galois_factors(factors)
+                .try_recombine_galois_factors(factors, &base.embedding_into(&field))
                 .is_none()
         );
     }
@@ -18111,6 +18298,226 @@ mod test {
     }
 
     #[test]
+    fn is_irreducible_integer() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "x+1",
+            "-x-1",
+            "1-x",
+            "2*x+1",
+            "x^2-2",
+            "-x^2+2",
+            "x*y+1",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "x*y+z^2+1",
+            "2",
+            "-2",
+            "7",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "-4",
+            "x^2",
+            "x^3",
+            "-x^2",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2*y^2",
+            "x*y",
+            "x^2-1",
+            "2*x+2",
+            "-2*x-2",
+            "2*x",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_rational() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Q, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "-x-1",
+            "1-x",
+            "-x^2+2",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "2*x+2",
+            "-2*x-2",
+            "x/2+1/3",
+            "x^2-2",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "2",
+            "-2",
+            "1/2",
+            "x^2",
+            "x^3",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2-1",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_finite_field() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp64::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+        };
+
+        for input in [
+            "x",
+            "2*x+1",
+            "3*x^2+3*x+3",
+            "x^2+2",
+            "2*x*y+1",
+            "2*x*y*z+1",
+            "x*y+z+1",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "3",
+            "x^2",
+            "x^2+2*x+1",
+            "3*(x+1)^2",
+            "(x*y+1)^2",
+            "(x*y+z+1)^2",
+            "x^2-1",
+            "x^5-1",
+        ] {
+            check(input, false);
+        }
+
+        for (input, expected) in [
+            ("x^2+x+1", true),
+            ("x^2+1", false),
+            ("x^4+x^2+1", false),
+            ("x^8+x^2+1", false),
+            ("x^2", false),
+            ("1", false),
+        ] {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z2, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z2");
+        }
+
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let alpha = field.generator();
+        let x = parse!("x").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let y = parse!("y").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let a = x.constant(alpha);
+        let one = x.one();
+        let two = x.constant(field.nth(2u64.into()));
+        for (p, expected) in [
+            (&x + &a, true),
+            (&(&two * &x) + &one, true),
+            (&(&a * &x) + &one, true),
+            (&(&(&a * &x) * &y) + &one, true),
+            ((&x + &a).pow(2), false),
+            (&x.pow(3) - &a, false),
+            ((&(&x * &y) + &a).pow(2), false),
+            (a.clone(), false),
+            (x.zero(), false),
+        ] {
+            assert_eq!(p.is_irreducible(), expected, "{p} over GF(9)");
+        }
+    }
+
+    #[test]
+    fn is_irreducible_number_field() {
+        let vars = Arc::new(["x", "y", "a"].map(|v| symbol!(v).into()).to_vec());
+        let field = AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input)
+                .to_polynomial::<_, u8>(&Q, Some(vars.clone()))
+                .to_number_field(&field);
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q(sqrt(2))");
+        };
+
+        for input in [
+            "x+a", "2*x+1", "a*x+1", "-x-1", "2*x^2+2", "2*x*y+1", "x^2-3",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "2",
+            "a",
+            "x^2-2",
+            "(x+a)^2",
+            "x^2",
+            "(x+1)^2",
+            "(x*y+1)^2",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn square_free_factorization_takes_pth_root_of_galois_field_coefficients() {
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let x = parse!("x").to_polynomial::<_, u8>(&field, None);
+        let a = x.constant(field.generator());
+        // (x+b)^3 = x^3+b^3, so x^3-a = (x-b)^3 with b^3 = a
+        let p = &x.pow(3) - &a;
+        let sff = p.square_free_factorization();
+        assert_eq!(sff.len(), 1);
+        assert_eq!(sff[0].1, 3);
+        assert_eq!(sff[0].0.pow(3), p);
+    }
+
+    #[test]
     fn algebraic_extension() {
         let a = parse!("z^4+z^3+(2+a-a^2)z^2+(1+a^2-2a^3)z-2").to_polynomial::<_, u8>(&Q, None);
         let f = parse!("a^4-3").to_polynomial::<_, u16>(&Q, None);
@@ -18128,5 +18535,295 @@ mod test {
         factors.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         assert_eq!(factors, vec![(f1, 1), (f2, 1)])
+    }
+
+    /// Check that the square-free factorization and the factorization multiply back to
+    /// `poly` and that a constant (unit or content) entry, if present, is the first entry
+    /// and has power one, so that square-free checks only have to inspect multiplicities.
+    fn assert_square_free_unit_has_power_one<R: Ring, E: PositiveExponent>(
+        poly: &MultivariatePolynomial<R, E>,
+    ) where
+        MultivariatePolynomial<R, E>: Factorize + std::fmt::Display,
+    {
+        for factors in [poly.square_free_factorization(), poly.factor()] {
+            if poly.is_zero() {
+                assert!(factors.is_empty());
+                continue;
+            }
+
+            assert!(
+                factors.iter().skip(1).all(|(f, _)| !f.is_constant()),
+                "a constant is not the first entry in the factorization of {poly}"
+            );
+            if let Some((constant, power)) = factors.first().filter(|(f, _)| f.is_constant()) {
+                assert_eq!(
+                    *power, 1,
+                    "constant {constant} has power {power} in the factorization of {poly}"
+                );
+            }
+
+            let product = factors
+                .iter()
+                .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
+            assert_eq!(&product, poly);
+        }
+    }
+
+    #[test]
+    fn square_free_factorization_unit_has_power_one() {
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "-8",
+            "4*x^2",
+            "-4*x^2",
+            "8*(x+1)^3",
+            "-x^2",
+            "-(x+1)^2",
+            "(2*x+2)^2",
+            "4*(2*x+2)^2",
+            "-8*x^3*(x*y+1)^2",
+            "12*x^2*y^4*(x*y+1)^2",
+            "-(2*x*y-4)^3*y^2",
+            "12*y^3*(x+1)^2*(y-2)^4",
+            "y*(17*y-39)",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Z, None));
+        }
+
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "5/3",
+            "-2/3",
+            "-x^2",
+            "(2*x+2)^2",
+            "4/9*(x+1/2)^2",
+            "-x^2*(x*y/3+1)^3",
+            "-1/2*x^3*(x*y+1)^2",
+            "-(3/2*x*y-1)^3*y^2",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Q, None));
+        }
+
+        let zp = Zp::new(5);
+        for input in [
+            "0",
+            "1",
+            "3",
+            "3*(x+1)^2",
+            "2*x^5",
+            "4*(x^5+y^5+1)",
+            "3*y^3*(x^2+1)^5*(x+2)^2",
+            "2*(x*y+1)^7",
+            "2*x^5*(x+y)^5",
+            "3*(x^5+y)^2*(x+2)",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&zp, None));
+            assert_square_free_unit_has_power_one(
+                &parse!(input).to_polynomial::<_, u8>(&Zp64::new(5), None),
+            );
+        }
+
+        let zp64 = FiniteField::<u64>::new(2305843009213693951);
+        for input in ["0", "5", "5*(x+1)^2", "-x^2*(x*y+3)^3"] {
+            assert_square_free_unit_has_power_one(
+                &parse!(input).to_polynomial::<_, u8>(&zp64, None),
+            );
+        }
+
+        for input in [
+            "0",
+            "1",
+            "x^2+1",
+            "x^4*(x+1)^3*(y+x)^2",
+            "x^2+y^2",
+            "(x*y+1)^4*(x+y)",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Z2, None));
+        }
+
+        let variables: Arc<Vec<crate::poly::PolyVariable>> =
+            Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let gf25 = AlgebraicExtension::galois_field(
+            zp.clone(),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let alpha = gf25.generator();
+        let to_gf25 = |input: &str| {
+            parse!(input)
+                .to_polynomial::<_, u16>(&zp, Some(variables.clone()))
+                .map_coeff(|c| gf25.constant(*c), gf25.clone())
+        };
+        let x_plus_alpha = &to_gf25("x") + &to_gf25("1").mul_coeff(alpha.clone());
+        let xy_plus_alpha = &to_gf25("x*y") + &to_gf25("1").mul_coeff(gf25.pow(&alpha, 7));
+        for poly in [
+            to_gf25("0"),
+            to_gf25("1").mul_coeff(alpha.clone()),
+            to_gf25("(x+1)^2").mul_coeff(alpha.clone()),
+            (to_gf25("(x+1)^5") * &x_plus_alpha.pow(2)).mul_coeff(alpha.clone()),
+            xy_plus_alpha.pow(3).mul_coeff(gf25.pow(&alpha, 7)),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
+        // GF(9), including p-th powers with coefficients outside of F_3
+        let gf9 = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let x = parse!("x").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
+        let y = parse!("y").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
+        let a = x.constant(gf9.generator());
+        let two = x.constant(gf9.nth(2u64.into()));
+        let x_plus_a = &x + &a;
+        for poly in [
+            x.zero(),
+            a.clone(),
+            &(&x - &a).pow(2) * &a,
+            x_plus_a.pow(3),
+            &x.pow(3) - &a,
+            &x.pow(3) + &a,
+            &x_plus_a.pow(3) * &(&x + &x.one()),
+            &(&x.pow(6) + &(&a * &x.pow(3))) + &x.one(),
+            &(&(&(&a * &x) * &y) + &x.one()).pow(3) * &two,
+            &(&(&a * &x) + &two).pow(4) * &(&y + &a).pow(3),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
+        let gf16 = AlgebraicExtension::galois_field(Z2, 4, crate::poly::PolyVariable::Temporary(0));
+        let beta = gf16.generator();
+        let to_gf16 = |input: &str| {
+            parse!(input)
+                .to_polynomial::<_, u16>(&Z2, Some(variables.clone()))
+                .map_coeff(|c| gf16.constant(*c), gf16.clone())
+        };
+        let x_plus_beta = &to_gf16("x") + &to_gf16("1").mul_coeff(beta.clone());
+        for poly in [
+            to_gf16("(x+1)^2").mul_coeff(beta.clone()),
+            (to_gf16("(y+1)^2") * &x_plus_beta).mul_coeff(gf16.pow(&beta, 3)),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
+        let number_field =
+            AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        for input in [
+            "0",
+            "1",
+            "3",
+            "a",
+            "a*x^2",
+            "2*(x+a)^2",
+            "a*(x+1)^3",
+            "(2*x+a)^2*(x*y+1)",
+            "-3/2*(a*x*y-1)^3",
+            "3*a*(x+1)^2",
+            "(a*x+1)^2*(x-a)^3/7",
+            "-2*y^3*(x+a)^2",
+        ] {
+            assert_square_free_unit_has_power_one(
+                &parse!(input)
+                    .to_polynomial::<_, u16>(&Q, None)
+                    .to_number_field(&number_field),
+            );
+        }
+    }
+
+    /// Factor `input` over Z in the variable order `order` on a separate thread, so that a
+    /// regression into an endless sample search fails instead of hanging the test run.
+    fn assert_integer_factorization_finishes(
+        input: &str,
+        order: &[&str],
+        expected: &[(&str, usize)],
+    ) {
+        let variables: Arc<Vec<crate::poly::PolyVariable>> =
+            Arc::new(order.iter().map(|v| symbol!(*v).into()).collect());
+        let poly = parse!(input)
+            .expand()
+            .to_polynomial::<_, u16>(&Z, Some(variables.clone()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let poly_thread = poly.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(poly_thread.factor());
+        });
+        let factors = receiver
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .unwrap_or_else(|_| {
+                panic!("factorization of {input} in order {order:?} did not finish")
+            });
+
+        let product = factors
+            .iter()
+            .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
+        assert_eq!(product, poly);
+
+        let normalize = |(f, power): (MultivariatePolynomial<IntegerRing, u16>, usize)| {
+            (if f.lcoeff().is_negative() { -f } else { f }, power)
+        };
+        let mut actual: Vec<_> = factors
+            .into_iter()
+            .filter(|(f, _)| !f.is_constant())
+            .map(normalize)
+            .collect();
+        let mut expected: Vec<_> = expected
+            .iter()
+            .map(|(f, power)| {
+                normalize((
+                    parse!(f)
+                        .expand()
+                        .to_polynomial(&Z, Some(variables.clone())),
+                    *power,
+                ))
+            })
+            .collect();
+        actual.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
+        expected.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(actual, expected, "factors of {input} in order {order:?}");
+    }
+
+    #[test]
+    fn factor_integer_lcoeff_image_with_monomial_factor() {
+        // The evaluated leading coefficient y*(17*y-39) is square-free, but its square-free
+        // factorization has two entries, which used to reject every sample forever.
+        let f1 = "-39*x^2*z^2+43*x*y+43*x*y^2+17*x^2*y*z^2-58*z^2";
+        let f2 = "52*z+51*x^2*z^2+34*y*z-6";
+        let f3 = "5*y^2*z+50*x*y+2*x^2*y^2*z-21*x*z";
+
+        assert_integer_factorization_finishes(
+            &format!("({f1})*({f3})"),
+            &["x", "y", "z"],
+            &[(f1, 1), (f3, 1)],
+        );
+        for order in [["x", "y", "z"], ["x", "z", "y"], ["z", "x", "y"]] {
+            assert_integer_factorization_finishes(
+                &format!("({f1})*({f2})^2*({f3})"),
+                &order,
+                &[(f1, 1), (f2, 2), (f3, 1)],
+            );
+        }
+
+        let g1 = "(y-1)*x^2-2*y*x+6*z^2";
+        let g2 = "-4*y^2*z*x^2+x-3*y^2*z";
+        assert_integer_factorization_finishes(
+            &format!("({g1})*({g2})"),
+            &["x", "y", "z"],
+            &[(g1, 1), (g2, 1)],
+        );
+
+        let h1 = "-7*x^2*z^2-52*x*y-30*x*y^2-49*x^2*y*z^2+10*z^2";
+        let h2 = "-6*y^2*z-53*x*y+45*x^2*y^2*z+12*x*z";
+        assert_integer_factorization_finishes(
+            &format!("({h1})*({h2})"),
+            &["x", "y", "z"],
+            &[(h1, 1), (h2, 1)],
+        );
     }
 }

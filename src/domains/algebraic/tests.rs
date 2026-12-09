@@ -6,27 +6,92 @@ use super::*;
 fn galois_prime_downgrade_checks_membership() {
     let base = Zp::new(5);
     let extension = base.upgrade(2);
+    let embedding = base.embedding_into(&extension);
     for value in [base.zero(), base.nth(2.into())] {
-        let upgraded = base.upgrade_element(&value, &extension);
-        assert_eq!(base.try_downgrade_element(&upgraded), Some(value));
-        assert_eq!(base.downgrade_element(&upgraded), value);
+        let upgraded = base.upgrade_element(&value, &embedding);
+        assert_eq!(
+            base.try_downgrade_element(&upgraded, &embedding),
+            Some(value)
+        );
+        assert_eq!(base.downgrade_element(&upgraded, &embedding), value);
     }
-    assert!(base.try_downgrade_element(&extension.generator()).is_none());
-    assert!(Zp::new(7).try_downgrade_element(&extension.one()).is_none());
+    assert!(
+        base.try_downgrade_element(&extension.generator(), &embedding)
+            .is_none()
+    );
+    assert!(
+        Zp::new(7)
+            .try_downgrade_element(&extension.one(), &embedding)
+            .is_none()
+    );
+}
+
+/// Check that the embedding of `GF(p,k)` into `GF(p,m)` is a field homomorphism whose image
+/// is exactly what downgrading accepts.
+fn check_galois_extension_embedding<U: FiniteFieldWorkspace>(
+    base: FiniteField<U>,
+    k: usize,
+    m: usize,
+) where
+    FiniteField<U>: FiniteFieldCore<U> + PolynomialGCD<u16>,
+    <FiniteField<U> as Set>::Element: Copy,
+{
+    let p = base.size().unwrap().to_i64().unwrap() as u64;
+    let field = AlgebraicExtension::galois_field(base, k, PolyVariable::Temporary(0));
+    let larger = field.upgrade(m);
+    let embedding = field.embedding_into(&larger);
+
+    // all elements of the smaller field
+    let mut elements = vec![field.zero()];
+    for i in 0..k {
+        let power = field.pow(&field.generator(), i as u64);
+        elements = elements
+            .iter()
+            .flat_map(|e| (0..p).map(move |c| (e.clone(), c)))
+            .map(|(e, c)| field.add(&e, &field.mul(&power, &field.nth(c.into()))))
+            .collect();
+    }
+    assert_eq!(elements.len(), (p as usize).pow(k as u32));
+
+    let up = |e: &AlgebraicNumber<_>| field.upgrade_element(e, &embedding);
+    let t = field.generator();
+    for e in &elements {
+        assert_eq!(larger.mul(&up(e), &up(&t)), up(&field.mul(e, &t)));
+        assert_eq!(larger.add(&up(e), &up(&t)), up(&field.add(e, &t)));
+        assert_eq!(
+            field.try_downgrade_element(&up(e), &embedding).as_ref(),
+            Some(e)
+        );
+    }
+
+    // an element of the larger field is in the image iff it is fixed by x -> x^(p^k)
+    let q = p.pow(k as u32);
+    let mut x = larger.one();
+    for _ in 0..50 {
+        x = larger.add(&larger.mul(&x, &larger.generator()), &larger.one());
+        let fixed = larger.pow(&x, q) == x;
+        assert_eq!(field.try_downgrade_element(&x, &embedding).is_some(), fixed);
+    }
 }
 
 #[test]
-fn galois_extension_downgrade_preserves_representation() {
+fn galois_extension_embedding_is_a_homomorphism() {
+    check_galois_extension_embedding(Z2, 2, 4);
+    check_galois_extension_embedding(Z2, 3, 6);
+    check_galois_extension_embedding(Zp::new(3), 2, 4);
+    check_galois_extension_embedding(Zp::new(3), 2, 6);
+    check_galois_extension_embedding(Zp::new(5), 2, 4);
+    check_galois_extension_embedding(Zp::new(7), 3, 6);
+    check_galois_extension_embedding(Zp::new(5), 2, 2);
+    // finding the image of the generator splits quadratics over GF(2^16)
+    check_galois_extension_embedding(Z2, 8, 16);
+}
+
+#[test]
+#[should_panic(expected = "does not contain")]
+fn galois_extension_upgrade_requires_a_multiple_of_the_degree() {
     let field = AlgebraicExtension::galois_field(Zp::new(5), 2, PolyVariable::Temporary(0));
-    for value in [field.zero(), field.add(&field.generator(), &field.one())] {
-        assert_eq!(field.try_downgrade_element(&value), Some(value));
-    }
-    let larger = field.upgrade(3);
-    assert!(
-        field
-            .try_downgrade_element(&larger.pow(&larger.generator(), 2))
-            .is_none()
-    );
+    field.upgrade(3);
 }
 
 #[test]
@@ -768,7 +833,10 @@ fn gcd_number_field() {
 #[test]
 fn galois() {
     for j in 1..10 {
-        let _ = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        let field = AlgebraicExtension::galois_field(Z2, j, symbol!("v1").into());
+        // the defining polynomial must not be a power, e.g. 1+t^2+t^8 = (1+t+t^4)^2
+        let poly = field.poly();
+        assert_eq!(poly.factor(), vec![(poly.clone(), 1)]);
     }
 
     for i in PrimeIteratorU64::new(2).take(20) {

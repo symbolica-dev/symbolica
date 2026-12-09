@@ -761,14 +761,26 @@ fn register_function_body<T: JITCompiledNumber + Clone>(
     config.set_defuns(std::mem::take(defuns));
     let mut translator =
         translate_to_symjit(exported.instructions, vec![], body.param_count, config)?;
-    let compiled = translator
+    let mut compiled = translator
         .compile()
         .map_err(|e| format!("Could not JIT-compile sub-evaluator '{external}': {e}"))?
         .seal()
         .map_err(|e| e.to_string())?;
-    // The new applet retains the previous table. Copy only the function references;
-    // callback allocations remain owned by that table for the applet's lifetime.
-    defuns.funcs = compiled.config.df.as_ref().unwrap().funcs.clone();
+    // Drop the translator before taking unique ownership of the shared `Defuns`
+    // back out of the sealed sub-applet. Leaving `df` on each sub-applet and
+    // cloning `df.funcs` would deep-clone every earlier `Applet`'s
+    // `MachineCode::_mem` buffer quadratically (`O(N^2)` RAM for `N` bodies).
+    // The root evaluator's `Applet` owns this single flat `Defuns` (all
+    // sub-applets and `RawBox` callbacks) for its entire lifetime.
+    drop(translator);
+    *defuns = std::sync::Arc::into_inner(
+        compiled
+            .config
+            .df
+            .take()
+            .expect("sub-evaluator retains defuns until detached"),
+    )
+    .expect("sub-evaluator defuns has unique owner after seal");
     defuns.add_applet(external.export_name(), compiled);
     Ok(true)
 }

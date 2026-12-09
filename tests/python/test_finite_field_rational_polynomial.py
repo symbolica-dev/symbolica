@@ -13,10 +13,6 @@ from symbolica import (
 
 x, y = S("x", "y")
 P = 7
-# The gcd over very small prime fields sometimes returns a spurious
-# factor, so the tests that reduce products and quotients use a larger
-# prime. P stays small for the poles and vanishing denominators.
-Q = 1009
 F = E("(x/3+y)/(x*y-2/5)").to_rational_polynomial(vars=[x, y])
 G = E("(x^2-y)/(x+2*y+1)").to_rational_polynomial(vars=[x, y])
 
@@ -29,14 +25,14 @@ def reduced(f, point, p):
 
 
 def test_numerator_denominator_and_expression():
-    f = F.to_finite_field(Q)
+    f = F.to_finite_field(P)
     num, den = f.numerator(), f.denominator()
     assert isinstance(num, FiniteFieldPolynomial) and isinstance(den, FiniteFieldPolynomial)
-    assert num.get_modulus() == den.get_modulus() == Q
+    assert num.get_modulus() == den.get_modulus() == P
     assert FiniteFieldRationalPolynomial(num, den) == f
-    assert f.to_expression().to_rational_polynomial(vars=[x, y]).to_finite_field(Q) == f
-    assert F.to_finite_field(Q) * G.to_finite_field(Q) == (F * G).to_finite_field(Q)
-    assert F.to_finite_field(Q) / G.to_finite_field(Q) == (F / G).to_finite_field(Q)
+    assert f.to_expression().to_rational_polynomial(vars=[x, y]).to_finite_field(P) == f
+    assert F.to_finite_field(P) * G.to_finite_field(P) == (F * G).to_finite_field(P)
+    assert F.to_finite_field(P) / G.to_finite_field(P) == (F / G).to_finite_field(P)
     assert sum(f.apart()[1:], f.apart()[0]) == f
 
 

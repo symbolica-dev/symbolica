@@ -407,6 +407,11 @@ impl<E: PositiveExponent> ParametricExtension<E> {
                         "Conjugate {conjugate} is out of bounds after specialization to degree {degree}"
                     ));
                 }
+                if !polynomial.is_irreducible() {
+                    return Err(format!(
+                        "The defining polynomial becomes reducible under this specialization: {polynomial}"
+                    ));
+                }
 
                 // This goes through ROOT_CACHE and gives the formal conjugate
                 // its analytic meaning only after parameter specialization.
@@ -443,12 +448,7 @@ impl<E: PositiveExponent> ParametricExtension<E> {
                     ));
                 }
 
-                let nonconstant_factors = polynomial
-                    .factor()
-                    .into_iter()
-                    .filter(|(factor, _)| !factor.is_constant())
-                    .count();
-                if nonconstant_factors != 1 {
+                if !polynomial.is_irreducible() {
                     return Err(format!(
                         "An adjoined polynomial becomes reducible under this specialization: {polynomial}"
                     ));
@@ -3356,6 +3356,53 @@ mod test {
                 .iter()
                 .all(|solution| solution.specialize(&point).is_ok())
         );
+    }
+
+    #[test]
+    fn solve_parametric_rejects_reducible_specializations() {
+        let a = PolyVariable::from(symbol!("a"));
+        let specialize = |polynomials: &[&str], value: i64| {
+            let names: &[&str] = if polynomials.len() == 1 {
+                &["x"]
+            } else {
+                &["x", "y"]
+            };
+            let variables = Arc::new(
+                names
+                    .iter()
+                    .map(|name| PolyVariable::from(symbol!(*name)))
+                    .collect::<Vec<_>>(),
+            );
+            let ideal: Vec<MultivariatePolynomial<_, u16>> = polynomials
+                .iter()
+                .map(|expression| {
+                    parse!(expression)
+                        .to_rational_polynomial::<_, _, u16>(&Q, &crate::domains::integer::Z, None)
+                        .to_polynomial(&variables, true)
+                        .unwrap()
+                })
+                .collect();
+            let solutions = GroebnerBasis::new(&ideal, false)
+                .solve_parametric()
+                .unwrap();
+            assert!(!solutions.is_empty());
+            let mut point = ahash::HashMap::default();
+            point.insert(a.clone(), value.into());
+            solutions
+                .iter()
+                .map(|solution| solution.specialize(&point).is_ok())
+                .collect::<Vec<_>>()
+        };
+
+        // x^2-4 = (x-2)*(x+2) does not define a field
+        assert!(specialize(&["x^2-a"], 4).iter().all(|ok| !ok));
+        assert!(specialize(&["x^2-a"], 2).iter().all(|ok| *ok));
+        assert!(specialize(&["x^2-a", "y-1"], 4).iter().all(|ok| !ok));
+        assert!(specialize(&["x^2-a", "y-1"], 2).iter().all(|ok| *ok));
+        // an adjoined polynomial that specializes to a square, x^2
+        assert!(specialize(&["x^2-a", "y-1"], 0).iter().all(|ok| !ok));
+        assert!(specialize(&["x^2-a", "y^2-2"], 0).iter().all(|ok| !ok));
+        assert!(specialize(&["x^2-a", "y^2-2"], 3).iter().all(|ok| *ok));
     }
 
     #[test]
