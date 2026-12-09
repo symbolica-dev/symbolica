@@ -675,7 +675,7 @@ struct DegreeRace {
     newton: Vec<Element>,
     state: RaceState,
     /// Scratch space of [`Self::begin_tight`] and [`Self::finish`].
-    scratch: [Vec<Element>; 4],
+    scratch: [Vec<Element>; 3],
     coefficients: Vec<Element>,
     /// What [`Self::begin_tight`] leaves for [`Self::finish`].
     pending: Pending,
@@ -723,6 +723,47 @@ struct Candidate {
     numerator: Vec<Element>,
     denominator: Vec<Element>,
     good: usize,
+    /// Whether it fits every stored sample, once known. It then fits every
+    /// later one that it keeps agreeing with.
+    valid: Option<bool>,
+}
+
+impl Candidate {
+    fn new(numerator: &[Element], denominator: &[Element]) -> Self {
+        Self {
+            numerator: numerator.to_vec(),
+            denominator: denominator.to_vec(),
+            good: 0,
+            valid: None,
+        }
+    }
+
+    fn degrees(&self) -> (usize, usize) {
+        (degree(&self.numerator), degree(&self.denominator))
+    }
+
+    /// Whether it agrees with the sample `(x, y)`.
+    fn fits(&self, f: &Zp64, x: &Element, y: &Element) -> bool {
+        let d = evaluate_dense(f, &self.denominator, x);
+        !f.is_zero(&d) && evaluate_dense(f, &self.numerator, x) == f.mul(y, &d)
+    }
+
+    /// Whether it fits every sample of `nodes` and `values`, which hold
+    /// those of the last call and more that it agreed with.
+    fn valid(&mut self, f: &Zp64, nodes: &[Element], values: &[Element]) -> bool {
+        if self.valid.is_none() {
+            let valid = nodes.iter().zip(values).all(|(x, y)| self.fits(f, x, y));
+            self.valid = Some(valid);
+        }
+        self.valid == Some(true)
+    }
+}
+
+/// A row search of [`DegreeRace::add_exact`] that was skipped after
+/// `samples` samples, and the degrees of the candidates then.
+struct Owed {
+    samples: usize,
+    degrees: Vec<(usize, usize)>,
 }
 
 enum RaceState {
@@ -741,11 +782,12 @@ enum RaceState {
         gap: bool,
     },
     /// The explicit interpolant, modulus (dense, from the constant term up)
-    /// and candidates.
+    /// and candidates, and the row searches skipped since the last one.
     Exact {
         interpolant: Vec<Element>,
         modulus: Vec<Element>,
         candidates: Vec<Candidate>,
+        owed: Vec<Owed>,
     },
 }
 
@@ -787,11 +829,26 @@ impl DegreeRace {
         match &self.state {
             RaceState::Tight { fresh, .. } if !fresh.is_empty() && checks > 0 => checks,
             RaceState::Tight { .. } => checks + 1,
-            RaceState::Exact { candidates, .. } => candidates
-                .iter()
-                .filter(|c| c.good < checks)
-                .map(|c| checks - c.good)
-                .fold(checks + 1, usize::min),
+            RaceState::Exact {
+                candidates, owed, ..
+            } => {
+                let needed = |candidates: &[Candidate], least: usize| {
+                    candidates
+                        .iter()
+                        .filter(|c| c.good < checks)
+                        .map(|c| checks - c.good)
+                        .fold(least, usize::min)
+                };
+                let least = needed(candidates, checks + 1);
+                // The candidates of skipped row searches agreed with fewer
+                // samples than every other one (see `add_exact`), so they
+                // only count when no other one is short of `checks`.
+                if owed.is_empty() || candidates.iter().any(|c| c.good < checks) {
+                    least
+                } else {
+                    needed(&self.skipped_candidates(owed), least)
+                }
+            }
         }
     }
 
@@ -882,30 +939,36 @@ impl DegreeRace {
         } else {
             (m + 1).min(self.bound + 1)
         };
-        // p_k(x) and s_k(x), with s_k the numerators of the continued
-        // fraction (s_0 = 0, s_1 = weight, the same recurrence), and
         // L_k = c p_k(x) + s_k(x), the new functional at p_k, times the
-        // modulus at x.
-        let [p, s, l, prefix] = &mut self.scratch;
-        p.clear();
-        s.clear();
+        // modulus at x, with s_k the numerators of the continued fraction
+        // (s_0 = 0, s_1 = weight). As p_k and s_k, it follows the
+        // three-term recurrence, from L_0 = c and L_1 = c (x - alpha_0) +
+        // weight (all times the modulus).
+        let [p, l, prefix] = &mut self.scratch;
         l.clear();
-        p.push(f.one());
-        s.push(f.zero());
+        l.push(residual);
         if levels > 0 {
-            p.push(f.sub(&x, &alpha[0]));
-            s.push(*weight);
+            l.push(f.add(
+                &f.mul(&residual, &f.sub(&x, &alpha[0])),
+                &f.mul(&scaled, weight),
+            ));
         }
         for k in 1..levels {
             let u = f.sub(&x, &alpha[k]);
-            p.push(f.sub(&f.mul(&u, &p[k]), &f.mul(&beta[k], &p[k - 1])));
-            s.push(f.sub(&f.mul(&u, &s[k]), &f.mul(&beta[k], &s[k - 1])));
+            l.push(f.sub(&f.mul(&u, &l[k]), &f.mul(&beta[k], &l[k - 1])));
         }
-        l.extend(
-            p.iter()
-                .zip(s.iter())
-                .map(|(p, s)| f.add(&f.mul(&residual, p), &f.mul(&scaled, s))),
-        );
+        // p_k(x) is only read where L_k = 0, which is rare except at a gap.
+        p.clear();
+        if l.iter().any(|l| f.is_zero(l)) {
+            p.push(f.one());
+            if levels > 0 {
+                p.push(f.sub(&x, &alpha[0]));
+            }
+            for k in 1..levels {
+                let u = f.sub(&x, &alpha[k]);
+                p.push(f.sub(&f.mul(&u, &p[k]), &f.mul(&beta[k], &p[k - 1])));
+            }
+        }
         // Row k + 1 stays tight exactly when L_k != 0, and row k fits the
         // sample when L_k = 0 (and its denominator does not vanish there).
         let first = l[..next_levels].iter().position(|l| f.is_zero(l));
@@ -960,7 +1023,7 @@ impl DegreeRace {
         let levels = alpha.len();
         *gap = live < next_levels || *gap;
         let known = live.min(levels);
-        let [_, _, l, prefix] = &mut self.scratch;
+        let [_, l, prefix] = &mut self.scratch;
         let a = &mut self.coefficients;
         a.clear();
         a.resize(known + 1, f.zero());
@@ -1011,15 +1074,12 @@ impl DegreeRace {
             newton_step(f, &mut interpolant, &mut modulus, c, node);
         }
         let mut candidates = Vec::with_capacity(survivors.len());
-        if !survivors.is_empty() {
-            euclid(f, &modulus, &interpolant, self.bound, |r, t| {
+        // The rows end at the last survivor.
+        if let Some(&last) = survivors.iter().max() {
+            euclid(f, &modulus, &interpolant, last, |r, t| {
                 // `add_exact` checks them at the sample again and counts it.
                 if survivors.contains(&degree(t)) {
-                    candidates.push(Candidate {
-                        numerator: r.to_vec(),
-                        denominator: t.to_vec(),
-                        good: 0,
-                    });
+                    candidates.push(Candidate::new(r, t));
                 }
             });
         }
@@ -1027,39 +1087,83 @@ impl DegreeRace {
             interpolant,
             modulus,
             candidates,
+            owed: Vec::new(),
         };
     }
 
+    /// The candidates that the row searches `owed` would have added, with
+    /// the samples they agreed with since, as [`Self::add_exact`] would have
+    /// kept them.
+    fn skipped_candidates(&self, owed: &[Owed]) -> Vec<Candidate> {
+        let f = &self.field;
+        let samples = |caught: &mut Vec<Candidate>, range: Range<usize>| {
+            for (x, y) in self.nodes[range.clone()].iter().zip(&self.values[range]) {
+                caught.retain_mut(|c| {
+                    let fits = c.fits(f, x, y);
+                    c.good += usize::from(fits);
+                    fits
+                });
+            }
+        };
+        let mut interpolant = Vec::new();
+        let mut modulus = vec![f.one()];
+        let mut caught: Vec<Candidate> = Vec::new();
+        let mut done = 0;
+        for o in owed {
+            samples(&mut caught, done..o.samples);
+            while done < o.samples {
+                newton_step(
+                    f,
+                    &mut interpolant,
+                    &mut modulus,
+                    &self.newton[done],
+                    &self.nodes[done],
+                );
+                done += 1;
+            }
+            euclid(f, &modulus, &interpolant, self.bound, |r, t| {
+                let degrees = (degree(r), degree(t));
+                if degrees.0 > degrees.1 + 1
+                    && degrees.0 + degrees.1 < o.samples
+                    && !o.degrees.contains(&degrees)
+                    && !caught.iter().any(|c| c.degrees() == degrees)
+                {
+                    caught.push(Candidate::new(r, t));
+                }
+            });
+        }
+        samples(&mut caught, done..self.nodes.len());
+        caught
+    }
+
     /// [`Self::add`] on the explicit rows.
+    ///
+    /// The search for new candidates is skipped while a candidate that fits
+    /// every sample has agreed with a later one: a candidate found now agrees
+    /// with fewer samples, so it can neither end the race before that one,
+    /// which wins once it has `checks` (which never decrease), nor change
+    /// [`Self::needed`]. Only when no such candidate is left are the skipped
+    /// searches made up for ([`Self::skipped_candidates`]).
     fn add_exact(&mut self, x: Element, y: Element, checks: usize) -> Option<RaceOutcome> {
         let f = self.field.clone();
         let RaceState::Exact {
             interpolant,
             modulus,
             candidates,
+            owed,
         } = &mut self.state
         else {
             unreachable!()
         };
-        let fits = |candidate: &Candidate, x: &Element, y: &Element| {
-            let d = evaluate_dense(&f, &candidate.denominator, x);
-            !f.is_zero(&d) && evaluate_dense(&f, &candidate.numerator, x) == f.mul(y, &d)
-        };
         candidates.retain_mut(|candidate| {
-            if !fits(candidate, &x, &y) {
+            if !candidate.fits(&f, &x, &y) {
                 return false;
             }
             candidate.good += 1;
             true
         });
-        for candidate in candidates.iter() {
-            if candidate.good >= checks
-                && self
-                    .nodes
-                    .iter()
-                    .zip(&self.values)
-                    .all(|(t, v)| fits(candidate, t, v))
-            {
+        for candidate in candidates.iter_mut() {
+            if candidate.good >= checks && candidate.valid(&f, &self.nodes, &self.values) {
                 return Some(if degree(&candidate.numerator) <= self.max_degree {
                     let dense = |c: &[Element]| {
                         UnivariatePolynomial::from_coefficients(
@@ -1078,11 +1182,38 @@ impl DegreeRace {
             &f.sub(&y, &evaluate_dense(&f, interpolant, &x)),
             &evaluate_dense(&f, modulus, &x),
         );
+        let leading = candidates
+            .iter_mut()
+            .any(|c| c.good > 0 && c.valid(&f, &self.nodes, &self.values));
         newton_step(&f, interpolant, modulus, &c, &x);
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
         let m = self.nodes.len();
+        if leading {
+            owed.push(Owed {
+                samples: m,
+                degrees: candidates.iter().map(Candidate::degrees).collect(),
+            });
+            return None;
+        }
+        if !owed.is_empty() {
+            let owed = std::mem::take(owed);
+            let skipped = self.skipped_candidates(&owed);
+            let RaceState::Exact { candidates, .. } = &mut self.state else {
+                unreachable!()
+            };
+            candidates.extend(skipped);
+        }
+        let RaceState::Exact {
+            interpolant,
+            modulus,
+            candidates,
+            ..
+        } = &mut self.state
+        else {
+            unreachable!()
+        };
         let levels = m.min(self.bound + 1);
         // The top coefficients of the denominators of the rows, while they
         // are those of tight rows.
@@ -1099,11 +1230,7 @@ impl DegreeRace {
                     degree(&c.numerator) == degree(r) && degree(&c.denominator) == degree(t)
                 })
             {
-                candidates.push(Candidate {
-                    numerator: r.to_vec(),
-                    denominator: t.to_vec(),
-                    good: 0,
-                });
+                candidates.push(Candidate::new(r, t));
             }
             if degree(t) == tight.len() {
                 tight.push(tops(t));
@@ -1278,13 +1405,24 @@ fn euclid(
 /// monic `p_k` of degree `k`, from the coefficients of `x^k`, `x^(k-1)` and
 /// `x^(k-2)` (zero where absent) of a multiple of each, `denominators[k]`.
 fn recurrence(f: &Zp64, denominators: &[[Element; 3]]) -> (Vec<Element>, Vec<Element>) {
+    // The inverses of the leading coefficients, with one inversion
+    // (Montgomery's trick).
+    let mut inverses: Vec<Element> = Vec::with_capacity(denominators.len());
+    let mut product = f.one();
+    for [lc, _, _] in denominators {
+        inverses.push(product);
+        product = f.mul(&product, lc);
+    }
+    let mut inverse = f.inv(&product);
+    for (prefix, [lc, _, _]) in inverses.iter_mut().zip(denominators).rev() {
+        *prefix = f.mul(&*prefix, &inverse);
+        inverse = f.mul(&inverse, lc);
+    }
     // The coefficients of x^(k-1) and x^(k-2) of p_k.
     let tops: Vec<[Element; 2]> = denominators
         .iter()
-        .map(|[lc, a, b]| {
-            let lc = f.inv(lc);
-            [f.mul(a, &lc), f.mul(b, &lc)]
-        })
+        .zip(&inverses)
+        .map(|([_, a, b], lc)| [f.mul(a, lc), f.mul(b, lc)])
         .collect();
     let levels = denominators.len() - 1;
     let mut alpha = Vec::with_capacity(levels);
