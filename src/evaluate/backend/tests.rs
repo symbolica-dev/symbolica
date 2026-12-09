@@ -260,3 +260,66 @@ fn compiled_evaluator_is_shared_between_threads_with_scratches() {
         std::fs::remove_file(file).unwrap();
     }
 }
+
+#[test]
+fn symjit_sub_evaluators_share_single_flat_defuns_table() {
+    use crate::domains::float::Complex;
+    use crate::evaluate::{
+        FunctionMap, FunctionRegistrationOptions, InliningPolicy, JITCompilationSettings,
+    };
+    use crate::symbol;
+
+    let x_sym = symbol!("symjit_flat_defuns::x");
+    let x = Atom::var(x_sym);
+    let mut fn_map = FunctionMap::new();
+    let opts = FunctionRegistrationOptions::new().inlining(InliningPolicy::Never);
+    fn_map
+        .add_function_with_options(
+            symbol!("symjit_flat_defuns::f0"),
+            vec![x_sym],
+            parse!("symjit_flat_defuns::x + 1"),
+            opts.clone(),
+        )
+        .unwrap();
+    for i in 1..30usize {
+        let name = symbol!(format!("symjit_flat_defuns::f{i}"));
+        let body = parse!(format!(
+            "symjit_flat_defuns::f{}(symjit_flat_defuns::x) + 1",
+            i - 1
+        ));
+        fn_map
+            .add_function_with_options(name, vec![x_sym], body, opts.clone())
+            .unwrap();
+    }
+    let root = parse!("symjit_flat_defuns::f29(symjit_flat_defuns::x)");
+    let evaluator = root
+        .evaluator(&[x])
+        .function_map(fn_map)
+        .build()
+        .unwrap()
+        .map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64()));
+
+    let compiled = evaluator
+        .jit_compile(
+            JITCompilationSettings::new()
+                .direct_translation(false)
+                .optimization_level(2),
+        )
+        .unwrap();
+
+    let defuns = compiled
+        .code
+        .config
+        .df
+        .as_ref()
+        .expect("root applet owns the flat defuns table");
+    assert_eq!(defuns.funcs.len(), 30);
+    assert_eq!(std::sync::Arc::strong_count(defuns), 1);
+
+    let cloned = compiled.clone();
+    drop(compiled);
+    let mut out = [Complex::new(0.0_f64, 0.0_f64)];
+    cloned.evaluate(&[Complex::new(3.5_f64, -1.25_f64)], &mut out);
+    assert!((out[0].re - 33.5_f64).abs() < 1e-12);
+    assert!((out[0].im + 1.25_f64).abs() < 1e-12);
+}
