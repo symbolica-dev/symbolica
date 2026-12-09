@@ -5300,6 +5300,10 @@ where
     AlgebraicExtension<<F as GaloisField>::Base>: PolynomialGCD<E>,
 {
     fn square_free_factorization(&self) -> Vec<(Self, usize)> {
+        if self.is_zero() {
+            return vec![];
+        }
+
         let c = self.lcoeff();
         let stripped = self.clone().make_monic();
 
@@ -18221,5 +18225,152 @@ mod test {
         factors.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         assert_eq!(factors, vec![(f1, 1), (f2, 1)])
+    }
+
+    /// Check that a square-free factorization multiplies back to `poly` and that a
+    /// constant (unit or content) entry, if present, is unique and has power one.
+    fn assert_square_free_unit_has_power_one<R: Ring, E: PositiveExponent>(
+        poly: &MultivariatePolynomial<R, E>,
+    ) where
+        MultivariatePolynomial<R, E>: Factorize + std::fmt::Display,
+    {
+        let factors = poly.square_free_factorization();
+        if poly.is_zero() {
+            assert!(factors.is_empty());
+            return;
+        }
+
+        let constants: Vec<_> = factors.iter().filter(|(f, _)| f.is_constant()).collect();
+        assert!(
+            constants.len() <= 1,
+            "several constants in the square-free factorization of {poly}"
+        );
+        for (constant, power) in constants {
+            assert_eq!(
+                *power, 1,
+                "constant {constant} has power {power} in the square-free factorization of {poly}"
+            );
+        }
+
+        let product = factors
+            .iter()
+            .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
+        assert_eq!(&product, poly);
+    }
+
+    #[test]
+    fn square_free_factorization_unit_has_power_one() {
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "-8",
+            "4*x^2",
+            "8*(x+1)^3",
+            "-x^2",
+            "-(x+1)^2",
+            "4*(2*x+2)^2",
+            "-8*x^3*(x*y+1)^2",
+            "12*y^3*(x+1)^2*(y-2)^4",
+            "y*(17*y-39)",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Z, None));
+        }
+
+        for input in [
+            "0",
+            "1",
+            "-2/3",
+            "-x^2",
+            "(2*x+2)^2",
+            "4/9*(x+1/2)^2",
+            "-x^2*(x*y/3+1)^3",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Q, None));
+        }
+
+        let zp = Zp::new(5);
+        for input in [
+            "0",
+            "1",
+            "3",
+            "3*(x+1)^2",
+            "2*x^5",
+            "4*(x^5+y^5+1)",
+            "3*y^3*(x^2+1)^5*(x+2)^2",
+            "2*(x*y+1)^7",
+        ] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&zp, None));
+        }
+
+        let zp64 = FiniteField::<u64>::new(2305843009213693951);
+        for input in ["0", "5", "5*(x+1)^2", "-x^2*(x*y+3)^3"] {
+            assert_square_free_unit_has_power_one(
+                &parse!(input).to_polynomial::<_, u8>(&zp64, None),
+            );
+        }
+
+        for input in ["0", "1", "x^2+1", "x^4*(x+1)^3*(y+x)^2", "x^2+y^2"] {
+            assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Z2, None));
+        }
+
+        let variables: Arc<Vec<crate::poly::PolyVariable>> =
+            Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let gf25 = AlgebraicExtension::galois_field(
+            zp.clone(),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let alpha = gf25.generator();
+        let to_gf25 = |input: &str| {
+            parse!(input)
+                .to_polynomial::<_, u16>(&zp, Some(variables.clone()))
+                .map_coeff(|c| gf25.constant(*c), gf25.clone())
+        };
+        let x_plus_alpha = &to_gf25("x") + &to_gf25("1").mul_coeff(alpha.clone());
+        let xy_plus_alpha = &to_gf25("x*y") + &to_gf25("1").mul_coeff(gf25.pow(&alpha, 7));
+        for poly in [
+            to_gf25("0"),
+            to_gf25("1").mul_coeff(alpha.clone()),
+            to_gf25("(x+1)^2").mul_coeff(alpha.clone()),
+            (to_gf25("(x+1)^5") * &x_plus_alpha.pow(2)).mul_coeff(alpha.clone()),
+            xy_plus_alpha.pow(3).mul_coeff(gf25.pow(&alpha, 7)),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
+        let gf16 = AlgebraicExtension::galois_field(Z2, 4, crate::poly::PolyVariable::Temporary(0));
+        let beta = gf16.generator();
+        let to_gf16 = |input: &str| {
+            parse!(input)
+                .to_polynomial::<_, u16>(&Z2, Some(variables.clone()))
+                .map_coeff(|c| gf16.constant(*c), gf16.clone())
+        };
+        let x_plus_beta = &to_gf16("x") + &to_gf16("1").mul_coeff(beta.clone());
+        for poly in [
+            to_gf16("(x+1)^2").mul_coeff(beta.clone()),
+            (to_gf16("(y+1)^2") * &x_plus_beta).mul_coeff(gf16.pow(&beta, 3)),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
+        let number_field =
+            AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        for input in [
+            "0",
+            "1",
+            "a",
+            "a*x^2",
+            "3*a*(x+1)^2",
+            "(a*x+1)^2*(x-a)^3/7",
+            "-2*y^3*(x+a)^2",
+        ] {
+            assert_square_free_unit_has_power_one(
+                &parse!(input)
+                    .to_polynomial::<_, u16>(&Q, None)
+                    .to_number_field(&number_field),
+            );
+        }
     }
 }
