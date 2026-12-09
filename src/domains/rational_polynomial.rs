@@ -1776,8 +1776,10 @@ where
                 }
             }
 
+            // keep the logarithmic numerator together with its denominator, since
+            // a factor without a logarithmic part has no entry
             if !d_exp[0].is_zero() {
-                hs.push(d_exp.swap_remove(0));
+                hs.push((d_exp.swap_remove(0), p.clone()));
             }
         }
 
@@ -1794,7 +1796,7 @@ where
 
         let mut w = vec![];
 
-        for (mut h, (mut p, _)) in hs.into_iter().zip(fs.into_iter()) {
+        for (mut h, mut p) in hs {
             for c in &mut p.coefficients {
                 c.unify_variables(&mut t);
             }
@@ -2043,6 +2045,55 @@ mod test {
 
         assert_eq!(gcd.numerator.variables(), gcd.denominator.variables());
         assert!((&gcd * &gcd.clone().inv()).is_one());
+    }
+
+    /// Check that the derivative of the integral in the first variable is the input,
+    /// for integrals without root sums.
+    fn assert_integral_derivative(input: &str, vars: &[&str]) {
+        let vars = Arc::new(vars.iter().map(|v| symbol!(v).into()).collect::<Vec<_>>());
+        let p: RationalPolynomial<_, u8> =
+            parse!(input).to_rational_polynomial(&Q, &Z, Some(vars.clone()));
+        let integral = p.integrate(0);
+        assert!(!integral.logarithmic_parts.is_empty());
+
+        let n_rational = integral.rational_parts.len();
+        let mut parts = vec![p];
+        parts.extend(integral.rational_parts);
+        for l in integral.logarithmic_parts {
+            parts.push(l.coefficient);
+            parts.push(l.argument);
+        }
+        RationalPolynomial::unify_variables_list(&mut parts);
+
+        let mut derivative: RationalPolynomial<_, u8> = parts[0].numerator.zero().into();
+        for r in &parts[1..=n_rational] {
+            derivative = &derivative + &r.derivative(0);
+        }
+        for l in parts[n_rational + 1..].chunks(2) {
+            derivative = &derivative + &(&(&l[0] * &l[1].derivative(0)) / &l[1]);
+        }
+        assert_eq!(derivative, parts[0], "wrong integral of {input}");
+    }
+
+    #[test]
+    fn integrate_factor_without_logarithmic_part() {
+        // the logarithmic part of 1/(x+1)^2 is zero, so it has no entry for x+1
+        assert_integral_derivative("1/(x+1)^2+1/(x+2)", &["x"]);
+        assert_integral_derivative("1/(x+1)^2+1/(x+2)+1/(x+3)^3", &["x"]);
+        assert_integral_derivative("1/(x+1)+1/(x+2)^2", &["x"]);
+
+        let p: RationalPolynomial<_, u8> =
+            parse!("1/(x+1)^2+1/(x+2)").to_rational_polynomial(&Q, &Z, None);
+        let integral = p.integrate(0);
+        assert_eq!(integral.logarithmic_parts.len(), 1);
+        let l = &integral.logarithmic_parts[0];
+        assert!(l.coefficient.is_one());
+        assert_eq!(
+            l.argument.numerator.to_string(),
+            parse!("x+2")
+                .to_polynomial::<_, u8>(&Z, l.argument.numerator.get_vars().clone())
+                .to_string()
+        );
     }
 
     #[test]
