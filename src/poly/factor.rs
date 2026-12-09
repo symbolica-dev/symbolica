@@ -6209,10 +6209,15 @@ where
                     poly_eval = poly_eval.replace(*v, p);
                 }
             }
-            let mut sqf = poly_eval.square_free_factorization();
-            // Scalar units do not affect whether the nonconstant image is square-free.
-            sqf.retain(|(factor, _)| !factor.is_constant());
-            if sqf.len() != 1 || sqf[0].1 != 1 {
+            // A constant image lost `var`, so the sample is unusable. Otherwise only the
+            // multiplicities matter: the square-free factorization may split the image into
+            // several coprime factors (e.g. a common monomial), and a unit has power one.
+            if poly_eval.is_constant()
+                || poly_eval
+                    .square_free_factorization()
+                    .iter()
+                    .any(|(_, m)| *m != 1)
+            {
                 debug!("Polynomial is not square free: {}", poly_eval);
                 return Err(main_bivariate_factors.len());
             }
@@ -11470,9 +11475,15 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
             }
             debug!("Content-free lcsqf {}", lcoeff_square_free_pp);
 
-            let mut sqf = poly_eval.square_free_factorization();
-            sqf.retain(|(factor, _)| !factor.is_constant());
-            if sqf.len() != 1 || sqf[0].1 != 1 {
+            // A constant image lost `var`, so the sample is unusable. Otherwise only the
+            // multiplicities matter: the square-free factorization may split the image into
+            // several coprime factors (e.g. a common monomial), and a unit has power one.
+            if poly_eval.is_constant()
+                || poly_eval
+                    .square_free_factorization()
+                    .iter()
+                    .any(|(_, m)| *m != 1)
+            {
                 debug!("Polynomial is not square free: {}", poly_eval);
                 return Err(main_bivariate_factors.len());
             }
@@ -18372,5 +18383,96 @@ mod test {
                     .to_number_field(&number_field),
             );
         }
+    }
+
+    /// Factor `input` over Z in the variable order `order` on a separate thread, so that a
+    /// regression into an endless sample search fails instead of hanging the test run.
+    fn assert_integer_factorization_finishes(
+        input: &str,
+        order: &[&str],
+        expected: &[(&str, usize)],
+    ) {
+        let variables: Arc<Vec<crate::poly::PolyVariable>> =
+            Arc::new(order.iter().map(|v| symbol!(*v).into()).collect());
+        let poly = parse!(input)
+            .expand()
+            .to_polynomial::<_, u16>(&Z, Some(variables.clone()));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let poly_thread = poly.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(poly_thread.factor());
+        });
+        let factors = receiver
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .unwrap_or_else(|_| {
+                panic!("factorization of {input} in order {order:?} did not finish")
+            });
+
+        let product = factors
+            .iter()
+            .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
+        assert_eq!(product, poly);
+
+        let normalize = |(f, power): (MultivariatePolynomial<IntegerRing, u16>, usize)| {
+            (if f.lcoeff().is_negative() { -f } else { f }, power)
+        };
+        let mut actual: Vec<_> = factors
+            .into_iter()
+            .filter(|(f, _)| !f.is_constant())
+            .map(normalize)
+            .collect();
+        let mut expected: Vec<_> = expected
+            .iter()
+            .map(|(f, power)| {
+                normalize((
+                    parse!(f)
+                        .expand()
+                        .to_polynomial(&Z, Some(variables.clone())),
+                    *power,
+                ))
+            })
+            .collect();
+        actual.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
+        expected.sort_by(|a, b| a.0.internal_cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(actual, expected, "factors of {input} in order {order:?}");
+    }
+
+    #[test]
+    fn factor_integer_lcoeff_image_with_monomial_factor() {
+        // The evaluated leading coefficient y*(17*y-39) is square-free, but its square-free
+        // factorization has two entries, which used to reject every sample forever.
+        let f1 = "-39*x^2*z^2+43*x*y+43*x*y^2+17*x^2*y*z^2-58*z^2";
+        let f2 = "52*z+51*x^2*z^2+34*y*z-6";
+        let f3 = "5*y^2*z+50*x*y+2*x^2*y^2*z-21*x*z";
+
+        assert_integer_factorization_finishes(
+            &format!("({f1})*({f3})"),
+            &["x", "y", "z"],
+            &[(f1, 1), (f3, 1)],
+        );
+        for order in [["x", "y", "z"], ["x", "z", "y"], ["z", "x", "y"]] {
+            assert_integer_factorization_finishes(
+                &format!("({f1})*({f2})^2*({f3})"),
+                &order,
+                &[(f1, 1), (f2, 2), (f3, 1)],
+            );
+        }
+
+        let g1 = "(y-1)*x^2-2*y*x+6*z^2";
+        let g2 = "-4*y^2*z*x^2+x-3*y^2*z";
+        assert_integer_factorization_finishes(
+            &format!("({g1})*({g2})"),
+            &["x", "y", "z"],
+            &[(g1, 1), (g2, 1)],
+        );
+
+        let h1 = "-7*x^2*z^2-52*x*y-30*x*y^2-49*x^2*y*z^2+10*z^2";
+        let h2 = "-6*y^2*z-53*x*y+45*x^2*y^2*z+12*x*z";
+        assert_integer_factorization_finishes(
+            &format!("({h1})*({h2})"),
+            &["x", "y", "z"],
+            &[(h1, 1), (h2, 1)],
+        );
     }
 }
