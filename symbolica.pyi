@@ -6457,7 +6457,7 @@ class Expression:
     def nsolve(
         self,
         variable: Expression,
-        init: Float | int | float | str | Decimal,
+        init: Float | int | float | Decimal,
         prec: float = 1e-4,
         max_iterations: int = 1000,
     ) -> Float:
@@ -6472,7 +6472,7 @@ class Expression:
         _cls,
         system: Sequence[Expression | int | float | complex | Float | ComplexFloat | Decimal],
         variables: Sequence[Expression],
-        init: Sequence[Float | int | float | str | Decimal],
+        init: Sequence[Float | int | float | Decimal],
         prec: float = 1e-4,
         max_iterations: int = 1000,
     ) -> list[Float]:
@@ -18592,7 +18592,7 @@ class Evaluator:
         """
 
     def evaluate_with_prec(
-        self, inputs: Sequence[Float | int | float | str | Decimal], decimal_digit_precision: int
+        self, inputs: Sequence[Float | int | float | Decimal], decimal_digit_precision: int
     ) -> list[Float]:
         """
         Input counts must match the evaluator. Precision must be positive and
@@ -18616,7 +18616,7 @@ class Evaluator:
 
         Parameters
         ----------
-        inputs: Sequence[Float | int | float | str | Decimal]
+        inputs: Sequence[Float | int | float | Decimal]
             The input values or batches to evaluate.
         decimal_digit_precision: int
             Positive decimal precision. Invalid precision or input counts raise ValueError.
@@ -18650,7 +18650,7 @@ class Evaluator:
 
     def evaluate_complex_with_prec(
         self,
-        inputs: Sequence[ComplexFloat | Float | int | float | complex | str | Decimal | tuple[Float | int | float | str | Decimal, Float | int | float | str | Decimal]],
+        inputs: Sequence[ComplexFloat | Float | int | float | complex | Decimal | tuple[Float | int | float | Decimal, Float | int | float | Decimal]],
         decimal_digit_precision: int,
     ) -> list[ComplexFloat]:
         """
@@ -18676,7 +18676,7 @@ class Evaluator:
 
         Parameters
         ----------
-        inputs: Sequence[ComplexFloat | Float | int | float | complex | str | Decimal | tuple[Float | int | float | str | Decimal, Float | int | float | str | Decimal]]
+        inputs: Sequence[ComplexFloat | Float | int | float | complex | Decimal | tuple[Float | int | float | Decimal, Float | int | float | Decimal]]
             The input values or batches to evaluate.
         decimal_digit_precision: int
             Positive decimal precision. Invalid precision or input counts raise ValueError.
