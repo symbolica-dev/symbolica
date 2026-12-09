@@ -5503,10 +5503,20 @@ where
         }
 
         // take the pth root
-        // the coefficients remain unchanged, since x^1/p = x
         // since the derivative in every var is 0, all powers are divisible by p
         let p = self.ring().characteristic().to_u64().unwrap() as usize;
         let mut b = f.clone();
+
+        // in GF(p^k), the pth root of a coefficient c is c^(p^(k-1)),
+        // which is c itself only in the prime field
+        let extension_degree = self.ring().extension_degree();
+        if extension_degree > 1 {
+            for c in &mut b.coefficients {
+                for _ in 1..extension_degree {
+                    *c = self.ring().pow(c, p as u64);
+                }
+            }
+        }
         for es in b.exponents_iter_mut() {
             for e in es {
                 if e.is_zero() {
@@ -18216,6 +18226,23 @@ mod test {
                 .to_polynomial::<_, u8>(&Z2, None);
 
         assert_eq!(a.factor().len(), 2)
+    }
+
+    #[test]
+    fn square_free_factorization_takes_pth_root_of_galois_field_coefficients() {
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let x = parse!("x").to_polynomial::<_, u8>(&field, None);
+        let a = x.constant(field.generator());
+        // (x+b)^3 = x^3+b^3, so x^3-a = (x-b)^3 with b^3 = a
+        let p = &x.pow(3) - &a;
+        let sff = p.square_free_factorization();
+        assert_eq!(sff.len(), 1);
+        assert_eq!(sff[0].1, 3);
+        assert_eq!(sff[0].0.pow(3), p);
     }
 
     #[test]
