@@ -158,7 +158,18 @@ fn precision_bits(precision: Option<u32>, decimal_digits: Option<u32>) -> PyResu
     }
     Ok(precision)
 }
-fn real_input(value: &Bound<'_, PyAny>, precision: Option<u32>) -> PyResult<Float> {
+/// Whether a conversion parses strings. Only the constructors and `set_from`
+/// parse strings; arguments and arithmetic operands must already be numbers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Strings {
+    Parse,
+    Reject,
+}
+fn real_input(
+    value: &Bound<'_, PyAny>,
+    precision: Option<u32>,
+    strings: Strings,
+) -> PyResult<Float> {
     if let Ok(value) = value.extract::<PyRef<'_, PythonFloat>>() {
         let mut result = value.0.clone();
         if let Some(p) = precision {
@@ -173,6 +184,11 @@ fn real_input(value: &Bound<'_, PyAny>, precision: Option<u32>) -> PyResult<Floa
         ));
     }
     if let Ok(value) = value.cast::<PyString>() {
+        if strings == Strings::Reject {
+            return Err(exceptions::PyTypeError::new_err(
+                "Expected Float, int, float or Decimal; convert a string with Float(...)",
+            ));
+        }
         return Float::parse(&value.to_cow()?, precision)
             .map_err(exceptions::PyValueError::new_err);
     }
@@ -185,11 +201,47 @@ fn real_input(value: &Bound<'_, PyAny>, precision: Option<u32>) -> PyResult<Floa
     if let Ok(value) = value.cast::<PyFloat>() {
         return Ok(Float::with_val(precision.unwrap_or(53), value.value()));
     }
-    Err(exceptions::PyTypeError::new_err(
-        "Expected Float, int, float, Decimal, or a decimal string",
-    ))
+    Err(exceptions::PyTypeError::new_err(match strings {
+        Strings::Parse => "Expected Float, int, float, Decimal, or a decimal string",
+        Strings::Reject => "Expected Float, int, float or Decimal",
+    }))
 }
-fn complex_input(value: &Bound<'_, PyAny>, precision: Option<u32>) -> PyResult<Complex<Float>> {
+/// Parse a complex string such as "1.25-2.5j", "(1+2i)" or "-j", or a real
+/// decimal string.
+fn parse_complex(text: &str, precision: Option<u32>) -> PyResult<Complex<Float>> {
+    let trimmed = text.trim();
+    let trimmed = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(trimmed);
+    if let Some(body) = trimmed.strip_suffix(['j', 'i']) {
+        let split = body
+            .char_indices()
+            .skip(1)
+            .filter(|&(i, c)| {
+                matches!(c, '+' | '-') && !matches!(body.as_bytes()[i - 1], b'e' | b'E')
+            })
+            .map(|(i, _)| i)
+            .last();
+        let (re, im) = split.map_or(("0", body), |i| body.split_at(i));
+        let im = match im {
+            "" | "+" => "1",
+            "-" => "-1",
+            s => s,
+        };
+        let re = Float::parse(re.trim(), precision).map_err(exceptions::PyValueError::new_err)?;
+        let im = Float::parse(im.trim(), precision).map_err(exceptions::PyValueError::new_err)?;
+        return Ok(Complex::new(re, im));
+    }
+    let re = Float::parse(text, precision).map_err(exceptions::PyValueError::new_err)?;
+    let im = re.zero();
+    Ok(Complex::new(re, im))
+}
+fn complex_input(
+    value: &Bound<'_, PyAny>,
+    precision: Option<u32>,
+    strings: Strings,
+) -> PyResult<Complex<Float>> {
     if let Ok(value) = value.extract::<PyRef<'_, PythonComplexFloat>>() {
         let mut result = value.0.clone();
         if let Some(p) = precision {
@@ -212,40 +264,16 @@ fn complex_input(value: &Bound<'_, PyAny>, precision: Option<u32>) -> PyResult<C
             ));
         }
         return Ok(Complex::new(
-            real_input(&pair.get_item(0)?, precision)?,
-            real_input(&pair.get_item(1)?, precision)?,
+            real_input(&pair.get_item(0)?, precision, strings)?,
+            real_input(&pair.get_item(1)?, precision, strings)?,
         ));
     }
-    if let Ok(text) = value.cast::<PyString>() {
-        let text = text.to_cow()?;
-        let text = text.trim();
-        let text = text
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .unwrap_or(text);
-        if let Some(body) = text.strip_suffix(['j', 'i']) {
-            let split = body
-                .char_indices()
-                .skip(1)
-                .filter(|&(i, c)| {
-                    matches!(c, '+' | '-') && !matches!(body.as_bytes()[i - 1], b'e' | b'E')
-                })
-                .map(|(i, _)| i)
-                .last();
-            let (re, im) = split.map_or(("0", body), |i| body.split_at(i));
-            let im = match im {
-                "" | "+" => "1",
-                "-" => "-1",
-                s => s,
-            };
-            let re =
-                Float::parse(re.trim(), precision).map_err(exceptions::PyValueError::new_err)?;
-            let im =
-                Float::parse(im.trim(), precision).map_err(exceptions::PyValueError::new_err)?;
-            return Ok(Complex::new(re, im));
-        }
+    if strings == Strings::Parse
+        && let Ok(text) = value.cast::<PyString>()
+    {
+        return parse_complex(&text.to_cow()?, precision);
     }
-    let re = real_input(value, precision)?;
+    let re = real_input(value, precision, strings)?;
     let im = re.zero();
     Ok(Complex::new(re, im))
 }
@@ -472,7 +500,7 @@ impl PythonFloat {
     ) -> PyResult<Self> {
         let p = precision_bits(precision, decimal_digits)?;
         Ok(Self(match value {
-            Some(v) => real_input(v, p)?,
+            Some(v) => real_input(v, p, Strings::Parse)?,
             None => Float::new(p.unwrap_or(53)),
         }))
     }
@@ -983,8 +1011,8 @@ impl PythonFloat {
     /// ----------
     /// other : Float, int, float, str or Decimal
     ///     Value to copy or convert using constructor precision inference.
-    fn set_from(&self, other: PythonMultiPrecisionFloat) -> Self {
-        Self(other.0)
+    fn set_from(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        real_input(other, None, Strings::Parse).map(Self)
     }
     /// Construct zero with precision in bits or decimal_digits (default: 53 bits). Use zero() to retain instance precision.
     ///
@@ -1292,7 +1320,7 @@ impl PythonFloat {
         if let Ok(f) = other.extract::<PyRef<'_, Self>>() {
             return Ok(Some(f.0.clone()));
         }
-        match real_input(other, Some(self.0.prec())) {
+        match real_input(other, Some(self.0.prec()), Strings::Reject) {
             Ok(v) => Ok(Some(v)),
             Err(e) if e.is_instance_of::<exceptions::PyTypeError>(other.py()) => Ok(None),
             Err(e) => Err(e),
@@ -1369,12 +1397,12 @@ impl PythonComplexFloat {
         let p = precision_bits(precision, decimal_digits)?;
         Ok(Self(if let Some(imag) = imag {
             let re = match real {
-                Some(r) => real_input(r, p)?,
+                Some(r) => real_input(r, p, Strings::Parse)?,
                 None => Float::new(p.unwrap_or(53)),
             };
-            Complex::new(re, real_input(imag, p)?)
+            Complex::new(re, real_input(imag, p, Strings::Parse)?)
         } else if let Some(real) = real {
-            complex_input(real, p)?
+            complex_input(real, p, Strings::Parse)?
         } else {
             Complex::new(Float::new(p.unwrap_or(53)), Float::new(p.unwrap_or(53)))
         }))
@@ -1895,8 +1923,8 @@ impl PythonComplexFloat {
     /// other : Float, ComplexFloat, int, float, complex, str, Decimal or tuple
     ///     Value to copy or convert using constructor precision inference.
     /// A tuple supplies (real, imag).
-    fn set_from(&self, other: PythonMultiPrecisionComplex) -> Self {
-        Self(other.0)
+    fn set_from(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        complex_input(other, None, Strings::Parse).map(Self)
     }
     /// Construct zero with precision in bits or decimal_digits (default: 53 bits). Use zero() to retain instance precision.
     ///
@@ -2279,7 +2307,7 @@ impl PythonComplexFloat {
         } else {
             Some(self.precision_property())
         };
-        complex_input(value, p)
+        complex_input(value, p, Strings::Reject)
     }
     fn binary(
         &self,
@@ -2296,7 +2324,7 @@ impl PythonComplexFloat {
         } else {
             Some(self.precision_property())
         };
-        let rhs = match complex_input(other, p) {
+        let rhs = match complex_input(other, p, Strings::Reject) {
             Ok(v) => v,
             Err(e) if e.is_instance_of::<exceptions::PyTypeError>(py) => {
                 return Ok(py.NotImplemented());
@@ -2323,7 +2351,16 @@ impl PythonComplexFloat {
 }
 
 /// Input adapter accepting Python numeric values; output is always a Python Float.
+/// Strings are rejected: only the Float constructor parses them.
 pub struct PythonMultiPrecisionFloat(pub Float);
+impl PythonMultiPrecisionFloat {
+    /// Parse a decimal string as the Float constructor does.
+    pub fn parse(text: &str) -> PyResult<Self> {
+        Float::parse(text, None)
+            .map(Self)
+            .map_err(exceptions::PyValueError::new_err)
+    }
+}
 impl From<Float> for PythonMultiPrecisionFloat {
     fn from(value: Float) -> Self {
         Self(value)
@@ -2340,12 +2377,19 @@ impl<'py> IntoPyObject<'py> for PythonMultiPrecisionFloat {
 impl<'py> FromPyObject<'_, 'py> for PythonMultiPrecisionFloat {
     type Error = PyErr;
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        real_input(&ob, None).map(Self)
+        real_input(&ob, None, Strings::Reject).map(Self)
     }
 }
 /// Complex input adapter; accepts complex scalars or real/imaginary pairs.
-/// Output is always a Python ComplexFloat.
+/// Output is always a Python ComplexFloat. Strings are rejected: only the
+/// ComplexFloat constructor parses them.
 pub struct PythonMultiPrecisionComplex(pub Complex<Float>);
+impl PythonMultiPrecisionComplex {
+    /// Parse a complex or real string as the ComplexFloat constructor does.
+    pub fn parse(text: &str) -> PyResult<Self> {
+        parse_complex(text, None).map(Self)
+    }
+}
 impl From<Complex<Float>> for PythonMultiPrecisionComplex {
     fn from(value: Complex<Float>) -> Self {
         Self(value)
@@ -2362,7 +2406,7 @@ impl<'py> IntoPyObject<'py> for PythonMultiPrecisionComplex {
 impl<'py> FromPyObject<'_, 'py> for PythonMultiPrecisionComplex {
     type Error = PyErr;
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        complex_input(&ob, None).map(Self)
+        complex_input(&ob, None, Strings::Reject).map(Self)
     }
 }
 impl<'py> FromPyObject<'_, 'py> for Complex<f64> {
@@ -2377,7 +2421,7 @@ impl<'py> FromPyObject<'_, 'py> for Complex<f64> {
 impl<'py> FromPyObject<'_, 'py> for Complex<Float> {
     type Error = PyErr;
     fn extract(ob: Borrowed<'_, 'py, PyAny>) -> PyResult<Self> {
-        complex_input(&ob, None)
+        complex_input(&ob, None, Strings::Reject)
     }
 }
 #[cfg(feature = "python_stubgen")]
@@ -2389,7 +2433,6 @@ impl PyStubType for PythonMultiPrecisionFloat {
         PythonFloat::type_output()
             | <i64>::type_output()
             | <f64>::type_output()
-            | <String>::type_output()
             | TypeInfo::with_module("decimal.Decimal", "decimal".into())
     }
 }
