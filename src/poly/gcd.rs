@@ -13926,4 +13926,40 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn galois_field_gcd_with_derivative_keeps_squared_factor() {
+        // Over GF(9), gcd(g^2*h, d/dx(g^2*h)) used to return 1 instead of g, so the
+        // square-free factorization of g^2*h^4 listed g^2 with multiplicity 1.
+        use crate::poly::factor::Factorize;
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            PolyVariable::Symbol(crate::symbol!("t")),
+        );
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+            field.poly().get_vars_ref()[0].clone(),
+        ]);
+        let [g, h] = ["2+2*t*y+2*y^2+t*x^2*y+x^2*y^2", "x^2+x+y"].map(|input| {
+            parse!(input)
+                .to_polynomial::<_, u16>(field.poly().ring(), variables.clone())
+                .to_number_field(&field)
+        });
+
+        let a = &g.pow(2) * &h;
+        let b = &(&g.pow(2) * &h.pow(4)) * &a.constant(field.generator());
+        for _ in 0..20 {
+            assert_eq!(a.gcd(&a.derivative(0)), g.clone().make_monic());
+
+            let mut factors = b.square_free_factorization();
+            factors.retain(|(f, _)| !f.is_constant());
+            factors.sort_by_key(|(_, m)| *m);
+            assert_eq!(
+                factors,
+                vec![(g.clone().make_monic(), 2), (h.clone().make_monic(), 4)]
+            );
+        }
+    }
 }
