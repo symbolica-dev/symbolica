@@ -5039,13 +5039,41 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<IntegerRing, E, L
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible in `Z[x_1,...,x_n]`.
+    ///
+    /// A polynomial is irreducible if it is not zero, not a unit (`1` or `-1`), and
+    /// not the product of two non-units. A constant is therefore irreducible exactly
+    /// when its absolute value is prime (for integers above 64 bits this uses a
+    /// probabilistic primality test), and a nonconstant polynomial is irreducible
+    /// exactly when it is primitive, i.e., its content is `1` or `-1`, and
+    /// irreducible over `Q`. For example, `2*x+2 = 2*(x+1)` is reducible over `Z`.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_zero() {
+            return false;
+        }
+        if self.is_constant() {
+            return self.get_constant().abs().is_prime(24);
+        }
+
+        let sf = self.square_free_factorization();
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, multiplicity)| *multiplicity > 1) {
             return false;
         }
 
-        let (f, _) = sf.pop().unwrap();
+        let mut nonconstant = None;
+        for (factor, _) in sf {
+            if factor.is_constant() {
+                let content = factor.get_constant();
+                if !content.is_one() && content != Integer::from(-1) {
+                    // a non-unit content
+                    return false;
+                }
+            } else if nonconstant.replace(factor).is_some() {
+                return false;
+            }
+        }
+        let f = nonconstant.unwrap();
 
         let mut degrees = vec![0; self.nvars()];
         let mut var_count = 0;
@@ -5184,7 +5212,13 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<RationalField, E,
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over `Q`. Nonzero constants
+    /// are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         let c = self.content();
 
         let stripped = self.map_coeff(
@@ -5294,9 +5328,22 @@ impl<E: PositiveExponent> Factorize
         self.collect_monic_factorization(full_factors)
     }
 
+    /// Return whether the polynomial is irreducible over the number field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         // TODO: improve
-        self.factor().len() == 1
+        let factors = self.factor();
+        // a constant entry always has multiplicity 1
+        factors.iter().all(|(_, multiplicity)| *multiplicity == 1)
+            && factors
+                .iter()
+                .filter(|(factor, _)| !factor.is_constant())
+                .count()
+                == 1
     }
 }
 
@@ -5404,15 +5451,26 @@ where
         self.collect_monic_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over the finite field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_constant() {
             return false;
         }
 
-        let (f, p) = sf.pop().unwrap();
-        if p > 1 {
-            // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2
+        let sf = self.square_free_factorization();
+        // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2, is reducible.
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, p)| *p > 1) {
+            return false;
+        }
+
+        // the leading coefficient is a unit and does not count as a factor
+        let mut nonconstant = sf.into_iter().filter(|(f, _)| !f.is_constant());
+        let Some((f, p)) = nonconstant.next() else {
+            return false;
+        };
+        if nonconstant.next().is_some() {
             return false;
         }
 
@@ -18219,6 +18277,209 @@ mod test {
                 .to_polynomial::<_, u8>(&Z2, None);
 
         assert_eq!(a.factor().len(), 2)
+    }
+
+    #[test]
+    fn is_irreducible_integer() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "x+1",
+            "-x-1",
+            "1-x",
+            "2*x+1",
+            "x^2-2",
+            "-x^2+2",
+            "x*y+1",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "x*y+z^2+1",
+            "2",
+            "-2",
+            "7",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "-4",
+            "x^2",
+            "x^3",
+            "-x^2",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2*y^2",
+            "x*y",
+            "x^2-1",
+            "2*x+2",
+            "-2*x-2",
+            "2*x",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_rational() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Q, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "-x-1",
+            "1-x",
+            "-x^2+2",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "2*x+2",
+            "-2*x-2",
+            "x/2+1/3",
+            "x^2-2",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "2",
+            "-2",
+            "1/2",
+            "x^2",
+            "x^3",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2-1",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_finite_field() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp64::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+        };
+
+        for input in [
+            "x",
+            "2*x+1",
+            "3*x^2+3*x+3",
+            "x^2+2",
+            "2*x*y+1",
+            "2*x*y*z+1",
+            "x*y+z+1",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "3",
+            "x^2",
+            "x^2+2*x+1",
+            "3*(x+1)^2",
+            "(x*y+1)^2",
+            "(x*y+z+1)^2",
+            "x^2-1",
+            "x^5-1",
+        ] {
+            check(input, false);
+        }
+
+        for (input, expected) in [
+            ("x^2+x+1", true),
+            ("x^2+1", false),
+            ("x^4+x^2+1", false),
+            ("x^8+x^2+1", false),
+            ("x^2", false),
+            ("1", false),
+        ] {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z2, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z2");
+        }
+
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let alpha = field.generator();
+        let x = parse!("x").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let y = parse!("y").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let a = x.constant(alpha);
+        let one = x.one();
+        let two = x.constant(field.nth(2u64.into()));
+        for (p, expected) in [
+            (&x + &a, true),
+            (&(&two * &x) + &one, true),
+            (&(&a * &x) + &one, true),
+            (&(&(&a * &x) * &y) + &one, true),
+            ((&x + &a).pow(2), false),
+            (&x.pow(3) - &a, false),
+            ((&(&x * &y) + &a).pow(2), false),
+            (a.clone(), false),
+            (x.zero(), false),
+        ] {
+            assert_eq!(p.is_irreducible(), expected, "{p} over GF(9)");
+        }
+    }
+
+    #[test]
+    fn is_irreducible_number_field() {
+        let vars = Arc::new(["x", "y", "a"].map(|v| symbol!(v).into()).to_vec());
+        let field = AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input)
+                .to_polynomial::<_, u8>(&Q, Some(vars.clone()))
+                .to_number_field(&field);
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q(sqrt(2))");
+        };
+
+        for input in [
+            "x+a", "2*x+1", "a*x+1", "-x-1", "2*x^2+2", "2*x*y+1", "x^2-3",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "2",
+            "a",
+            "x^2-2",
+            "(x+a)^2",
+            "x^2",
+            "(x+1)^2",
+            "(x*y+1)^2",
+        ] {
+            check(input, false);
+        }
     }
 
     #[test]
