@@ -4102,11 +4102,12 @@ impl<F: Ring, E: Exponent> MultivariatePolynomial<F, E, LexOrder> {
 
         // heuristic for when to use heap_pow
         if pow > 10 || (0..self.nvars()).all(|x| self.degree(x) <= E::from_i32(2)) {
-            // if the characteristic is non-zero, a division by the exponent in the heap_pow algorithm
-            // may cause a division by 0
+            // the heap_pow recurrence divides by integers up to the degree of the result,
+            // which may be a division by 0 if the characteristic is non-zero
             if self.ring().characteristic() == 0
                 || self.nvars() == 1
-                    && self.degree(0).to_i32() as usize + 1 < self.ring().characteristic()
+                    && Integer::from(self.degree(0).to_i32() as u64) * Integer::from(pow as u64)
+                        < self.ring().characteristic()
             {
                 return self.heap_pow(pow);
             }
@@ -8363,6 +8364,27 @@ mod test {
             u16::unpack_u16(u16::pack_u16(&wide[..len]), &mut output[..len]);
             assert_eq!(&output[..len], &wide[..len]);
             assert!(output[len..].iter().all(|&e| e == 42));
+        }
+    }
+
+    #[test]
+    fn pow_in_small_characteristic_matches_multiplication() {
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let x = parse!("x").to_polynomial::<_, u8>(&field, None);
+        let p = &x + &x.constant(field.generator());
+        assert_eq!(p.pow(3), &(&p * &p) * &p);
+
+        for (input, pow) in [("x+1", 3), ("x^2+x+1", 2), ("x+2", 4), ("2*x^2+1", 5)] {
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp::new(3), None);
+            let mut expected = p.clone();
+            for _ in 1..pow {
+                expected = &expected * &p;
+            }
+            assert_eq!(p.pow(pow), expected, "({input})^{pow} mod 3");
         }
     }
 
