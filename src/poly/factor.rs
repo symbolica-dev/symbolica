@@ -5039,13 +5039,41 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<IntegerRing, E, L
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible in `Z[x_1,...,x_n]`.
+    ///
+    /// A polynomial is irreducible if it is not zero, not a unit (`1` or `-1`), and
+    /// not the product of two non-units. A constant is therefore irreducible exactly
+    /// when its absolute value is prime (for integers above 64 bits this uses a
+    /// probabilistic primality test), and a nonconstant polynomial is irreducible
+    /// exactly when it is primitive, i.e., its content is `1` or `-1`, and
+    /// irreducible over `Q`. For example, `2*x+2 = 2*(x+1)` is reducible over `Z`.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_zero() {
+            return false;
+        }
+        if self.is_constant() {
+            return self.get_constant().abs().is_prime(24);
+        }
+
+        let sf = self.square_free_factorization();
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, multiplicity)| *multiplicity > 1) {
             return false;
         }
 
-        let (f, _) = sf.pop().unwrap();
+        let mut nonconstant = None;
+        for (factor, _) in sf {
+            if factor.is_constant() {
+                let content = factor.get_constant();
+                if !content.is_one() && content != Integer::from(-1) {
+                    // a non-unit content
+                    return false;
+                }
+            } else if nonconstant.replace(factor).is_some() {
+                return false;
+            }
+        }
+        let f = nonconstant.unwrap();
 
         let mut degrees = vec![0; self.nvars()];
         let mut var_count = 0;
@@ -5184,7 +5212,13 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<RationalField, E,
         self.collect_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over `Q`. Nonzero constants
+    /// are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         let c = self.content();
 
         let stripped = self.map_coeff(
@@ -18237,6 +18271,104 @@ mod test {
                 .to_polynomial::<_, u8>(&Z2, None);
 
         assert_eq!(a.factor().len(), 2)
+    }
+
+    #[test]
+    fn is_irreducible_integer() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "x+1",
+            "-x-1",
+            "1-x",
+            "2*x+1",
+            "x^2-2",
+            "-x^2+2",
+            "x*y+1",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "x*y+z^2+1",
+            "2",
+            "-2",
+            "7",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "-4",
+            "x^2",
+            "x^3",
+            "-x^2",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2*y^2",
+            "x*y",
+            "x^2-1",
+            "2*x+2",
+            "-2*x-2",
+            "2*x",
+        ] {
+            check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_rational() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Q, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q");
+        };
+
+        for input in [
+            "x",
+            "-x",
+            "-x-1",
+            "1-x",
+            "-x^2+2",
+            "-(x*y+1)",
+            "-(x*y*z+1)",
+            "2*x+2",
+            "-2*x-2",
+            "x/2+1/3",
+            "x^2-2",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "-1",
+            "6",
+            "2",
+            "-2",
+            "1/2",
+            "x^2",
+            "x^3",
+            "(x+1)^2",
+            "(x^2-2)^2",
+            "(x*y+1)^2",
+            "(x^2+y)^2",
+            "(x*y*z+1)^2",
+            "(x*y+z^2+1)^2",
+            "x^2-1",
+        ] {
+            check(input, false);
+        }
     }
 
     #[test]
