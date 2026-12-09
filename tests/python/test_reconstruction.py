@@ -1520,13 +1520,16 @@ def test_interrupt_stops_numbers_on_several_cores():
 
 class LoggedNumbers:
     """A black box of numbers that records its answers as JSON lines, as
-    `Logged` does for functions, and fails after `limit` calls."""
+    `Logged` does for functions, and fails after `limit` calls. With
+    `point`, the entries have the empty point of a number, as those of
+    functions have their point."""
 
-    def __init__(self, black_box, limit=None):
+    def __init__(self, black_box, limit=None, point=False):
         import threading
 
         self.black_box = black_box
         self.limit = limit
+        self.point = point
         self.lines = []
         self.calls = 0
         self.lock = threading.Lock()
@@ -1546,7 +1549,7 @@ class LoggedNumbers:
         except UnusablePrime:
             self.record([prime, None, None])
             raise
-        self.record([prime, [], value])
+        self.record([prime, [], value] if self.point else [prime, value])
         return value
 
     def samples(self):
@@ -1556,8 +1559,13 @@ class LoggedNumbers:
 NUMBERS = [(1, 3), (2**200 + 1, 3**90), (0, 1)]
 
 
+@pytest.mark.parametrize("point", [False, True])
 @pytest.mark.parametrize("multiple", [False, True])
-def test_replay_of_numbers(multiple):
+def test_replay_of_numbers(multiple, point):
+    # Entries `(prime, value)` and `(prime, [], value)` replay alike.
+    def logged(black_box, **settings):
+        return LoggedNumbers(black_box, point=point, **settings)
+
     if multiple:
         black_box = NumberRecorder(*NUMBERS, single=False)
         reconstruct = Expression.reconstruct_numbers
@@ -1566,13 +1574,13 @@ def test_replay_of_numbers(multiple):
         reconstruct = Expression.reconstruct_number
     run = lambda box, **settings: reconstruct(box, return_stats=True, **settings)
 
-    first = LoggedNumbers(black_box)
+    first = logged(black_box)
     expected, stats = run(first)
     assert stats["replayed_probes"] == 0 and stats["unused_replay_samples"] == 0
     assert first.calls == stats["probes"] == len(first.lines) > 3
 
     # All of it: the black box is not called.
-    again = LoggedNumbers(black_box)
+    again = logged(black_box)
     result, replayed = run(again, replay=first.samples())
     assert result == expected and again.calls == 0
     assert replayed["replayed_probes"] == stats["probes"]
@@ -1582,10 +1590,10 @@ def test_replay_of_numbers(multiple):
         assert replayed["output_stats"] == stats["output_stats"]
 
     # A call that crashed after some calls resumes from its record.
-    crashed = LoggedNumbers(black_box, limit=3)
+    crashed = logged(black_box, limit=3)
     with pytest.raises(RuntimeError, match="crashed"):
         run(crashed)
-    resumed = LoggedNumbers(black_box)
+    resumed = logged(black_box)
     result, resumed_stats = run(resumed, replay=crashed.samples())
     assert result == expected
     assert resumed_stats["replayed_probes"] == 3 == len(crashed.lines)
@@ -1593,14 +1601,14 @@ def test_replay_of_numbers(multiple):
     assert resumed_stats["unused_replay_samples"] == 0
 
     # And one that a progress callable stopped after the first prime.
-    stopped = LoggedNumbers(black_box)
+    stopped = logged(black_box)
     try:
         partial = reconstruct(stopped, progress=lambda info: True)
         assert any(isinstance(r, ReconstructionError) for r in partial)
     except ReconstructionError as error:
         assert error.kind == "stopped"
     assert stopped.calls == 1
-    resumed = LoggedNumbers(black_box)
+    resumed = logged(black_box)
     result, resumed_stats = run(resumed, replay=stopped.samples())
     assert result == expected and resumed.calls == stats["probes"] - 1
 
@@ -1627,14 +1635,41 @@ def test_replay_of_numbers_at_unusable_primes():
 
     first = LoggedNumbers(black_box)
     r, stats = Expression.reconstruct_number(first, return_stats=True)
-    assert [seen[0], None, None] in first.samples()
+    samples = first.samples()
+    assert samples[:2] == [[seen[0], None, None], [seen[1], None]]
     again = LoggedNumbers(black_box)
     s, replayed = Expression.reconstruct_number(
-        again, replay=[tuple(e) for e in first.samples()], return_stats=True
+        again, replay=[tuple(e) for e in samples], return_stats=True
     )
     assert s == r == E("5/3") and again.calls == 0
     assert replayed["unusable_primes"] == stats["unusable_primes"] == 1
     assert replayed["poles"] == stats["poles"] == 1
+
+    # The two forms mix, and `(prime, None)` is a value None, not an
+    # unusable prime.
+    mixed = [(seen[0], None, None), (seen[1], [], None)] + samples[2:]
+    s, replayed = Expression.reconstruct_number(again, replay=mixed, return_stats=True)
+    assert s == r and again.calls == 0
+    assert replayed["unusable_primes"] == 1 and replayed["poles"] == 1
+    s, replayed = Expression.reconstruct_number(
+        again, replay=[(seen[0], None)] + samples[1:], return_stats=True
+    )
+    assert s == r and again.calls == 0
+    assert replayed["unusable_primes"] == 0 and replayed["poles"] == 2
+
+    # The same for several numbers.
+    def numbers(prime):
+        return [black_box(prime), number_mod(1, 2, prime)]
+
+    seen.clear()
+    first = LoggedNumbers(numbers)
+    r, stats = Expression.reconstruct_numbers(first, return_stats=True)
+    samples = first.samples()
+    assert samples[:2] == [[seen[0], None, None], [seen[1], [None, 1 + seen[1] // 2]]]
+    again = LoggedNumbers(numbers)
+    s, replayed = Expression.reconstruct_numbers(again, replay=samples, return_stats=True)
+    assert s == r == [E("5/3"), E("1/2")] and again.calls == 0
+    assert replayed["unusable_primes"] == stats["unusable_primes"] == 1
 
 
 def test_invalid_replays_of_numbers_raise_before_the_black_box_is_called():
@@ -1645,14 +1680,23 @@ def test_invalid_replays_of_numbers_raise_before_the_black_box_is_called():
         ([(p, [], 3), (p, [], 4)], ValueError),
         ([(p, [], [3])], TypeError),
         ([(p, None, 3)], ValueError),
-        ([(p, 3)], ValueError),
+        ([(p,)], ValueError),
+        ([(p, [], 3, 4)], ValueError),
+        ([(1, 3)], ValueError),
+        ([(p, [3])], TypeError),
+        ([(p, "3")], TypeError),
+        ([(p, 3), (p, 4)], ValueError),
+        ([(p, 3), (p, [], 4)], ValueError),
     ]:
         with pytest.raises(error):
             Expression.reconstruct_number(black_box, replay=replay)
     for replay, error in [
         ([(p, [], 3)], TypeError),
+        ([(p, 3)], TypeError),
         ([(p, [], [1, 2]), (p + 2, [], [1])], ValueError),
+        ([(p, [1, 2]), (p + 2, [1])], ValueError),
         ([(p, [], [])], ValueError),
+        ([(p, [])], ValueError),
     ]:
         with pytest.raises(error):
             Expression.reconstruct_numbers(lambda prime: [black_box(prime)], replay=replay)

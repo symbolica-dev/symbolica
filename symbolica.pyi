@@ -3096,13 +3096,16 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the result nor the calls of the black box.
-        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+        replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
-            their primes (default: None). Each entry is a `(prime, [], value)` tuple
-            or list, with the value that the black box returned at `prime` and the
-            empty point of a number, or `(prime, None, None)` for a prime at which it
-            raised `UnusablePrime`. The primes are the same in every call, so the
+            their primes (default: None). Each entry is a `(prime, value)` tuple or
+            list, with the value that the black box returned at `prime`, or
+            `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+            in the `replay` of `RationalPolynomial.reconstruct`. So `(prime, None)`
+            is a prime at which the black box returned None. The form of that
+            `replay`, `(prime, [], value)` with the empty point of a number, is
+            accepted as well. The primes are the same in every call, so the
             black box is called only at the primes without an entry. The entries must
             be answers of the same black box, which is not checked; entries of other
             primes are not used, and do not change the result. With
@@ -3120,7 +3123,7 @@ class Expression:
                     except UnusablePrime:
                         record([prime, None, None])
                         raise
-                    record([prime, [], value])
+                    record([prime, value])
                     return value
 
             and repeat the call with `recorded` as the black box and with
@@ -3302,13 +3305,16 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the result nor the calls of the black box.
-        replay: Iterable[tuple[int, list[int] | None, int | None]] | None
+        replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
-            their primes (default: None). Each entry is a `(prime, [], value)` tuple
-            or list, with the value that the black box returned at `prime` and the
-            empty point of a number, or `(prime, None, None)` for a prime at which it
-            raised `UnusablePrime`. The primes are the same in every call, so the
+            their primes (default: None). Each entry is a `(prime, value)` tuple or
+            list, with the value that the black box returned at `prime`, or
+            `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+            in the `replay` of `RationalPolynomial.reconstruct`. So `(prime, None)`
+            is a prime at which the black box returned None. The form of that
+            `replay`, `(prime, [], value)` with the empty point of a number, is
+            accepted as well. The primes are the same in every call, so the
             black box is called only at the primes without an entry. The entries must
             be answers of the same black box, which is not checked; entries of other
             primes are not used, and do not change the result. With
@@ -3326,7 +3332,7 @@ class Expression:
                     except UnusablePrime:
                         record([prime, None, None])
                         raise
-                    record([prime, [], value])
+                    record([prime, value])
                     return value
 
             and repeat the call with `recorded` as the black box and with
@@ -3513,13 +3519,16 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the results nor the calls of the black box.
-        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+        replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
-            their primes (default: None). Each entry is a `(prime, [], values)` tuple
-            or list, with the list or None that the black box returned at `prime` and
-            the empty point of a number, or `(prime, None, None)` for a prime at
-            which it raised `UnusablePrime`. The primes are the same in every call,
+            their primes (default: None). Each entry is a `(prime, values)` tuple or
+            list, with the list or None that the black box returned at `prime`, or
+            `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+            in the `replay` of `RationalPolynomial.reconstruct_multiple`. So
+            `(prime, None)` is a prime at which the black box returned None. The
+            form of that `replay`, `(prime, [], values)` with the empty point of a
+            number, is accepted as well. The primes are the same in every call,
             so the black box is called only at the primes without an entry. The
             entries must be answers of the same black box, which is not checked;
             entries of other primes are not used, and do not change the results.
@@ -3538,7 +3547,7 @@ class Expression:
                     except UnusablePrime:
                         record([prime, None, None])
                         raise
-                    record([prime, [], values])
+                    record([prime, values])
                     return values
 
             and repeat the call with `recorded` as the black box and with
@@ -3722,13 +3731,16 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the results nor the calls of the black box.
-        replay: Iterable[tuple[int, list[int] | None, list[int | None] | None]] | None
+        replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
-            their primes (default: None). Each entry is a `(prime, [], values)` tuple
-            or list, with the list or None that the black box returned at `prime` and
-            the empty point of a number, or `(prime, None, None)` for a prime at
-            which it raised `UnusablePrime`. The primes are the same in every call,
+            their primes (default: None). Each entry is a `(prime, values)` tuple or
+            list, with the list or None that the black box returned at `prime`, or
+            `(prime, None, None)` for a prime at which it raised `UnusablePrime`, as
+            in the `replay` of `RationalPolynomial.reconstruct_multiple`. So
+            `(prime, None)` is a prime at which the black box returned None. The
+            form of that `replay`, `(prime, [], values)` with the empty point of a
+            number, is accepted as well. The primes are the same in every call,
             so the black box is called only at the primes without an entry. The
             entries must be answers of the same black box, which is not checked;
             entries of other primes are not used, and do not change the results.
@@ -3747,7 +3759,7 @@ class Expression:
                     except UnusablePrime:
                         record([prime, None, None])
                         raise
-                    record([prime, [], values])
+                    record([prime, values])
                     return values
 
             and repeat the call with `recorded` as the black box and with
