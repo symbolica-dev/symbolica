@@ -247,8 +247,8 @@ mod test {
 
         let mut r_wide = r_f64.map_coeff(&|x| (*x).into());
 
-        let mut res = [wide::f64x4::new([0., 0., 0., 0.])];
-        r_wide.evaluate(&[wide::f64x4::new([0.1, 0.2, 0.3, 0.4])], &mut res);
+        let mut res = [wide::f64x4::ZERO];
+        r_wide.evaluate(&[wide::f64x4::from([0.1, 0.2, 0.3, 0.4])], &mut res);
         assert_eq!(
             res[0].to_array(),
             [

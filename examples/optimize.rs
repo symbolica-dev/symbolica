@@ -18,7 +18,7 @@ fn main() {
 
     let res = simd_evaluator.evaluate_single(
         &(0..vars.len())
-            .map(|x| f64x4::new([x as f64 + 1., x as f64 + 2., x as f64 + 3., x as f64 + 4.]))
+            .map(|x| f64x4::from([x as f64 + 1., x as f64 + 2., x as f64 + 3., x as f64 + 4.]))
             .collect::<Vec<_>>(),
     );
 

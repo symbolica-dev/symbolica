@@ -117,8 +117,7 @@ impl EvaluationDomain for wide::f64x4 {
 
     fn try_from_complex_float(f: Complex<Float>) -> Result<Self, String> {
         if f.is_real() {
-            let r = f.re.to_f64();
-            Ok(wide::f64x4::new([r; 4]))
+            Ok(Self::splat(f.re.to_f64()))
         } else {
             Err(format!(
                 "Cannot convert from Complex<Float> to f64 because the result {f} is not real"
@@ -162,8 +161,7 @@ impl EvaluationDomain for wide::f64x8 {
 
     fn try_from_complex_float(f: Complex<Float>) -> Result<Self, String> {
         if f.is_real() {
-            let r = f.re.to_f64();
-            Ok(wide::f64x8::new([r; 8]))
+            Ok(Self::splat(f.re.to_f64()))
         } else {
             Err(format!(
                 "Cannot convert from Complex<Float> to f64 because the result {f} is not real"

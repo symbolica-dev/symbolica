@@ -151,7 +151,7 @@ mimalloc = { package = "rustfs-mimalloc", version = "0.5.4", optional = true }
 tinyjson = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
-wide = "1.4"
+wide = "1.8"
 xmlparser = { version = "0.13.6", optional = true }
 wolfram-library-link = { version = "0.2.9", optional = true }
 bincode-trait-derive = { version = "0.1.0", optional = true }
