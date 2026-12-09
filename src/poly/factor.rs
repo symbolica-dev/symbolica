@@ -5438,15 +5438,26 @@ where
         self.collect_monic_factorization(factors)
     }
 
+    /// Return whether the polynomial is irreducible over the finite field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
-        let mut sf = self.square_free_factorization();
-        if sf.len() > 1 {
+        if self.is_constant() {
             return false;
         }
 
-        let (f, p) = sf.pop().unwrap();
-        if p > 1 {
-            // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2
+        let sf = self.square_free_factorization();
+        // a power of a polynomial, e.g. 1+t^2+t^8 = (1+t+t^4)^2 over Z2, is reducible.
+        // a constant entry always has multiplicity 1
+        if sf.iter().any(|(_, p)| *p > 1) {
+            return false;
+        }
+
+        // the leading coefficient is a unit and does not count as a factor
+        let mut nonconstant = sf.into_iter().filter(|(f, _)| !f.is_constant());
+        let Some((f, p)) = nonconstant.next() else {
+            return false;
+        };
+        if nonconstant.next().is_some() {
             return false;
         }
 
@@ -18368,6 +18379,80 @@ mod test {
             "x^2-1",
         ] {
             check(input, false);
+        }
+    }
+
+    #[test]
+    fn is_irreducible_finite_field() {
+        let vars = Arc::new(["x", "y", "z"].map(|v| symbol!(v).into()).to_vec());
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+            let p = parse!(input).to_polynomial::<_, u8>(&Zp64::new(5), Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z5");
+        };
+
+        for input in [
+            "x",
+            "2*x+1",
+            "3*x^2+3*x+3",
+            "x^2+2",
+            "2*x*y+1",
+            "2*x*y*z+1",
+            "x*y+z+1",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "3",
+            "x^2",
+            "x^2+2*x+1",
+            "3*(x+1)^2",
+            "(x*y+1)^2",
+            "(x*y+z+1)^2",
+            "x^2-1",
+            "x^5-1",
+        ] {
+            check(input, false);
+        }
+
+        for (input, expected) in [
+            ("x^2+x+1", true),
+            ("x^2+1", false),
+            ("x^4+x^2+1", false),
+            ("x^8+x^2+1", false),
+            ("x^2", false),
+            ("1", false),
+        ] {
+            let p = parse!(input).to_polynomial::<_, u8>(&Z2, Some(vars.clone()));
+            assert_eq!(p.is_irreducible(), expected, "{input} over Z2");
+        }
+
+        let field = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let alpha = field.generator();
+        let x = parse!("x").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let y = parse!("y").to_polynomial::<_, u8>(&field, Some(vars.clone()));
+        let a = x.constant(alpha);
+        let one = x.one();
+        let two = x.constant(field.nth(2u64.into()));
+        for (p, expected) in [
+            (&x + &a, true),
+            (&(&two * &x) + &one, true),
+            (&(&a * &x) + &one, true),
+            (&(&(&a * &x) * &y) + &one, true),
+            ((&x + &a).pow(2), false),
+            (&x.pow(3) - &a, false),
+            ((&(&x * &y) + &a).pow(2), false),
+            (a.clone(), false),
+            (x.zero(), false),
+        ] {
+            assert_eq!(p.is_irreducible(), expected, "{p} over GF(9)");
         }
     }
 
