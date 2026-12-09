@@ -3443,6 +3443,246 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
     }
 }
 
+/// Tests at points for all variables except the main variable `vars[0]` whether the image
+/// of a GCD candidate `g` divides the images of `a` and `b`.
+///
+/// When the images are short enough, they are evaluated directly into dense coefficient
+/// lists in the main variable, at all test points in one pass over the terms, and divided
+/// there. This avoids building and dividing sparse polynomials at every test point.
+struct DivisionTest<'a, F: Field, E: PositiveExponent> {
+    polynomials: [&'a MultivariatePolynomial<F, E>; 3],
+    vars: &'a [usize],
+    /// Degrees in the main variable of `a`, `b` and `g`.
+    main_degrees: [usize; 3],
+    /// Total degrees of `a`, `b` and `g` in the variables other than the main variable.
+    other_degrees: [u64; 3],
+    dense: bool,
+    /// The number of cached powers of each variable in `vars[1..]`.
+    power_counts: Vec<usize>,
+    /// For each variable in `vars[1..]`, its powers at all test points: power `e` at point
+    /// `j` of `k` points is entry `e * k + j`.
+    powers: Vec<Vec<F::Element>>,
+    /// The images of `a`, `b` and `g`: coefficient `i` at point `j` is entry
+    /// `j * (main_degree + 1) + i`.
+    images: [Vec<F::Element>; 3],
+    terms: Vec<F::Element>,
+}
+
+impl<'a, F: Field, E: PositiveExponent> DivisionTest<'a, F, E> {
+    fn new(
+        a: &'a MultivariatePolynomial<F, E>,
+        b: &'a MultivariatePolynomial<F, E>,
+        g: &'a MultivariatePolynomial<F, E>,
+        vars: &'a [usize],
+    ) -> Self {
+        let polynomials = [a, b, g];
+        let mut main_degrees = [0; 3];
+        let mut other_degrees = [0; 3];
+        let mut max_degrees = vec![0; vars.len() - 1];
+        for ((p, main_degree), other_degree) in polynomials
+            .iter()
+            .zip(&mut main_degrees)
+            .zip(&mut other_degrees)
+        {
+            for e in p.exponents_iter() {
+                *main_degree = (*main_degree).max(e[vars[0]].to_u32() as usize);
+                let mut total = 0;
+                for (v, max_degree) in vars[1..].iter().zip(&mut max_degrees) {
+                    let d = e[*v].to_u32() as usize;
+                    *max_degree = (*max_degree).max(d);
+                    total += d as u64;
+                }
+                *other_degree = (*other_degree).max(total);
+            }
+        }
+
+        let coefficient_count = main_degrees[0].max(main_degrees[1]) + 1;
+        let dense = coefficient_count <= DENSE_UNIVARIATE_GCD_MAX_COEFFICIENTS
+            && coefficient_count
+                <= (a.nterms() + b.nterms())
+                    .saturating_mul(DENSE_UNIVARIATE_GCD_MAX_SPARSITY_RATIO);
+
+        DivisionTest {
+            polynomials,
+            vars,
+            main_degrees,
+            other_degrees,
+            dense,
+            power_counts: max_degrees
+                .iter()
+                .map(|d| (d + 1).min(POW_CACHE_SIZE))
+                .collect(),
+            powers: vec![vec![]; vars.len() - 1],
+            images: [vec![], vec![], vec![]],
+            terms: vec![],
+        }
+    }
+
+    /// Test at each of `points`, which assign a value to each variable in `vars[1..]`,
+    /// whether the image of `g` divides the images of `a` and `b`. Points at which the
+    /// image of `g` has a lower degree in the main variable than `g` are skipped.
+    ///
+    /// Returns the number of points at which the test passed, or `None` if it failed at
+    /// one of them.
+    fn test(&mut self, points: &[Vec<F::Element>]) -> Option<usize> {
+        if !self.dense {
+            let mut passed = 0;
+            for point in points {
+                match self.test_sparse(point) {
+                    Some(false) => return None,
+                    Some(true) => passed += 1,
+                    None => {}
+                }
+            }
+            return Some(passed);
+        }
+
+        let field = self.polynomials[0].ring();
+        let k = points.len();
+        for (i, (powers, count)) in self.powers.iter_mut().zip(&self.power_counts).enumerate() {
+            powers.clear();
+            powers.resize(count * k, field.zero());
+            for (j, point) in points.iter().enumerate() {
+                let mut acc = field.one();
+                for e in 0..*count {
+                    powers[e * k + j] = acc.clone();
+                    field.mul_assign(&mut acc, &point[i]);
+                }
+            }
+        }
+
+        for i in 0..3 {
+            self.evaluate(i, points);
+        }
+
+        let [a_images, b_images, g_images] = &mut self.images;
+        let g_len = self.main_degrees[2] + 1;
+        let a_len = self.main_degrees[0] + 1;
+        let b_len = self.main_degrees[1] + 1;
+        let mut passed = 0;
+        for j in 0..k {
+            let g_image = &g_images[j * g_len..(j + 1) * g_len];
+            if field.is_zero(&g_image[g_len - 1]) {
+                continue;
+            }
+            if g_len > 1 {
+                let inverse = field.inv(&g_image[g_len - 1]);
+                if !Self::dense_divides(
+                    field,
+                    &mut a_images[j * a_len..(j + 1) * a_len],
+                    g_image,
+                    &inverse,
+                ) || !Self::dense_divides(
+                    field,
+                    &mut b_images[j * b_len..(j + 1) * b_len],
+                    g_image,
+                    &inverse,
+                ) {
+                    return None;
+                }
+            }
+            passed += 1;
+        }
+        Some(passed)
+    }
+
+    /// Evaluate polynomial `index` at all `points` into `self.images[index]`.
+    fn evaluate(&mut self, index: usize, points: &[Vec<F::Element>]) {
+        let p = self.polynomials[index];
+        let field = p.ring();
+        let nvars = p.nvars();
+        let main = self.vars[0];
+        let k = points.len();
+        let len = self.main_degrees[index] + 1;
+        let image = &mut self.images[index];
+        image.clear();
+        image.resize(k * len, field.zero());
+        self.terms.resize(k, field.zero());
+        for (coefficient, exponents) in p.coefficients.iter().zip(p.exponents.chunks_exact(nvars)) {
+            for t in &mut self.terms {
+                *t = coefficient.clone();
+            }
+            for (i, v) in self.vars[1..].iter().enumerate() {
+                let e = exponents[*v].to_u32() as usize;
+                if e == 0 {
+                    continue;
+                }
+                if e < self.power_counts[i] {
+                    for (t, x) in self
+                        .terms
+                        .iter_mut()
+                        .zip(&self.powers[i][e * k..(e + 1) * k])
+                    {
+                        field.mul_assign(t, x);
+                    }
+                } else {
+                    for (t, point) in self.terms.iter_mut().zip(points) {
+                        field.mul_assign(t, &field.pow(&point[i], e as u64));
+                    }
+                }
+            }
+            let e = exponents[main].to_u32() as usize;
+            for (j, t) in self.terms.iter().enumerate() {
+                field.add_assign(&mut image[j * len + e], t);
+            }
+        }
+    }
+
+    /// Test whether the dense polynomial `divisor`, whose leading coefficient has the inverse
+    /// `inverse`, divides `dividend`. The dividend is overwritten by intermediate results.
+    fn dense_divides(
+        field: &F,
+        dividend: &mut [F::Element],
+        divisor: &[F::Element],
+        inverse: &F::Element,
+    ) -> bool {
+        let shift = divisor.len() - 1;
+        for i in (shift..dividend.len()).rev() {
+            if field.is_zero(&dividend[i]) {
+                continue;
+            }
+            let q = field.mul(&dividend[i], inverse);
+            let (low, high) = dividend.split_at_mut(i);
+            high[0] = field.zero();
+            for (d, c) in low[i - shift..].iter_mut().zip(divisor) {
+                field.sub_mul_assign(d, &q, c);
+            }
+        }
+        dividend[..shift.min(dividend.len())]
+            .iter()
+            .all(|c| field.is_zero(c))
+    }
+
+    /// Test at one point with sparse images. Returns `None` if the image of `g` has a lower
+    /// degree in the main variable than `g`.
+    fn test_sparse(&mut self, point: &[F::Element]) -> Option<bool> {
+        let [a, b, g] = self.polynomials;
+        let main = self.vars[0];
+        let mut cache = (0..a.nvars())
+            .map(|v| {
+                let d = self.vars[1..]
+                    .iter()
+                    .position(|w| *w == v)
+                    .map_or(0, |i| self.power_counts[i]);
+                vec![a.ring().zero(); d]
+            })
+            .collect::<Vec<_>>();
+        let r: Vec<_> = self.vars[1..]
+            .iter()
+            .cloned()
+            .zip(point.iter().cloned())
+            .collect();
+
+        let g1 = g.replace_except(main, &r, &mut cache);
+        if g1.is_zero() || g1.ldegree(main) != g.degree(main) {
+            return None;
+        }
+        let a1 = a.replace_except(main, &r, &mut cache);
+        let b1 = b.replace_except(main, &r, &mut cache);
+        Some(g1.is_one() || (a1.try_div(&g1).is_some() && b1.try_div(&g1).is_some()))
+    }
+}
+
 impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
     MultivariatePolynomial<F, E>
 {
@@ -3465,20 +3705,14 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
         vars: &[usize],
         size: u64,
     ) -> Option<bool> {
-        let total_degree = |p: &Self| {
-            p.exponents_iter()
-                .map(|e| vars[1..].iter().map(|v| e[*v].to_u32() as u64).sum::<u64>())
-                .max()
-                .unwrap_or(0)
-        };
-        let g_main_degree = g.degree(vars[0]).to_u32() as u64;
-        let g_degree = total_degree(g);
-        let degree = [a, b]
-            .into_iter()
-            .map(|p| {
+        let mut test = DivisionTest::new(a, b, g, vars);
+        let g_main_degree = test.main_degrees[2] as u64;
+        let g_degree = test.other_degrees[2];
+        let degree = (0..2)
+            .map(|i| {
                 let quotient_degree =
-                    (p.degree(vars[0]).to_u32() as u64 + 1).saturating_sub(g_main_degree);
-                total_degree(p) + quotient_degree * g_degree
+                    (test.main_degrees[i] as u64 + 1).saturating_sub(g_main_degree);
+                test.other_degrees[i] + quotient_degree * g_degree
             })
             .max()
             .unwrap()
@@ -3492,44 +3726,22 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
             return Some(true);
         }
 
+        // test all points at once, and retry those at which g loses its degree
         let mut rng = rand::rng();
-        let mut cache = (0..a.nvars())
-            .map(|i| {
-                vec![
-                    a.ring().zero();
-                    min(
-                        max(a.degree(i), b.degree(i)).to_u32() as usize + 1,
-                        POW_CACHE_SIZE
-                    )
-                ]
-            })
-            .collect::<Vec<_>>();
-
         let mut passed = 0;
-        for _ in 0..4 * tests {
-            for c in &mut cache {
-                for ci in c {
-                    *ci = a.ring().zero();
-                }
-            }
-
-            let r: Vec<_> = vars[1..]
-                .iter()
-                .map(|i| (*i, a.ring().sample_uniform_nonzero(&mut rng)))
+        for _ in 0..4 {
+            let points: Vec<_> = (passed..tests)
+                .map(|_| {
+                    vars[1..]
+                        .iter()
+                        .map(|_| a.ring().sample_uniform_nonzero(&mut rng))
+                        .collect::<Vec<_>>()
+                })
                 .collect();
-
-            let g1 = g.replace_except(vars[0], &r, &mut cache);
-            if g1.is_zero() || g1.ldegree(vars[0]) != g.degree(vars[0]) {
-                continue;
+            match test.test(&points) {
+                None => return Some(false),
+                Some(n) => passed += n,
             }
-
-            let a1 = a.replace_except(vars[0], &r, &mut cache);
-            let b1 = b.replace_except(vars[0], &r, &mut cache);
-            if a1.try_div(&g1).is_none() || b1.try_div(&g1).is_none() {
-                return Some(false);
-            }
-
-            passed += 1;
             if passed == tests {
                 return Some(true);
             }
@@ -3817,49 +4029,33 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
             // do a probabilistic division test
             let max_restarts = sample_restart_limit(a.ring());
             let mut restarts = 0;
-            let (g1, a1, b1) = loop {
+            let mut test = DivisionTest::new(a, b, &gc, vars);
+            let passed = loop {
                 restarts += 1;
                 if restarts > max_restarts {
                     debug!("No test point keeps the degree: field is likely too small");
                     return None;
                 }
 
-                // store a table for variables raised to a certain power
-                let mut cache = (0..a.nvars())
-                    .map(|i| {
-                        vec![
-                            a.ring().zero();
-                            min(
-                                max(a.degree(i), b.degree(i)).to_u32() as usize + 1,
-                                POW_CACHE_SIZE
-                            )
-                        ]
-                    })
-                    .collect::<Vec<_>>();
-
-                let r: Vec<_> = vars
+                let point: Vec<_> = vars[1..]
                     .iter()
-                    .skip(1)
-                    .map(|i| (*i, a.ring().sample_uniform_nonzero(&mut rng)))
+                    .map(|_| a.ring().sample_uniform_nonzero(&mut rng))
                     .collect();
-
-                let g1 = gc.replace_except(vars[0], &r, &mut cache);
-
-                if g1.ldegree(vars[0]) == gc.degree(vars[0]) {
-                    let a1 = a.replace_except(vars[0], &r, &mut cache);
-                    let b1 = b.replace_except(vars[0], &r, &mut cache);
-                    break (g1, a1, b1);
+                match test.test(&[point]) {
+                    Some(0) => {}
+                    Some(_) => break true,
+                    None => break false,
                 }
             };
 
-            if g1.is_one() || (a1.try_div(&g1).is_some() && b1.try_div(&g1).is_some()) {
+            if passed {
                 return Some(gc);
             }
 
             // if the gcd is bad, we had a bad number
             debug!(
-                "Division test failed: gcd may be bad or probabilistic division test is unlucky: a1 {} b1 {} g1 {}",
-                a1, b1, g1
+                "Division test failed: gcd may be bad or probabilistic division test is unlucky: g {}",
+                gc
             );
         }
     }
@@ -13579,6 +13775,55 @@ mod tests {
                 common
             );
         }
+    }
+
+    #[test]
+    fn dense_division_test_matches_sparse_division_test() {
+        // Compare the dense images with the sparse ones at every point of F_7, for a divisor,
+        // a non-divisor, a candidate whose leading coefficient vanishes at some points and a
+        // candidate whose degree in the main variable exceeds that of the inputs.
+        let field = Zp::new(7);
+        let variables = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+            PolyVariable::Symbol(crate::symbol!("z")),
+        ]);
+        let common = small_field_polynomial("x^2*y+x*z^3+y*z+1", &field, &variables);
+        let a = &small_field_polynomial("x^3*z+y^2*x+z^9+2", &field, &variables) * &common;
+        let b = &small_field_polynomial("x*y*z+3*x+y^8", &field, &variables) * &common;
+        let vars = [0, 1, 2];
+        let points: Vec<_> = (1..7)
+            .flat_map(|y| (1..7).map(move |z| (y, z)))
+            .map(|(y, z)| vec![field.to_element(y), field.to_element(z)])
+            .collect();
+        let mut outcomes = [0; 3];
+        for g in [
+            "x^2*y+x*z^3+y*z+1",
+            "x^2*y+x*z^3+y*z+2",
+            "(y-z)*x+3",
+            "x^9+y",
+            "y*z+3",
+        ] {
+            let g = small_field_polynomial(g, &field, &variables);
+            let mut dense = DivisionTest::new(&a, &b, &g, &vars);
+            let mut sparse = DivisionTest::new(&a, &b, &g, &vars);
+            assert!(dense.dense);
+            sparse.dense = false;
+            let mut expected = Some(0);
+            for point in &points {
+                let result = dense.test(std::slice::from_ref(point));
+                assert_eq!(
+                    result,
+                    sparse.test(std::slice::from_ref(point)),
+                    "g={g} {point:?}"
+                );
+                outcomes[result.map_or(0, |r| 1 + r)] += 1;
+                expected = expected.zip(result).map(|(e, r)| e + r);
+            }
+            // all points at once
+            assert_eq!(dense.test(&points), expected, "g={g}");
+        }
+        assert!(outcomes.iter().all(|o| *o > 0), "{outcomes:?}");
     }
 
     #[test]
