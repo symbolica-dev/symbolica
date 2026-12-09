@@ -56,7 +56,7 @@ use std::collections::VecDeque;
 /// outputs are reported after each prime, and at the end, without a prime,
 /// if outputs finished after the last one; when the callback stops the
 /// call, every output that has not finished ends with
-/// [`Error::Interrupted`].
+/// [`Error::Interrupted`], and nothing more is reported.
 pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<Rational> {
     let Session {
         variables,
@@ -64,7 +64,8 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
         values,
         progress,
     } = session;
-    let mut reporter = progress.map(|callback| Reporter::new(callback, |_, number| Ok(number)));
+    let mut reporter = progress
+        .map(|callback| Reporter::new(callback, |_, number| Ok(number), settings.replay.clone()));
     let mut report = |prime, outputs: &[Number], values: &dyn Values, unusable| {
         let states = outputs
             .iter()
@@ -97,6 +98,8 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
     let mut unusable = 0;
     // The primes read so far.
     let mut read = 0;
+    // The callback stopped the call.
+    let mut stopped = false;
     let session = loop {
         if !outputs.iter().any(Number::is_running) {
             break Ok(());
@@ -143,20 +146,28 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
             Ok(steps) => unusable += usize::from(steps.contains(&Some(true))),
             Err(error) => break Err(error),
         }
+        settings.leave_prime(field.get_prime());
         match report(Some(field.get_prime()), &outputs, values, unusable) {
             Ok(()) => {}
             Err(Error::Interrupted) => {
                 finish(&mut outputs, values, &create, Error::Interrupted);
+                stopped = true;
                 break Ok(());
             }
             Err(error) => break Err(error),
         }
     };
     // The outputs that finished without a prime, at a limit; there is
-    // nothing left to stop.
-    let session = session.and_then(|()| match report(None, &outputs, values, unusable) {
-        Ok(()) | Err(Error::Interrupted) => Ok(()),
-        Err(error) => Err(error),
+    // nothing left to stop. After a stop, as over Q, there is no report: the
+    // outputs that it ended are not results that the callback should see.
+    let session = session.and_then(|()| {
+        if stopped {
+            return Ok(());
+        }
+        match report(None, &outputs, values, unusable) {
+            Ok(()) | Err(Error::Interrupted) => Ok(()),
+            Err(error) => Err(error),
+        }
     });
     Outcome::collect(
         session,

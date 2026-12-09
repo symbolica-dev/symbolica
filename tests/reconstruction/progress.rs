@@ -525,3 +525,102 @@ fn a_panic_of_the_callback_is_raised_from_the_call() {
         assert_eq!(message, Some("the callback panics"));
     }
 }
+
+/// A callback that stops the call at its `k`-th call, and the number of
+/// times it was called.
+fn stop_at<T>(
+    k: usize,
+) -> (
+    Arc<AtomicUsize>,
+    impl FnMut(&Progress<'_, T>) -> ControlFlow<()> + Send + 'static,
+) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let callback = move |_: &Progress<'_, T>| {
+        if counter.fetch_add(1, Relaxed) + 1 >= k {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    (calls, callback)
+}
+
+#[test]
+fn the_callback_is_not_called_after_it_stopped_the_call() {
+    // Numbers: the stop ends the unfinished numbers, which are not
+    // reported afterwards.
+    let xs = [
+        Rational::from((
+            Integer::from(10).pow(80) + Integer::one(),
+            Integer::from(3).pow(20),
+        )),
+        Rational::from((-3, 7)),
+        Rational::zero(),
+    ];
+    let values = |field: &Zp64, _: &[Element]| xs.iter().map(|x| modulo(x, field)).collect();
+    for form in FORMS {
+        for cores in [1, 4] {
+            for k in [1, 2, 3] {
+                let context = format!("numbers, {form:?}, {cores} cores, stop at {k}");
+                let (calls, callback) = stop_at(k);
+                let mut reconstructor = Rational::reconstructor()
+                    .cores(cores)
+                    .max_primes(100)
+                    .on_progress(callback);
+                let results = multiple(&mut reconstructor, form, values).unwrap();
+                assert!(
+                    results.contains(&Err(ReconstructionError::Stopped)),
+                    "{context}"
+                );
+                assert_eq!(calls.load(Relaxed), k, "{context}");
+                // One number alone.
+                let (calls, callback) = stop_at(k);
+                let mut reconstructor =
+                    Rational::reconstructor().cores(cores).on_progress(callback);
+                let result = reconstructor.reconstruct(|field, _| modulo(&xs[0], field));
+                assert_eq!(result, Err(ReconstructionError::Stopped), "{context}");
+                assert_eq!(calls.load(Relaxed), k, "{context}");
+            }
+        }
+    }
+
+    // Functions over Q and over a prime field.
+    let vars = vars(&["x", "y"]);
+    let functions = q_functions(&vars, &[LARGE, SMALL, MIDDLE]);
+    let field = field();
+    let zp_functions = [("x^2+3*y", "x*y+7"), ("1", "x+y+1"), ("x^5*y", "x-y+2")]
+        .map(|(num, den)| fraction(&poly(&field, &vars, num), &poly(&field, &vars, den)));
+    for form in FORMS {
+        for cores in [1, 4] {
+            for k in [1, 2] {
+                let context = format!("functions, {form:?}, {cores} cores, stop at {k}");
+                let (calls, callback) = stop_at(k);
+                let mut reconstructor = QFraction::reconstructor(&Z, &vars)
+                    .cores(cores)
+                    .on_progress(callback);
+                let results = multiple(&mut reconstructor, form, |field, point| {
+                    q_values(&functions, field, point)
+                })
+                .unwrap();
+                assert!(
+                    results.contains(&Err(ReconstructionError::Stopped)),
+                    "{context}"
+                );
+                assert_eq!(calls.load(Relaxed), k, "{context}");
+                let (calls, callback) = stop_at(k);
+                let mut reconstructor = Fraction::reconstructor(&field, &vars)
+                    .cores(cores)
+                    .on_progress(callback);
+                multiple(&mut reconstructor, form, |field, point| {
+                    zp_values(&zp_functions, field, point)
+                })
+                .unwrap();
+                // On several lanes the round reports once, possibly after
+                // all functions are done, so a stop need not end any of them.
+                let called = calls.load(Relaxed);
+                assert!(1 <= called && called <= k, "{context}");
+            }
+        }
+    }
+}

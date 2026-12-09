@@ -570,7 +570,8 @@ fn rational_in_field<E: PositiveExponent, T>(
             .restore(g, settings.deadline)
             .and_then(&finish)
     };
-    let mut reporter = progress.map(|callback| Reporter::new(callback, &convert));
+    let mut reporter =
+        progress.map(|callback| Reporter::new(callback, &convert, settings.replay.clone()));
     let new_output = |index| {
         let hints = hints.of(index);
         FieldOutput::new(settings.for_hints(!hints.is_empty()), hints.clone())
@@ -637,7 +638,8 @@ fn rational_over_q<E: PositiveExponent, T>(
             .restore(g, settings.deadline)
             .and_then(&finish)
     };
-    let mut reporter = progress.map(|callback| Reporter::new(callback, &convert));
+    let mut reporter =
+        progress.map(|callback| Reporter::new(callback, &convert, settings.replay.clone()));
     lifting::reconstruct(
         variables,
         values,

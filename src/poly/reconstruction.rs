@@ -1071,6 +1071,26 @@
 //! several cores, which points are evaluated ahead depends on the timing, so
 //! a replay of such a call can leave samples of those unused.
 //!
+//! The call need not run to its end to tell: a
+//! [progress callback](#progress-and-early-results) sees both counts grow
+//! during the call. `replayed_probes` counts the points answered so far, and
+//! `unused_replay_samples` the samples left unused at the primes that the
+//! call has left. Over Q and for a [`Rational`] number, the reconstruction
+//! never comes back to a prime, so once the phase at a prime has ended, a
+//! sample there that answered no point never will, and counts at once, in
+//! the report of that phase. A callback that returns [`ControlFlow::Break`]
+//! when `unused_replay_samples` is above zero, or when `replayed_probes` is
+//! zero, which a non-empty record of the same call never gives, rejects a
+//! record of another call at its first report, after the first prime, with
+//! [`ReconstructionError::Stopped`] (see the
+//! [recipe](#recording-to-a-file-and-resuming)). The second test catches a
+//! record without a sample at the first prime, such as one of a method that
+//! uses other primes, whose samples count as unused only when the call
+//! returns. Over a prime field, the call has a single prime, which it leaves
+//! when it returns. The test holds for a record of a call with the same
+//! settings, apart from the [limits](#limits-and-errors) and the callback,
+//! and not with [`Lookahead::Speculative`] on several cores.
+//!
 //! Two functions from a batched black box with a state, recorded and then
 //! replayed in full:
 //!
@@ -1429,14 +1449,32 @@
 //! assert_eq!(resumed.stats().unused_replay_samples, 0);
 //!
 //! // A record of another call, here with another seed, leaves samples unused.
-//! let mut other = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).seed(1).replay(samples);
+//! let mut other = RationalPolynomial::<_, u16>::reconstructor(&Z, vars).seed(1).replay(samples.clone());
 //! assert_eq!(other.reconstruct(black_box)?, f);
 //! assert!(other.stats().unused_replay_samples > 0);
+//!
+//! // To reject such a record before the black box runs for the whole call,
+//! // stop at the first report that shows it: after the first prime.
+//! let mut strict = RationalPolynomial::<_, u16>::reconstructor(&Z, vars)
+//!     .seed(1)
+//!     .replay(samples)
+//!     .on_progress(|progress| {
+//!         let stats = progress.stats();
+//!         if stats.unused_replay_samples > 0 || stats.replayed_probes == 0 {
+//!             ControlFlow::Break(())
+//!         } else {
+//!             ControlFlow::Continue(())
+//!         }
+//!     });
+//! assert!(strict.reconstruct(black_box).is_err());
+//! assert_eq!(strict.stats().primes, 1);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! Nothing ties a record to its call, so a nonzero `unused_replay_samples`
-//! is the sign of a record of another call or of other settings. It changes
+//! is the sign of a record of another call or of other settings, which the
+//! progress callback above sees after the first prime (see
+//! [Replaying recorded values](#replaying-recorded-values)). It changes
 //! no result as long as the record holds answers of the same black box, which
 //! the reconstruction cannot check: to resume only with the right file, also
 //! write a first line that names the black box, its inputs and the settings,
@@ -3972,7 +4010,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// results of the functions that have finished and this error for the
     /// others, or fails with it before the oracle has returned a value
     /// vector, while the number of functions is unknown. A `Break` when
-    /// every function has finished changes nothing. [`stats`](Self::stats)
+    /// every function has finished changes nothing. The callback is not
+    /// called again in that call. [`stats`](Self::stats)
     /// and [`output_stats`](Self::output_stats) report the work up to the
     /// stop. The [time limit](Self::max_time) and an oracle `Err` stop a
     /// call as well, as errors of the whole call.
@@ -4140,7 +4179,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`unused_replay_samples`](ReconstructionStats::unused_replay_samples).
     /// Samples recorded with other settings or for another call match some
     /// points or none, and are otherwise unused. To use only a record of
-    /// the same call, check that the second count is zero.
+    /// the same call, check that the second count is zero. A callback of
+    /// [`on_progress`](Self::on_progress) sees it during the call: over Q
+    /// and for a [`Rational`] number, the samples that the call left unused
+    /// at a prime count once the call has left that prime, so a callback
+    /// that stops the call when the count is above zero, or when
+    /// `replayed_probes` is zero, rejects a record of another call after
+    /// its first prime (see
+    /// [Replaying recorded values](crate::poly::reconstruction#replaying-recorded-values)).
     ///
     /// Samples at the same point with the same answer are one sample. The
     /// call fails with [`ReconstructionError::InvalidSettings`] before the
@@ -4914,7 +4960,11 @@ impl<'a, T> Progress<'a, T> {
     /// field, a function that has not finished is not counted yet, except in
     /// the counters of the oracle calls (`probes`, `primes`, `used_primes`,
     /// `unusable_primes`, `unused_probes` and `batches`) and the store hits in
-    /// `cache_hits`.
+    /// `cache_hits`. With a [replay](Reconstructor::replay),
+    /// `replayed_probes` counts the points that it answered so far, and
+    /// `unused_replay_samples` its samples that the call left unused at the
+    /// primes that it has left (see
+    /// [`ReconstructionStats::unused_replay_samples`]).
     pub fn stats(&self) -> &'a ReconstructionStats {
         self.stats
     }
@@ -5104,9 +5154,14 @@ pub struct ReconstructionStats {
     pub replayed_probes: usize,
     /// Samples of [`Reconstructor::replay`] that the call did not use,
     /// counting samples at the same point with the same answer once: zero
-    /// when every sample answered a point of the call. Set when the call
-    /// returns; zero in the statistics of a [`Progress`] and in
-    /// [`Reconstructor::output_stats`].
+    /// when every sample answered a point of the call. Zero in
+    /// [`Reconstructor::output_stats`]. In the statistics of a [`Progress`],
+    /// the samples left unused at the primes that the call has left, which
+    /// over Q and for a [`Rational`] number are the primes of the phases
+    /// that have ended, since the call never comes back to them; over a
+    /// prime field none. The count when the call returns also includes the
+    /// samples at the primes that it did not reach (see
+    /// [Replaying recorded values](crate::poly::reconstruction#replaying-recorded-values)).
     pub unused_replay_samples: usize,
 }
 
