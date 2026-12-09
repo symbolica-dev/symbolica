@@ -1845,11 +1845,15 @@ where
                 prs.push(r.make_monic());
             }
 
-            for r in &prs {
-                let Some((xs, sqf, _)) = factors.iter().find(|(_, _, pp)| r.degree() == *pp) else {
-                    continue;
-                };
-
+            // the square-free factorization may contain several entries with the same
+            // multiplicity, for example when it splits off content, and the roots of
+            // each of them contribute
+            for (r, (xs, sqf, _)) in prs.iter().flat_map(|r| {
+                factors
+                    .iter()
+                    .filter(move |(_, _, pp)| r.degree() == *pp)
+                    .map(move |f| (r, f))
+            }) {
                 // write the polynomial as a polynomial in x and t only with rational polynomial
                 // coefficients in all other variables
                 // since we will make the polynomial monic, the denominator drops out
@@ -1919,6 +1923,11 @@ where
                             &a.coefficients[0].ring(),
                             true,
                         );
+
+                        // a zero residue does not contribute
+                        if sol.is_zero() {
+                            continue;
+                        }
 
                         let eval = monic.replace(new_var, &sol);
 
@@ -2094,6 +2103,17 @@ mod test {
                 .to_polynomial::<_, u8>(&Z, l.argument.numerator.get_vars().clone())
                 .to_string()
         );
+    }
+
+    #[test]
+    fn integrate_residues_with_same_multiplicity() {
+        // the resultant (t-1)*(t-y) has a square-free factorization with two entries
+        // of multiplicity 1
+        assert_integral_derivative("((1+y)*x+1-y)/(x^2-1)", &["x", "y"]);
+        assert_integral_derivative("1/(x-1)+y/(x-2)+y^2/(x-3)", &["x", "y"]);
+        // a zero residue
+        assert_integral_derivative("-1/(x-1)^2-1/(x+1)^2+1/(x+1)", &["x"]);
+        assert_integral_derivative("1/(x^2-y^2)", &["x", "y"]);
     }
 
     #[test]
