@@ -296,7 +296,8 @@ fn complex_simd_multiplication_with_real_parameters() {
         parse!("x*y*z*w*a*b"),
         parse!("x*y*z*w*a*b*c*d"),
     ];
-    for real_count in [3, 8] {
+    // Partially real products switch from a real to a complex accumulator.
+    for real_count in [0, 1, 3, 8] {
         let mut evaluator = Atom::evaluator_multiple(&expressions, &parameters)
             .direct_translation(false)
             .build()
@@ -341,6 +342,116 @@ fn complex_simd_multiplication_with_real_parameters() {
             &cases,
             &args,
         );
+    }
+}
+
+#[test]
+fn complex_multiplication_with_real_parameters() {
+    let parameters = ["x", "y", "z", "w", "a", "b", "c", "d"].map(|p| parse!(p));
+    // Short products preload their operands; long ones are multiplied serially.
+    let expressions = [
+        parse!("x*y*z"),
+        parse!("x*y*z*w*a*b"),
+        parse!("x*y*z*w*a*b*c*d"),
+        parse!("x*y*z*w*a*b*c*d*x*y*z*w*a*b*c*d"),
+    ];
+    let mut targets = vec![(InlineASM::default(), Vec::new())];
+    if InlineASM::default() != InlineASM::X64
+        && let Some(args) = avx2_compile_args()
+    {
+        targets.push((InlineASM::X64, args));
+    }
+    for (index, (asm, args)) in targets.into_iter().enumerate() {
+        for real_count in [0, 1, 3, 8] {
+            let mut evaluator = Atom::evaluator_multiple(&expressions, &parameters)
+                .direct_translation(false)
+                .build()
+                .unwrap();
+            evaluator
+                .set_real_params(
+                    &(0..real_count).collect::<Vec<_>>(),
+                    ComplexEvaluatorSettings::default(),
+                )
+                .unwrap();
+            let code = evaluator
+                .export_cpp_str::<Complex<f64>>("product", ExportSettings::new().inline_asm(asm))
+                .unwrap();
+            let cases = format!(
+                r#"
+                using C = std::complex<double>;
+                C params[8];
+                for (int p = 0; p < 8; ++p) params[p] = C(0.25*p+1.5, p < {real_count} ? 0 : 0.5*p-1.25);
+                std::vector<C> buffer(product_complexf64_get_buffer_len());
+                C result[4]; product_complexf64(params, buffer.data(), result);
+                const int lengths[] = {{3,6,8,16}};
+                for (int output = 0; output < 4; ++output) {{
+                    C expected(1);
+                    for (int p = 0; p < lengths[output]; ++p) expected *= params[p % 8];
+                    if (std::abs(result[output]-expected) > 1e-12*std::abs(expected)) {{
+                        std::cerr << output << ": " << result[output] << " expected " << expected << std::endl; return 1;
+                    }}
+                }}
+            "#
+            );
+            run_cpp_with_args(
+                &TestFiles::new(&format!("complex_product_{index}_{real_count}")),
+                &format!("#include <iostream>\n{code}"),
+                &cases,
+                &args,
+            );
+        }
+    }
+}
+
+/// SIMD buffers hold four lanes, so the generated batches must not widen to
+/// the eight lanes `xsimd::best_arch` would pick on AVX-512 targets.
+#[test]
+fn simd_batches_keep_four_lanes_with_avx512() {
+    let Some(mut args) = avx2_compile_args() else {
+        return;
+    };
+    args.extend(["-mavx512f".to_owned(), "-mfma".to_owned()]);
+    let evaluator = parse!("sin(x)+cos(y)*x")
+        .evaluator(&[parse!("x"), parse!("y")])
+        .direct_translation(false)
+        .build()
+        .unwrap();
+    for asm in [InlineASM::None, InlineASM::AVX2] {
+        let settings = ExportSettings::new().inline_asm(asm);
+        for (code, value) in [
+            (
+                evaluator
+                    .export_cpp_str::<wide::f64x4>("lanes", settings.clone())
+                    .unwrap(),
+                "double",
+            ),
+            (
+                evaluator
+                    .export_cpp_str::<Complex<wide::f64x4>>("lanes", settings.clone())
+                    .unwrap(),
+                "std::complex<double>",
+            ),
+        ] {
+            let files = TestFiles::new(&format!("simd_lanes_{asm:?}_{}", value.len()));
+            std::fs::write(
+                files.source(),
+                format!(
+                    "{code}\nstatic_assert(simd::size == 4 && sizeof(simd) == 4 * sizeof({value}), \"SIMD batch must have 4 lanes\");\n"
+                ),
+            )
+            .unwrap();
+            let output = Command::new(compiler())
+                .args(["-std=c++17", "-fsyntax-only"])
+                .args(&args)
+                .arg(files.source())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 
