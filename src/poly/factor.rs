@@ -5328,9 +5328,22 @@ impl<E: PositiveExponent> Factorize
         self.collect_monic_factorization(full_factors)
     }
 
+    /// Return whether the polynomial is irreducible over the number field.
+    /// Nonzero constants are units and therefore not irreducible.
     fn is_irreducible(&self) -> bool {
+        if self.is_constant() {
+            return false;
+        }
+
         // TODO: improve
-        self.factor().len() == 1
+        let factors = self.factor();
+        // a constant entry always has multiplicity 1
+        factors.iter().all(|(_, multiplicity)| *multiplicity == 1)
+            && factors
+                .iter()
+                .filter(|(factor, _)| !factor.is_constant())
+                .count()
+                == 1
     }
 }
 
@@ -18453,6 +18466,37 @@ mod test {
             (x.zero(), false),
         ] {
             assert_eq!(p.is_irreducible(), expected, "{p} over GF(9)");
+        }
+    }
+
+    #[test]
+    fn is_irreducible_number_field() {
+        let vars = Arc::new(["x", "y", "a"].map(|v| symbol!(v).into()).to_vec());
+        let field = AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+        let check = |input: &str, expected: bool| {
+            let p = parse!(input)
+                .to_polynomial::<_, u8>(&Q, Some(vars.clone()))
+                .to_number_field(&field);
+            assert_eq!(p.is_irreducible(), expected, "{input} over Q(sqrt(2))");
+        };
+
+        for input in [
+            "x+a", "2*x+1", "a*x+1", "-x-1", "2*x^2+2", "2*x*y+1", "x^2-3",
+        ] {
+            check(input, true);
+        }
+        for input in [
+            "0",
+            "1",
+            "2",
+            "a",
+            "x^2-2",
+            "(x+a)^2",
+            "x^2",
+            "(x+1)^2",
+            "(x*y+1)^2",
+        ] {
+            check(input, false);
         }
     }
 
