@@ -37,6 +37,27 @@ class ScalarIntegration(unittest.TestCase):
         with self.assertRaises(ValueError):
             x.evaluate({x: z}, 0)
 
+    def test_only_constructors_parse_strings(self):
+        x = S("scalar_string_x")
+        for value in ["0.5", "1+2j", ("1", "2"), (Decimal("1"), "2")]:
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    (x*x).evaluate({x: value}, 30)
+                with self.assertRaises(TypeError):
+                    (x*x).evaluate({x: value})
+                with self.assertRaises(TypeError):
+                    x.evaluator([x]).evaluate_complex_with_prec([value], 30)
+        with self.assertRaises(TypeError):
+            Expression.nsolve_system([x*x - 2], [x], ["1.0"], 1e-12)
+        self.assertEqual(Float(1).set_from("0.25"), Float("0.25"))
+        self.assertEqual(ComplexFloat(1).set_from("1+2j"), ComplexFloat(1, 2))
+        self.assertEqual(ComplexFloat(1).set_from(("1", "2")), ComplexFloat(1, 2))
+        self.assertEqual(Expression.num("0.25"), N(1)/4)
+        self.assertEqual(Expression.num("1.5+2j"), N(3)/2 + 2*Expression.I)
+        self.assertEqual(Expression.num("0.33", 0.1), N(1)/3)
+        with self.assertRaises(ValueError):
+            Expression.num("not a number")
+
     def test_evaluator_returns_scalars_for_both_precision_backends(self):
         x = S("scalar_evaluator_x")
         for digits in [32, 60]:

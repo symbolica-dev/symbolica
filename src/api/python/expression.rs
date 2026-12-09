@@ -1,7 +1,7 @@
 use super::*;
 use crate::atom::{FunctionBuilder, NormalizationFunction, ZeroTestSettings};
 use crate::utils::Settable;
-use pyo3::types::{PySlice, PySliceMethods};
+use pyo3::types::{PySlice, PySliceMethods, PyString, PyStringMethods};
 
 /// A deferred symbolic computation. Call the object to execute it.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
@@ -3343,6 +3343,47 @@ macro_rules! req_wc_cmp {
 }
 
 impl PythonExpression {
+    /// Convert a real or complex scalar for `Expression.num`, optionally
+    /// rounding it to a rational within `relative_error`.
+    fn num_from_scalar(
+        real: PyResult<PythonMultiPrecisionFloat>,
+        complex: impl FnOnce() -> PyResult<PythonMultiPrecisionComplex>,
+        relative_error: Option<f64>,
+    ) -> PyResult<PythonExpression> {
+        if let Ok(f) = real {
+            if let Some(relative_error) = relative_error {
+                let err = relative_error
+                    .try_into()
+                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
+                let mut r: Rational = f
+                    .0
+                    .try_into()
+                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
+                r = r.round(&err);
+                Ok(Atom::num(r).into())
+            } else {
+                Ok(Atom::num(f.0).into())
+            }
+        } else if let Ok(f) = complex() {
+            if let Some(relative_error) = relative_error {
+                let err = relative_error
+                    .try_into()
+                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
+                let r = Rational::try_from(f.0.re)
+                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
+                    .round(&err);
+                let i = Rational::try_from(f.0.im)
+                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
+                    .round(&err);
+                Ok(Atom::num(Complex::new(r, i)).into())
+            } else {
+                Ok(Atom::num(f.0).into())
+            }
+        } else {
+            Err(exceptions::PyValueError::new_err("Not a valid number"))
+        }
+    }
+
     fn wrap_latex_body(body: String) -> String {
         if body.contains("\\\\\n") {
             format!("$$\\begin{{gathered}}\n{body}\n\\end{{gathered}}$$")
@@ -3997,37 +4038,21 @@ impl PythonExpression {
         } else if let Ok(num) = num.cast_bound::<PyInt>(py) {
             let a = format!("{num}");
             PythonExpression::parse(_cls, py, &a, PythonParseMode::Symbolica, None)
-        } else if let Ok(f) = num.extract::<PythonMultiPrecisionFloat>(py) {
-            if let Some(relative_error) = relative_error {
-                let err = relative_error
-                    .try_into()
-                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
-                let mut r: Rational = f
-                    .0
-                    .try_into()
-                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
-                r = r.round(&err);
-                Ok(Atom::num(r).into())
-            } else {
-                Ok(Atom::num(f.0).into())
-            }
-        } else if let Ok(f) = num.extract::<PythonMultiPrecisionComplex>(py) {
-            if let Some(relative_error) = relative_error {
-                let err = relative_error
-                    .try_into()
-                    .map_err(|e: &'static str| exceptions::PyValueError::new_err(e.to_string()))?;
-                let r = Rational::try_from(f.0.re)
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
-                    .round(&err);
-                let i = Rational::try_from(f.0.im)
-                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
-                    .round(&err);
-                Ok(Atom::num(Complex::new(r, i)).into())
-            } else {
-                Ok(Atom::num(f.0).into())
-            }
         } else {
-            Err(exceptions::PyValueError::new_err("Not a valid number"))
+            // Only this constructor parses strings; the numeric input adapters reject them.
+            let text = match num.cast_bound::<PyString>(py) {
+                Ok(text) => Some(text.to_cow()?),
+                Err(_) => None,
+            };
+            let real = match &text {
+                Some(text) => PythonMultiPrecisionFloat::parse(text),
+                None => num.extract::<PythonMultiPrecisionFloat>(py),
+            };
+            let complex = || match &text {
+                Some(text) => PythonMultiPrecisionComplex::parse(text),
+                None => num.extract::<PythonMultiPrecisionComplex>(py),
+            };
+            Self::num_from_scalar(real, complex, relative_error)
         }
     }
 
@@ -8886,7 +8911,7 @@ impl PythonExpression {
     /// ----------
     /// variable: Expression
     ///     The variable to solve for.
-    /// init: Float | int | float | str | Decimal
+    /// init: Float | int | float | Decimal
     ///     The initial guess for Newton's method.
     /// prec: float
     ///     The absolute tolerance on the Newton step, independent of the scale of the expression.
@@ -8951,7 +8976,7 @@ impl PythonExpression {
     ///     The equations or polynomials that define the system.
     /// variables: Sequence[Expression]
     ///     The variables to solve for, in order.
-    /// init: Sequence[Float | int | float | str | Decimal]
+    /// init: Sequence[Float | int | float | Decimal]
     ///     The initial guess for Newton's method.
     /// prec: float
     ///     The absolute tolerance on each component of the Newton step, independent of the scale of the equations.

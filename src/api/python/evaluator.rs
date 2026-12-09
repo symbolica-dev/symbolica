@@ -1734,7 +1734,7 @@ impl PythonExpressionEvaluator {
     ///
     /// Parameters
     /// ----------
-    /// inputs: Sequence[Float | int | float | str | Decimal]
+    /// inputs: Sequence[Float | int | float | Decimal]
     ///     The input values or batches to evaluate.
     /// decimal_digit_precision: int
     ///     Positive decimal precision. Invalid precision or input counts raise ValueError.
@@ -1928,7 +1928,7 @@ impl PythonExpressionEvaluator {
     ///
     /// Parameters
     /// ----------
-    /// inputs: Sequence[ComplexFloat | complex | tuple[Float | float | str | Decimal, Float | float | str | Decimal]]
+    /// inputs: Sequence[ComplexFloat | complex | tuple[Float | float | Decimal, Float | float | Decimal]]
     ///     The input values or batches to evaluate.
     /// decimal_digit_precision: int
     ///     Positive decimal precision. Invalid precision or input counts raise ValueError.
