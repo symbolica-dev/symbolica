@@ -2779,16 +2779,27 @@ pub trait Factorize: Sized {
     /// Perform a square-free factorization.
     /// The output is `a_1^e1*...*a_n^e_n`
     /// where each `a_i` is relative prime.
+    ///
+    /// The constant factor, if present, is the first entry and has multiplicity 1,
+    /// so a polynomial is square free if and only if all multiplicities are 1.
+    /// Several nonconstant entries may have the same multiplicity. The
+    /// factorization of zero is empty.
     fn square_free_factorization(&self) -> Vec<(Self, usize)>;
     /// Factor a polynomial over its coefficient ring.
+    ///
+    /// The constant factor, if present, is the first entry and has multiplicity 1.
+    /// The factorization of zero is empty.
     fn factor(&self) -> Vec<(Self, usize)>;
-    /// Return whether the polynomial is irreducible over its coefficient ring.
+    /// Return whether the polynomial is irreducible over its coefficient ring:
+    /// it is not zero, not a unit, and not the product of two non-units.
     fn is_irreducible(&self) -> bool;
 }
 
 impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
     /// Assemble normalized sub-results. Constants are raised to their multiplicities
     /// before being combined, and never participate in the nonconstant factor list.
+    /// The combined constant is the first entry and has multiplicity 1, which every
+    /// [Factorize] implementation relies on.
     fn collect_factorization(&self, mut factors: Vec<(Self, usize)>) -> Vec<(Self, usize)> {
         if self.is_zero() {
             return vec![];
@@ -13163,7 +13174,7 @@ mod test {
             algebraic::{AlgebraicExtension, GaloisField},
             finite_field::{
                 FiniteField, FiniteFieldCore, FiniteFieldElement, PrimeIteratorU64, ToFiniteField,
-                Z2, Zp,
+                Z2, Zp, Zp64,
             },
             integer::{Integer, IntegerRing, Z},
             rational::Q,
@@ -18265,35 +18276,36 @@ mod test {
         assert_eq!(factors, vec![(f1, 1), (f2, 1)])
     }
 
-    /// Check that a square-free factorization multiplies back to `poly` and that a
-    /// constant (unit or content) entry, if present, is unique and has power one.
+    /// Check that the square-free factorization and the factorization multiply back to
+    /// `poly` and that a constant (unit or content) entry, if present, is the first entry
+    /// and has power one, so that square-free checks only have to inspect multiplicities.
     fn assert_square_free_unit_has_power_one<R: Ring, E: PositiveExponent>(
         poly: &MultivariatePolynomial<R, E>,
     ) where
         MultivariatePolynomial<R, E>: Factorize + std::fmt::Display,
     {
-        let factors = poly.square_free_factorization();
-        if poly.is_zero() {
-            assert!(factors.is_empty());
-            return;
-        }
+        for factors in [poly.square_free_factorization(), poly.factor()] {
+            if poly.is_zero() {
+                assert!(factors.is_empty());
+                continue;
+            }
 
-        let constants: Vec<_> = factors.iter().filter(|(f, _)| f.is_constant()).collect();
-        assert!(
-            constants.len() <= 1,
-            "several constants in the square-free factorization of {poly}"
-        );
-        for (constant, power) in constants {
-            assert_eq!(
-                *power, 1,
-                "constant {constant} has power {power} in the square-free factorization of {poly}"
+            assert!(
+                factors.iter().skip(1).all(|(f, _)| !f.is_constant()),
+                "a constant is not the first entry in the factorization of {poly}"
             );
-        }
+            if let Some((constant, power)) = factors.first().filter(|(f, _)| f.is_constant()) {
+                assert_eq!(
+                    *power, 1,
+                    "constant {constant} has power {power} in the factorization of {poly}"
+                );
+            }
 
-        let product = factors
-            .iter()
-            .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
-        assert_eq!(&product, poly);
+            let product = factors
+                .iter()
+                .fold(poly.one(), |product, (f, power)| product * &f.pow(*power));
+            assert_eq!(&product, poly);
+        }
     }
 
     #[test]
@@ -18305,11 +18317,15 @@ mod test {
             "6",
             "-8",
             "4*x^2",
+            "-4*x^2",
             "8*(x+1)^3",
             "-x^2",
             "-(x+1)^2",
+            "(2*x+2)^2",
             "4*(2*x+2)^2",
             "-8*x^3*(x*y+1)^2",
+            "12*x^2*y^4*(x*y+1)^2",
+            "-(2*x*y-4)^3*y^2",
             "12*y^3*(x+1)^2*(y-2)^4",
             "y*(17*y-39)",
         ] {
@@ -18319,11 +18335,15 @@ mod test {
         for input in [
             "0",
             "1",
+            "-1",
+            "5/3",
             "-2/3",
             "-x^2",
             "(2*x+2)^2",
             "4/9*(x+1/2)^2",
             "-x^2*(x*y/3+1)^3",
+            "-1/2*x^3*(x*y+1)^2",
+            "-(3/2*x*y-1)^3*y^2",
         ] {
             assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Q, None));
         }
@@ -18338,8 +18358,13 @@ mod test {
             "4*(x^5+y^5+1)",
             "3*y^3*(x^2+1)^5*(x+2)^2",
             "2*(x*y+1)^7",
+            "2*x^5*(x+y)^5",
+            "3*(x^5+y)^2*(x+2)",
         ] {
             assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&zp, None));
+            assert_square_free_unit_has_power_one(
+                &parse!(input).to_polynomial::<_, u8>(&Zp64::new(5), None),
+            );
         }
 
         let zp64 = FiniteField::<u64>::new(2305843009213693951);
@@ -18349,7 +18374,14 @@ mod test {
             );
         }
 
-        for input in ["0", "1", "x^2+1", "x^4*(x+1)^3*(y+x)^2", "x^2+y^2"] {
+        for input in [
+            "0",
+            "1",
+            "x^2+1",
+            "x^4*(x+1)^3*(y+x)^2",
+            "x^2+y^2",
+            "(x*y+1)^4*(x+y)",
+        ] {
             assert_square_free_unit_has_power_one(&parse!(input).to_polynomial::<_, u8>(&Z2, None));
         }
 
@@ -18378,6 +18410,32 @@ mod test {
             assert_square_free_unit_has_power_one(&poly);
         }
 
+        // GF(9), including p-th powers with coefficients outside of F_3
+        let gf9 = AlgebraicExtension::galois_field(
+            Zp::new(3),
+            2,
+            crate::poly::PolyVariable::Temporary(0),
+        );
+        let x = parse!("x").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
+        let y = parse!("y").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
+        let a = x.constant(gf9.generator());
+        let two = x.constant(gf9.nth(2u64.into()));
+        let x_plus_a = &x + &a;
+        for poly in [
+            x.zero(),
+            a.clone(),
+            &(&x - &a).pow(2) * &a,
+            x_plus_a.pow(3),
+            &x.pow(3) - &a,
+            &x.pow(3) + &a,
+            &x_plus_a.pow(3) * &(&x + &x.one()),
+            &(&x.pow(6) + &(&a * &x.pow(3))) + &x.one(),
+            &(&(&(&a * &x) * &y) + &x.one()).pow(3) * &two,
+            &(&(&a * &x) + &two).pow(4) * &(&y + &a).pow(3),
+        ] {
+            assert_square_free_unit_has_power_one(&poly);
+        }
+
         let gf16 = AlgebraicExtension::galois_field(Z2, 4, crate::poly::PolyVariable::Temporary(0));
         let beta = gf16.generator();
         let to_gf16 = |input: &str| {
@@ -18398,8 +18456,13 @@ mod test {
         for input in [
             "0",
             "1",
+            "3",
             "a",
             "a*x^2",
+            "2*(x+a)^2",
+            "a*(x+1)^3",
+            "(2*x+a)^2*(x*y+1)",
+            "-3/2*(a*x*y-1)^3",
             "3*a*(x+1)^2",
             "(a*x+1)^2*(x-a)^3/7",
             "-2*y^3*(x+a)^2",
