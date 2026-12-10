@@ -25,6 +25,7 @@ use std::{
     cmp::Ordering,
     fmt::{Debug, Display},
     hash::Hash,
+    rc::Rc,
 };
 
 use numerica::{combinatorics::partitions, domains::integer::Integer, utils::AbortCheck};
@@ -618,34 +619,31 @@ impl<N, E: Eq + Ord + Hash> Graph<N, E> {
     /// Every undirected self-loop yields an additional factor two.
     pub fn get_edge_automorphism_group_size(&self) -> Integer {
         let mut count = Integer::one();
-        let mut h = HashMap::default();
 
         for e in &self.edges {
             if !e.directed && e.vertices.0 == e.vertices.1 {
                 count *= 2;
             }
-
-            h.entry(e.vertices)
-                .or_insert(vec![])
-                .push((e.directed, &e.data));
         }
 
-        for (_, mut v) in h.into_iter() {
-            v.sort();
+        // after sorting, identical edges are adjacent
+        let mut edges: Vec<_> = self
+            .edges
+            .iter()
+            .map(|e| (e.vertices, e.directed, &e.data))
+            .collect();
+        edges.sort_unstable();
 
-            let mut counter = 1;
-            let mut last = &v[0];
-            for d in v.iter().skip(1) {
-                if d == last {
-                    counter += 1;
-                } else {
-                    count *= Integer::factorial(counter);
-                    counter = 1;
-                    last = d;
-                }
+        let mut counter = 1;
+        for w in edges.windows(2) {
+            if w[0] == w[1] {
+                counter += 1;
+            } else {
+                count *= Integer::factorial(counter);
+                counter = 1;
             }
-            count *= Integer::factorial(counter);
         }
+        count *= Integer::factorial(counter);
 
         count
     }
@@ -1404,18 +1402,25 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
         let mut stack = vec![SearchTreeNode::<I>::new(self)];
         let mut automorphisms = vec![];
         let mut minimal_representatives_per_generator = vec![];
-        let mut leaf_nodes: HashMap<_, (Vec<_>, Vec<_>)> = HashMap::default(); // TODO: limit growth
+        // the leaf graphs are shared between `leaf_nodes` and `current_best`
+        // TODO: limit growth
+        let mut leaf_nodes: HashMap<Rc<Graph<&N, &E>>, (Vec<_>, Vec<_>)> = HashMap::default();
         let mut left_leaf_invariant: Option<Vec<Invariant<I>>> = None;
-        let mut current_best: Option<(Graph<&N, &E>, Vec<I>, Vec<Invariant<I>>)> = None;
+        let mut current_best: Option<(Rc<Graph<&N, &E>>, Vec<I>, Vec<Invariant<I>>)> = None;
 
         let mut node_buffer = vec![];
+
+        // buffers that are reused throughout the search
+        let mut degrees = vec![];
+        let mut position = vec![0; self.nodes.len()];
+        let mut edges = Vec::with_capacity(self.edges.len());
 
         let mut automorphism_group_len = Integer::one();
         let mut orbit = (0..self.nodes.len()).collect::<Vec<_>>();
 
         while let Some(mut node) = stack.pop() {
             if node.selected_vertex.is_none() {
-                node.refine(self);
+                node.refine(self, &mut degrees);
             }
 
             // the canonical form is defined as the maximal isomorph, prepended with the node invariants of the path
@@ -1459,23 +1464,28 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
                 }
             }
 
-            if node.partition.iter().all(|x| x.len() == 1) {
-                let partition: Vec<_> = node.partition.iter().map(|x| x[0]).collect();
-
-                let mut g = Graph::new();
-                for i in &partition {
-                    g.add_node(&self.node(i.to_usize()).data);
+            if node.partition.is_discrete() {
+                let partition = node.partition.elements.clone();
+                for (i, x) in partition.iter().enumerate() {
+                    position[x.to_usize()] = i;
                 }
-                let mut edges = vec![];
+
+                let mut g = Graph {
+                    nodes: Vec::with_capacity(partition.len()),
+                    edges: Vec::with_capacity(self.edges.len()),
+                };
+                for i in &partition {
+                    let n = self.node(i.to_usize());
+                    g.nodes.push(Node {
+                        data: &n.data,
+                        edges: Vec::with_capacity(n.edges.len()),
+                        valence: 0,
+                    });
+                }
+                edges.clear();
                 for e in &self.edges {
-                    let a = partition
-                        .iter()
-                        .position(|&x| x.to_usize() == e.vertices.0)
-                        .unwrap();
-                    let b = partition
-                        .iter()
-                        .position(|&x| x.to_usize() == e.vertices.1)
-                        .unwrap();
+                    let a = position[e.vertices.0];
+                    let b = position[e.vertices.1];
 
                     if e.directed || a <= b {
                         edges.push((a, b, e.directed, &e.data));
@@ -1484,9 +1494,10 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
                     }
                 }
                 edges.sort();
-                for (v1, v2, dir, d) in edges {
+                for &(v1, v2, dir, d) in &edges {
                     g.add_edge(v1, v2, dir, d).unwrap();
                 }
+                let g = Rc::new(g);
 
                 // update the best isomorph
                 if let Some((b, p, inv)) = &mut current_best {
@@ -1559,8 +1570,9 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
 
                     // we will pop an extra node at the start of the next loop, hence + 1
                     node_buffer.extend(stack.drain(i + 1..));
-                } else {
+                } else if !stack.is_empty() {
                     // extend the list of terminal nodes in the hopes of finding new automorphisms faster
+                    // (unless this leaf ends the search)
                     leaf_nodes.insert(g, (partition, path));
                     node_buffer.push(node);
                 }
@@ -1668,7 +1680,7 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
                     // find the first minimal length non-trivial part to individualize
                     let smallest = node
                         .partition
-                        .iter()
+                        .parts()
                         .map(|x| x.len())
                         .filter(|x| *x > 1)
                         .min()
@@ -1676,12 +1688,13 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
 
                     let (p, part) = node
                         .partition
-                        .iter()
+                        .parts()
                         .enumerate()
                         .find(|x| x.1.len() == smallest)
                         .unwrap();
 
-                    node.children_to_visit = part.clone();
+                    node.children_to_visit.clear();
+                    node.children_to_visit.extend_from_slice(part);
                     node.selected_part = Some(I::from_usize(p));
 
                     // individualize x
@@ -1693,7 +1706,6 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
 
                 let mut new_node = match node_buffer.pop() {
                     Some(mut n) => {
-                        n.partition.clear();
                         n.children_to_visit.clear();
                         n.children_visited_equal_to_first = 0;
                         n.orig_selected_vertex = None;
@@ -1710,17 +1722,7 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
                     node.orig_selected_vertex = Some(x);
                 }
 
-                new_node
-                    .partition
-                    .extend(node.partition.iter().take(p).cloned());
-                let part = &node.partition[p.to_usize()];
-                new_node.partition.push(vec![x]);
-                new_node
-                    .partition
-                    .push(part.iter().filter(|&y| *y != x).cloned().collect());
-                new_node
-                    .partition
-                    .extend(node.partition.iter().skip(p + 1).cloned());
+                new_node.partition.individualize(&node.partition, p, x);
 
                 stack.push(node);
                 stack.push(new_node);
@@ -1728,23 +1730,27 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
         }
 
         let (best, map, _) = current_best.unwrap();
-        let mut g = Graph::new();
-        for i in 0..best.nodes.len() {
-            g.add_node(best.node(i).data.clone());
+        let mut g = Graph {
+            nodes: Vec::with_capacity(best.nodes.len()),
+            edges: Vec::with_capacity(best.edges.len()),
+        };
+        for n in &best.nodes {
+            g.nodes.push(Node {
+                data: n.data.clone(),
+                edges: Vec::with_capacity(n.edges.len()),
+                valence: 0,
+            });
         }
         for e in &best.edges {
             g.add_edge(e.vertices.0, e.vertices.1, e.directed, e.data.clone())
                 .unwrap();
         }
 
-        let inv_map: Vec<_> = (0..self.nodes.len())
-            .map(|x| {
-                map.iter()
-                    .position(|y| y.to_usize() == x)
-                    .unwrap()
-                    .to_usize()
-            })
-            .collect();
+        // `map` is a permutation of the vertices
+        let mut inv_map = vec![0; self.nodes.len()];
+        for (i, x) in map.iter().enumerate() {
+            inv_map[x.to_usize()] = i;
+        }
 
         // transform the automorphisms to the new vertex numbering
         let automorphisms: Vec<_> = automorphisms
@@ -1791,15 +1797,16 @@ impl<N: Clone + PartialOrd + Ord + Eq + Hash, E: Clone + PartialOrd + Ord + Eq +
         }
 
         // check if the vertex colors are the same
-        for (i, j) in node.partition.iter().zip(&other_node.partition) {
+        for (i, j) in node.partition.parts().zip(other_node.partition.parts()) {
             if i.len() != j.len() || self.node(i[0]).data != other.node(j[0]).data {
                 return false;
             }
         }
 
         // check if the first refinement has the same node invariant
-        node.refine(self);
-        other_node.refine(other);
+        let mut degrees = vec![];
+        node.refine(self, &mut degrees);
+        other_node.refine(other, &mut degrees);
 
         if node.invariant != other_node.invariant {
             return false;
@@ -1880,10 +1887,94 @@ impl<N: NodeIndex> Ord for Invariant<N> {
     }
 }
 
+/// An ordered partition of the vertices. The parts are stored consecutively in
+/// `elements` and `ends` holds the end of every part, so that copying a partition
+/// does not allocate a vector per part.
+#[derive(Default)]
+struct Partition<N: NodeIndex> {
+    elements: Vec<N>,
+    ends: Vec<usize>,
+}
+
+impl<N: NodeIndex> Partition<N> {
+    /// The number of parts.
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// Returns `true` iff every part has exactly one vertex.
+    fn is_discrete(&self) -> bool {
+        self.ends.len() == self.elements.len()
+    }
+
+    fn start(&self, part: usize) -> usize {
+        if part == 0 { 0 } else { self.ends[part - 1] }
+    }
+
+    /// The vertices of part `part`.
+    fn part(&self, part: usize) -> &[N] {
+        &self.elements[self.start(part)..self.ends[part]]
+    }
+
+    /// The parts, in order.
+    fn parts(&self) -> impl Iterator<Item = &[N]> {
+        (0..self.len()).map(|p| self.part(p))
+    }
+
+    /// Set the partition to `parent` with the vertex `x` of part `part` moved
+    /// to a new part of its own, placed directly before the rest of `part`.
+    fn individualize(&mut self, parent: &Self, part: usize, x: N) {
+        let start = parent.start(part);
+        let pos = start + parent.part(part).iter().position(|y| *y == x).unwrap();
+
+        self.elements.clone_from(&parent.elements);
+        self.elements[start..=pos].rotate_right(1);
+
+        self.ends.clear();
+        self.ends.extend_from_slice(&parent.ends[..part]);
+        self.ends.push(start + 1);
+        self.ends.extend_from_slice(&parent.ends[part..]);
+    }
+
+    /// Replace part `part` by the vertices of `sorted`, which is that part sorted
+    /// by a key, split into a new part for every run of equal keys.
+    fn split<K: PartialEq>(&mut self, part: usize, sorted: &[(K, N)]) {
+        let start = self.start(part);
+        for (x, (_, v)) in self.elements[start..].iter_mut().zip(sorted) {
+            *x = *v;
+        }
+
+        let num_parts = self.ends.len();
+        for (i, w) in sorted.windows(2).enumerate() {
+            if w[0].0 != w[1].0 {
+                self.ends.push(start + i + 1);
+            }
+        }
+        let new_parts = self.ends.len() - num_parts;
+        self.ends[part..].rotate_right(new_parts);
+    }
+}
+
+#[cfg(test)]
+impl<N: NodeIndex> From<Vec<Vec<N>>> for Partition<N> {
+    fn from(parts: Vec<Vec<N>>) -> Self {
+        let mut p = Partition::default();
+        for part in parts {
+            p.elements.extend(part);
+            p.ends.push(p.elements.len());
+        }
+        p
+    }
+}
+
+/// For every vertex of a part, the sorted data of its edges to another part,
+/// and the vertex.
+type Degrees<'a, E, N> = Vec<(Vec<(&'a E, bool, bool)>, N)>;
+
 /// A search tree node used for canonization.
 #[derive(Default)]
 struct SearchTreeNode<N: NodeIndex> {
-    partition: Vec<Vec<N>>,
+    partition: Partition<N>,
     selected_part: Option<N>,
     selected_vertex: Option<N>,
     children_to_visit: Vec<N>,
@@ -1895,18 +1986,23 @@ struct SearchTreeNode<N: NodeIndex> {
 
 impl<I: NodeIndex> SearchTreeNode<I> {
     /// Create a new search tree node with a partition refined on vertex color.
-    fn new<N: PartialOrd + Ord + Hash, E>(g: &Graph<N, E>) -> Self {
-        let mut h = HashMap::default();
-        for (i, x) in g.nodes.iter().enumerate() {
-            h.entry(&x.data)
-                .or_insert_with(Vec::new)
-                .push(I::from_usize(i));
+    fn new<N: PartialOrd + Ord, E>(g: &Graph<N, E>) -> Self {
+        // a stable sort keeps the vertices of the same color in increasing order
+        let mut elements: Vec<_> = (0..g.nodes.len()).map(I::from_usize).collect();
+        elements.sort_by(|a, b| g.nodes[a.to_usize()].data.cmp(&g.nodes[b.to_usize()].data));
+
+        let mut ends = vec![];
+        for (i, w) in elements.windows(2).enumerate() {
+            if g.nodes[w[0].to_usize()].data != g.nodes[w[1].to_usize()].data {
+                ends.push(i + 1);
+            }
         }
-        let mut partition: Vec<_> = h.into_iter().collect();
-        partition.sort_by_key(|x| x.0);
+        if !elements.is_empty() {
+            ends.push(elements.len());
+        }
 
         SearchTreeNode {
-            partition: partition.into_iter().map(|x| x.1).collect(),
+            partition: Partition { elements, ends },
             selected_part: None,
             selected_vertex: None,
             children_to_visit: vec![],
@@ -1923,28 +2019,38 @@ impl<I: NodeIndex> SearchTreeNode<I> {
         // TODO: improve invariant
         self.invariant
             .partition_lengths
-            .extend(self.partition.iter().map(|x| I::from_usize(x.len())));
+            .extend(self.partition.parts().map(|x| I::from_usize(x.len())));
     }
 
     /// Apply a label-invariant refinement to the partition.
     /// The current refinement is based on the signature of the neighbors of a vertex.
     /// The signature takes directional edges and edge colors into account.
-    fn refine<N, E: PartialOrd + Ord>(&mut self, g: &Graph<N, E>) {
-        let largest_partition = self.partition.iter().map(|x| x.len()).max().unwrap();
-        let mut degrees = vec![(vec![], I::from_usize(0)); largest_partition];
+    ///
+    /// `degrees` is a buffer that can be reused between calls.
+    fn refine<'a, N, E: PartialOrd + Ord>(
+        &mut self,
+        g: &'a Graph<N, E>,
+        degrees: &mut Degrees<'a, E, I>,
+    ) {
+        let largest_partition = self.partition.parts().map(|x| x.len()).max().unwrap();
+        if degrees.len() < largest_partition {
+            degrees.resize_with(largest_partition, || (vec![], I::from_usize(0)));
+        }
 
         let mut last_stable_index = 0; // no splits happened before this index in the last round
         'next: loop {
-            for (ii, i) in self.partition.iter().enumerate() {
+            for ii in 0..self.partition.len() {
+                let i = self.partition.part(ii);
                 if i.len() == 1 {
                     continue;
                 }
 
-                for (jj, j) in self.partition.iter().enumerate() {
+                for jj in 0..self.partition.len() {
                     if ii < last_stable_index && jj < last_stable_index {
                         // this part is already tested and stable
                         continue;
                     }
+                    let j = self.partition.part(jj);
 
                     // sorted edge colors of edges in i that connect to vertices in j
                     // the length of this vector is the degree of the vertex i in j
@@ -1971,25 +2077,14 @@ impl<I: NodeIndex> SearchTreeNode<I> {
                         *vert = *v;
                     }
 
-                    if degrees[..i.len()].windows(2).all(|w| w[0].0 == w[1].0) {
+                    let len = i.len();
+                    if degrees[..len].windows(2).all(|w| w[0].0 == w[1].0) {
                         continue;
                     }
 
-                    degrees[..i.len()].sort_unstable();
+                    degrees[..len].sort_unstable();
 
-                    let mut degs = vec![];
-                    let mut cur = vec![degrees[0].1];
-                    for x in degrees[..i.len()].windows(2) {
-                        if x[0].0 != x[1].0 {
-                            degs.push(cur);
-                            cur = vec![x[1].1];
-                        } else {
-                            cur.push(x[1].1);
-                        }
-                    }
-                    degs.push(cur);
-
-                    self.partition.splice(ii..=ii, degs);
+                    self.partition.split(ii, &degrees[..len]);
                     last_stable_index = ii;
                     continue 'next;
                 }
@@ -2016,8 +2111,8 @@ mod test {
         g.add_edge(n0, n1, false, 1).unwrap();
 
         let mut node = SearchTreeNode::<usize>::default();
-        node.partition = vec![vec![0, 1]];
-        node.refine(&g);
+        node.partition = vec![vec![0, 1]].into();
+        node.refine(&g, &mut vec![]);
         assert_eq!(node.partition.len(), 1); // cannot refine
 
         let mut g = Graph::new();
@@ -2027,8 +2122,8 @@ mod test {
         g.add_edge(n0, n1, false, 1).unwrap();
 
         let mut node = SearchTreeNode::<usize>::default();
-        node.partition = vec![vec![0, 1]];
-        node.refine(&g);
+        node.partition = vec![vec![0, 1]].into();
+        node.refine(&g, &mut vec![]);
         assert_eq!(node.partition.len(), 2); // distinguish two nodes based on directed edge
     }
 
@@ -2143,6 +2238,193 @@ mod test {
         g.canonize_edges();
 
         assert_eq!(g.node(0).edges, [0, 1, 2]);
+    }
+
+    #[test]
+    fn edge_automorphism_group_size() {
+        let mut g = Graph::new();
+        let n0 = g.add_node(0);
+        let n1 = g.add_node(0);
+        let n2 = g.add_node(1);
+
+        g.add_edge(n0, n1, false, 0).unwrap();
+        g.add_edge(n2, n2, false, 0).unwrap();
+        g.add_edge(n1, n0, true, 0).unwrap();
+        g.add_edge(n1, n0, false, 0).unwrap();
+        g.add_edge(n0, n1, true, 0).unwrap();
+        g.add_edge(n2, n2, false, 0).unwrap();
+        g.add_edge(n1, n0, true, 0).unwrap();
+        g.add_edge(n0, n1, false, 1).unwrap();
+        g.add_edge(n0, n1, false, 0).unwrap();
+
+        // 3! for the undirected edges 0-1 with data 0, 2! for the directed edges 1->0,
+        // and 2! * 2 * 2 for the two undirected self-loops
+        assert_eq!(g.get_edge_automorphism_group_size(), 96);
+    }
+
+    /// A deterministic pseudo-random number generator (xorshift64*).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as usize % n
+        }
+    }
+
+    /// Random multigraphs with colored vertices and edges, self-loops and mixed
+    /// directed and undirected edges. Half of them consist of identical copies
+    /// of a random component, so that they have many automorphisms.
+    fn random_graphs(count: usize) -> Vec<Graph<usize, usize>> {
+        let mut rng = Rng(0x853c_49e6_748f_ea9b);
+        let mut graphs = vec![];
+        for _ in 0..count {
+            let copies = if rng.below(2) == 0 {
+                1
+            } else {
+                2 + rng.below(3)
+            };
+            let n = 1 + rng.below(if copies == 1 { 12 } else { 4 });
+            let colors = 1 + rng.below(3);
+
+            let vertices: Vec<_> = (0..n).map(|_| rng.below(colors)).collect();
+            let edges: Vec<_> = (0..rng.below(2 * n + 2))
+                .map(|_| (rng.below(n), rng.below(n), rng.below(3) == 0, rng.below(2)))
+                .collect();
+
+            let mut g = Graph::new();
+            for c in 0..copies {
+                for v in &vertices {
+                    g.add_node(*v);
+                }
+                for (a, b, directed, data) in &edges {
+                    g.add_edge(a + c * n, b + c * n, *directed, *data).unwrap();
+                }
+            }
+            graphs.push(g);
+        }
+        graphs
+    }
+
+    /// The graph with vertex `v` of `g` moved to `map[v]`.
+    fn relabel(g: &Graph<usize, usize>, map: &[usize]) -> Graph<usize, usize> {
+        let mut data = vec![0; map.len()];
+        for (v, n) in g.nodes().iter().enumerate() {
+            data[map[v]] = n.data;
+        }
+
+        let mut h = Graph::new();
+        for d in data {
+            h.add_node(d);
+        }
+        for e in g.edges() {
+            h.add_edge(map[e.vertices.0], map[e.vertices.1], e.directed, e.data)
+                .unwrap();
+        }
+        h.canonize_edges();
+        h
+    }
+
+    #[test]
+    fn canonize_random_relabelings() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for g in random_graphs(500) {
+            let c = g.canonize();
+
+            // the vertex map takes the graph to its canonical form
+            assert_eq!(relabel(&g, &c.vertex_map), c.graph);
+
+            // the generators are automorphisms of the canonical form
+            for generator in &c.orbit_generators {
+                let mut map: Vec<_> = (0..g.nodes().len()).collect();
+                for cycle in generator {
+                    for (i, x) in cycle.iter().enumerate() {
+                        map[*x] = cycle[(i + 1) % cycle.len()];
+                    }
+                }
+                assert_eq!(relabel(&c.graph, &map), c.graph);
+            }
+
+            // a random relabeling has the same canonical form
+            let mut map: Vec<_> = (0..g.nodes().len()).collect();
+            for i in (1..map.len()).rev() {
+                map.swap(i, rng.below(i + 1));
+            }
+            let h = relabel(&g, &map);
+            let ch = h.canonize();
+            assert_eq!(ch.graph, c.graph);
+            assert_eq!(ch.automorphism_group_size, c.automorphism_group_size);
+            assert!(g.is_isomorphic(&h));
+        }
+    }
+
+    #[test]
+    fn canonize_keeps_order_of_equal_edges() {
+        // parallel edges that differ only in their hidden data
+        let mut g = Graph::new();
+        let n0 = g.add_node(0);
+        let n1 = g.add_node(1);
+        for i in 0..64 {
+            g.add_edge(n0, n1, false, super::HiddenData::new(i % 2, i))
+                .unwrap();
+        }
+
+        let c = g.canonize();
+        assert_eq!(c.graph.edges().len(), 64);
+        for w in c.graph.edges().windows(2) {
+            if w[0] == w[1] {
+                assert!(w[0].data.hidden < w[1].data.hidden);
+            }
+        }
+    }
+
+    /// The canonical forms of a fixed set of random graphs, condensed into one
+    /// number. Changes to the canonization that are meant to keep its results,
+    /// such as performance improvements, must keep this number. A change that is
+    /// meant to alter the canonical form, the vertex map, the generators or the
+    /// orbits must update it.
+    #[test]
+    fn canonize_random_graphs_unchanged() {
+        fn add(hash: &mut u64, x: usize) {
+            // FNV-1a
+            for b in (x as u64).to_le_bytes() {
+                *hash ^= b as u64;
+                *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+
+        let mut hash = 0xcbf2_9ce4_8422_2325;
+        for g in random_graphs(500) {
+            let c = g.canonize();
+            for x in c.vertex_map.iter().chain(&c.orbit) {
+                add(&mut hash, *x);
+            }
+            for generator in &c.orbit_generators {
+                add(&mut hash, generator.len());
+                for cycle in generator {
+                    add(&mut hash, cycle.len());
+                    for x in cycle {
+                        add(&mut hash, *x);
+                    }
+                }
+            }
+            for b in c.automorphism_group_size.to_string().bytes() {
+                add(&mut hash, b as usize);
+            }
+            for n in c.graph.nodes() {
+                add(&mut hash, n.data);
+            }
+            for e in c.graph.edges() {
+                add(&mut hash, e.vertices.0);
+                add(&mut hash, e.vertices.1);
+                add(&mut hash, e.directed as usize);
+                add(&mut hash, e.data);
+            }
+        }
+
+        assert_eq!(hash, 0x46ca_7817_03c0_9f00, "digest {hash:#018x}");
     }
 
     #[test]
