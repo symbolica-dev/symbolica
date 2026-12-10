@@ -61,13 +61,6 @@ macro_rules! simd_impl {
                 Self::ONE
             }
 
-            #[inline]
-            fn pow(&self, e: u64) -> Self {
-                // FIXME: use binary exponentiation
-                debug_assert!(e <= i32::MAX as u64);
-                (*self).powf_simd(<$t>::splat(e as f64))
-            }
-
             #[inline(always)]
             fn inv(&self) -> Self {
                 Self::ONE / *self

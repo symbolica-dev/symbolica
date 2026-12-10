@@ -104,8 +104,8 @@ fn exact_dual_square_and_signed_powers_preserve_derivatives() {
     ];
     assert_eq!(fixed.square().values, squared);
     assert_eq!(dynamic.square().values, squared);
-    assert_eq!(fixed.powi(-2).values, inverse_squared);
-    assert_eq!(dynamic.powi(-2).values, inverse_squared);
+    assert_eq!(fixed.pow_signed(-2).values, inverse_squared);
+    assert_eq!(dynamic.pow_signed(-2).values, inverse_squared);
 
     for base in [-1, 1] {
         let fixed = SecondOrder {
@@ -123,8 +123,8 @@ fn exact_dual_square_and_signed_powers_preserve_derivatives() {
                 Rational::from(0),
                 Rational::from(0),
             ];
-            assert_eq!(fixed.powi(exponent).values, expected);
-            assert_eq!(dynamic.powi(exponent).values, expected);
+            assert_eq!(fixed.pow_signed(exponent).values, expected);
+            assert_eq!(dynamic.pow_signed(exponent).values, expected);
         }
     }
 }

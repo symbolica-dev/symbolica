@@ -76,9 +76,11 @@ impl Numeric for f64 {
 
     #[inline]
     fn pow(&self, e: u64) -> Self {
-        // FIXME: use binary exponentiation
-        debug_assert!(e <= i32::MAX as u64);
-        (*self).powi(e as i32)
+        if let Ok(e) = i32::try_from(e) {
+            (*self).powi(e)
+        } else {
+            super::pow_by_squaring(self, e)
+        }
     }
 
     #[inline(always)]

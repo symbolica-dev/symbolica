@@ -152,7 +152,10 @@ pub trait Numeric:
     /// Construct one using this value as a precision and shape template.
     fn one(&self) -> Self;
     /// Raise this value to the nonnegative integer power `e`.
-    fn pow(&self, e: u64) -> Self;
+    fn pow(&self, e: u64) -> Self {
+        pow_by_squaring(self, e)
+    }
+
     /// Compute the algebraic square, without conjugation.
     #[inline]
     fn square(&self) -> Self {
@@ -160,27 +163,13 @@ pub trait Numeric:
     }
 
     /// Raise this value to a signed integer power, inverting first for negative powers.
-    /// Uses binary exponentiation and supports the full `i64` exponent range.
-    fn powi(&self, e: i64) -> Self {
-        if e == 0 {
-            return self.pow(0);
+    #[inline]
+    fn pow_signed(&self, e: i64) -> Self {
+        if e < 0 {
+            self.inv().pow(e.unsigned_abs())
+        } else {
+            self.pow(e as u64)
         }
-        let mut power = if e < 0 { self.inv() } else { self.clone() };
-        let mut exponent = e.unsigned_abs();
-        let mut result: Option<Self> = None;
-        while exponent != 0 {
-            if exponent & 1 != 0 {
-                match &mut result {
-                    Some(result) => *result *= &power,
-                    None => result = Some(power.clone()),
-                }
-            }
-            exponent >>= 1;
-            if exponent != 0 {
-                power = power.square();
-            }
-        }
-        result.unwrap()
     }
 
     /// Compute the multiplicative inverse, `1 / self`.
@@ -209,6 +198,31 @@ pub trait Numeric:
 
     /// Return true if the number is exactly equal to zero (in all components).
     fn is_fully_zero(&self) -> bool;
+}
+
+fn pow_by_squaring<T: Numeric>(base: &T, mut e: u64) -> T {
+    if e == 0 {
+        return base.one();
+    }
+
+    // Start with the first selected power to preserve precision and signed zeros.
+    let mut power = base.clone();
+    while e & 1 == 0 {
+        power = power.square();
+        e >>= 1;
+    }
+    if e == 1 {
+        return power;
+    }
+    let mut result = power.clone();
+    while e > 1 {
+        power = power.square();
+        e >>= 1;
+        if e & 1 != 0 {
+            result *= &power;
+        }
+    }
+    result
 }
 
 #[deprecated(note = "Use Scalar instead")]

@@ -70,7 +70,12 @@ impl Numeric for Rational {
     }
 
     fn pow(&self, e: u64) -> Self {
-        self.pow(e)
+        if e <= u64::from(u32::MAX) {
+            self.pow(e)
+        } else {
+            // The integer backend accepts only u32 exponents.
+            super::pow_by_squaring(self, e)
+        }
     }
 
     fn inv(&self) -> Self {

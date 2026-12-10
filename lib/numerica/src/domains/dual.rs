@@ -930,19 +930,6 @@ macro_rules! create_hyperdual_from_components {
                 res
             }
 
-            #[inline]
-            fn pow(&self, e: u64) -> Self {
-                if e == 0 {
-                    return self.one();
-                }
-                // TODO: use binary exponentiation
-                let mut res = self.clone();
-                for _ in 1..e {
-                    res = res.clone() * self;
-                }
-                res
-            }
-
             #[inline(always)]
             fn inv(&self) -> Self {
                 let e = self.values[0].inv();
@@ -2135,19 +2122,6 @@ impl<T: Numeric> Numeric for HyperDual<T> {
     fn one(&self) -> Self {
         let mut res = self.zero();
         res.values[0] = res.values[0].one();
-        res
-    }
-
-    #[inline]
-    fn pow(&self, e: u64) -> Self {
-        if e == 0 {
-            return self.one();
-        }
-        // TODO: use binary exponentiation
-        let mut res = self.clone();
-        for _ in 1..e {
-            res = res.clone() * self;
-        }
         res
     }
 

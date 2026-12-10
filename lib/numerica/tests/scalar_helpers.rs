@@ -40,18 +40,28 @@ fn real_scalar_signs_preserve_zero_and_reject_nan() {
 
 #[test]
 fn signed_powers_cover_full_exponent_range_and_tiny_results() {
-    assert_eq!(Numeric::powi(&-1.0, i64::MIN), 1.0);
-    assert_eq!(Numeric::powi(&-1.0, i64::MAX), -1.0);
-    assert_eq!(Numeric::powi(&2.0, -1074), f64::from_bits(1));
-    assert!(Numeric::powi(&1e160_f64, -2) > 0.0);
-    assert_eq!(Numeric::powi(&-0.0_f64, -3), f64::NEG_INFINITY);
-    assert_eq!(Numeric::powi(&f64::NAN, 0), 1.0);
+    assert_eq!(Numeric::pow_signed(&-1.0, i64::MIN), 1.0);
+    assert_eq!(Numeric::pow_signed(&-1.0, i64::MAX), -1.0);
+    assert_eq!(Numeric::pow_signed(&2.0, -1074), f64::from_bits(1));
+    assert!(Numeric::pow_signed(&1e160_f64, -2) > 0.0);
+    assert_eq!(Numeric::pow_signed(&-0.0_f64, -3), f64::NEG_INFINITY);
+    assert_eq!(Numeric::pow_signed(&f64::NAN, 0), 1.0);
     let exact = Rational::from((-3, 2));
     assert_eq!(exact.square(), Rational::from((9, 4)));
-    assert_eq!(Numeric::powi(&exact, -3), Rational::from((-8, 27)));
+    assert_eq!(Numeric::pow_signed(&exact, -3), Rational::from((-8, 27)));
     assert_eq!(
-        Numeric::powi(&Rational::from(-1), i64::MIN),
+        Numeric::pow_signed(&Rational::from(-1), i64::MIN),
         Rational::from(1)
+    );
+}
+
+#[test]
+fn simd_integer_powers_preserve_large_exponent_parity() {
+    let lanes = wide::f64x4::from([-1., 1., 2., 0.5]);
+    assert_eq!(lanes.pow(u64::MAX).to_array(), [-1., 1., f64::INFINITY, 0.]);
+    assert_eq!(
+        lanes.pow_signed(i64::MIN).to_array(),
+        [1., 1., 0., f64::INFINITY]
     );
 }
 

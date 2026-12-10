@@ -541,21 +541,6 @@ impl Numeric for RealBall {
         Self::exact(self.center.one())
     }
 
-    fn pow(&self, mut e: u64) -> Self {
-        let mut base = self.clone();
-        let mut result = self.one();
-        while e != 0 {
-            if e & 1 == 1 {
-                result *= &base;
-            }
-            e >>= 1;
-            if e != 0 {
-                base = base.clone() * base;
-            }
-        }
-        result
-    }
-
     fn inv(&self) -> Self {
         if self.contains_zero() {
             return Self::whole(self.get_precision());

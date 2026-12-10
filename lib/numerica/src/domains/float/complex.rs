@@ -958,13 +958,7 @@ impl<T: Numeric> Numeric for Complex<T> {
 
     fn pow(&self, e: u64) -> Self {
         if e != 0 {
-            // Avoid multiplying by a weak-precision identity or changing a
-            // signed zero before the first actual multiplication.
-            let mut result = self.clone();
-            for _ in 1..e {
-                result *= self;
-            }
-            return result;
+            return super::pow_by_squaring(self, e);
         }
         let prototype = if self.re.get_precision() >= self.im.get_precision() {
             &self.re
