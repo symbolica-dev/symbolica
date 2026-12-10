@@ -159,6 +159,10 @@ mod condition;
 mod display;
 mod evaluator;
 mod expression;
+#[cfg_attr(
+    not(any(feature = "python_export", test)),
+    expect(dead_code, reason = "extension providers use the exported Rust API")
+)]
 mod extensions;
 mod graph;
 mod integer;
@@ -180,9 +184,7 @@ pub use display::{
 };
 pub use evaluator::*;
 pub use expression::*;
-pub use extensions::{
-    ExtensionError, ExtensionImplementation, ExtensionPoint, PythonExtensionFunction,
-};
+pub use extensions::*;
 pub use graph::*;
 pub use integer::*;
 pub use integration::*;
