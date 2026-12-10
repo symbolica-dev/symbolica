@@ -2543,6 +2543,23 @@ impl Pattern {
         matches!(self, Pattern::Wildcard(_, true))
     }
 
+    fn length_range(
+        &self,
+        slice_type: SliceType,
+        index: usize,
+        match_stack: &WrappedMatchStack<'_, '_>,
+    ) -> (usize, Option<usize>) {
+        let Pattern::Wildcard(name, optional) = self else {
+            return (1, Some(1));
+        };
+        let can_be_empty = match slice_type {
+            SliceType::Add | SliceType::Mul | SliceType::Arg => true,
+            SliceType::Pow => index == 1,
+            _ => false,
+        };
+        match_stack.get_range_with_optional(*name, *optional && can_be_empty)
+    }
+
     /// Convert the pattern to an atom, if there are not transformers present.
     pub fn to_atom(&self) -> Result<Atom, &'static str> {
         Workspace::get_local().with(|ws| {
@@ -5613,29 +5630,6 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
         }
     }
 
-    fn optional_wildcard_can_be_empty(&self, pattern_index: usize) -> bool {
-        match self.slice_type {
-            SliceType::Add | SliceType::Mul | SliceType::Arg => true,
-            SliceType::Pow => pattern_index == 1,
-            _ => false,
-        }
-    }
-
-    fn pattern_length_range(
-        &self,
-        pattern_index: usize,
-        match_stack: &WrappedMatchStack<'a, 'b>,
-    ) -> (usize, Option<usize>) {
-        if let Pattern::Wildcard(id, optional) = self.pattern[pattern_index] {
-            match_stack.get_range_with_optional(
-                id,
-                optional && self.optional_wildcard_can_be_empty(pattern_index),
-            )
-        } else {
-            (1, Some(1))
-        }
-    }
-
     fn can_match_single_with_optional(&self, target: AtomView<'a>) -> bool {
         if !matches!(self.slice_type, SliceType::Add | SliceType::Mul) {
             return false;
@@ -5741,7 +5735,7 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
             .pattern
             .iter()
             .enumerate()
-            .map(|(i, _)| self.pattern_length_range(i, match_stack).0)
+            .map(|(i, p)| p.length_range(self.slice_type, i, match_stack).0)
             .sum();
 
         let mut target_len = self.target.len();
@@ -5788,7 +5782,7 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
             .pattern
             .iter()
             .enumerate()
-            .map(|(i, _)| self.pattern_length_range(i, match_stack).0)
+            .map(|(i, p)| p.length_range(self.slice_type, i, match_stack).0)
             .sum();
 
         if min_length > self.target.len() {
@@ -5799,8 +5793,8 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
             .pattern
             .iter()
             .enumerate()
-            .map(|(i, _)| {
-                self.pattern_length_range(i, match_stack)
+            .map(|(i, p)| {
+                p.length_range(self.slice_type, i, match_stack)
                     .1
                     .unwrap_or(self.target.len())
             })
@@ -5841,7 +5835,7 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
             .pattern
             .iter()
             .enumerate()
-            .map(|(i, _)| self.pattern_length_range(i, match_stack).0)
+            .map(|(i, p)| p.length_range(self.slice_type, i, match_stack).0)
             .sum();
 
         if min_length > 0 {
@@ -5899,36 +5893,12 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
             }
 
             if forward_pass {
-                let wildcard_ranges = if matches!(
-                    self.pattern[self.processed_iterators],
-                    Pattern::Wildcard(..)
-                ) {
-                    Some((
-                        self.pattern_length_range(self.processed_iterators, match_stack),
-                        if self.complete {
-                            self.pattern[self.processed_iterators + 1..]
-                                .iter()
-                                .enumerate()
-                                .map(|(offset, _)| {
-                                    self.pattern_length_range(
-                                        self.processed_iterators + 1 + offset,
-                                        match_stack,
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        },
-                    ))
-                } else {
-                    None
-                };
-                let it = &mut self.iterators[self.processed_iterators];
-                match (&self.pattern[self.processed_iterators], it) {
+                let index = self.processed_iterators;
+                let pattern = &self.pattern[index];
+                match (pattern, &mut self.iterators[index]) {
                     (Pattern::Wildcard(name, _), PatternIter::Wildcard(w)) => {
                         let mut size_left = self.used_flag.iter().filter(|x| !*x).count();
-                        let (range, future_ranges) = wildcard_ranges.as_ref().unwrap();
-                        let range = *range;
+                        let range = pattern.length_range(self.slice_type, index, match_stack);
 
                         if name.get_wildcard_level() > 1 && match_stack.stack.get(*name).is_some() {
                             // a previously matched ranged wildcard will constrain the slice matching
@@ -5950,11 +5920,13 @@ impl<'a, 'b> SubSliceIterator<'a, 'b> {
                             range.1.map(|m| m.min(size_left)).unwrap_or(size_left),
                         );
 
-                        // bound the wildcard length based on the bounds of upcoming patterns
+                        // Leave enough elements for the remaining patterns to match.
                         if self.complete {
                             let mut new_min = size_left;
                             let mut new_max = size_left;
-                            for p_range in future_ranges {
+                            for (i, upcoming) in self.pattern.iter().enumerate().skip(index + 1) {
+                                let p_range =
+                                    upcoming.length_range(self.slice_type, i, match_stack);
                                 if new_min > 0 {
                                     if let Some(m) = p_range.1 {
                                         new_min -= m.min(new_min);
@@ -6693,7 +6665,10 @@ mod test {
     };
     use crate::{
         atom::{Atom, AtomCore, AtomType},
-        id::{AtomTreeIterator, Condition, ConditionResult, Match, MatchSettings, Replacement},
+        id::{
+            AtomTreeIterator, Condition, ConditionResult, Match, MatchSettings, Replacement,
+            WildcardRestriction,
+        },
         parse,
         printer::PrintOptions,
         symbol,
@@ -6729,6 +6704,62 @@ mod test {
         let mut it = pat.iter(parse!("g(x_,y_)"));
         assert_eq!(it.next(), Some(parse!("g(1,2)")));
         assert_eq!(it.next(), Some(parse!("g(2,1)")));
+    }
+
+    #[test]
+    fn complete_wildcard_ranges_preserve_bounds_and_match_order() {
+        let input = parse!("f(a,b,c,d,e)");
+        let pattern = parse!("f(x__,y__,z_)").to_pattern();
+        let rhs = parse!("out(left(x__),right(y__),z_)").to_pattern();
+        let condition = symbol!("y__").restrict(WildcardRestriction::Length(2, Some(3)));
+        let expected = vec![
+            parse!("out(left(a,b),right(c,d),e)"),
+            parse!("out(left(a),right(b,c,d),e)"),
+        ];
+
+        let greedy = input
+            .replace(&pattern)
+            .when(&condition)
+            .iter(&rhs)
+            .collect::<Vec<_>>();
+        assert_eq!(greedy, expected);
+
+        let non_greedy = input
+            .replace(&pattern)
+            .when(&condition)
+            .non_greedy_wildcards(vec![symbol!("x__")])
+            .iter(&rhs)
+            .collect::<Vec<_>>();
+        assert_eq!(non_greedy, expected.into_iter().rev().collect::<Vec<_>>());
+
+        let no_match = parse!("f(a,b,c)")
+            .replace(&pattern)
+            .when(&condition)
+            .iter(&rhs)
+            .collect::<Vec<_>>();
+        assert!(no_match.is_empty());
+    }
+
+    #[test]
+    fn complete_wildcard_ranges_follow_repeated_and_optional_bindings() {
+        let repeated = parse!("f(a,b,c,a,b)")
+            .replace(parse!("f(x__,y__,x__)"))
+            .iter(parse!("out(left(x__),right(y__))"))
+            .collect::<Vec<_>>();
+        assert_eq!(repeated, vec![parse!("out(left(a,b),right(c))")]);
+
+        let optional = parse!("f(a,b)")
+            .replace(parse!("f(x__,y_)"))
+            .set_optional(symbol!("y_"))
+            .iter(parse!("out(left(x__),right(y_))"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            optional,
+            vec![
+                parse!("out(left(a,b),right())"),
+                parse!("out(left(a),right(b))"),
+            ]
+        );
     }
 
     #[test]

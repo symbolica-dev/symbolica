@@ -1034,7 +1034,21 @@ impl State {
                         ));
                     }
 
-                    if data.file.is_empty() {
+                    if r.is_builtin() {
+                        let reason = if o.key() == &data.name {
+                            format!("{} is a built-in symbol", data.name)
+                        } else {
+                            format!(
+                                "{} is an alias of the built-in symbol {}",
+                                o.key(),
+                                data.name
+                            )
+                        };
+                        Err(format!(
+                            "{reason} and cannot be redefined with new attributes:\n{diff_attr}"
+                        )
+                        .into())
+                    } else if data.file.is_empty() {
                         Err(format!(
                             "Symbol {} redefined with new attributes:\n{}",
                             data.name, diff_attr
@@ -1650,6 +1664,7 @@ impl Workspace {
 pub struct RecycledAtom(Atom);
 
 impl From<Atom> for RecycledAtom {
+    #[inline]
     fn from(a: Atom) -> Self {
         RecycledAtom(a)
     }
@@ -1675,6 +1690,7 @@ impl RecycledAtom {
     }
 
     /// Wrap an atom so that it gets recycled upon dropping.
+    #[inline]
     pub fn wrap(atom: Atom) -> RecycledAtom {
         RecycledAtom(atom)
     }
@@ -1704,12 +1720,14 @@ impl RecycledAtom {
 impl Deref for RecycledAtom {
     type Target = Atom;
 
+    #[inline]
     fn deref(&self) -> &Atom {
         &self.0
     }
 }
 
 impl DerefMut for RecycledAtom {
+    #[inline]
     fn deref_mut(&mut self) -> &mut Atom {
         &mut self.0
     }
@@ -1762,6 +1780,27 @@ mod tests {
 
     fn test_normalization_function() -> NormalizationFunction {
         Box::new(|_, _| {})
+    }
+
+    #[test]
+    fn builtin_redefinition_names_the_symbol_and_its_alias() {
+        use crate::atom::SymbolBuilder;
+
+        for (name, expected) in [
+            (
+                "pi",
+                "symbolica::pi is an alias of the built-in symbol symbolica::𝜋",
+            ),
+            ("𝜋", "symbolica::𝜋 is a built-in symbol"),
+        ] {
+            let error = SymbolBuilder::new(wrap_symbol!(name))
+                .with_print_function(test_print_function())
+                .build()
+                .unwrap_err();
+            assert!(error.starts_with(expected), "{error}");
+            assert!(error.contains("new print function specified"));
+            assert!(!error.contains("The first definition occurred here"));
+        }
     }
 
     #[test]
