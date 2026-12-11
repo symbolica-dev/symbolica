@@ -14,6 +14,7 @@
 //! An extension of the ring trait is the [`EuclideanDomain`] trait, which adds the ability to compute remainders, quotients, and gcds.
 //! Another extension is the [`Field`] trait, which adds the ability to divide and invert elements.
 //! Rings with a meaningful random distribution can separately implement [`SampleableRing`].
+pub mod arith;
 pub mod backend;
 pub mod dual;
 pub mod finite_field;
@@ -138,6 +139,41 @@ pub trait RingOps<T>: Set {
     fn sub_mul_assign(&self, a: &mut Self::Element, b: T, c: T);
 }
 
+/// The implementation of [`Ring::add_mul_assign_many`] and
+/// [`Ring::sub_mul_assign_many`] (if `negate`) for rings with [`Ring::BATCHED_SUM`].
+/// A single product is added with a fused multiply-add instead.
+fn add_products_with_sum<'a, R: Ring + ?Sized, I>(
+    ring: &R,
+    accumulator: &mut R::Element,
+    products: I,
+    negate: bool,
+) where
+    R::Element: 'a,
+    I: IntoIterator<Item = (&'a R::Element, &'a R::Element)>,
+{
+    let mut products = products.into_iter();
+    let Some((a, b)) = products.next() else {
+        return;
+    };
+    let Some((c, d)) = products.next() else {
+        if negate {
+            ring.sub_mul_assign(accumulator, a, b);
+        } else {
+            ring.add_mul_assign(accumulator, a, b);
+        }
+        return;
+    };
+
+    let products = [(a, b), (c, d)].into_iter().chain(products).map(|(a, b)| {
+        let p = ring.mul(a, b);
+        if negate { ring.neg(p) } else { p }
+    });
+    // The accumulator is always passed on, even if it is zero, as `sum` may
+    // keep information from it, such as the variables of a polynomial.
+    let first = std::mem::replace(accumulator, ring.zero());
+    *accumulator = ring.sum(std::iter::once(first).chain(products));
+}
+
 /// A ring is a set with two binary operations, addition and multiplication.
 /// Examples of rings include the integers, rational numbers, and polynomials.
 ///
@@ -151,6 +187,15 @@ pub trait RingOps<T>: Set {
 /// In general, the ring elements do not implement operations such as addition or multiplication,
 /// but rather the ring itself does. Most Symbolica structures are generic over the ring type.
 ///
+/// Use [arith!](crate::arith) to perform infix arithmetic on ring elements, for example:
+/// ```rust
+/// # use numerica::{arith, domains::{Ring, finite_field::{FiniteFieldCore, Zp}}};
+/// let z5 = Zp::new(5);
+/// let a = z5.to_element(3);
+/// let r = arith!(z5, &a ^ 2 + 2 * a - 2);
+/// assert_eq!(r, a);
+/// ```
+///
 /// An extension of the ring trait is the [`EuclideanDomain`] trait, which adds the ability to compute remainders, quotients, and gcds.
 /// Another extension is the [`Field`] trait, which adds the ability to divide and invert elements.
 /// Random sampling is provided separately by [`SampleableRing`].
@@ -161,6 +206,13 @@ pub trait Ring:
     fn zero(&self) -> Self::Element;
     /// Return the multiplicative identity `1`.
     fn one(&self) -> Self::Element;
+
+    /// Whether [`sum`](Self::sum) adds a batch of elements faster than
+    /// repeated [`add_assign`](RingOps::add_assign), for example because it
+    /// merges all terms and normalizes the result once. If set, the default
+    /// [`add_mul_assign_many`](Self::add_mul_assign_many) and
+    /// [`sub_mul_assign_many`](Self::sub_mul_assign_many) batch multiple products.
+    const BATCHED_SUM: bool = false;
 
     /// Add owned elements, returning zero for an empty iterator.
     fn sum<I>(&self, elements: I) -> Self::Element
@@ -274,14 +326,20 @@ pub trait Ring:
     ///
     /// Domains can override this to amortize reduction or representation changes
     /// over the complete chain. An empty chain leaves the accumulator unchanged.
+    /// If [`BATCHED_SUM`](Self::BATCHED_SUM) is set, two or more products are
+    /// added together with the accumulator in one call of [`sum`](Self::sum).
     #[inline]
     fn add_mul_assign_many<'a, I>(&self, accumulator: &mut Self::Element, products: I)
     where
         Self::Element: 'a,
         I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>,
     {
-        for (left, right) in products {
-            self.add_mul_assign(accumulator, left, right);
+        if Self::BATCHED_SUM {
+            add_products_with_sum(self, accumulator, products, false);
+        } else {
+            for (left, right) in products {
+                self.add_mul_assign(accumulator, left, right);
+            }
         }
     }
 
@@ -289,14 +347,20 @@ pub trait Ring:
     ///
     /// Domains with tagged or multiprecision elements can override this to select the
     /// accumulator representation once for the entire chain.
+    /// If [`BATCHED_SUM`](Self::BATCHED_SUM) is set, two or more products are
+    /// subtracted from the accumulator in one call of [`sum`](Self::sum).
     #[inline]
     fn sub_mul_assign_many<'a, I>(&self, accumulator: &mut Self::Element, products: I)
     where
         Self::Element: 'a,
         I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>,
     {
-        for (left, right) in products {
-            self.sub_mul_assign(accumulator, left, right);
+        if Self::BATCHED_SUM {
+            add_products_with_sum(self, accumulator, products, true);
+        } else {
+            for (left, right) in products {
+                self.sub_mul_assign(accumulator, left, right);
+            }
         }
     }
 

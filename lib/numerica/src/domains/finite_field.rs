@@ -375,6 +375,7 @@ impl FiniteFieldCore<u32> for Zp {
         Self::new(p)
     }
 
+    #[inline]
     fn get_prime(&self) -> u32 {
         self.p
     }
@@ -586,6 +587,15 @@ impl Ring for Zp {
 
     #[inline]
     fn nth(&self, n: Integer) -> Self::Element {
+        // A small integer such as a literal. `to_element` reduces any `u32`, so
+        // that the bound is a constant. `n` owns no memory here and is forgotten,
+        // as its drop is a call otherwise.
+        if let Integer::Single(s) = n
+            && (0..=i64::from(u32::MAX)).contains(&s)
+        {
+            std::mem::forget(n);
+            return self.to_element(s as u32);
+        }
         n.to_finite_field(self)
     }
 
@@ -1112,6 +1122,7 @@ impl FiniteFieldCore<u64> for Zp64 {
         Self::new(p)
     }
 
+    #[inline]
     fn get_prime(&self) -> u64 {
         self.p
     }
@@ -1278,6 +1289,16 @@ impl Ring for Zp64 {
 
     #[inline]
     fn nth(&self, n: Integer) -> Self::Element {
+        // A small integer such as a literal. `to_element` reduces any `u64`, as the
+        // Montgomery reduction of `s * R^2` only needs `s < 2^64`, so that the
+        // bound is a constant. `n` owns no memory here and is forgotten, as its
+        // drop is a call otherwise.
+        if let Integer::Single(s) = n
+            && s >= 0
+        {
+            std::mem::forget(n);
+            return self.to_element(s as u64);
+        }
         n.to_finite_field(self)
     }
 
@@ -4005,6 +4026,45 @@ mod test {
     use crate::kernels::{
         DensePolynomialMulRequest, GeometricSequenceStepRequest, PolynomialKernels,
     };
+
+    #[test]
+    fn word_sized_integers_convert_without_a_prior_reduction() {
+        // `nth` and `to_finite_field` pass any nonnegative word to `to_element`.
+        use super::ToFiniteField;
+        let mut values: Vec<u64> = vec![0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 1 << 31, (1 << 32) - 1];
+        values.extend([1 << 32, (1 << 63) - 1, 1 << 63, u64::MAX - 1, u64::MAX]);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.push(x);
+        }
+        for p in [3u64, 5, 17, 1_000_000_007, 4294967311, 9223372036854775783, 18446744073709551557]
+        {
+            let field = Zp64::new(p);
+            for &v in &values {
+                let expected = Integer::from(v % p);
+                assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
+                if let Ok(s) = i64::try_from(v) {
+                    assert_eq!(field.to_integer(&field.nth(Integer::from(s))), expected);
+                    let r = Integer::from(-s).to_finite_field(&field);
+                    assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
+                }
+            }
+        }
+        for p in [3u32, 5, 17, 65521, 2147483647, 4294967291] {
+            let field = Zp::new(p);
+            for &v in &values {
+                let v = v as u32;
+                let expected = Integer::from(v % p);
+                assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
+                assert_eq!(field.to_integer(&field.nth(Integer::from(v))), expected);
+                let r = Integer::from(-i64::from(v)).to_finite_field(&field);
+                assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
+            }
+        }
+    }
 
     #[test]
     fn sampling_policy_uses_canonical_field_representatives() {

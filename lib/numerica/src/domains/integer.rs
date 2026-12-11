@@ -675,13 +675,46 @@ impl std::fmt::Debug for Integer {
 }
 
 impl ToFiniteField<u32> for Integer {
+    #[inline(always)]
     fn to_finite_field(&self, field: &Zp) -> <Zp as Set>::Element {
+        // A nonnegative integer of one word, such as a literal, is reduced by
+        // `to_element` itself. This check is inlined and the general reduction
+        // is not.
+        match self {
+            &Integer::Single(n) if (0..=i64::from(u32::MAX)).contains(&n) => {
+                field.to_element(n as u32)
+            }
+            _ => self.reduce_to_zp(field),
+        }
+    }
+}
+
+impl Integer {
+    #[inline(never)]
+    fn reduce_to_zp(&self, field: &Zp) -> <Zp as Set>::Element {
         match self {
             Integer::Single(n) => field.to_element(n.rem_euclid(field.get_prime() as i64) as u32),
             Integer::Double(n) => {
                 field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u32)
             }
             Integer::Large(r) => field.to_element(r.mod_u(field.get_prime())),
+        }
+    }
+
+    #[inline(never)]
+    fn reduce_to_zp64(&self, field: &Zp64) -> <Zp64 as Set>::Element {
+        match self {
+            &Integer::Single(n) => {
+                if field.get_prime() > i64::MAX as u64 {
+                    field.to_element((n as i128).rem_euclid(field.get_prime() as i128) as u64)
+                } else {
+                    field.to_element(n.rem_euclid(field.get_prime() as i64) as u64)
+                }
+            }
+            &Integer::Double(n) => {
+                field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u64)
+            }
+            Integer::Large(r) => field.to_element(r.mod_u64(field.get_prime())),
         }
     }
 }
@@ -757,19 +790,14 @@ impl IntegerModU32Context {
 }
 
 impl ToFiniteField<u64> for Integer {
+    #[inline(always)]
     fn to_finite_field(&self, field: &Zp64) -> <Zp64 as Set>::Element {
+        // A nonnegative integer of one word, such as a literal, is reduced by
+        // `to_element` itself. This check is inlined and the general reduction
+        // is not.
         match self {
-            &Integer::Single(n) => {
-                if field.get_prime() > i64::MAX as u64 {
-                    field.to_element((n as i128).rem_euclid(field.get_prime() as i128) as u64)
-                } else {
-                    field.to_element(n.rem_euclid(field.get_prime() as i64) as u64)
-                }
-            }
-            &Integer::Double(n) => {
-                field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u64)
-            }
-            Integer::Large(r) => field.to_element(r.mod_u64(field.get_prime())),
+            &Integer::Single(n) if n >= 0 => field.to_element(n as u64),
+            _ => self.reduce_to_zp64(field),
         }
     }
 }
@@ -2431,17 +2459,17 @@ impl RingOps<<Self as Set>::Element> for IntegerRing {
 impl RingOps<&<Self as Set>::Element> for IntegerRing {
     #[inline]
     fn add(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() + b
+        a + b
     }
 
     #[inline]
     fn sub(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() - b
+        a - b
     }
 
     #[inline]
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() * b
+        a * b
     }
 
     #[inline]
