@@ -135,25 +135,63 @@ impl_stub_type!(&mut PythonPolynomial = PythonPolynomial);
 #[cfg(feature = "python_stubgen")]
 impl_stub_type!(OneOrMultiple<PythonExpression> = PythonExpression | Vec<PythonExpression>);
 
-impl PythonPolynomial {
-    fn as_univariate(&self) -> PyResult<UnivariatePolynomial<RationalField>> {
-        let var = if self.poly.nvars() == 1 {
-            0
-        } else {
-            let variables: Vec<_> = (0..self.poly.nvars())
-                .filter(|variable| self.poly.degree(*variable) > 0)
-                .collect();
-            if variables.len() != 1 {
+fn as_univariate<F: Field>(
+    poly: &MultivariatePolynomial<F, u16>,
+) -> PyResult<UnivariatePolynomial<F>> {
+    let var = if poly.nvars() == 1 {
+        0
+    } else {
+        let mut active = (0..poly.nvars()).filter(|&v| poly.degree(v) != 0);
+        match (active.next(), active.next()) {
+            (Some(v), None) => v,
+            _ => {
                 return Err(exceptions::PyValueError::new_err(
                     "Polynomial is not univariate",
                 ));
             }
-            variables[0]
+        }
+    };
+    Ok(poly.to_univariate_from_univariate(var))
+}
+
+type PadeResult<P> = Option<(P, P, usize)>;
+
+enum PadeOrder {
+    Adaptive(usize),
+    Fixed(u16, u16),
+}
+
+impl PadeOrder {
+    fn reconstruct<F: Field, P>(
+        self,
+        poly: &MultivariatePolynomial<F, u16>,
+        wrap: impl Fn(MultivariatePolynomial<F, u16>) -> P,
+    ) -> PyResult<PadeResult<P>> {
+        // Constants need no indeterminate and can have an empty variable map.
+        if poly.is_constant() {
+            let order = match self {
+                Self::Adaptive(order) => order,
+                Self::Fixed(n, d) => usize::from(n) + usize::from(d) + 1,
+            };
+            return Ok(order
+                .checked_sub(1)
+                .map(|surplus| (wrap(poly.clone()), wrap(poly.one()), surplus)));
+        }
+        let input = as_univariate(poly)?;
+        let result = match self {
+            Self::Adaptive(order) => input.rational_reconstruct_mod_pow(order),
+            Self::Fixed(n, d) => input.rational_approximant(n.into(), d.into()),
         };
-
-        Ok(self.poly.to_univariate_from_univariate(var))
+        let restore = |p: UnivariatePolynomial<F>| {
+            let mut p = p.to_multivariate();
+            p.embed_in_variable_map(poly.variables());
+            wrap(p)
+        };
+        Ok(result.map(|p| (restore(p.numerator), restore(p.denominator), p.surplus)))
     }
+}
 
+impl PythonPolynomial {
     #[allow(clippy::too_many_arguments)]
     fn format_with_color_mode(
         &self,
@@ -226,6 +264,34 @@ impl PythonPolynomial {
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonPolynomial>>(py) else {
@@ -1474,7 +1540,7 @@ impl PythonPolynomial {
     /// Indices start at zero. Real roots come first in increasing order, then
     /// nonreal roots ordered by real part and imaginary part.
     pub fn root(&self, index: usize) -> PyResult<Option<PythonIsolatedRoot>> {
-        Ok(self.as_univariate()?.root(index).map(Into::into))
+        Ok(as_univariate(&self.poly)?.root(index).map(Into::into))
     }
 
     /// Isolate all distinct roots in the complex plane, together with their
@@ -1488,8 +1554,7 @@ impl PythonPolynomial {
     /// >>> for root, multiplicity in p.isolate_roots():
     /// ...     print(root.center, multiplicity)
     pub fn isolate_roots(&self) -> PyResult<Vec<(PythonIsolatedRoot, usize)>> {
-        Ok(self
-            .as_univariate()?
+        Ok(as_univariate(&self.poly)?
             .isolate_roots()
             .into_iter()
             .map(|(root, multiplicity)| (root.into(), multiplicity))
@@ -1500,8 +1565,7 @@ impl PythonPolynomial {
     /// stored separately. Each entry defines one CAD section. A returned root's
     /// index belongs to its defining factor, not its position in this list.
     pub fn isolate_real_roots(&self) -> PyResult<Vec<(PythonIsolatedRoot, usize)>> {
-        Ok(self
-            .as_univariate()?
+        Ok(as_univariate(&self.poly)?
             .isolate_real_roots()
             .into_iter()
             .map(|(root, multiplicity)| (root.into(), multiplicity))
@@ -1513,8 +1577,7 @@ impl PythonPolynomial {
     pub fn isolate_real_root_intervals(
         &self,
     ) -> PyResult<Vec<(PythonExpression, PythonExpression, usize)>> {
-        Ok(self
-            .as_univariate()?
+        Ok(as_univariate(&self.poly)?
             .isolate_real_root_intervals()
             .into_iter()
             .map(|(l, r, m)| (Atom::num(l).into(), Atom::num(r).into(), m))
@@ -1559,7 +1622,7 @@ impl PythonPolynomial {
         decimal_digit_precision: Option<u32>,
         py: Python,
     ) -> PyResult<Py<PyAny>> {
-        let uni = self.as_univariate()?;
+        let uni = as_univariate(&self.poly)?;
 
         let Some(decimal_digit_precision) = decimal_digit_precision else {
             let roots: Vec<_> = uni
@@ -2078,6 +2141,34 @@ impl_stub_type!(&mut PythonFiniteFieldPolynomial = PythonFiniteFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonFiniteFieldPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonFiniteFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonFiniteFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonFiniteFieldPolynomial>>(py) else {
@@ -3613,6 +3704,34 @@ impl_stub_type!(&mut PythonPrimeTwoPolynomial = PythonPrimeTwoPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonPrimeTwoPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonPrimeTwoPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonPrimeTwoPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonPrimeTwoPolynomial>>(py) else {
@@ -4684,6 +4803,34 @@ impl_stub_type!(&mut PythonGaloisFieldPrimeTwoPolynomial = PythonGaloisFieldPrim
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonGaloisFieldPrimeTwoPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonGaloisFieldPrimeTwoPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonGaloisFieldPrimeTwoPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonGaloisFieldPrimeTwoPolynomial>>(py)
@@ -5849,6 +5996,34 @@ impl_stub_type!(&mut PythonGaloisFieldPolynomial = PythonGaloisFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonGaloisFieldPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonGaloisFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonGaloisFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonGaloisFieldPolynomial>>(py) else {
@@ -6973,6 +7148,34 @@ impl_stub_type!(&mut PythonNumberFieldPolynomial = PythonNumberFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonNumberFieldPolynomial {
+    /// Reconstruct a univariate rational function from coefficients below `x**order`.
+    /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
+    /// The denominator has constant term one. Surplus counts unused orders.
+    pub fn rational_reconstruct_mod_pow(
+        &self,
+        order: usize,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonNumberFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Adaptive(order).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
+    /// Compute the univariate Padé approximant with the given degree bounds,
+    /// each between 0 and 65535. Use the first `deg_n + deg_d + 1` coefficients. Return
+    /// `(numerator, denominator, surplus)`, or `None` if no denominator
+    /// with constant term one satisfies the bounds.
+    pub fn rational_approximant(
+        &self,
+        deg_n: u16,
+        deg_d: u16,
+        py: Python<'_>,
+    ) -> PyResult<PadeResult<PythonNumberFieldPolynomial>> {
+        detach(py, || {
+            PadeOrder::Fixed(deg_n, deg_d).reconstruct(&self.poly, |poly| Self { poly })
+        })
+    }
+
     /// Compare two polynomials.
     fn __richcmp__(&self, o: Py<PyAny>, op: CompareOp, py: Python) -> PyResult<bool> {
         let Ok(other) = o.extract::<PolynomialOrInteger<PythonNumberFieldPolynomial>>(py) else {

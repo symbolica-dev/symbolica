@@ -120,6 +120,54 @@ impl PythonSeries {
             })
     }
 
+    /// Return `(numerator, denominator, surplus)` for the reconstructed rational
+    /// function in the original expansion variable. The lowest nonzero Taylor
+    /// coefficient of the denominator at the expansion point is one. Surplus
+    /// counts unused orders after factoring out the leading Laurent power.
+    /// Raises `ValueError` for ramified series or insufficient precision.
+    pub fn rational_reconstruct(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(PythonExpression, PythonExpression, usize)> {
+        detach(py, || {
+            // The expansion field preserves symbolic sums. Euclidean division
+            // needs a common denominator to recognize exact cancellations
+            // before it measures the degree of a remainder.
+            let normalize = |a: AtomView<'_>, out: &mut Atom| {
+                if matches!(a, AtomView::Add(_) | AtomView::Mul(_) | AtomView::Pow(_)) {
+                    a.together_into(out);
+                    true
+                } else {
+                    false
+                }
+            };
+            let field = AtomField {
+                custom_normalization: Some(Box::new(normalize)),
+                ..self.series.get_field().clone()
+            };
+            let p = self
+                .series
+                .rational_reconstruct_with(&field, |c| field.normalize(c.clone()))
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+            let expression = |poly: crate::poly::univariate::UnivariatePolynomial<AtomField>| {
+                let x = poly.get_vars_ref().to_atom();
+                Atom::sum(
+                    poly.coefficients()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| !c.is_zero())
+                        .map(|(power, c)| x.pow(Integer::from(power)) * c),
+                )
+                .into()
+            };
+            Ok((
+                expression(p.numerator),
+                expression(p.denominator),
+                p.surplus,
+            ))
+        })
+    }
+
     /// Iterate over the terms of the series, yielding pairs of exponent and coefficient.
     #[gen_stub(override_return_type(type_repr = "typing.Iterator[tuple[Expression, Expression]]"))]
     pub fn __iter__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyIterator>> {

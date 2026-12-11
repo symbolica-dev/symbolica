@@ -167,9 +167,10 @@ pub mod prelude {
             PositiveRealRootCountError,
         },
         reconstruction::RationalReconstruction,
-        series::{Series, SeriesDepth},
+        series::{Series, SeriesDepth, SeriesOperationError},
         univariate::{
-            UnivariatePolynomial, UnivariatePolynomialRing, UnivariatePolynomialSamplingPolicy,
+            PadeApproximant, UnivariatePolynomial, UnivariatePolynomialRing,
+            UnivariatePolynomialSamplingPolicy,
         },
     };
 
