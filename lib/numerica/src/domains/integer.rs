@@ -927,11 +927,24 @@ impl Integer {
         Integer::Single(num)
     }
 
+    /// Overwrite `self`, which must not be [`Integer::Large`], without the drop check of the
+    /// old value.
+    ///
+    /// Dropping a `Single` or `Double` does nothing, but the optimizer often cannot see that
+    /// `self` is not `Large` at the assignment, and then keeps a dead check plus the call to
+    /// release a large value on the hot path. If `self` were `Large` after all, its allocation
+    /// would leak, which is safe.
+    #[inline(always)]
+    fn set_small(&mut self, value: Integer) {
+        std::mem::forget(std::mem::replace(self, value));
+    }
+
     #[inline]
     fn simplify(&mut self) -> &mut Self {
         match self {
             Integer::Double(n) => {
-                *self = Integer::from_double(n.get());
+                let n = n.get();
+                self.set_small(Integer::from_double(n));
             }
             Integer::Large(l) => {
                 if let Some(n) = l.to_i64() {
@@ -964,7 +977,7 @@ impl Integer {
             } else {
                 accumulator.checked_add(product)
             } {
-                *self = Integer::from_double(value);
+                self.set_small(Integer::from_double(value));
                 return;
             }
         }
@@ -995,7 +1008,7 @@ impl Integer {
                     accumulator.checked_add(product)
                 }
             {
-                *self = Integer::from_double(value);
+                self.set_small(Integer::from_double(value));
                 return;
             }
         }
@@ -1006,7 +1019,7 @@ impl Integer {
                 Integer::Double(n) => MultiPrecisionInteger::from(n.get()),
                 Integer::Large(_) => unreachable!(),
             };
-            *self = Integer::Large(accumulator);
+            self.set_small(Integer::Large(accumulator));
         }
 
         let Integer::Large(accumulator) = self else {
@@ -3397,7 +3410,7 @@ impl AddAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = rhs + &*self;
+            self.set_small(rhs + &*self);
         }
     }
 }
@@ -3414,7 +3427,7 @@ impl<'a> AddAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self + rhs;
+            self.set_small(&*self + rhs);
         }
     }
 }
@@ -3431,7 +3444,7 @@ impl SubAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self - rhs;
+            self.set_small(&*self - rhs);
         }
     }
 }
@@ -3448,7 +3461,7 @@ impl<'a> SubAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self - rhs;
+            self.set_small(&*self - rhs);
         }
     }
 }
@@ -3465,7 +3478,7 @@ impl MulAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self * rhs;
+            self.set_small(&*self * rhs);
         }
     }
 }
@@ -3482,7 +3495,7 @@ impl<'a> MulAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self * rhs;
+            self.set_small(&*self * rhs);
         }
     }
 }
@@ -3499,7 +3512,7 @@ impl DivAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self / rhs;
+            self.set_small(&*self / rhs);
         }
     }
 }
@@ -3516,7 +3529,7 @@ impl<'a> DivAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self / rhs;
+            self.set_small(&*self / rhs);
         }
     }
 }
@@ -3664,7 +3677,7 @@ impl BitAndAssign<Integer> for Integer {
             }
             self.simplify();
         } else {
-            *self = &*self & rhs;
+            self.set_small(&*self & rhs);
         }
     }
 }
@@ -3680,7 +3693,7 @@ impl<'a> BitAndAssign<&'a Integer> for Integer {
             }
             self.simplify();
         } else {
-            *self = &*self & rhs;
+            self.set_small(&*self & rhs);
         }
     }
 }
@@ -4195,6 +4208,56 @@ mod test {
     };
 
     use super::{DoubleInteger, Integer, IntegerModU32Context, MultiPrecisionInteger};
+
+    #[test]
+    fn compound_assignment_matches_binary_operators_across_variants() {
+        let values = [
+            Integer::from(0),
+            Integer::from(-7),
+            Integer::from(i64::MAX),
+            Integer::from(i64::MIN),
+            Integer::from(i64::MAX as i128 + 5),
+            Integer::from(i128::MIN + 1),
+            Integer::from(MultiPrecisionInteger::from(-3) << 100usize),
+            Integer::from(MultiPrecisionInteger::from(1) << 200usize),
+        ];
+        let normalized = |n: MultiPrecisionInteger| Integer::from(n);
+
+        for a in &values {
+            for b in &values {
+                let (ma, mb) = (a.clone().to_multi_prec(), b.clone().to_multi_prec());
+                let expected = [
+                    normalized(ma.clone() + mb.clone()),
+                    normalized(ma.clone() - mb.clone()),
+                    normalized(ma * mb),
+                ];
+                let ops: [fn(&mut Integer, &Integer); 3] =
+                    [|x, y| *x += y, |x, y| *x -= y, |x, y| *x *= y];
+                let owned_ops: [fn(&mut Integer, Integer); 3] =
+                    [|x, y| *x += y, |x, y| *x -= y, |x, y| *x *= y];
+                for ((op, owned_op), expected) in ops.iter().zip(owned_ops).zip(&expected) {
+                    let mut x = a.clone();
+                    op(&mut x, b);
+                    assert_eq!(&x, expected, "{a} op {b}");
+                    let mut x = a.clone();
+                    owned_op(&mut x, b.clone());
+                    assert_eq!(&x, expected, "{a} op {b}");
+                }
+
+                let mut x = a.clone();
+                x &= b;
+                assert_eq!(x, a & b, "{a} & {b}");
+                if !b.is_zero() {
+                    let mut x = a.clone();
+                    x /= b;
+                    assert_eq!(x, a / b, "{a} / {b}");
+                    let mut x = a.clone();
+                    x /= b.clone();
+                    assert_eq!(x, a / b, "{a} / {b}");
+                }
+            }
+        }
+    }
 
     fn chunked_dense_mul(
         output_len: usize,

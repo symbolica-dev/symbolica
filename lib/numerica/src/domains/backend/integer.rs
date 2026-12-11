@@ -7,6 +7,7 @@ mod implementation {
     use std::cell::RefCell;
     use std::{
         fmt::{Debug, Display, Formatter, UpperHex},
+        mem::ManuallyDrop,
         ops::{
             Add, AddAssign, BitAnd, BitAndAssign, Div, DivAssign, Mul, MulAssign, Neg, Rem,
             RemAssign, Shl, Shr, Sub, SubAssign,
@@ -45,11 +46,30 @@ mod implementation {
     ///
     /// Use [`Self::as_raw`], [`Self::to_raw`], or [`Self::into_raw`] when a
     /// backend-specific operation is required.
-    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-    #[cfg_attr(feature = "serde", serde(transparent))]
+    ///
+    /// The backend value is held in a [`ManuallyDrop`] so that [`Drop`] can hand it to an
+    /// out-of-line function that moves it out. The drop glue of types that contain this
+    /// one, such as `Integer`, then stays small enough to be inlined into every caller.
     #[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[repr(transparent)]
-    pub struct MultiPrecisionInteger(RawMultiPrecisionInteger);
+    pub struct MultiPrecisionInteger(ManuallyDrop<RawMultiPrecisionInteger>);
+
+    #[cfg(feature = "serde")]
+    impl serde::Serialize for MultiPrecisionInteger {
+        #[inline]
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serde::Serialize::serialize(&*self.0, serializer)
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    impl<'de> serde::Deserialize<'de> for MultiPrecisionInteger {
+        #[inline]
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            <RawMultiPrecisionInteger as serde::Deserialize>::deserialize(deserializer)
+                .map(Self::from_raw)
+        }
+    }
 
     impl Clone for MultiPrecisionInteger {
         #[inline]
@@ -59,12 +79,12 @@ mod implementation {
                 use rug::Assign;
 
                 let mut result = Self::default();
-                result.0.assign(&self.0);
+                result.0.assign(&*self.0);
                 result
             }
             #[cfg(feature = "integer-malachite")]
             {
-                Self(self.0.clone())
+                Self::from_raw((*self.0).clone())
             }
         }
     }
@@ -75,43 +95,113 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             {
                 let value = LARGE_INTEGER_CACHE
-                    .try_with(|cache| cache.try_borrow_mut().ok()?.pop())
+                    .try_with(|cache| {
+                        let mut cache = cache.try_borrow_mut().ok()?;
+                        let raw = cache.last()?.as_raw();
+                        // SAFETY: `raw` points to the initialized last element.
+                        let (alloc, limbs) = unsafe { ((*raw).alloc, (*raw).d) };
+                        let len = cache.len();
+                        // SAFETY: ownership of the last element moves to the value below.
+                        unsafe { cache.set_len(len - 1) };
+                        // SAFETY: the limbs are owned by this value only; cached values are 0.
+                        Some(unsafe {
+                            RawMultiPrecisionInteger::from_raw(gmp::mpz_t {
+                                alloc,
+                                size: 0,
+                                d: limbs,
+                            })
+                        })
+                    })
                     .ok()
                     .flatten()
                     .unwrap_or_default();
-                Self(value)
+                Self::from_raw(value)
             }
             #[cfg(feature = "integer-malachite")]
             {
-                Self(RawMultiPrecisionInteger::default())
+                Self::from_raw(RawMultiPrecisionInteger::default())
             }
         }
     }
 
-    #[cfg(feature = "integer-gmp")]
     impl Drop for MultiPrecisionInteger {
         #[inline]
         fn drop(&mut self) {
-            let mut value = std::mem::take(&mut self.0);
+            // SAFETY: the field is not accessed again after this call, and as it is a
+            // `ManuallyDrop`, the drop glue that runs after this function does not drop it.
+            #[cfg(feature = "integer-gmp")]
+            unsafe {
+                recycle(&mut self.0)
+            };
+            #[cfg(feature = "integer-malachite")]
+            unsafe {
+                ManuallyDrop::drop(&mut self.0)
+            };
+        }
+    }
 
-            let cacheable = value.capacity() > 0
-                && usize::try_from(value.capacity()).unwrap_or(usize::MAX)
-                    <= LARGE_INTEGER_CACHE_MAX_BITS;
+    /// Return the limb allocation of a dropped [`MultiPrecisionInteger`] to the thread-local
+    /// cache, or release it.
+    ///
+    /// This is kept out of line so that dropping an `Integer` inlines to a variant check
+    /// followed by a call for the `Large` case only. The value is passed by pointer rather than
+    /// moved out at the call site, which keeps the setup of the call small and leaves the
+    /// caller's register allocation alone. It is deliberately not `#[cold]`: in loops over
+    /// large integers this call runs on every iteration, and marking it cold made those loops
+    /// slower. The `extern "C"` ABI marks the function as not unwinding, so that callers need
+    /// no cleanup path for it. Nothing in it panics in practice (only the `reserve` of the
+    /// bounded cache has a panic path, on allocation failure), and such a panic would abort
+    /// rather than unwind.
+    ///
+    /// The fields of the value are read one at a time instead of copying it as a whole: GMP
+    /// usually wrote them with separate narrow stores just before the drop, and a wide load of
+    /// the whole value cannot be served from those stores, which stalls for many cycles.
+    ///
+    /// # Safety
+    ///
+    /// `value` must be initialized and must not be used again after this call.
+    #[cfg(feature = "integer-gmp")]
+    #[inline(never)]
+    unsafe extern "C" fn recycle(value: &mut ManuallyDrop<RawMultiPrecisionInteger>) {
+        const MAX_LIMBS: usize = LARGE_INTEGER_CACHE_MAX_BITS / gmp::LIMB_BITS as usize;
 
-            if !cacheable {
-                return;
-            }
+        let raw = value.as_raw();
+        // SAFETY: `raw` points to the initialized value.
+        let (alloc, limbs) = unsafe { ((*raw).alloc, (*raw).d) };
+        if alloc <= 0 || alloc as usize > MAX_LIMBS {
+            // SAFETY: guaranteed by the caller.
+            unsafe { ManuallyDrop::drop(value) };
+            return;
+        }
 
-            use rug::Assign;
-            value.assign(0);
-
-            let _ = LARGE_INTEGER_CACHE.try_with(|cache| {
-                if let Ok(mut cache) = cache.try_borrow_mut()
-                    && cache.len() < LARGE_INTEGER_CACHE_SIZE
-                {
-                    cache.push(value);
+        let pushed = LARGE_INTEGER_CACHE
+            .try_with(|cache| {
+                let Ok(mut cache) = cache.try_borrow_mut() else {
+                    return false;
+                };
+                let len = cache.len();
+                if len >= LARGE_INTEGER_CACHE_SIZE {
+                    return false;
                 }
-            });
+                cache.reserve(1);
+                // SAFETY: the caller does not use `value` again, so the limbs are owned by the
+                // cached value only. A size of zero makes it equal to 0, as `Default` requires.
+                cache.spare_capacity_mut()[0].write(unsafe {
+                    RawMultiPrecisionInteger::from_raw(gmp::mpz_t {
+                        alloc,
+                        size: 0,
+                        d: limbs,
+                    })
+                });
+                // SAFETY: the element at `len` was initialized above.
+                unsafe { cache.set_len(len + 1) };
+                true
+            })
+            .unwrap_or(false);
+
+        if !pushed {
+            // SAFETY: guaranteed by the caller.
+            unsafe { ManuallyDrop::drop(value) };
         }
     }
 
@@ -166,7 +256,7 @@ mod implementation {
         /// Wrap a value from the selected arbitrary-precision backend.
         #[inline]
         pub fn from_raw(value: RawMultiPrecisionInteger) -> Self {
-            Self(value)
+            Self(ManuallyDrop::new(value))
         }
 
         /// Construct an integer by copying a little-endian native magnitude into GMP storage.
@@ -210,14 +300,15 @@ mod implementation {
         /// Clone the value from the selected arbitrary-precision backend.
         #[inline]
         pub fn to_raw(&self) -> RawMultiPrecisionInteger {
-            self.0.clone()
+            (*self.0).clone()
         }
 
         /// Consume this wrapper and return the selected backend's value.
         #[inline]
         pub fn into_raw(self) -> RawMultiPrecisionInteger {
-            let mut this = self;
-            std::mem::take(&mut this.0)
+            let mut this = ManuallyDrop::new(self);
+            // SAFETY: `this` is never dropped, so the moved-out field is not accessed again.
+            unsafe { ManuallyDrop::take(&mut this.0) }
         }
 
         #[inline]
@@ -252,7 +343,7 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             return self.0.to_i64();
             #[cfg(feature = "integer-malachite")]
-            return i64::try_from(&self.0).ok();
+            return i64::try_from(&*self.0).ok();
         }
 
         #[inline]
@@ -260,7 +351,7 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             return self.0.to_i128();
             #[cfg(feature = "integer-malachite")]
-            return i128::try_from(&self.0).ok();
+            return i128::try_from(&*self.0).ok();
         }
 
         #[inline]
@@ -268,7 +359,7 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             return self.0.to_u64();
             #[cfg(feature = "integer-malachite")]
-            return u64::try_from(&self.0).ok();
+            return u64::try_from(&*self.0).ok();
         }
 
         pub fn to_usize(&self) -> Option<usize> {
@@ -280,7 +371,7 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             return self.0.to_u128();
             #[cfg(feature = "integer-malachite")]
-            return u128::try_from(&self.0).ok();
+            return u128::try_from(&*self.0).ok();
         }
 
         #[inline]
@@ -311,11 +402,11 @@ mod implementation {
             let negative = rhs.is_negative();
             let modulus = rhs.into_raw();
             let modulus = if negative { -modulus } else { modulus };
-            let mut remainder = self.0.clone() % modulus.clone();
+            let mut remainder = (*self.0).clone() % modulus.clone();
             if remainder < 0 {
                 remainder += modulus;
             }
-            Self(remainder)
+            Self::from_raw(remainder)
         }
 
         /// Compute the Euclidean remainder of an owned value by a borrowed divisor.
@@ -353,14 +444,14 @@ mod implementation {
                 let mut quotient = self.into_raw();
                 let mut remainder = rhs.into().into_raw();
                 quotient.div_rem_euc_mut(&mut remainder);
-                return (Self(quotient), Self(remainder));
+                return (Self::from_raw(quotient), Self::from_raw(remainder));
             }
             #[cfg(feature = "integer-malachite")]
             {
                 let rhs = rhs.into();
                 let r = self.rem_euc(rhs.clone());
-                let q = (self.into_raw() - r.0.clone()) / rhs.into_raw();
-                return (Self(q), r);
+                let q = (self.into_raw() - (*r.0).clone()) / rhs.into_raw();
+                return (Self::from_raw(q), r);
             }
         }
 
@@ -372,14 +463,14 @@ mod implementation {
 
                 let mut quotient = Self::default();
                 let mut remainder = Self::default();
-                (&mut quotient.0, &mut remainder.0).assign(self.0.div_rem_ref(&rhs.0));
+                (&mut *quotient.0, &mut *remainder.0).assign(self.0.div_rem_ref(&rhs.0));
                 return (quotient, remainder);
             }
             #[cfg(feature = "integer-malachite")]
             {
-                let q = self.0.clone() / rhs.0.clone();
-                let r = self.0.clone() - q.clone() * rhs.0.clone();
-                return (Self(q), Self(r));
+                let q = (*self.0).clone() / (*rhs.0).clone();
+                let r = (*self.0).clone() - q.clone() * (*rhs.0).clone();
+                return (Self::from_raw(q), Self::from_raw(r));
             }
         }
 
@@ -402,10 +493,10 @@ mod implementation {
             }
             #[cfg(feature = "integer-malachite")]
             {
-                let numerator = self.0;
-                let quotient = numerator.clone() / rhs.0.clone();
-                remainder.0 = numerator - quotient.clone() * rhs.0.clone();
-                self.0 = quotient;
+                let numerator = std::mem::take(&mut *self.0);
+                let quotient = numerator.clone() / (*rhs.0).clone();
+                *remainder.0 = numerator - quotient.clone() * (*rhs.0).clone();
+                *self.0 = quotient;
             }
             self
         }
@@ -426,19 +517,19 @@ mod implementation {
         pub fn root_ref(&self, e: u32) -> Self {
             #[cfg(feature = "integer-gmp")]
             {
-                return Self(self.0.clone().root(e));
+                return Self::from_raw((*self.0).clone().root(e));
             }
             #[cfg(feature = "integer-malachite")]
             {
-                return Self(self.0.clone().floor_root(u64::from(e)));
+                return Self::from_raw((*self.0).clone().floor_root(u64::from(e)));
             }
         }
 
         #[inline]
         pub fn signum_ref(&self) -> i8 {
-            if self.0 > 0 {
+            if *self.0 > 0 {
                 1
-            } else if self.0 < 0 {
+            } else if *self.0 < 0 {
                 -1
             } else {
                 0
@@ -449,13 +540,13 @@ mod implementation {
         pub fn gcd(&self, rhs: &Self) -> Self {
             #[cfg(feature = "integer-gmp")]
             {
-                return Self(self.0.clone().gcd(&rhs.0));
+                return Self::from_raw((*self.0).clone().gcd(&rhs.0));
             }
             #[cfg(feature = "integer-malachite")]
             {
-                return Self(RawMultiPrecisionInteger::from(Gcd::gcd(
-                    self.0.clone().unsigned_abs(),
-                    rhs.0.clone().unsigned_abs(),
+                return Self::from_raw(RawMultiPrecisionInteger::from(Gcd::gcd(
+                    (*self.0).clone().unsigned_abs(),
+                    (*rhs.0).clone().unsigned_abs(),
                 )));
             }
         }
@@ -467,12 +558,16 @@ mod implementation {
                 let (g, s, t) = self
                     .into_raw()
                     .extended_gcd(rhs.into_raw(), _scratch.into_raw());
-                return (Self(g), Self(s), Self(t));
+                return (Self::from_raw(g), Self::from_raw(s), Self::from_raw(t));
             }
             #[cfg(feature = "integer-malachite")]
             {
                 let (g, s, t) = ExtendedGcd::extended_gcd(self.into_raw(), rhs.into_raw());
-                return (Self(RawMultiPrecisionInteger::from(g)), Self(s), Self(t));
+                return (
+                    Self::from_raw(RawMultiPrecisionInteger::from(g)),
+                    Self::from_raw(s),
+                    Self::from_raw(t),
+                );
             }
         }
 
@@ -480,15 +575,19 @@ mod implementation {
         pub fn invert(&self, modulus: &Self) -> Result<Self, ()> {
             #[cfg(feature = "integer-gmp")]
             {
-                return self.0.clone().invert(&modulus.0).map(Self).map_err(|_| ());
+                return (*self.0)
+                    .clone()
+                    .invert(&modulus.0)
+                    .map(Self::from_raw)
+                    .map_err(|_| ());
             }
             #[cfg(feature = "integer-malachite")]
             {
-                let (g, s, _) = ExtendedGcd::extended_gcd(self.0.clone(), modulus.0.clone());
+                let (g, s, _) = ExtendedGcd::extended_gcd((*self.0).clone(), (*modulus.0).clone());
                 if g != 1u32 {
                     return Err(());
                 }
-                return Ok(Self(s.mod_op(modulus.0.clone())));
+                return Ok(Self::from_raw(s.mod_op((*modulus.0).clone())));
             }
         }
 
@@ -497,20 +596,20 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             return u64::from(self.0.significant_bits());
             #[cfg(feature = "integer-malachite")]
-            return SignificantBits::significant_bits(&self.0);
+            return SignificantBits::significant_bits(&*self.0);
         }
 
         /// Add `b * c` in place. With GMP this maps to its fused add-multiply operation and does
         /// not materialize the product.
         #[inline(always)]
         pub fn add_mul_assign(&mut self, b: &Self, c: &Self) {
-            self.0 += &b.0 * &c.0;
+            *self.0 += &*b.0 * &*c.0;
         }
 
         /// Subtract `b * c` in place without materializing the product.
         #[inline(always)]
         pub fn sub_mul_assign(&mut self, b: &Self, c: &Self) {
-            self.0 -= &b.0 * &c.0;
+            *self.0 -= &*b.0 * &*c.0;
         }
 
         /// Accumulate a signed fixed-size product without allocating operand storage with GMP.
@@ -523,9 +622,9 @@ mod implementation {
                 let b = MiniInteger::from(b);
                 let c = MiniInteger::from(c);
                 if subtract {
-                    self.0 -= &*b.borrow() * &*c.borrow();
+                    *self.0 -= &*b.borrow() * &*c.borrow();
                 } else {
-                    self.0 += &*b.borrow() * &*c.borrow();
+                    *self.0 += &*b.borrow() * &*c.borrow();
                 }
             }
             #[cfg(feature = "integer-malachite")]
@@ -543,11 +642,11 @@ mod implementation {
         pub fn add_i64_mul_assign(&mut self, b: i64, c: &Self) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 += &c.0 * b;
+                *self.0 += &*c.0 * b;
             }
             #[cfg(feature = "integer-malachite")]
             {
-                self.0 += &c.0 * RawMultiPrecisionInteger::from(b);
+                *self.0 += &*c.0 * RawMultiPrecisionInteger::from(b);
             }
         }
 
@@ -555,11 +654,11 @@ mod implementation {
         pub fn sub_i64_mul_assign(&mut self, b: i64, c: &Self) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 -= &c.0 * b;
+                *self.0 -= &*c.0 * b;
             }
             #[cfg(feature = "integer-malachite")]
             {
-                self.0 -= &c.0 * RawMultiPrecisionInteger::from(b);
+                *self.0 -= &*c.0 * RawMultiPrecisionInteger::from(b);
             }
         }
 
@@ -567,11 +666,11 @@ mod implementation {
         pub fn add_i128_mul_assign(&mut self, b: i128, c: &Self) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 += &c.0 * b;
+                *self.0 += &*c.0 * b;
             }
             #[cfg(feature = "integer-malachite")]
             {
-                self.0 += &c.0 * RawMultiPrecisionInteger::from(b);
+                *self.0 += &*c.0 * RawMultiPrecisionInteger::from(b);
             }
         }
 
@@ -579,11 +678,11 @@ mod implementation {
         pub fn sub_i128_mul_assign(&mut self, b: i128, c: &Self) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 -= &c.0 * b;
+                *self.0 -= &*c.0 * b;
             }
             #[cfg(feature = "integer-malachite")]
             {
-                self.0 -= &c.0 * RawMultiPrecisionInteger::from(b);
+                *self.0 -= &*c.0 * RawMultiPrecisionInteger::from(b);
             }
         }
 
@@ -592,32 +691,32 @@ mod implementation {
             #[cfg(feature = "integer-gmp")]
             {
                 use rug::ops::Pow;
-                return Self(self.into_raw().pow(e));
+                return Self::from_raw(self.into_raw().pow(e));
             }
             #[cfg(feature = "integer-malachite")]
             {
-                return Self(MalachitePow::pow(self.into_raw(), u64::from(e)));
+                return Self::from_raw(MalachitePow::pow(self.into_raw(), u64::from(e)));
             }
         }
 
         #[inline]
         pub fn abs(self) -> Self {
-            Self(self.into_raw().abs())
+            Self::from_raw(self.into_raw().abs())
         }
 
         #[inline]
         pub fn is_negative(&self) -> bool {
-            self.0 < 0
+            *self.0 < 0
         }
 
         #[inline]
         pub fn as_abs(&self) -> Self {
-            Self(self.0.clone().abs())
+            Self::from_raw((*self.0).clone().abs())
         }
 
         #[inline]
         pub fn is_zero(&self) -> bool {
-            self.0 == 0
+            *self.0 == 0
         }
 
         fn rem_trunc(lhs: RawMultiPrecisionInteger, rhs: RawMultiPrecisionInteger) -> Self {
@@ -625,12 +724,12 @@ mod implementation {
             {
                 let mut lhs = lhs;
                 lhs %= rhs;
-                return Self(lhs);
+                return Self::from_raw(lhs);
             }
             #[cfg(feature = "integer-malachite")]
             {
                 let q = lhs.clone() / rhs.clone();
-                return Self(lhs - q * rhs);
+                return Self::from_raw(lhs - q * rhs);
             }
         }
 
@@ -653,19 +752,19 @@ mod implementation {
 
     impl Display for MultiPrecisionInteger {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            Display::fmt(&self.0, f)
+            Display::fmt(&*self.0, f)
         }
     }
 
     impl Debug for MultiPrecisionInteger {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            Debug::fmt(&self.0, f)
+            Debug::fmt(&*self.0, f)
         }
     }
 
     impl UpperHex for MultiPrecisionInteger {
         fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-            UpperHex::fmt(&self.0, f)
+            UpperHex::fmt(&*self.0, f)
         }
     }
 
@@ -674,7 +773,7 @@ mod implementation {
 
         fn from_str(s: &str) -> Result<Self, Self::Err> {
             RawMultiPrecisionInteger::from_str(s)
-                .map(Self)
+                .map(Self::from_raw)
                 .map_err(|_| ParseMultiPrecisionIntegerError)
         }
     }
@@ -695,7 +794,7 @@ mod implementation {
                         }
                         #[cfg(feature = "integer-malachite")]
                         {
-                            Self(RawMultiPrecisionInteger::from(value))
+                            Self::from_raw(RawMultiPrecisionInteger::from(value))
                         }
                     }
                 }
@@ -710,7 +809,7 @@ mod implementation {
     impl From<RawMultiPrecisionInteger> for MultiPrecisionInteger {
         #[inline]
         fn from(value: RawMultiPrecisionInteger) -> Self {
-            Self(value)
+            Self::from_raw(value)
         }
     }
 
@@ -727,28 +826,28 @@ mod implementation {
                 impl PartialEq<$t> for MultiPrecisionInteger {
                     #[inline]
                     fn eq(&self, other: &$t) -> bool {
-                        self.0 == RawMultiPrecisionInteger::from(*other)
+                        *self.0 == RawMultiPrecisionInteger::from(*other)
                     }
                 }
 
                 impl PartialEq<MultiPrecisionInteger> for $t {
                     #[inline]
                     fn eq(&self, other: &MultiPrecisionInteger) -> bool {
-                        RawMultiPrecisionInteger::from(*self) == other.0
+                        RawMultiPrecisionInteger::from(*self) == *other.0
                     }
                 }
 
                 impl PartialOrd<$t> for MultiPrecisionInteger {
                     #[inline]
                     fn partial_cmp(&self, other: &$t) -> Option<std::cmp::Ordering> {
-                        self.0.partial_cmp(&RawMultiPrecisionInteger::from(*other))
+                        (*self.0).partial_cmp(&RawMultiPrecisionInteger::from(*other))
                     }
                 }
 
                 impl PartialOrd<MultiPrecisionInteger> for $t {
                     #[inline]
                     fn partial_cmp(&self, other: &MultiPrecisionInteger) -> Option<std::cmp::Ordering> {
-                        RawMultiPrecisionInteger::from(*self).partial_cmp(&other.0)
+                        RawMultiPrecisionInteger::from(*self).partial_cmp(&*other.0)
                     }
                 }
             )*
@@ -764,7 +863,7 @@ mod implementation {
 
                 #[inline]
                 fn $method(self, rhs: Self) -> Self::Output {
-                    Self(self.into_raw().$method(rhs.into_raw()))
+                    Self::from_raw(self.into_raw().$method(rhs.into_raw()))
                 }
             }
 
@@ -773,7 +872,7 @@ mod implementation {
 
                 #[inline]
                 fn $method(self, rhs: &'a MultiPrecisionInteger) -> Self::Output {
-                    Self(self.into_raw().$method(&rhs.0))
+                    Self::from_raw(self.into_raw().$method(&*rhs.0))
                 }
             }
 
@@ -782,7 +881,7 @@ mod implementation {
 
                 #[inline]
                 fn $method(self, rhs: MultiPrecisionInteger) -> Self::Output {
-                    MultiPrecisionInteger((&self.0).$method(rhs.into_raw()))
+                    MultiPrecisionInteger::from_raw((&*self.0).$method(rhs.into_raw()))
                 }
             }
 
@@ -796,13 +895,13 @@ mod implementation {
                         use rug::Assign;
 
                         let mut result = MultiPrecisionInteger::default();
-                        result.0.assign((&self.0).$method(&rhs.0));
+                        result.0.assign((&*self.0).$method(&*rhs.0));
                         result
                     }
                     #[cfg(feature = "integer-malachite")]
                     {
-                        MultiPrecisionInteger(RawMultiPrecisionInteger::from(
-                            (&self.0).$method(&rhs.0),
+                        MultiPrecisionInteger::from_raw(RawMultiPrecisionInteger::from(
+                            (&*self.0).$method(&*rhs.0),
                         ))
                     }
                 }
@@ -811,14 +910,14 @@ mod implementation {
             impl $assign_trait<MultiPrecisionInteger> for MultiPrecisionInteger {
                 #[inline]
                 fn $assign_method(&mut self, rhs: MultiPrecisionInteger) {
-                    self.0.$assign_method(rhs.into_raw());
+                    (*self.0).$assign_method(rhs.into_raw());
                 }
             }
 
             impl<'a> $assign_trait<&'a MultiPrecisionInteger> for MultiPrecisionInteger {
                 #[inline]
                 fn $assign_method(&mut self, rhs: &'a MultiPrecisionInteger) {
-                    self.0.$assign_method(&rhs.0);
+                    (*self.0).$assign_method(&*rhs.0);
                 }
             }
         };
@@ -839,7 +938,7 @@ mod implementation {
                     fn add(self, rhs: $t) -> Self::Output {
                         #[cfg(feature = "integer-gmp")]
                         {
-                            Self(self.into_raw() + rhs)
+                            Self::from_raw(self.into_raw() + rhs)
                         }
                         #[cfg(feature = "integer-malachite")]
                         {
@@ -864,7 +963,7 @@ mod implementation {
                     fn sub(self, rhs: $t) -> Self::Output {
                         #[cfg(feature = "integer-gmp")]
                         {
-                            Self(self.into_raw() - rhs)
+                            Self::from_raw(self.into_raw() - rhs)
                         }
                         #[cfg(feature = "integer-malachite")]
                         {
@@ -889,7 +988,7 @@ mod implementation {
                     fn mul(self, rhs: $t) -> Self::Output {
                         #[cfg(feature = "integer-gmp")]
                         {
-                            Self(self.into_raw() * rhs)
+                            Self::from_raw(self.into_raw() * rhs)
                         }
                         #[cfg(feature = "integer-malachite")]
                         {
@@ -914,7 +1013,7 @@ mod implementation {
                     fn div(self, rhs: $t) -> Self::Output {
                         #[cfg(feature = "integer-gmp")]
                         {
-                            Self(self.into_raw() / rhs)
+                            Self::from_raw(self.into_raw() / rhs)
                         }
                         #[cfg(feature = "integer-malachite")]
                         {
@@ -996,7 +1095,7 @@ mod implementation {
                         #[cfg(feature = "integer-gmp")]
                         self.0.bitand_assign(rhs);
                         #[cfg(feature = "integer-malachite")]
-                        self.0
+                        (*self.0)
                             .bitand_assign(RawMultiPrecisionInteger::from(rhs));
                     }
                 }
@@ -1111,7 +1210,7 @@ mod implementation {
                             use rug::Assign;
 
                             let mut result = MultiPrecisionInteger::default();
-                            result.0.assign(&self.0 * rhs);
+                            result.0.assign(&*self.0 * rhs);
                             result
                         }
                         #[cfg(feature = "integer-malachite")]
@@ -1220,7 +1319,7 @@ mod implementation {
 
         #[inline]
         fn bitand(self, rhs: Self) -> Self::Output {
-            Self(self.into_raw() & rhs.into_raw())
+            Self::from_raw(self.into_raw() & rhs.into_raw())
         }
     }
 
@@ -1229,7 +1328,7 @@ mod implementation {
 
         #[inline]
         fn bitand(self, rhs: &'a MultiPrecisionInteger) -> Self::Output {
-            Self(self.into_raw() & &rhs.0)
+            Self::from_raw(self.into_raw() & &*rhs.0)
         }
     }
 
@@ -1238,7 +1337,7 @@ mod implementation {
 
         #[inline]
         fn bitand(self, rhs: MultiPrecisionInteger) -> Self::Output {
-            MultiPrecisionInteger((&self.0) & rhs.into_raw())
+            MultiPrecisionInteger::from_raw((&*self.0) & rhs.into_raw())
         }
     }
 
@@ -1247,7 +1346,7 @@ mod implementation {
 
         #[inline]
         fn bitand(self, rhs: &'a MultiPrecisionInteger) -> Self::Output {
-            MultiPrecisionInteger(RawMultiPrecisionInteger::from((&self.0) & &rhs.0))
+            MultiPrecisionInteger::from_raw(RawMultiPrecisionInteger::from((&*self.0) & &*rhs.0))
         }
     }
 
@@ -1261,7 +1360,7 @@ mod implementation {
     impl<'a> BitAndAssign<&'a MultiPrecisionInteger> for MultiPrecisionInteger {
         #[inline]
         fn bitand_assign(&mut self, rhs: &'a MultiPrecisionInteger) {
-            self.0.bitand_assign(&rhs.0);
+            self.0.bitand_assign(&*rhs.0);
         }
     }
 
@@ -1270,7 +1369,7 @@ mod implementation {
 
         #[inline]
         fn neg(self) -> Self::Output {
-            Self(-self.into_raw())
+            Self::from_raw(-self.into_raw())
         }
     }
 
@@ -1279,7 +1378,7 @@ mod implementation {
 
         #[inline]
         fn neg(self) -> Self::Output {
-            MultiPrecisionInteger(RawMultiPrecisionInteger::from(-&self.0))
+            MultiPrecisionInteger::from_raw(RawMultiPrecisionInteger::from(-&*self.0))
         }
     }
 
@@ -1305,7 +1404,7 @@ mod implementation {
             }
             #[cfg(feature = "integer-malachite")]
             {
-                Self::rem_trunc(self.into_raw(), rhs.0.clone())
+                Self::rem_trunc(self.into_raw(), (*rhs.0).clone())
             }
         }
     }
@@ -1315,7 +1414,7 @@ mod implementation {
         fn rem_assign(&mut self, rhs: Self) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 %= rhs.into_raw();
+                *self.0 %= rhs.into_raw();
             }
             #[cfg(feature = "integer-malachite")]
             {
@@ -1329,7 +1428,7 @@ mod implementation {
         fn rem_assign(&mut self, rhs: &'a MultiPrecisionInteger) {
             #[cfg(feature = "integer-gmp")]
             {
-                self.0 %= &rhs.0;
+                *self.0 %= &*rhs.0;
             }
             #[cfg(feature = "integer-malachite")]
             {
@@ -1343,7 +1442,7 @@ mod implementation {
 
         #[inline]
         fn shl(self, rhs: u32) -> Self::Output {
-            Self(MultiPrecisionInteger::shl_raw(
+            Self::from_raw(MultiPrecisionInteger::shl_raw(
                 self.into_raw(),
                 u64::from(rhs),
             ))
@@ -1355,7 +1454,7 @@ mod implementation {
 
         #[inline]
         fn shl(self, rhs: usize) -> Self::Output {
-            Self(MultiPrecisionInteger::shl_raw(
+            Self::from_raw(MultiPrecisionInteger::shl_raw(
                 self.into_raw(),
                 u64::try_from(rhs).expect("shift amount does not fit in u64"),
             ))
@@ -1367,8 +1466,8 @@ mod implementation {
 
         #[inline]
         fn shl(self, rhs: usize) -> Self::Output {
-            MultiPrecisionInteger(MultiPrecisionInteger::shl_raw(
-                self.0.clone(),
+            MultiPrecisionInteger::from_raw(MultiPrecisionInteger::shl_raw(
+                (*self.0).clone(),
                 u64::try_from(rhs).expect("shift amount does not fit in u64"),
             ))
         }
@@ -1379,7 +1478,7 @@ mod implementation {
 
         #[inline]
         fn shr(self, rhs: u32) -> Self::Output {
-            Self(MultiPrecisionInteger::shr_raw(
+            Self::from_raw(MultiPrecisionInteger::shr_raw(
                 self.into_raw(),
                 u64::from(rhs),
             ))
@@ -1391,8 +1490,8 @@ mod implementation {
 
         #[inline]
         fn shr(self, rhs: u32) -> Self::Output {
-            MultiPrecisionInteger(MultiPrecisionInteger::shr_raw(
-                self.0.clone(),
+            MultiPrecisionInteger::from_raw(MultiPrecisionInteger::shr_raw(
+                (*self.0).clone(),
                 u64::from(rhs),
             ))
         }
@@ -1403,7 +1502,7 @@ mod implementation {
 
         #[inline]
         fn shl(self, rhs: u64) -> Self::Output {
-            Self(MultiPrecisionInteger::shl_raw(self.into_raw(), rhs))
+            Self::from_raw(MultiPrecisionInteger::shl_raw(self.into_raw(), rhs))
         }
     }
 
@@ -1412,7 +1511,7 @@ mod implementation {
 
         #[inline]
         fn shr(self, rhs: usize) -> Self::Output {
-            Self(MultiPrecisionInteger::shr_raw(
+            Self::from_raw(MultiPrecisionInteger::shr_raw(
                 self.into_raw(),
                 u64::try_from(rhs).expect("shift amount does not fit in u64"),
             ))
@@ -1424,8 +1523,8 @@ mod implementation {
 
         #[inline]
         fn shr(self, rhs: usize) -> Self::Output {
-            MultiPrecisionInteger(MultiPrecisionInteger::shr_raw(
-                self.0.clone(),
+            MultiPrecisionInteger::from_raw(MultiPrecisionInteger::shr_raw(
+                (*self.0).clone(),
                 u64::try_from(rhs).expect("shift amount does not fit in u64"),
             ))
         }
@@ -1468,12 +1567,12 @@ mod implementation {
 
     #[cfg(all(feature = "integer-gmp", feature = "bincode"))]
     pub(crate) fn to_be_bytes(value: &MultiPrecisionInteger) -> Vec<u8> {
-        value.0.to_digits::<u8>(rug::integer::Order::MsfBe)
+        (*value.0).to_digits::<u8>(rug::integer::Order::MsfBe)
     }
 
     #[cfg(all(feature = "integer-gmp", feature = "bincode"))]
     pub(crate) fn from_be_bytes(bytes: &[u8]) -> Result<MultiPrecisionInteger, &'static str> {
-        Ok(MultiPrecisionInteger(rug::Integer::from_digits(
+        Ok(MultiPrecisionInteger::from_raw(rug::Integer::from_digits(
             bytes,
             rug::integer::Order::MsfBe,
         )))
@@ -1491,7 +1590,7 @@ mod implementation {
         }
 
         pub(crate) fn below(&mut self, modulus: &MultiPrecisionInteger) -> MultiPrecisionInteger {
-            MultiPrecisionInteger(modulus.0.clone().random_below(&mut self.0))
+            MultiPrecisionInteger::from_raw((*modulus.0).clone().random_below(&mut self.0))
         }
     }
 
@@ -1718,6 +1817,67 @@ mod implementation {
             assert!(recycled.as_raw().capacity() >= 256);
             LARGE_INTEGER_CACHE
                 .with(|cache| assert_eq!(cache.borrow().len(), LARGE_INTEGER_CACHE_SIZE - 1));
+        }
+
+        #[cfg(feature = "integer-gmp")]
+        #[test]
+        fn recycled_values_are_zero_and_oversized_values_are_released() {
+            LARGE_INTEGER_CACHE.with(|cache| cache.borrow_mut().clear());
+
+            // Larger than the cacheable capacity: released rather than cached.
+            drop(MultiPrecisionInteger::from(-1) << (LARGE_INTEGER_CACHE_MAX_BITS + 64));
+            LARGE_INTEGER_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+
+            // A value without an allocation is not cached either.
+            drop(MultiPrecisionInteger::from_raw(
+                RawMultiPrecisionInteger::new(),
+            ));
+            LARGE_INTEGER_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+
+            drop(MultiPrecisionInteger::from(-3) << 1000usize);
+            LARGE_INTEGER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
+
+            let recycled = MultiPrecisionInteger::default();
+            assert_eq!(recycled.as_raw(), &RawMultiPrecisionInteger::ZERO);
+            assert!(recycled.as_raw().capacity() >= 1000);
+            LARGE_INTEGER_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+            assert_eq!(
+                recycled + MultiPrecisionInteger::from(5),
+                MultiPrecisionInteger::from(5)
+            );
+        }
+
+        #[test]
+        fn integer_drop_releases_every_variant() {
+            use crate::domains::integer::Integer;
+
+            #[cfg(feature = "integer-gmp")]
+            LARGE_INTEGER_CACHE.with(|cache| cache.borrow_mut().clear());
+
+            let values = vec![
+                Integer::Single(-7),
+                Integer::from(i128::MAX),
+                Integer::from(MultiPrecisionInteger::from(1) << 200usize),
+                Integer::Single(3),
+            ];
+            assert!(matches!(values[2], Integer::Large(_)));
+            drop(values);
+
+            #[cfg(feature = "integer-gmp")]
+            LARGE_INTEGER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
+        }
+
+        #[cfg(feature = "integer-gmp")]
+        #[test]
+        fn into_raw_moves_the_value_out_without_recycling() {
+            LARGE_INTEGER_CACHE.with(|cache| cache.borrow_mut().clear());
+
+            let raw = (MultiPrecisionInteger::from(1) << 300usize).into_raw();
+            assert_eq!(raw, RawMultiPrecisionInteger::from(1) << 300u32);
+            LARGE_INTEGER_CACHE.with(|cache| assert!(cache.borrow().is_empty()));
+
+            drop(MultiPrecisionInteger::from_raw(raw));
+            LARGE_INTEGER_CACHE.with(|cache| assert_eq!(cache.borrow().len(), 1));
         }
     }
 }

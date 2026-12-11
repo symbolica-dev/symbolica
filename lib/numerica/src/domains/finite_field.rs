@@ -588,12 +588,10 @@ impl Ring for Zp {
     #[inline]
     fn nth(&self, n: Integer) -> Self::Element {
         // A small integer such as a literal. `to_element` reduces any `u32`, so
-        // that the bound is a constant. `n` owns no memory here and is forgotten,
-        // as its drop is a call otherwise.
+        // that the bound is a constant.
         if let Integer::Single(s) = n
             && (0..=i64::from(u32::MAX)).contains(&s)
         {
-            std::mem::forget(n);
             return self.to_element(s as u32);
         }
         n.to_finite_field(self)
@@ -1291,12 +1289,10 @@ impl Ring for Zp64 {
     fn nth(&self, n: Integer) -> Self::Element {
         // A small integer such as a literal. `to_element` reduces any `u64`, as the
         // Montgomery reduction of `s * R^2` only needs `s < 2^64`, so that the
-        // bound is a constant. `n` owns no memory here and is forgotten, as its
-        // drop is a call otherwise.
+        // bound is a constant.
         if let Integer::Single(s) = n
             && s >= 0
         {
-            std::mem::forget(n);
             return self.to_element(s as u64);
         }
         n.to_finite_field(self)
