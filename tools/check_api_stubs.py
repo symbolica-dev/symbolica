@@ -12,6 +12,9 @@ from pathlib import Path
 TARGETS = {
     ("Expression", "solve"), ("Solution", "as_dict"), ("SolutionSet", "dimension"),
     (None, "S"), ("Expression", "symbol"), ("Expression", "to_polynomial"),
+    ("Series", "rational_reconstruct"),
+    *((cls, method) for cls in ("Polynomial", "FiniteFieldPolynomial", "NumberFieldPolynomial")
+      for method in ("rational_reconstruct_mod_pow", "rational_approximant")),
     ("Series", "get_coefficient"), ("Evaluator", "load"),
     ("Evaluator", "evaluate_complex_with_prec"), ("Evaluator", "evaluate_with_prec"),
     ("Expression", "nsolve"), ("Expression", "nsolve_system"),

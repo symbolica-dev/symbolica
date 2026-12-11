@@ -1426,6 +1426,16 @@ impl<F: Field> Series<F> {
     /// point is one, including when there is a pole there. An empty prefix
     /// with no known orders or a ramification other than one gives an error.
     pub fn rational_reconstruct(&self) -> Result<PadeApproximant<F>, SeriesError> {
+        self.rational_reconstruct_with(&self.field, Clone::clone)
+    }
+
+    /// Use the given coefficient normalization on inputs and the supplied
+    /// field for arithmetic during reconstruction.
+    pub(crate) fn rational_reconstruct_with(
+        &self,
+        field: &F,
+        normalize: impl Fn(&F::Element) -> F::Element,
+    ) -> Result<PadeApproximant<F>, SeriesError> {
         if self.ramification != 1 {
             return Err(SeriesError::RamifiedPadeReconstruction {
                 ramification: self.ramification,
@@ -1439,8 +1449,8 @@ impl<F: Field> Series<F> {
             self.order
         };
         let local = UnivariatePolynomial::from_coefficients(
-            &self.field,
-            self.coefficients.clone(),
+            field,
+            self.coefficients.iter().map(&normalize).collect(),
             self.variable.clone(),
         );
         let mut result = local.rational_reconstruct_mod_pow(order).ok_or_else(|| {
@@ -1458,15 +1468,16 @@ impl<F: Field> Series<F> {
                 .coefficients
                 .iter()
                 .take(pole)
-                .take_while(|c| self.field.is_zero(c))
+                .take_while(|c| field.is_zero(c))
                 .count();
             result.numerator.coefficients.drain(..cancel);
             result.denominator = result.denominator.mul_exp(pole - cancel);
         } else if self.shift > 0 {
             result.numerator = result.numerator.mul_exp(self.shift as usize);
         }
-        if !self.field.is_zero(&self.expansion_point) {
-            let shift = self.field.neg(&self.expansion_point);
+        let point = normalize(&self.expansion_point);
+        if !field.is_zero(&point) {
+            let shift = field.neg(&point);
             result.numerator = result.numerator.shift_var(&shift);
             result.denominator = result.denominator.shift_var(&shift);
         }

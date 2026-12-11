@@ -8391,6 +8391,9 @@ class Series:
     >>> print(s)
     """
 
+    def rational_reconstruct(self) -> tuple[Expression, Expression, int]:
+        """Return numerator and denominator in the original variable, and surplus after removing the Laurent shift. Raises ValueError for ramified series or insufficient precision."""
+
     def __getitem__(self, expr: Expression | int) -> Expression:
         """
         Get the coefficient of `(x - expansion_point)**exp`.
@@ -9035,6 +9038,12 @@ class IsolatedRoot:
 
 class Polynomial:
     """A Symbolica polynomial with rational coefficients."""
+
+    def rational_reconstruct_mod_pow(self, order: int) -> tuple[Polynomial, Polynomial, int] | None:
+        """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
+
+    def rational_approximant(self, deg_n: int, deg_d: int) -> tuple[Polynomial, Polynomial, int] | None:
+        """Return the Padé numerator, normalized denominator, and surplus, or None if no admissible pair exists. Each degree bound must be between 0 and 65535."""
 
     @classmethod
     def parse(
@@ -11255,6 +11264,12 @@ class Polynomial:
 class NumberFieldPolynomial:
     """A Symbolica polynomial with rational coefficients."""
 
+    def rational_reconstruct_mod_pow(self, order: int) -> tuple[NumberFieldPolynomial, NumberFieldPolynomial, int] | None:
+        """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
+
+    def rational_approximant(self, deg_n: int, deg_d: int) -> tuple[NumberFieldPolynomial, NumberFieldPolynomial, int] | None:
+        """Return the Padé numerator, normalized denominator, and surplus, or None if no admissible pair exists. Each degree bound must be between 0 and 65535."""
+
     def __copy__(self) -> NumberFieldPolynomial:
         """
         Copy the polynomial.
@@ -11977,6 +11992,12 @@ class NumberFieldPolynomial:
 
 class FiniteFieldPolynomial:
     """A Symbolica polynomial with finite field coefficients."""
+
+    def rational_reconstruct_mod_pow(self, order: int) -> tuple[FiniteFieldPolynomial, FiniteFieldPolynomial, int] | None:
+        """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
+
+    def rational_approximant(self, deg_n: int, deg_d: int) -> tuple[FiniteFieldPolynomial, FiniteFieldPolynomial, int] | None:
+        """Return the Padé numerator, normalized denominator, and surplus, or None if no admissible pair exists. Each degree bound must be between 0 and 65535."""
 
     @classmethod
     def parse(
