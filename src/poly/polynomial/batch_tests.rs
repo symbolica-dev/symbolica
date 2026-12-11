@@ -1,5 +1,6 @@
 use super::*;
 use crate::domains::finite_field::{Z2, Zp};
+use crate::domains::rational::Rational;
 
 fn polynomial<F: Ring>(
     ring: &F,
@@ -240,8 +241,8 @@ fn shift_vars_merges_cancelling_terms_and_preserves_variable_map() {
 
 #[test]
 fn shift_vars_handles_fractional_coefficients_and_shifts() {
-    let half = Q.div(&Q.one(), &Q.nth(2.into()));
-    let minus_third = Q.div(&Q.nth((-1).into()), &Q.nth(3.into()));
+    let half = Rational::new(1, 2);
+    let minus_third = Rational::new(-1, 3);
     let p = polynomial(
         &Q,
         &[3, 8, 1],

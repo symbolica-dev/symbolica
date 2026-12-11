@@ -50,6 +50,7 @@ use std::{
 use ahash::{HashMap, HashSet};
 
 use crate::{
+    arith,
     atom::{Atom, AtomCore},
     domains::{
         Field, InternalOrdering, Ring, RingOps, Set,
@@ -1631,10 +1632,8 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
                 let Some(value) = solution.values.get(&variables[index]) else {
                     return Ok(None);
                 };
-                coefficient = solution.field.mul(
-                    &coefficient,
-                    &solution.field.pow(value, u64::from(exponent.to_u32())),
-                );
+                let exponent = u64::from(exponent.to_u32());
+                arith!(solution.field, coefficient *= value ^ exponent);
             }
             let exponent = u16::try_from(term.exponents[target].to_u32())
                 .map_err(|_| "Specialized exponent does not fit in u16".to_string())?;
@@ -1672,9 +1671,10 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
         let mut result = field.zero();
         for coefficient in coefficients.into_iter().rev() {
-            result = field.add(
-                &field.mul(&result, old_generator),
-                &field.constant(coefficient),
+            arith!(
+                field,
+                result *= old_generator,
+                result += field.constant(coefficient)
             );
         }
         result
@@ -1785,7 +1785,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
             if degree == 1 {
                 let field = AlgebraicExtension::trivial(Q);
-                let root = Q.neg(&Q.div(&factor.get_constant(), &factor.lcoeff()));
+                let root = arith!(Q, -(&factor.get_constant() / &factor.lcoeff()));
                 let mut values = HashMap::default();
                 values.insert(variables[last].clone(), field.constant(root.clone()));
                 let mut atom_values = HashMap::default();
@@ -1863,9 +1863,8 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
                             continue;
                         }
                         if degree == 1 {
-                            let root = branch
-                                .field
-                                .neg(&branch.field.div(&factor.get_constant(), &factor.lcoeff()));
+                            let root =
+                                arith!(branch.field, -(&factor.get_constant() / &factor.lcoeff()));
                             let atom = branch.field.element_to_atom_simplified(&root);
                             let mut child = branch.clone();
                             child.atom_values.insert(variables[target].clone(), atom);
@@ -2098,9 +2097,10 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
         let mut result = field.zero();
         for coefficient in coefficients.into_iter().rev() {
-            result = field.add(
-                &field.mul(&result, old_generator),
-                &field.constant(coefficient),
+            arith!(
+                field,
+                result *= old_generator,
+                result += field.constant(coefficient)
             );
         }
         result
@@ -2128,10 +2128,8 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
                 let Some(value) = solution.values.get(&variables[index]) else {
                     return Ok(None);
                 };
-                coefficient = field.mul(
-                    &coefficient,
-                    &field.pow(value, u64::from(exponent.to_u32())),
-                );
+                let exponent = u64::from(exponent.to_u32());
+                arith!(field, coefficient *= value ^ exponent);
             }
 
             let exponent = u16::try_from(term.exponents[target].to_u32())
@@ -2359,11 +2357,10 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
             }
             if degree == 1 {
                 let field = AlgebraicQuotient::trivial(factor.ring().clone());
-                let root = field.constant(
-                    factor
-                        .ring()
-                        .neg(&factor.ring().div(&factor.get_constant(), &factor.lcoeff())),
-                );
+                let root = field.constant(arith!(
+                    factor.ring(),
+                    -(&factor.get_constant() / &factor.lcoeff())
+                ));
                 let extension = Arc::new(Self::parametric_extension(
                     field,
                     &self.system,
@@ -2446,8 +2443,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
                         }
                         if degree == 1 {
                             let field = branch.extension.quotient();
-                            let root =
-                                field.neg(&field.div(&factor.get_constant(), &factor.lcoeff()));
+                            let root = arith!(field, -(&factor.get_constant() / &factor.lcoeff()));
                             let mut solved = branch.clone();
                             solved.values.insert(variables[target].clone(), root);
                             children.push(solved);
@@ -2898,6 +2894,7 @@ mod test {
     use std::sync::Arc;
 
     use crate::{
+        arith,
         atom::{Atom, AtomCore},
         domains::{Ring, RingOps, algebraic::AlgebraicContext, finite_field::Zp, rational::Q},
         parse,
@@ -3262,10 +3259,11 @@ mod test {
                     .field()
                     .is_zero(&solution.field().add(x_value, y_value))
             );
-            assert!(solution.field().is_zero(&solution.field().sub(
-                &solution.field().pow(y_value, 2),
-                &solution.field().constant(2.into()),
-            )));
+            assert!(
+                solution
+                    .field()
+                    .is_zero(&arith!(solution.field(), y_value ^ 2 - 2))
+            );
         }
     }
 
@@ -3444,8 +3442,8 @@ mod test {
             let field = specialized.field();
             let x_value = specialized.get(&x).unwrap();
             let y_value = specialized.get(&y).unwrap();
-            assert!(field.is_zero(&field.sub(&field.pow(x_value, 2), y_value,)));
-            assert!(field.is_zero(&field.sub(&field.pow(y_value, 2), &field.constant(2.into()),)));
+            assert!(field.is_zero(&arith!(field, &(x_value ^ 2) - y_value)));
+            assert!(field.is_zero(&arith!(field, y_value ^ 2 - 2)));
         }
     }
 
@@ -3477,10 +3475,7 @@ mod test {
             let field = solution.field().quotient();
             let x_value = solution.get(&x).unwrap();
             let y_value = solution.get(&y).unwrap();
-            assert!(field.is_zero(&field.sub(
-                &field.pow(x_value.value(), 2),
-                &field.pow(y_value.value(), 2),
-            )));
+            assert!(field.is_zero(&arith!(field, x_value.value() ^ 2 - y_value.value() ^ 2)));
         }
     }
 

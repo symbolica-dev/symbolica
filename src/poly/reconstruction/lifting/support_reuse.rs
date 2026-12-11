@@ -22,6 +22,7 @@ use super::super::{
     keys::Role,
 };
 use super::*;
+use crate::arith;
 use crate::domains::{
     Ring, RingOps, finite_field::ToFiniteField, rational::Rational,
     rational_polynomial::FromNumeratorAndDenominator,
@@ -179,7 +180,7 @@ fn reconstruct_components(
             .map(|ex| {
                 ex.iter()
                     .zip(&base)
-                    .fold(f.one(), |v, (e, a)| f.mul(&v, &f.pow(a, *e as u64)))
+                    .fold(f.one(), |v, (e, a)| arith!(f, v * a ^ (*e as u64)))
             })
             .collect();
         distinct_nonzero(&f, &nodes)?;

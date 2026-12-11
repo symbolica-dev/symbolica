@@ -236,10 +236,10 @@ fn a_sample_point_is_reduced_modulo_each_prime() {
     let mut reconstructor = Rational::reconstructor()
         .sample_point(&[x, 3.into()])
         .cores(4);
-    let result = reconstructor
-        .reconstruct(BlackBox::with_state(|_: &Zp64| Some(setups.add())).points(
-            |_, field, point| Some(field.sub(&field.mul(&point[0], &point[0]), &point[1])),
-        ));
+    let result = reconstructor.reconstruct(
+        BlackBox::with_state(|_: &Zp64| Some(setups.add()))
+            .points(|_, field, point| Some(arith!(field, point[0] * point[0] - point[1]))),
+    );
     assert_eq!(result, Ok(expected));
     let stats = reconstructor.stats();
     assert!(!stats.used_primes.contains(&p));

@@ -114,6 +114,7 @@ use rand::Rng;
 use smallvec::SmallVec;
 
 use crate::{
+    arith,
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, SelfRing, Set,
         factorized_rational_polynomial::{
@@ -1938,7 +1939,7 @@ impl<F: Field> PartialFractionRing<F> {
                         field.sub_mul_assign(&mut value, &top, &f[i]);
                         a.coefficients[base + i] = value;
                     }
-                    a.coefficients[base] = field.neg(&field.mul(&top, &f[0]));
+                    a.coefficients[base] = arith!(field, -(&top * &f[0]));
                     let target = if j == 0 { 0 } else { base - k };
                     add_moved(field, &mut a.coefficients[target], top);
                 }
@@ -2597,8 +2598,11 @@ impl<F: Field> PartialFractionRing<F> {
             let mut chain = field.zero();
             for j in (0..c.exponent as usize).rev() {
                 let block = &a.coefficients[o + j * degree..o + (j + 1) * degree];
-                field.add_assign(&mut chain, &dense::evaluate(field, block, x));
-                field.mul_assign(&mut chain, &inverse);
+                arith!(
+                    field,
+                    chain += dense::evaluate(field, block, x),
+                    chain *= &inverse
+                );
             }
             field.add_assign(&mut value, &chain);
         }

@@ -216,8 +216,7 @@ impl<F: Field> PartialFractionAlignment<F> {
                 .rev()
             {
                 let numerator = self.target.element_from_dense(block.to_vec());
-                self.target.add_assign(&mut chain, &numerator);
-                chain = self.target.mul(&chain, inverse);
+                arith!(self.target, chain += numerator, chain *= inverse);
             }
             self.target.add_assign(&mut result, &chain);
         }

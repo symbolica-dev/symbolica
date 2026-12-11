@@ -605,10 +605,7 @@ fn replays_of_numbers() {
 fn a_number_at_a_sample_point_replays_its_coordinates() {
     let point: [Rational; 2] = [(1, 2).into(), 3.into()];
     // -(x^2 + y/3) at (1/2, 3): -5/4.
-    let eval = |f: &Zp64, p: &[Element]| {
-        let third = f.inv(&f.to_element(3));
-        Some(f.neg(&f.add(&f.mul(&p[0], &p[0]), &f.mul(&p[1], &third))))
-    };
+    let eval = |f: &Zp64, p: &[Element]| Some(arith!(f, -(p[0] * p[0] + &p[1] / &3)));
     let make = || Rational::reconstructor().sample_point(&point);
     check_replays(
         make,

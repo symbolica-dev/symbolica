@@ -121,7 +121,7 @@ fn unavailable_points_are_skipped() {
             &expected,
             |f, p| {
                 (!f.is_zero(&p[0]) && f.from_element(&p[0]) % 3 == 0)
-                    .then(|| f.div(&f.add(&p[0], &f.one()), &p[0]))
+                    .then(|| arith!(f, &(p[0] + 1) / &p[0]))
             },
             &settings().method(method),
         );

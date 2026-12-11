@@ -953,6 +953,8 @@ where
         }
     }
 
+    const BATCHED_SUM: bool = true;
+
     /// Add the rational functions at once using [`RationalPolynomial::sum`].
     fn sum<I>(&self, elements: I) -> Self::Element
     where
@@ -1014,7 +1016,12 @@ where
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        self.format(element, &opts.clone().mode(crate::printer::PrintMode::MathML), state, f)
+        self.format(
+            element,
+            &opts.clone().mode(crate::printer::PrintMode::MathML),
+            state,
+            f,
+        )
     }
 
     fn format<W: std::fmt::Write>(
@@ -1204,7 +1211,8 @@ where
     RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
 {
     /// Add all rational functions at once. The numerators of summands with the
-    /// same denominator are added in one pass and reduced with one gcd, and the
+    /// same denominator are added at once with [`MultivariatePolynomial::sum`]
+    /// and reduced with one gcd, and the
     /// sums for distinct denominators are added pairwise in a balanced tree,
     /// instead of adding every summand to a growing sum.
     /// The variable maps are unified as in [`Self::unify_variables_list`].
@@ -1220,6 +1228,23 @@ where
         }
 
         Self::unify_variables_list(&mut terms);
+
+        // A zero would form a group of its own, with denominator one, which
+        // unbalances the additions of the groups. The order of the other terms
+        // is kept, as it determines the pairing of the additions.
+        if let Some(i) = terms.iter().position(|t| t.numerator.is_zero()) {
+            let zero = terms.remove(i);
+            terms.retain(|t| !t.numerator.is_zero());
+            if terms.len() <= 2 {
+                let Some(last) = terms.pop() else {
+                    return Some(zero);
+                };
+                return Some(match terms.pop() {
+                    Some(first) => &first + &last,
+                    None => last,
+                });
+            }
+        }
 
         // Denominators are normalized, so equal denominators compare equal. They also
         // share one variable map now, so equal denominators have equal hashes.
@@ -2435,5 +2460,54 @@ mod test {
             .iter()
             .fold(terms[0].clone(), |sum, term| &sum + term);
         assert_eq!(RationalPolynomial::sum(terms).unwrap(), folded);
+    }
+
+    /// With `BATCHED_SUM`, two or more products are added with one call of
+    /// `sum`; the result agrees with separate multiplications and additions.
+    #[test]
+    fn products_are_added_many() {
+        use crate::domains::RingOps;
+
+        let vars =
+            std::sync::Arc::new(vec![crate::symbol!("x").into(), crate::symbol!("y").into()]);
+        let p = |s: &str| -> RationalPolynomial<_, u16> {
+            parse!(s).to_rational_polynomial(&Z, &Z, Some(vars.clone()))
+        };
+        let (a, b, c, d) = (
+            p("x/(y+1)"),
+            p("(x-y)/(x+2)"),
+            p("y^2/(y+1)"),
+            p("1/(x*y-3)"),
+        );
+        let acc0 = p("7*x/(x+2)");
+        let field = RationalPolynomialField::<_, u16>::new(Z);
+        let expected = field.sub(
+            &field.add(&field.add(&acc0, &field.mul(&a, &b)), &field.mul(&c, &d)),
+            &field.mul(&a, &c),
+        );
+
+        let mut acc = acc0.clone();
+        field.add_mul_assign_many(&mut acc, [(&a, &b), (&c, &d)]);
+        field.sub_mul_assign_many(&mut acc, [(&a, &c)]);
+        assert_eq!(acc, expected);
+
+        let mut acc = acc0.clone();
+        field.add_mul_assign_many(&mut acc, [(&a, &b), (&c, &d)]);
+        field.sub_mul_assign_many(&mut acc, [(&a, &c), (&d, &d)]);
+        field.add_mul_assign(&mut acc, &d, &d);
+        assert_eq!(acc, expected);
+
+        let mut acc = acc0.clone();
+        field.add_mul_assign_many(&mut acc, std::iter::empty::<(&_, &_)>());
+        assert_eq!(acc, acc0);
+
+        assert_eq!(
+            crate::arith!(field, &a * &b .+ &c * &d .+ -(&a * &c) .+ acc0.clone()),
+            expected
+        );
+        assert_eq!(
+            crate::arith!(&field, &(&a + &b) * &c - &d * &2),
+            field.sub(&field.mul(&field.add(&a, &b), &c), &field.add(&d, &d))
+        );
     }
 }

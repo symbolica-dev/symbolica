@@ -1363,7 +1363,7 @@ fn linear_solution_set<E: PositiveExponent + 'static>(
                 }
                 let factor = row[column].clone();
                 for c in column..=n {
-                    row[c] = field.sub(&row[c], &field.mul(&factor, &pivot_row[c]));
+                    arith!(field, row[c] -= &factor * &pivot_row[c]);
                 }
             }
             pivots.push(column);

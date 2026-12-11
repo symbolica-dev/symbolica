@@ -102,8 +102,9 @@ use super::super::{
 };
 use super::*;
 use super::{content_factors::Factors, support_reuse};
+use crate::arith;
 use crate::domains::{
-    Field, Ring, RingOps,
+    Ring,
     finite_field::{FiniteFieldCore, ToFiniteField},
     integer::{Integer, Z},
     rational::{Q, Rational, RationalField},
@@ -338,7 +339,7 @@ impl Lifting {
             if let Some([numerator, denominator]) = &modular_factors {
                 let n = numerator.replace_all(p);
                 let d = denominator.replace_all(p);
-                (!f.is_zero(&n) && !f.is_zero(&d)).then(|| f.div(&f.mul(&raw, &d), &n))
+                (!f.is_zero(&n) && !f.is_zero(&d)).then(|| arith!(f, &(&raw * &d) / &n))
             } else {
                 Some(raw)
             }

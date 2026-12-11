@@ -13,6 +13,7 @@ use numerica::domains::float::{ComplexBall, Float, RealBall};
 use rand::Rng;
 
 use crate::{
+    arith,
     atom::Atom,
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, SelfRing, Set,
@@ -326,7 +327,7 @@ where
             return self.field.zero();
         };
         for coefficient in polynomial.iter().rev().skip(1) {
-            result = self.field.add(&self.field.mul(&result, value), coefficient);
+            arith!(self.field, result *= value, result += coefficient);
         }
         result
     }

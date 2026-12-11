@@ -92,7 +92,7 @@ fn a_misleading_zero_sequence_is_checked_at_fresh_points() {
                 Some(
                     roots
                         .iter()
-                        .fold(f.one(), |v, r| f.mul(&v, &f.sub(&p[0], r))),
+                        .fold(f.one(), |v, r| arith!(f, v * (&p[0] - r))),
                 )
             },
             &settings().method(PolynomialBma).seed(seed),

@@ -81,9 +81,9 @@ pub mod prelude {
     pub use crate::rand::{Rng, RngCore, SeedableRng};
 
     pub use crate::{
-        create_hyperdual_from_components, create_hyperdual_single_derivative, function, get_symbol,
-        hide_namespace, initialize, namespace, parse, parse_lit, symbol, symbol_group, tag,
-        try_parse, try_parse_lit, try_symbol, try_symbol_group,
+        arith, create_hyperdual_from_components, create_hyperdual_single_derivative, function,
+        get_symbol, hide_namespace, initialize, namespace, parse, parse_lit, symbol, symbol_group,
+        tag, try_parse, try_parse_lit, try_symbol, try_symbol_group,
     };
 
     pub use crate::atom::{

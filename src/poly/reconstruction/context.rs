@@ -7,6 +7,7 @@ use super::balanced::BalancedPilot;
 use super::keys::{Key, Role};
 use super::*;
 use crate::{
+    arith,
     domains::{Field, Ring, RingOps, finite_field::FiniteFieldCore},
     poly::univariate::UnivariatePolynomial,
 };
@@ -600,9 +601,7 @@ impl Context<'_> {
             if self.field.is_zero(&numerator) || self.field.is_zero(&denominator) {
                 return Ok(None);
             }
-            value = self
-                .field
-                .div(&self.field.mul(&value, &denominator), &numerator);
+            arith!(self.field, value *= &denominator, value /= &numerator);
         }
         if let Some(factor) = &self.removed_numerator_factor {
             let divisor = factor.evaluate(point.last().unwrap());
@@ -620,9 +619,9 @@ impl Context<'_> {
                     return Ok(None);
                 }
                 if n > d {
-                    value = f.div(&value, &f.pow(x, (n - d) as u64));
+                    arith!(f, value /= &(x ^ ((n - d) as u64)));
                 } else if d > n {
-                    value = f.mul(&value, &f.pow(x, (d - n) as u64));
+                    arith!(f, value *= x ^ ((d - n) as u64));
                 }
             }
         }
@@ -1070,7 +1069,7 @@ impl<M: Fn(Element) -> Vec<Element>> LineSamples<M> {
     /// will read can be named before it reads them.
     pub(super) fn point_at(&self, index: u64) -> Vec<Element> {
         self.point(if let Some((start, ratio, _)) = &self.geometric {
-            self.field.mul(start, &self.field.pow(ratio, index))
+            arith!(self.field, start * &(ratio ^ index))
         } else {
             keyed_nonzero(&self.field, self.key, index)
         })
