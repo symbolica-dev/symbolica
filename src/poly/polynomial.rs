@@ -2812,13 +2812,15 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
         Self::fill_coefficient_list(poly, coefficients, exponents)
     }
 
-    /// Add all polynomials at once, instead of merging every summand into a
-    /// growing sum. If the summands are few compared to their number of
-    /// terms, they are merged pairwise in a balanced tree, which uses that
-    /// every summand is sorted and combines equal monomials early. Many small
-    /// summands, such as the monomials of an expression, are instead sorted and
-    /// merged together in one pass. A summand with more than half of all terms
-    /// is added last, so that its terms are merged only once.
+    /// Add all polynomials at once with an n-way merge of their sorted terms,
+    /// instead of merging every summand into a growing sum.
+    ///
+    /// Each term is compared `O(log k)` times for `k` summands, and the
+    /// coefficients are moved, not cloned. Runs of equal monomials that occur
+    /// in many summands are combined in one linear scan, and summands that
+    /// share all their monomials are added coefficient-wise. A summand with
+    /// more than half of all terms is added last with a single two-way merge,
+    /// and many summands with at most two terms are sorted together first.
     /// The variable maps are unified as in [`Self::unify_variables_list`].
     /// Returns `None` if there are no summands.
     pub fn sum(polys: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -2841,40 +2843,196 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
         {
             Self::unify_variables_list(&mut polys);
         }
+        Some(Self::sum_unified(polys))
+    }
+
+    /// Add at least one polynomial with the same variable map. See [`Self::sum`].
+    fn sum_unified(mut polys: Vec<Self>) -> Self {
+        if polys.iter().any(|p| p.is_zero()) {
+            let zero = polys.swap_remove(polys.iter().position(|p| p.is_zero()).unwrap());
+            polys.retain(|p| !p.is_zero());
+            if polys.is_empty() {
+                return zero;
+            }
+        }
+        if polys.len() <= 2 {
+            let last = polys.pop().unwrap();
+            return match polys.pop() {
+                Some(first) => first + last,
+                None => last,
+            };
+        }
+
         let nterms = polys.iter().map(|p| p.nterms()).sum::<usize>();
         if let Some(i) = polys.iter().position(|p| 2 * p.nterms() > nterms) {
             let large = polys.swap_remove(i);
-            return Some(Self::sum(polys).unwrap() + large);
+            return Self::sum_unified(polys) + large;
         }
 
-        // Merging is linear per level of the tree, and sorting needs more
-        // comparisons per term the more summands there are.
-        let k = polys.len();
-        if nterms >= k * (k / 4).clamp(2, 16) {
-            while polys.len() > 1 {
-                let mut merged = Vec::with_capacity(polys.len().div_ceil(2));
-                let mut pairs = polys.into_iter();
-                while let Some(a) = pairs.next() {
-                    merged.push(match pairs.next() {
-                        Some(b) => a + b,
-                        None => a,
-                    });
+        if polys[1..]
+            .iter()
+            .all(|p| p.nterms() == polys[0].nterms() && p.exponents == polys[0].exponents)
+        {
+            return Self::sum_same_support(polys);
+        }
+
+        // A merge cursor per summand of one or two terms costs more than
+        // sorting their terms together, once there are many of them. The
+        // other summands are sorted along if they have few terms in total.
+        const SMALL_TERMS: usize = 2;
+        const MIN_SMALL_SUMMANDS: usize = 256;
+        let is_small = |p: &Self| p.nterms() <= SMALL_TERMS;
+        if polys.iter().filter(|p| is_small(p)).count() >= MIN_SMALL_SUMMANDS {
+            let small_terms = polys
+                .iter()
+                .filter(|p| is_small(p))
+                .map(|p| p.nterms())
+                .sum::<usize>();
+            let sort_all = 4 * (nterms - small_terms) <= small_terms;
+            let mut sorted = polys.swap_remove(polys.iter().position(is_small).unwrap());
+            let extra = if sort_all { nterms } else { small_terms } - sorted.nterms();
+            sorted.coefficients.reserve(extra);
+            sorted.exponents.reserve(extra * sorted.nvars());
+            polys.retain_mut(|p| {
+                if sort_all || is_small(p) {
+                    sorted.coefficients.append(&mut p.coefficients);
+                    sorted.exponents.append(&mut p.exponents);
+                    false
+                } else {
+                    true
                 }
-                polys = merged;
+            });
+            sorted.sort_terms(true);
+            if polys.is_empty() {
+                return sorted;
             }
-            return polys.pop();
+            polys.push(sorted);
+            return Self::sum_unified(polys);
         }
 
+        Self::merge_many(polys)
+    }
+
+    /// Add polynomials that all have the same monomials, coefficient by coefficient.
+    fn sum_same_support(polys: Vec<Self>) -> Self {
         let mut polys = polys.into_iter();
         let mut sum = polys.next().unwrap();
-        sum.coefficients.reserve(nterms - sum.nterms());
-        sum.exponents.reserve((nterms - sum.nterms()) * sum.nvars());
-        for p in polys {
-            sum.coefficients.extend(p.coefficients);
-            sum.exponents.extend(p.exponents);
+        let mut rest = polys
+            .map(|p| p.coefficients.into_iter())
+            .collect::<Vec<_>>();
+        let ring = &sum.context.ring;
+        for c in &mut sum.coefficients {
+            for r in &mut rest {
+                ring.add_assign(c, r.next().unwrap());
+            }
         }
-        sum.sort_terms(true);
-        Some(sum)
+
+        if sum.coefficients.iter().any(|c| ring.is_zero(c)) {
+            let nvars = sum.nvars();
+            let mut w = 0;
+            for r in 0..sum.coefficients.len() {
+                if !ring.is_zero(&sum.coefficients[r]) {
+                    sum.coefficients.swap(w, r);
+                    sum.exponents
+                        .copy_within(r * nvars..(r + 1) * nvars, w * nvars);
+                    w += 1;
+                }
+            }
+            sum.coefficients.truncate(w);
+            sum.exponents.truncate(w * nvars);
+        }
+        sum
+    }
+
+    /// Merge at least three nonzero polynomials with the same variable map and
+    /// at least one variable, using a tree of losers over the summands.
+    fn merge_many(mut polys: Vec<Self>) -> Self {
+        let nvars = polys[0].nvars();
+        debug_assert!(nvars > 0 && polys.iter().all(|p| !p.is_zero()));
+        let k = polys.len();
+        let nterms = polys.iter().map(|p| p.nterms()).sum::<usize>();
+        let mut coefficients = polys
+            .iter_mut()
+            .map(|p| mem::take(&mut p.coefficients).into_iter())
+            .collect::<Vec<_>>();
+        let mut tree = LoserTree::<E, O>::new(polys.iter().map(|p| p.exponents.as_slice()), nvars);
+
+        let ring = &polys[0].context.ring;
+        let mut new_coefficients = Vec::with_capacity(nterms);
+        let mut new_exponents = Vec::with_capacity(nterms * nvars);
+        // A scan of all heads costs `k` comparisons, while a group of `m` equal
+        // monomials costs `m * log2(k)` in the tree. Scans are used after a group
+        // that makes them cheaper, and the tree is rebuilt in `O(k)` once groups
+        // become small again, which is charged to the preceding group.
+        let dense_threshold = (k / (usize::BITS - k.leading_zeros()) as usize).max(2);
+        let mut dense = false;
+        let mut w = tree.build();
+        while let Some(&head) = tree.heads.get(w).filter(|h| !h.is_empty()) {
+            let (exponents, rest) = head.split_at(nvars);
+            tree.heads[w] = rest;
+            let mut c = coefficients[w].next().unwrap();
+            let mut count = 1;
+            let mut done = false;
+            if dense {
+                let mut next = None;
+                for i in 0..k {
+                    let mut h = tree.heads[i];
+                    if h.is_empty() {
+                        continue;
+                    }
+                    if same_exponents(&h[..nvars], exponents) {
+                        ring.add_assign(&mut c, coefficients[i].next().unwrap());
+                        count += 1;
+                        h = &h[nvars..];
+                        tree.heads[i] = h;
+                        if h.is_empty() {
+                            continue;
+                        }
+                    }
+                    if next.is_none_or(|n: usize| {
+                        O::cmp(&h[..nvars], &tree.heads[n][..nvars]) == Ordering::Less
+                    }) {
+                        next = Some(i);
+                    }
+                }
+                dense = count >= dense_threshold;
+                match next {
+                    None => done = true,
+                    Some(next) if dense => w = next,
+                    Some(_) => w = tree.build(),
+                }
+            } else {
+                w = tree.replay(w);
+                while let Some(h) = tree.heads[w].get(..nvars)
+                    && same_exponents(h, exponents)
+                {
+                    ring.add_assign(&mut c, coefficients[w].next().unwrap());
+                    count += 1;
+                    tree.heads[w] = &tree.heads[w][nvars..];
+                    w = tree.replay(w);
+                }
+                dense = count >= dense_threshold;
+            }
+
+            if !ring.is_zero(&c) {
+                new_coefficients.push(c);
+                new_exponents.extend_from_slice(exponents);
+            }
+            if done {
+                break;
+            }
+        }
+
+        drop(tree);
+        // Equal monomials were combined: do not keep the capacity of all input terms.
+        if 2 * new_coefficients.len() < nterms {
+            new_coefficients.shrink_to_fit();
+            new_exponents.shrink_to_fit();
+        }
+        let mut sum = polys.swap_remove(0);
+        sum.coefficients = new_coefficients;
+        sum.exponents = new_exponents;
+        sum
     }
 
     /// Fill an empty polynomial with an unordered list of coefficients and flattened exponents,
@@ -2890,6 +3048,108 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
         poly.exponents = exponents;
         poly.sort_terms(true);
         poly
+    }
+}
+
+/// Compare two exponent vectors of the same length for equality. Unlike `==`
+/// on slices, this is inlined instead of calling `memcmp` for every term.
+#[inline(always)]
+fn same_exponents<E: Exponent>(a: &[E], b: &[E]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x == y)
+}
+
+/// A tree of losers over sorted streams of flattened exponent vectors, used to
+/// merge the terms of many polynomials. Every internal node stores the stream
+/// that lost the comparison there, so that replacing the head of the winning
+/// stream takes one comparison per level.
+struct LoserTree<'a, E, O> {
+    /// The remaining exponents of every stream, `nvars` per term. Streams
+    /// beyond the number of summands are empty.
+    heads: Vec<&'a [E]>,
+    /// The losers at the internal nodes `1..leaves`.
+    nodes: Vec<usize>,
+    leaves: usize,
+    nvars: usize,
+    _phantom: PhantomData<O>,
+}
+
+impl<'a, E: Exponent, O: MonomialOrder> LoserTree<'a, E, O> {
+    fn new(streams: impl Iterator<Item = &'a [E]>, nvars: usize) -> Self {
+        let mut heads = streams.collect::<Vec<_>>();
+        let leaves = heads.len().next_power_of_two();
+        heads.resize(leaves, &[]);
+        LoserTree {
+            heads,
+            nodes: vec![0; leaves],
+            leaves,
+            nvars,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Whether the head `a` of stream `ia` comes before the head `b` of stream `ib`.
+    /// Exhausted streams come last, and equal heads are ordered by stream.
+    #[inline(always)]
+    fn before(&self, a: &[E], ia: usize, b: &[E], ib: usize) -> bool {
+        if a.is_empty() {
+            return false;
+        }
+        if b.is_empty() {
+            return true;
+        }
+        // SAFETY: a stream that is not exhausted holds a multiple of `nvars` exponents.
+        let (a, b) = unsafe { (a.get_unchecked(..self.nvars), b.get_unchecked(..self.nvars)) };
+        match O::cmp(a, b) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => ia < ib,
+        }
+    }
+
+    /// Fill the tree from the current heads and return the winning stream.
+    fn build(&mut self) -> usize {
+        fn play<E: Exponent, O: MonomialOrder>(
+            tree: &mut LoserTree<'_, E, O>,
+            node: usize,
+        ) -> usize {
+            if node >= tree.leaves {
+                return node - tree.leaves;
+            }
+            let a = play(tree, 2 * node);
+            let b = play(tree, 2 * node + 1);
+            let (winner, loser) = if tree.before(tree.heads[a], a, tree.heads[b], b) {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            tree.nodes[node] = loser;
+            winner
+        }
+        play(self, 1)
+    }
+
+    /// Update the path of stream `i`, which was the winner, after its head
+    /// changed, and return the new winner.
+    #[inline]
+    fn replay(&mut self, i: usize) -> usize {
+        let mut winner = i;
+        // SAFETY: streams and nodes are indexed below `leaves`, and `heads` and
+        // `nodes` have `leaves` entries.
+        let mut head = unsafe { *self.heads.get_unchecked(winner) };
+        let mut node = (i + self.leaves) / 2;
+        while node > 0 {
+            unsafe {
+                let loser = *self.nodes.get_unchecked(node);
+                let loser_head = *self.heads.get_unchecked(loser);
+                if self.before(loser_head, loser, head, winner) {
+                    *self.nodes.get_unchecked_mut(node) = winner;
+                    winner = loser;
+                    head = loser_head;
+                }
+            }
+            node /= 2;
+        }
+        winner
     }
 }
 
@@ -10401,5 +10661,192 @@ mod test {
         let a = parse!("x").to_polynomial::<_, u16>(&Zp::new(5), None);
         let b = parse!("x").to_polynomial::<_, u16>(&Zp::new(7), None);
         MultivariatePolynomial::sum([a.clone(), a, b]);
+    }
+
+    /// Check `MultivariatePolynomial::sum` against a sequential fold of `+`:
+    /// the same polynomial, the variable map of `unify_variables_list`, terms
+    /// strictly sorted and no zero coefficients.
+    fn check_sum<F: Ring, E: Exponent, O: super::MonomialOrder>(
+        polys: &[MultivariatePolynomial<F, E, O>],
+    ) -> MultivariatePolynomial<F, E, O> {
+        let sum = MultivariatePolynomial::sum(polys.to_vec()).unwrap();
+        let mut fold = polys[0].clone();
+        for p in &polys[1..] {
+            fold = fold + p.clone();
+        }
+        assert!((sum.clone() - fold).is_zero());
+
+        let mut unified = polys.to_vec();
+        if unified.len() > 2 {
+            MultivariatePolynomial::unify_variables_list(&mut unified);
+            assert_eq!(sum.variables(), unified[0].variables());
+        }
+        assert_eq!(sum.exponents.len(), sum.nterms() * sum.nvars());
+        assert!(sum.coefficients.iter().all(|c| !sum.ring().is_zero(c)));
+        assert!((1..sum.nterms()).all(|i| O::cmp(sum.exponents(i - 1), sum.exponents(i)).is_lt()));
+        sum
+    }
+
+    /// Random polynomials in `x, y, z` with `terms` terms of degree at most
+    /// `degree` in every variable, and coefficients in `-2..=2`.
+    fn random_summands(
+        rng: &mut StdRng,
+        k: usize,
+        terms: impl Fn(&mut StdRng) -> usize,
+        degree: u8,
+    ) -> Vec<MultivariatePolynomial<IntegerRing, u8>> {
+        use rand::Rng;
+        let vars = Arc::new(vec![
+            symbol!("x").into(),
+            symbol!("y").into(),
+            symbol!("z").into(),
+        ]);
+        let zero = MultivariatePolynomial::<_, u8>::new(&Z, None, vars);
+        (0..k)
+            .map(|_| {
+                let n = terms(rng);
+                let mut coefficients = vec![];
+                let mut exponents = vec![];
+                for _ in 0..n {
+                    coefficients.push(Integer::from(rng.random_range(-2i64..=2)));
+                    exponents.extend((0..3).map(|_| rng.random_range(0..=degree)));
+                }
+                MultivariatePolynomial::fill_coefficient_list(zero.zero(), coefficients, exponents)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sum_merges_overlapping_summands() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(7);
+        for k in [1, 2, 3, 4, 5, 9, 17, 64, 100, 300] {
+            for (max_terms, degree) in [(1, 1), (3, 1), (4, 2), (12, 2), (40, 3), (40, 9)] {
+                let polys = random_summands(&mut rng, k, |r| r.random_range(0..=max_terms), degree);
+                check_sum(&polys);
+            }
+        }
+    }
+
+    #[test]
+    fn sum_merges_cancelling_summands() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(8);
+        for k in [3, 6, 20, 90] {
+            let polys = random_summands(&mut rng, k, |r| r.random_range(1..=20), 2);
+            // every summand cancels
+            let mut all = polys.clone();
+            all.extend(polys.iter().map(|p| -p.clone()));
+            let sum = check_sum(&all);
+            assert!(sum.is_zero());
+            assert_eq!(sum.nvars(), 3);
+
+            // half of the summands cancel
+            let mut half = polys.clone();
+            half.extend(polys[..k / 2].iter().map(|p| -p.clone()));
+            check_sum(&half);
+        }
+
+        // all summands are zero
+        let zero = random_summands(&mut rng, 1, |_| 0, 1).pop().unwrap();
+        let sum = check_sum(&vec![zero; 5]);
+        assert!(sum.is_zero());
+    }
+
+    #[test]
+    fn sum_merges_disjoint_and_identical_summands() {
+        let mut rng = StdRng::seed_from_u64(9);
+        let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let p = |s: &str| parse!(s).to_polynomial::<_, u8>(&Z, Some(vars.clone()));
+
+        // disjoint ranges, in and out of order
+        let disjoint: Vec<_> = (0..20)
+            .map(|i| p(&format!("x^{}*y + {i}*x^{}", 2 * i, 2 * i + 1)))
+            .collect();
+        check_sum(&disjoint);
+        check_sum(&disjoint.iter().rev().cloned().collect::<Vec<_>>());
+
+        // identical supports, where some coefficients cancel
+        let identical = vec![p("x+2*y+3"), p("x-y+1"), p("-2*x-y+5"), p("7*x+y")];
+        assert_eq!(check_sum(&identical), p("7*x+y+9"));
+        let constants = vec![p("2"), p("-1"), p("-1")];
+        assert!(check_sum(&constants).is_zero());
+        assert_eq!(check_sum(&[p("2"), p("3"), p("0"), p("4")]), p("9"));
+
+        // the same monomials in many summands, but not all
+        let groups = random_summands(&mut rng, 200, |_| 6, 1);
+        check_sum(&groups);
+    }
+
+    #[test]
+    fn sum_merges_dominant_and_small_summands() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(10);
+        for k in [3, 4, 16, 40, 257, 600] {
+            let mut polys = random_summands(&mut rng, k - 1, |r| r.random_range(0..=3), 4);
+            let large = random_summands(&mut rng, 1, |_| 2000, 9).pop().unwrap();
+            polys.insert(k / 2, large.clone());
+            check_sum(&polys);
+
+            // a few medium summands between many monomials
+            let mut mixed = random_summands(
+                &mut rng,
+                k,
+                |r| if r.random_range(0..8) == 0 { 30 } else { 1 },
+                3,
+            );
+            mixed.push(-large);
+            check_sum(&mixed);
+        }
+
+        // many monomials and a few summands with more terms, all sorted together
+        let mut few = random_summands(&mut rng, 300, |_| 1, 3);
+        few.extend(random_summands(&mut rng, 3, |_| 8, 3));
+        few.rotate_right(2);
+        check_sum(&few);
+    }
+
+    #[test]
+    fn sum_unifies_variable_maps() {
+        let map =
+            |names: &[&str]| Arc::new(names.iter().map(|n| symbol!(n).into()).collect::<Vec<_>>());
+        let p = |s: &str, names: &[&str]| parse!(s).to_polynomial::<_, u16>(&Z, Some(map(names)));
+        let polys = vec![
+            p("x^2+3*x", &["x"]),
+            p("y*x-x^2", &["y", "x"]),
+            p("z+x+1", &["x", "y", "z"]),
+            p("5", &[]),
+            p("w*z-z", &["w", "z"]),
+            p("-x*y", &["x", "y"]),
+        ];
+        let sum = check_sum(&polys);
+        // The order of the appended variables depends on the symbol order.
+        assert_eq!(sum.nvars(), 4);
+        assert!((sum - p("4*x+6+w*z", &["x", "y", "z", "w"])).is_zero());
+        for k in 3..polys.len() {
+            check_sum(&polys[..k]);
+        }
+    }
+
+    #[test]
+    fn sum_respects_monomial_order() {
+        use rand::Rng;
+        let mut rng = StdRng::seed_from_u64(11);
+        for k in [3, 10, 80] {
+            let polys = random_summands(&mut rng, k, |r| r.random_range(0..=15), 3);
+            let grevlex: Vec<_> = polys
+                .iter()
+                .map(|p| p.reorder::<super::super::GrevLexOrder>())
+                .collect();
+            let sum = check_sum(&grevlex);
+            assert_eq!(sum.reorder::<super::super::LexOrder>(), check_sum(&polys));
+        }
+
+        // finite field coefficients that cancel modulo p
+        let field = Zp::new(5);
+        let vars = Arc::new(vec![symbol!("x").into(), symbol!("y").into()]);
+        let p = |s: &str| parse!(s).to_polynomial::<_, u16>(&field, Some(vars.clone()));
+        let polys = vec![p("2*x+y"), p("3*x+y^2"), p("x*y"), p("4*y+x")];
+        assert_eq!(check_sum(&polys), p("x+y^2+x*y"));
     }
 }
