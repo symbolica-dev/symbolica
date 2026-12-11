@@ -825,7 +825,7 @@ where
 
     /// Add all rational functions at once, instead of adding every summand to a
     /// growing sum. The numerators of summands with the same denominator factors are
-    /// added in one pass and cancelled against those factors once, and the sums for
+    /// added at once and cancelled against those factors once, and the sums for
     /// distinct denominator factors are added pairwise in a balanced tree.
     /// The variable maps are unified as in [`Self::unify_variables_list`].
     /// Returns `None` if there are no summands.
@@ -876,7 +876,7 @@ where
 
     /// Add rational functions that have the same denominator factors; `terms` must be
     /// non-empty. The scalar denominator becomes the least common multiple of the scalar
-    /// denominators, the numerators are added in one pass, and the result is normalized
+    /// denominators, the numerators are added at once, and the result is normalized
     /// like a sum with `+`.
     fn sum_with_equal_denominators(mut terms: Vec<Self>) -> Self {
         if terms.len() == 1 {
@@ -1226,6 +1226,8 @@ where
         }
     }
 
+    const BATCHED_SUM: bool = true;
+
     /// Add the rational functions at once using [`FactorizedRationalPolynomial::sum`].
     fn sum<I>(&self, elements: I) -> Self::Element
     where
@@ -1244,8 +1246,13 @@ where
     }
 
     fn nth(&self, n: Integer) -> Self::Element {
+        let c = self.ring.nth(n);
+        // Zero has an empty numerator, rather than a zero coefficient.
+        if self.ring.is_zero(&c) {
+            return self.zero();
+        }
         let mut r = self.one();
-        r.numer_coeff = self.ring.nth(n);
+        r.numer_coeff = c;
         r
     }
 
@@ -2040,5 +2047,23 @@ mod test {
         assert_eq!(sum.denom_coeff, folded.denom_coeff);
         assert_eq!(sorted_denominators(&sum), sorted_denominators(&folded));
         assert_eq!(materialize(sum), materialize(folded));
+    }
+
+    /// `nth(0)` is a proper zero, which can be added to and multiplied with.
+    #[test]
+    fn nth_zero() {
+        let vars = std::sync::Arc::new(vec![
+            crate::symbol!("fz_x").into(),
+            crate::symbol!("fz_y").into(),
+        ]);
+        let p: FactorizedRationalPolynomial<_, u16> =
+            parse!("fz_x/(fz_y-1)").to_factorized_rational_polynomial(&Z, &Z, Some(vars));
+        let field = FactorizedRationalPolynomialField::new_from_poly(&p.numerator);
+        let zero = field.nth(0.into());
+        assert!(field.is_zero(&zero));
+        assert!(field.is_zero(&field.sub(&zero, &zero)));
+        assert!(field.is_zero(&field.mul(&p, &zero)));
+        assert!(field.is_zero(&crate::arith!(field, &p * &0 ++ &0 * &p ++ -0)));
+        assert_eq!(crate::arith!(field, &0 + &p), p);
     }
 }

@@ -619,7 +619,7 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
         MultivariatePolynomial::new(&self.ring, None, Arc::new(vec![]))
     }
 
-    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    /// Add the polynomials at once using [`MultivariatePolynomial::sum`].
     fn sum<I>(&self, elements: I) -> Self::Element
     where
         I: IntoIterator<Item = Self::Element>,
@@ -2320,7 +2320,7 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> Add<&MultivariatePolynomial<F, E, O
 }
 
 impl<F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum for MultivariatePolynomial<F, E, O> {
-    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    /// Add the polynomials at once using [`MultivariatePolynomial::sum`].
     ///
     /// # Panics
     ///
@@ -2334,7 +2334,7 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum for MultivariatePoly
 impl<'a, F: Ring, E: Exponent, O: MonomialOrder> std::iter::Sum<&'a Self>
     for MultivariatePolynomial<F, E, O>
 {
-    /// Add the polynomials in one pass using [`MultivariatePolynomial::sum`].
+    /// Add the polynomials at once using [`MultivariatePolynomial::sum`].
     ///
     /// # Panics
     ///
@@ -2812,8 +2812,13 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
         Self::fill_coefficient_list(poly, coefficients, exponents)
     }
 
-    /// Add all polynomials at once. The terms of all summands are sorted and
-    /// merged in one pass, instead of merging every summand into a growing sum.
+    /// Add all polynomials at once, instead of merging every summand into a
+    /// growing sum. If the summands are few compared to their number of
+    /// terms, they are merged pairwise in a balanced tree, which uses that
+    /// every summand is sorted and combines equal monomials early. Many small
+    /// summands, such as the monomials of an expression, are instead sorted and
+    /// merged together in one pass. A summand with more than half of all terms
+    /// is added last, so that its terms are merged only once.
     /// The variable maps are unified as in [`Self::unify_variables_list`].
     /// Returns `None` if there are no summands.
     pub fn sum(polys: impl IntoIterator<Item = Self>) -> Option<Self> {
@@ -2830,8 +2835,36 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
             assert_eq!(polys[0].ring(), p.ring());
         }
 
-        Self::unify_variables_list(&mut polys);
+        if polys[1..]
+            .iter()
+            .any(|p| p.variables() != polys[0].variables())
+        {
+            Self::unify_variables_list(&mut polys);
+        }
         let nterms = polys.iter().map(|p| p.nterms()).sum::<usize>();
+        if let Some(i) = polys.iter().position(|p| 2 * p.nterms() > nterms) {
+            let large = polys.swap_remove(i);
+            return Some(Self::sum(polys).unwrap() + large);
+        }
+
+        // Merging is linear per level of the tree, and sorting needs more
+        // comparisons per term the more summands there are.
+        let k = polys.len();
+        if nterms >= k * (k / 4).clamp(2, 16) {
+            while polys.len() > 1 {
+                let mut merged = Vec::with_capacity(polys.len().div_ceil(2));
+                let mut pairs = polys.into_iter();
+                while let Some(a) = pairs.next() {
+                    merged.push(match pairs.next() {
+                        Some(b) => a + b,
+                        None => a,
+                    });
+                }
+                polys = merged;
+            }
+            return polys.pop();
+        }
+
         let mut polys = polys.into_iter();
         let mut sum = polys.next().unwrap();
         sum.coefficients.reserve(nterms - sum.nterms());

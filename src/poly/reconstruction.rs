@@ -46,9 +46,8 @@
 //!
 //! let vars = symbol!("x", "y");
 //! let r: RationalPolynomial<IntegerRing, u16> = RationalPolynomial::reconstruct(&Z, vars, |field, p| {
-//!     let x2_3 = field.div(&field.mul(&p[0], &p[0]), &field.to_element(3));
-//!     let num = field.add(&x2_3, &field.mul(&field.to_element(5), &p[1]));
-//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
+//!     let num = arith!(field, &(&p[0] ^ 2) / &3 + 5 * p[1]);
+//!     let den = arith!(field, p[0] * p[1] - 7);
 //!     // `None` marks a point where the function has no value.
 //!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
 //! })?;
