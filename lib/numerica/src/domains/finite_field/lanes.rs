@@ -72,8 +72,9 @@ use portable as backend;
 ///
 /// Evaluate `x^2 + 1/x` at four points at once:
 /// ```
+/// use numerica::arith;
 /// use numerica::domains::{
-///     Field, Ring, RingOps,
+///     Ring,
 ///     finite_field::{FiniteFieldCore, Zp64, Zp64x4},
 /// };
 ///
@@ -81,11 +82,12 @@ use portable as backend;
 /// let lanes = Zp64x4::from_field(field.clone());
 ///
 /// let x = lanes.to_element([1, 2, 3, 4]);
-/// let r = lanes.add(&lanes.pow(&x, 2), &lanes.try_inv(&x).unwrap());
+/// // the lane ring is not a Field, so invert explicitly
+/// let r = arith!(lanes, &x ^ 2 + lanes.try_inv(&x).unwrap());
 ///
 /// for (i, xi) in [1, 2, 3, 4].into_iter().enumerate() {
 ///     let xi = field.to_element(xi);
-///     assert_eq!(r.lane(i), field.add(&field.pow(&xi, 2), &field.inv(&xi)));
+///     assert_eq!(r.lane(i), arith!(field, &xi ^ 2 + &1 / &xi));
 /// }
 ///
 /// // a zero in any lane makes the inversion of the whole element fail

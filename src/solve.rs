@@ -16,6 +16,7 @@ use numerica::domains::{
 };
 
 use crate::{
+    arith,
     atom::{Atom, AtomCore, AtomView, Indeterminate},
     coefficient::{Coefficient, ConvertToRing},
     domains::{
@@ -666,9 +667,9 @@ impl AtomView<'_> {
             context.convert_atom(auxiliary.base.as_view()),
         ) {
             let field = context.field();
-            let relation = field.sub(
-                &field.pow(&candidate_value, auxiliary.denominator as u64),
-                &base_value,
+            let relation = arith!(
+                field,
+                &(&candidate_value ^ (auxiliary.denominator as u64)) - &base_value
             );
             if !field.is_zero(&relation) {
                 return Ok(false);

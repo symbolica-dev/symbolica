@@ -498,7 +498,7 @@ impl Hidden {
         }
         let factors = self.vars.iter().zip(values.iter());
         factors.fold(field.one(), |product, (&v, c)| {
-            field.mul(&product, &field.sub(&point[v], c))
+            arith!(field, product * (&point[v] - c))
         })
     }
 

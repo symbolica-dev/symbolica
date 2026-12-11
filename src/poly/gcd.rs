@@ -9,6 +9,7 @@ use std::mem;
 use std::ops::Add;
 use tracing::{debug, instrument};
 
+use crate::arith;
 use crate::domains::algebraic::{AlgebraicExtension, GaloisField};
 use crate::domains::finite_field::{
     FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, PrimeIteratorU64,
@@ -2360,22 +2361,23 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         let mut inverse_factorials = vec![ring.zero(); len];
         inverse_factorials[len - 1] = ring.inv(&factorials[len - 1]);
         for index in (1..len).rev() {
-            inverse_factorials[index - 1] = ring.mul(
-                &inverse_factorials[index],
-                &ring.sub(&powers[index], &ring.one()),
-            );
+            inverse_factorials[index - 1] =
+                arith!(ring, &inverse_factorials[index] * &(&powers[index] - &1));
         }
         // Elementary symmetric coefficients satisfy
         // e_(k+1)/e_k = a*r^k*(r^(n-k)-1)/(r^(k+1)-1).
         let mut master = vec![ring.zero(); len + 1];
         master[len] = ring.one();
         for k in 0..len - 1 {
-            let mut coefficient = ring.neg(&master[len - k]);
-            ring.mul_assign(&mut coefficient, &x[0]);
-            ring.mul_assign(&mut coefficient, &powers[k]);
-            ring.mul_assign(&mut coefficient, &ring.sub(&powers[len - k], &ring.one()));
-            ring.mul_assign(&mut coefficient, &factorials[k]);
-            ring.mul_assign(&mut coefficient, &inverse_factorials[k + 1]);
+            let mut coefficient = arith!(ring, -&master[len - k]);
+            arith!(
+                ring,
+                coefficient *= &x[0],
+                coefficient *= &powers[k],
+                coefficient *= &(&powers[len - k] - &1),
+                coefficient *= &factorials[k],
+                coefficient *= &inverse_factorials[k + 1],
+            );
             master[len - k - 1] = coefficient;
         }
         // Compute the constant directly, avoiding division by r^len-1
@@ -2389,8 +2391,10 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         for index in 0..len {
             // x_i * product_{j!=i}(x_i-x_j) =
             // (-1)^(n-1-i) a^n r^(i*(2*n-i-1)/2) F_i F_(n-1-i).
-            let mut norm = ring.mul(&weight, &factorials[index]);
-            ring.mul_assign(&mut norm, &factorials[len - 1 - index]);
+            let mut norm = arith!(
+                ring,
+                &(&weight * &factorials[index]) * &factorials[len - 1 - index]
+            );
             if (len - 1 - index) % 2 == 1 {
                 norm = ring.neg(&norm);
             }
@@ -2501,8 +2505,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                             self.ring().mul_assign(first, &self.ring().neg(x));
                             for m in &mut master[1..=i] {
                                 let ov = m.clone();
-                                self.ring().mul_assign(m, &self.ring().neg(x));
-                                self.ring().add_assign(m, &old_last);
+                                arith!(self.ring(), *m *= &(-x), *m += &old_last);
                                 old_last = ov;
                             }
                             master[i + 1] = self.ring().one();
@@ -2544,7 +2547,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                         let mut coeff = self.ring().zero();
                         let mut last_q = self.ring().zero();
                         for (m, rhs) in master.iter().skip(1).zip(rhs).rev() {
-                            last_q = self.ring().add(m, &self.ring().mul(s, &last_q));
+                            last_q = arith!(self.ring(), m + &(s * &last_q));
                             self.ring().add_mul_assign(&mut coeff, &last_q, rhs);
                         }
                         coeff
@@ -2667,14 +2670,16 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
             for power in (1..=count - 1 - k).rev() {
                 for main_degree in 0..width {
                     let position = power * width + main_degree;
-                    output[position] = field.sub(
-                        &output[position - width],
-                        &field.mul(&points[k], &output[position]),
+                    // The product is parenthesized so that this is a plain
+                    // subtraction, which is faster than a sum in the macro.
+                    output[position] = arith!(
+                        field,
+                        &output[position - width] - &(&points[k] * &output[position])
                     );
                 }
             }
             for (coefficient, constant) in output[..width].iter_mut().zip(&newton[k]) {
-                *coefficient = field.sub(constant, &field.mul(&points[k], coefficient));
+                *coefficient = arith!(field, constant - &(&points[k] * &*coefficient));
             }
         }
 
@@ -3007,10 +3012,10 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                     }
 
                     if let Some(term_index) = sampled_term_by_shape[i] {
-                        rhs.push(
-                            a.ring()
-                                .neg(&a.ring().mul(&g.coefficients[term_index], &scale_factor)),
-                        );
+                        rhs.push(arith!(
+                            a.ring(),
+                            -(&g.coefficients[term_index] * &scale_factor)
+                        ));
                     } else {
                         rhs.push(a.ring().zero());
                     }
@@ -3281,25 +3286,18 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                         let rhs_sec = &samples[shape_map[second_index]][sample_index];
                         let row_eval_sec = &row_sample_values[shape_map[second_index]];
                         let row_eval_first = &row_sample_values[shape_map[0]];
+                        let power = sample_index as u64 + 1;
 
                         // assume first constant is 1, which will form the rhs of our equation
-                        let actual_rhs = a.ring().mul(
-                            rhs_sec,
-                            &a.ring().pow(&row_eval_first[0], sample_index as u64 + 1),
-                        );
+                        let actual_rhs = arith!(a.ring(), rhs_sec * &(&row_eval_first[0] ^ power));
 
                         for aa in row_eval_sec {
-                            gfm.push(a.ring().pow(aa, sample_index as u64 + 1));
+                            gfm.push(a.ring().pow(aa, power));
                         }
 
                         // place the scaling term variables at the end
                         for aa in &row_eval_first[1..] {
-                            gfm.push(
-                                a.ring().neg(
-                                    &a.ring()
-                                        .mul(rhs_sec, &a.ring().pow(aa, sample_index as u64 + 1)),
-                                ),
-                            );
+                            gfm.push(arith!(a.ring(), -(rhs_sec * &(aa ^ power))));
                         }
 
                         new_rhs.push(actual_rhs);
@@ -3406,16 +3404,13 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                 let mut lcoeff_cache = Vec::with_capacity(max_terms);
                 for sample_index in 0..max_terms {
                     let row_eval_first = &row_sample_values[shape_map[0]];
-                    let mut scaling_factor =
-                        a.ring().pow(&row_eval_first[0], sample_index as u64 + 1); // coeff eval is 1
+                    let power = sample_index as u64 + 1;
+                    // coeff eval is 1
+                    let mut scaling_factor = a.ring().pow(&row_eval_first[0], power);
                     for (exp_eval, coeff_eval) in
                         row_sample_values[shape_map[0]][1..].iter().zip(&r)
                     {
-                        a.ring().add_mul_assign(
-                            &mut scaling_factor,
-                            coeff_eval,
-                            &a.ring().pow(exp_eval, sample_index as u64 + 1),
-                        );
+                        arith!(a.ring(), scaling_factor += coeff_eval * &(exp_eval ^ power));
                     }
 
                     debug!(
@@ -8092,10 +8087,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 // range are not truncated by a polynomial substitution.
                 let mut evaluated = p.zero();
                 for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    p.add_assign(
-                        &mut evaluated,
-                        &p.mul(coefficient, &p.pow(sample_point, *exponent)),
-                    );
+                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
                 }
                 if evaluated != *expected {
                     debug!("Sparse interpolation row at x^{} failed sample check", i);
@@ -8220,10 +8212,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 // range are not truncated by a polynomial substitution.
                 let mut evaluated = p.zero();
                 for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    p.add_assign(
-                        &mut evaluated,
-                        &p.mul(coefficient, &p.pow(sample_point, *exponent)),
-                    );
+                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
                 }
                 if evaluated != *expected {
                     debug!(
@@ -8709,12 +8698,12 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
         let mut a_current_evals = a_term_evals
             .iter()
             .zip(&a_p.coefficients)
-            .map(|((_, x), coefficient)| p.mul(coefficient, &p.pow(x, shift)))
+            .map(|((_, x), coefficient)| arith!(p, coefficient * &(x ^ shift)))
             .collect::<Vec<_>>();
         let mut b_current_evals = b_term_evals
             .iter()
             .zip(&b_p.coefficients)
-            .map(|((_, x), coefficient)| p.mul(coefficient, &p.pow(x, shift)))
+            .map(|((_, x), coefficient)| arith!(p, coefficient * &(x ^ shift)))
             .collect::<Vec<_>>();
 
         let mut gcd_images = Vec::new();
@@ -11652,11 +11641,7 @@ mod tests {
                     points.iter().zip(&expected).fold(
                         field.zero(),
                         |mut value, (point, coefficient)| {
-                            field.add_mul_assign(
-                                &mut value,
-                                coefficient,
-                                &field.pow(point, power as u64 + 1),
-                            );
+                            arith!(field, value += coefficient * &(point ^ (power as u64 + 1)));
                             value
                         },
                     )
@@ -11681,12 +11666,7 @@ mod tests {
             {
                 for offset in [1, 7] {
                     let points = (0..len)
-                        .map(|index| {
-                            field.mul(
-                                &field.to_element(offset),
-                                &field.pow(&field.to_element(2), index as u64),
-                            )
-                        })
+                        .map(|index| arith!(field, field.to_element(offset) * &2 ^ (index as u64)))
                         .collect::<Vec<_>>();
                     let (master, denominators) =
                         polynomial.geometric_vandermonde_factors(&points).unwrap();
@@ -11697,7 +11677,7 @@ mod tests {
                             .iter()
                             .rev()
                             .fold(field.zero(), |value, coefficient| {
-                                field.add(&field.mul(&value, point), coefficient)
+                                arith!(field, &(&value * point) + coefficient)
                             });
                         assert!(field.is_zero(&value));
                         let mut denominator = point.clone();
@@ -11718,11 +11698,7 @@ mod tests {
                             points.iter().zip(&expected).fold(
                                 field.zero(),
                                 |mut value, (point, coefficient)| {
-                                    field.add_mul_assign(
-                                        &mut value,
-                                        coefficient,
-                                        &field.pow(point, power as u64),
-                                    );
+                                    arith!(field, value += coefficient * &(point ^ (power as u64)));
                                     value
                                 },
                             )
@@ -11772,12 +11748,7 @@ mod tests {
         let polynomial = parse!("x").to_polynomial::<_, u16>(&field, None);
         let len = 128;
         let points = (0..len)
-            .map(|index| {
-                field.mul(
-                    &field.to_element(7),
-                    &field.pow(&field.to_element(29), index as u64),
-                )
-            })
+            .map(|index| arith!(field, 7 * &29 ^ (index as u64)))
             .collect::<Vec<_>>();
         let (master, denominators) = polynomial.geometric_vandermonde_factors(&points).unwrap();
         for zero_rhs in [false, true] {
@@ -11795,11 +11766,7 @@ mod tests {
                     points.iter().zip(&expected).fold(
                         field.zero(),
                         |mut value, (point, coefficient)| {
-                            field.add_mul_assign(
-                                &mut value,
-                                coefficient,
-                                &field.pow(point, power as u64),
-                            );
+                            arith!(field, value += coefficient * &(point ^ (power as u64)));
                             value
                         },
                     )
@@ -13254,7 +13221,7 @@ mod tests {
             assert_eq!(*ratio, field.pow(&term_base, exponent));
             assert_eq!(
                 *current,
-                field.mul(coefficient, &field.pow(&shifted_base, exponent))
+                arith!(field, coefficient * &(&shifted_base ^ exponent))
             );
         }
     }

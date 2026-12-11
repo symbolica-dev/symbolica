@@ -14,6 +14,7 @@ use super::context::{
 };
 use super::*;
 use crate::{
+    arith,
     domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
     poly::univariate::UnivariatePolynomial,
     tensors::matrix::Matrix,
@@ -292,12 +293,12 @@ impl Context<'_> {
                 let mut denominator = f.one();
                 let mut valid = true;
                 for (x, a) in nodes.iter().zip(&differences) {
-                    let den = f.sub(&numerator, &f.mul(a, &denominator));
+                    let den = arith!(f, &numerator - &(a * &denominator));
                     if f.is_zero(&den) {
                         valid = false;
                         break;
                     }
-                    numerator = f.mul(&f.sub(&t, x), &denominator);
+                    numerator = arith!(f, &(&t - x) * &denominator);
                     denominator = den;
                 }
                 if valid {
@@ -520,21 +521,21 @@ impl Context<'_> {
                 (t, if reciprocal { f.inv(&y) } else { y })
             };
             let y = if min_degrees.0 != 0 {
-                f.div(&y, &f.pow(&t, min_degrees.0 as u64))
+                arith!(f, &y / &(&t ^ (min_degrees.0 as u64)))
             } else {
                 y
             };
             let y = if min_degrees.1 != 0 {
-                f.mul(&y, &f.pow(&t, min_degrees.1 as u64))
+                arith!(f, y * &t ^ (min_degrees.1 as u64))
             } else {
                 y
             };
             let polynomial_value = known_denominator
                 .as_ref()
                 .map_or(y, |d| f.mul(&y, &d.evaluate(&t)));
-            let c = f.div(
-                &f.sub(&polynomial_value, &interpolant.evaluate(&t)),
-                &modulus.evaluate(&t),
+            let c = arith!(
+                f,
+                &(polynomial_value - interpolant.evaluate(&t)) / &modulus.evaluate(&t)
             );
             if !f.is_zero(&c) {
                 interpolant = interpolant + modulus.clone().mul_coeff(&c);
@@ -911,16 +912,13 @@ impl DegreeRace {
         let mut interpolant = f.zero();
         let mut modulus = f.one();
         for (node, coefficient) in self.nodes.iter().zip(&self.newton) {
-            interpolant = f.add(&interpolant, &f.mul(coefficient, &modulus));
-            modulus = f.mul(&modulus, &f.sub(&x, node));
+            arith!(f, interpolant += coefficient * &modulus);
+            modulus = arith!(f, modulus * (&x - node));
         }
         // The Newton coefficient is c = residual / modulus.
         let (residual, scaled) = match value {
             RaceValue::Plain(y) => (f.sub(&y, &interpolant), modulus),
-            RaceValue::Reciprocal(y) => (
-                f.sub(&f.one(), &f.mul(&interpolant, &y)),
-                f.mul(&modulus, &y),
-            ),
+            RaceValue::Reciprocal(y) => (arith!(f, 1 - &interpolant * &y), f.mul(&modulus, &y)),
         };
 
         let RaceState::Tight {
@@ -948,14 +946,11 @@ impl DegreeRace {
         l.clear();
         l.push(residual);
         if levels > 0 {
-            l.push(f.add(
-                &f.mul(&residual, &f.sub(&x, &alpha[0])),
-                &f.mul(&scaled, weight),
-            ));
+            l.push(arith!(f, &residual * &(&x - &alpha[0]) + &scaled * weight));
         }
         for k in 1..levels {
             let u = f.sub(&x, &alpha[k]);
-            l.push(f.sub(&f.mul(&u, &l[k]), &f.mul(&beta[k], &l[k - 1])));
+            l.push(arith!(f, &u * &l[k] - &beta[k] * &l[k - 1]));
         }
         // p_k(x) is only read where L_k = 0, which is rare except at a gap.
         p.clear();
@@ -966,7 +961,7 @@ impl DegreeRace {
             }
             for k in 1..levels {
                 let u = f.sub(&x, &alpha[k]);
-                p.push(f.sub(&f.mul(&u, &p[k]), &f.mul(&beta[k], &p[k - 1])));
+                p.push(arith!(f, &u * &p[k] - &beta[k] * &p[k - 1]));
             }
         }
         // Row k + 1 stays tight exactly when L_k != 0, and row k fits the
@@ -1029,7 +1024,7 @@ impl DegreeRace {
         a.resize(known + 1, f.zero());
         // inverse = 1 / (modulus L_0 ... L_{k-1})
         for k in (0..known).rev() {
-            a[k + 1] = f.neg(&f.mul(&l[k + 1], &f.mul(&inverse, &prefix[k])));
+            a[k + 1] = arith!(f, -(&(&l[k + 1] * &inverse) * &prefix[k]));
             inverse = f.mul(&inverse, &l[k]);
         }
         let c = f.mul(&residual, &inverse);
@@ -1049,9 +1044,9 @@ impl DegreeRace {
         let mut previous = f.zero();
         for k in 0..live {
             let old = alpha[k];
-            alpha[k] = f.sub(&f.add(&old, &a[k]), &a[k + 1]);
+            alpha[k] = arith!(f, &(&old + &a[k]) - &a[k + 1]);
             if k > 0 {
-                beta[k] = f.add(&beta[k], &f.mul(&a[k], &f.sub(&previous, &alpha[k])));
+                arith!(f, beta[k] += &a[k] * &(&previous - &alpha[k]));
             }
             previous = old;
         }
@@ -1178,9 +1173,9 @@ impl DegreeRace {
                 });
             }
         }
-        let c = f.div(
-            &f.sub(&y, &evaluate_dense(&f, interpolant, &x)),
-            &evaluate_dense(&f, modulus, &x),
+        let c = arith!(
+            f,
+            &(y - evaluate_dense(&f, interpolant, &x)) / &evaluate_dense(&f, modulus, &x)
         );
         let leading = candidates
             .iter_mut()
@@ -1314,9 +1309,11 @@ fn degree(p: &[Element]) -> usize {
 
 /// The dense polynomial `p` at `x`.
 fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
-    p.iter()
-        .rev()
-        .fold(f.zero(), |value, c| f.add(&f.mul(&value, x), c))
+    // `(move value * x) + c` is two in-place ring calls, which is faster here
+    // than the general sum that `value * x + c` would be.
+    p.iter().rev().fold(f.zero(), |mut value, c| {
+        arith!(f, value *= x, value += c, value)
+    })
 }
 
 /// Add the sample at `node` with Newton coefficient `c` to the dense
@@ -1333,13 +1330,13 @@ fn newton_step(
         // The modulus is monic of a higher degree, so the sum has its degree.
         interpolant.resize(modulus.len(), f.zero());
         for (i, m) in interpolant.iter_mut().zip(modulus.iter()) {
-            *i = f.add(&*i, &f.mul(c, m));
+            arith!(f, *i += c * m);
         }
     }
     modulus.push(f.zero());
     for k in (0..modulus.len()).rev() {
         let below = if k > 0 { modulus[k - 1] } else { f.zero() };
-        modulus[k] = f.sub(&below, &f.mul(node, &modulus[k]));
+        modulus[k] = arith!(f, &below - &(node * &modulus[k]));
     }
 }
 
@@ -1375,7 +1372,7 @@ fn euclid(
             let q = f.mul(&r0[i], &inverse);
             if !f.is_zero(&q) {
                 for (j, c) in r1[..d].iter().enumerate() {
-                    r0[i - d + j] = f.sub(&r0[i - d + j], &f.mul(&q, c));
+                    arith!(f, r0[i - d + j] -= &q * c);
                 }
             }
             quotient[i - d] = q;
@@ -1390,7 +1387,7 @@ fn euclid(
         for (i, q) in quotient.iter().enumerate() {
             if !f.is_zero(q) {
                 for (j, c) in t1.iter().enumerate() {
-                    t[i + j] = f.sub(&t[i + j], &f.mul(q, c));
+                    arith!(f, t[i + j] -= q * c);
                 }
             }
         }
@@ -1431,10 +1428,7 @@ fn recurrence(f: &Zp64, denominators: &[[Element; 3]]) -> (Vec<Element>, Vec<Ele
         // x^k and x^(k-1) of p_{k+1} = x p_k - alpha_k p_k - beta_k p_{k-1}.
         let a = f.sub(&tops[k][0], &tops[k + 1][0]);
         let b = if k >= 1 {
-            f.sub(
-                &f.sub(&tops[k][1], &f.mul(&a, &tops[k][0])),
-                &tops[k + 1][1],
-            )
+            arith!(f, &(&tops[k][1] - &(&a * &tops[k][0])) - &tops[k + 1][1])
         } else {
             f.zero()
         };
@@ -1540,7 +1534,7 @@ impl Context<'_> {
             data.extend(
                 denominator_powers
                     .iter()
-                    .map(|d| f.neg(&f.mul(&y, &f.pow(&t, u64::from(*d))))),
+                    .map(|d| arith!(f, -(&y * &(&t ^ (u64::from(*d)))))),
             );
             let fixed = if let Some(denominator) = denominator {
                 denominator.replace_all(&line.point(t))
@@ -1670,9 +1664,9 @@ mod tests {
                     return Some((p.degree() <= self.max_degree).then(|| (p.clone(), q.clone())));
                 }
             }
-            let c = f.div(
-                &f.sub(&y, &self.interpolant.evaluate(&x)),
-                &self.modulus.evaluate(&x),
+            let c = arith!(
+                f,
+                &(y - self.interpolant.evaluate(&x)) / &self.modulus.evaluate(&x)
             );
             if !f.is_zero(&c) {
                 self.interpolant = &self.interpolant + &self.modulus.clone().mul_coeff(&c);

@@ -22,6 +22,7 @@ use smallvec::{SmallVec, smallvec};
 #[cfg(feature = "integer-gmp")]
 use crate::domains::integer::MultiPrecisionInteger;
 use crate::{
+    arith,
     atom::{Atom, AtomCore, AtomView, Symbol},
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, Set,
@@ -1361,10 +1362,8 @@ impl ConvertToRing for AlgebraicExtension<Q> {
                     Ok(self.constant(r.re.clone()))
                 } else {
                     let imaginary_unit = self.imaginary_unit()?;
-                    Ok(self.add(
-                        &self.constant(r.re.clone()),
-                        &self.mul(&self.constant(r.im.clone()), &imaginary_unit),
-                    ))
+                    let (mut re, im) = (self.constant(r.re.clone()), self.constant(r.im.clone()));
+                    Ok(arith!(self, re += &im * &imaginary_unit, re))
                 }
             }
             Coefficient::Float(_) => Err(format!("Cannot convert float {} to extension", number)),
@@ -1394,13 +1393,9 @@ impl ConvertToRing for AlgebraicExtension<Q> {
                     Ok(self.constant(Rational::from_int_unchecked(r, d)))
                 } else {
                     let imaginary_unit = self.imaginary_unit()?;
-                    Ok(self.add(
-                        &self.constant(Rational::from_int_unchecked(r, d)),
-                        &self.mul(
-                            &self.constant(Rational::from_int_unchecked(cr, cd)),
-                            &imaginary_unit,
-                        ),
-                    ))
+                    let mut re = self.constant(Rational::from_int_unchecked(r, d));
+                    let im = self.constant(Rational::from_int_unchecked(cr, cd));
+                    Ok(arith!(self, re += &im * &imaginary_unit, re))
                 }
             }
             CoefficientView::Large(r, i) => {
@@ -1408,10 +1403,8 @@ impl ConvertToRing for AlgebraicExtension<Q> {
                     Ok(self.constant(r.to_rat()))
                 } else {
                     let imaginary_unit = self.imaginary_unit()?;
-                    Ok(self.add(
-                        &self.constant(r.to_rat()),
-                        &self.mul(&self.constant(i.to_rat()), &imaginary_unit),
-                    ))
+                    let (mut re, im) = (self.constant(r.to_rat()), self.constant(i.to_rat()));
+                    Ok(arith!(self, re += &im * &imaginary_unit, re))
                 }
             }
             CoefficientView::Float(_, _) => Err(format!(

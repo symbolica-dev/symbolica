@@ -146,6 +146,12 @@ impl<F: Ring> Vector<F> {
             );
         }
 
+        // Round each product separately in float fields so that `v x v` is
+        // exactly zero. The same holds for the closed forms in `det` and `inv`
+        // and the Bareiss step.
+        // A fused `sub_mul_assign` in the Bareiss step would be 3-11% faster
+        // over `Z`, but it turns most exactly singular float matrices into ones
+        // with a determinant of about 1e-12 (see `float_cancellation`).
         Vector {
             data: vec![
                 self.field.sub(
@@ -2036,7 +2042,12 @@ impl<F: Field> Matrix<F> {
 #[cfg(test)]
 mod test {
     use crate::{
-        domains::{integer::Z, rational::Q},
+        domains::{
+            Ring,
+            float::{F64, FloatField},
+            integer::Z,
+            rational::Q,
+        },
         tensors::matrix::{Matrix, MatrixError, Vector},
     };
 
@@ -2310,5 +2321,37 @@ mod test {
 
         let r = a.solve_fraction_free(&rhs).unwrap();
         assert_eq!(r.data, [2, -1, 1]);
+    }
+
+    /// The products in the closed forms must be rounded separately: a fused
+    /// multiply-add does not cancel `a*b - b*a` exactly.
+    #[test]
+    fn float_cancellation() {
+        let f = FloatField::<F64>::new();
+        let x = |v: &[f64]| v.iter().map(|&e| F64::from(e)).collect::<Vec<_>>();
+
+        let v = Vector::new(x(&[0.1, 0.2, 0.3]), f);
+        assert!(v.cross_product(&v).data.iter().all(|e| f.is_zero(e)));
+
+        let m = Matrix::from_linear(x(&[0.1, 0.3, 0.1, 0.3]), 2, 2, f).unwrap();
+        assert!(f.is_zero(&m.det().unwrap()));
+        assert!(matches!(m.inv(), Err(MatrixError::Singular)));
+
+        // Bareiss step: the last row is the sum of the first two. With a fused
+        // multiply-add in the step, the determinant is not exactly zero.
+        #[rustfmt::skip]
+        let m = Matrix::from_linear(
+            x(&[
+                -0.2, 0.4, -0.1, -1.3,
+                -1.3, -0.4, 1.6, 0.5,
+                0.9, -0.1, 0.5, 1.5,
+                -1.5, 0.0, 1.5, -0.8,
+            ]),
+            4,
+            4,
+            f,
+        )
+        .unwrap();
+        assert!(f.is_zero(&m.det().unwrap()));
     }
 }

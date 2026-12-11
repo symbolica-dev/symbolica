@@ -27,6 +27,7 @@ use super::{
     keys::Role,
 };
 use crate::{
+    arith,
     domains::{Field, Ring, RingOps},
     tensors::matrix::Matrix,
 };
@@ -432,15 +433,15 @@ impl Context<'_> {
             data.extend(
                 den_powers
                     .iter()
-                    .map(|j| f.neg(&f.mul(&y, &powers[*j as usize]))),
+                    .map(|j| arith!(f, -(&y * &powers[*j as usize]))),
             );
             rhs.push(if let Some(known) = known {
                 let eval = |p: &[Element]| {
                     p.iter()
                         .zip(&powers)
-                        .fold(f.zero(), |v, (c, t)| f.add(&v, &f.mul(c, t)))
+                        .fold(f.zero(), |mut v, (c, t)| arith!(f, v += c * t, v))
                 };
-                f.sub(&f.mul(&y, &eval(&known[1])), &eval(&known[0]))
+                arith!(f, &y * &eval(&known[1]) - eval(&known[0]))
             } else {
                 y
             });
@@ -510,7 +511,7 @@ pub(super) fn line_point(
     shift
         .iter()
         .zip(direction)
-        .map(|(s, z)| f.add(s, &f.mul(&t, z)))
+        .map(|(s, z)| arith!(f, s + &(&t * z)))
         .collect()
 }
 
@@ -777,12 +778,12 @@ fn zippel(
                 Vec::new()
             };
             for (index, c) in active.iter().copied().zip(cs) {
-                let c = f.div(&c, &f.pow(&x, lower[index] as u64));
+                let c = arith!(f, &c / &(&x ^ (lower[index] as u64)));
                 values[index].push(template.constant(c));
                 if early_checks > 0 {
                     let mut delta = c;
                     for (old, inverse) in differences[index].iter().zip(&inverse_differences) {
-                        delta = f.mul(&f.sub(&delta, old), inverse);
+                        arith!(f, delta -= old, delta *= inverse);
                     }
                     zero_runs[index] = if f.is_zero(&delta) {
                         zero_runs[index] + 1

@@ -233,7 +233,7 @@ fn invalid_hints_fail_before_the_oracle_is_called() {
     let calls = Calls::new();
     let (result, stats) = try_reconstruct::<QFraction, _>(&modular, &Z, x.clone(), |f, p| {
         count(&calls, 1000);
-        Some(f.inv(&f.add(&p[0], &f.one())))
+        Some(arith!(f, &1 / &(p[0] + 1)))
     });
     assert_eq!(result.unwrap(), q_fraction(&x, "1", "x+1"));
     assert_eq!(stats.probes, calls.get());

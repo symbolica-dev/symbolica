@@ -142,9 +142,9 @@ fn wide_linear_power_is_never_materialized() {
         let reconstructed = terms
             .iter()
             .fold(Q.zero(), |sum, (numerator, denominator, power)| {
-                sum + Q.div(
-                    &evaluate(numerator),
-                    &Q.pow(&evaluate(denominator), *power as u64),
+                arith!(
+                    Q,
+                    sum + &evaluate(numerator) / &(&evaluate(denominator) ^ (*power as u64))
                 )
             });
         assert_eq!(reconstructed, evaluate(&input));
@@ -173,9 +173,9 @@ fn wide_parameter_leading_powers_remain_factored_in_monic_residues() {
         let reconstructed = terms
             .iter()
             .fold(Q.zero(), |sum, (numerator, denominator, power)| {
-                sum + Q.div(
-                    &evaluate(numerator),
-                    &Q.pow(&evaluate(denominator), *power as u64),
+                arith!(
+                    Q,
+                    sum + &evaluate(numerator) / &(&evaluate(denominator) ^ (*power as u64))
                 )
             });
         assert_eq!(reconstructed, evaluate(&input));

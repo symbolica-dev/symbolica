@@ -1681,7 +1681,7 @@ impl std::iter::Sum<Self> for Rational {
 #[cfg(test)]
 mod test {
     use crate::domains::{
-        Field, OrderedRing, RealEmbedding, Ring, RingOps,
+        OrderedRing, RealEmbedding, Ring,
         float::{ElementaryFunctions, Float},
         integer::{Integer, Z},
         rational::{FractionField, Q, Rational},
@@ -1713,8 +1713,8 @@ mod test {
     #[test]
     fn fraction_int() {
         let f = FractionField::new(Z);
-        let b = f.neg(f.nth(3.into()));
-        let d = f.div(&f.add(&f.nth(100.into()), &b), &b);
+        let b = f.nth((-3).into());
+        let d = crate::arith!(f, &(&100 + &b) / &b);
         assert_eq!(d, f.to_element((-97).into(), 3.into(), false));
     }
 

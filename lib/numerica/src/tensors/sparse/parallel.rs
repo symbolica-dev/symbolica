@@ -957,7 +957,7 @@ mod tests {
 
     use super::{ParallelOptions, Provisional, RowOutcome};
     use crate::domains::{
-        Ring, RingOps, Set,
+        Ring, Set,
         finite_field::{FiniteFieldCore, Zp64},
     };
     use crate::tensors::sparse::{LuLMode, SparseRowReducer};
@@ -983,7 +983,7 @@ mod tests {
                     let other = &rows[rng.random_range(0..rows.len())];
                     let factor = field.to_element(rng.random_range(1..field.get_prime()));
                     for (v, &c) in other.0.iter().zip(&other.1) {
-                        dense[c as usize] = field.add(&dense[c as usize], &field.mul(&factor, v));
+                        crate::arith!(field, dense[c as usize] += &factor * v);
                         present[c as usize] = true;
                     }
                 }

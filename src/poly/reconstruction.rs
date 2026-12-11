@@ -223,7 +223,7 @@
 //!         self.buffer.push(field.add(&point[0], &point[1]));
 //!         // A singular system: no unknown has a value at this point.
 //!         let u0 = (!field.is_zero(&self.buffer[0])).then(|| field.inv(&self.buffer[0]))?;
-//!         Some(vec![Some(u0), Some(field.sub(&field.mul(&point[0], &u0), &point[1]))])
+//!         Some(vec![Some(u0), Some(arith!(field, point[0] * u0 - point[1]))])
 //!     }
 //! }
 //!
@@ -326,7 +326,7 @@
 //!         rows.clear();
 //!         rows.extend([field.add(&point[0], &self.a), field.add(&point[1], &self.b)]);
 //!         let (m00, m11) = (&rows[0], &rows[1]);
-//!         let det = field.sub(&field.mul(m00, m11), &field.one());
+//!         let det = arith!(field, m00 * m11 - 1);
 //!         let inverse = (!field.is_zero(&det)).then(|| field.inv(&det))?;
 //!         Some(vec![Some(field.mul(m11, &inverse)), Some(field.neg(&inverse))])
 //!     }
@@ -417,12 +417,12 @@
 //! // 1 / (x + y + 1), x^40 / (x + y + 1), whose degree exceeds the cap, and
 //! // y / (x + y + 1)^2, from one evaluation per point.
 //! let results = reconstructor.reconstruct_multiple(|field, p| {
-//!     let d = field.add(&field.add(&p[0], &p[1]), &field.one());
+//!     let d = arith!(field, p[0] + p[1] + 1);
 //!     let inverse = (!field.is_zero(&d)).then(|| field.inv(&d))?;
 //!     Some(vec![
 //!         Some(inverse),
-//!         Some(field.mul(&field.pow(&p[0], 40), &inverse)),
-//!         Some(field.mul(&p[1], &field.mul(&inverse, &inverse))),
+//!         Some(arith!(field, &p[0] ^ 40 * inverse)),
+//!         Some(arith!(field, p[1] * &inverse ^ 2)),
 //!     ])
 //! })?;
 //! let expected: RationalPolynomial<_, u16> =
@@ -453,8 +453,7 @@
 //!
 //! // 22/7 - 1/3, from a black box that computes it modulo any prime.
 //! let r = Rational::reconstruct(|field, _| {
-//!     let a = field.div(&field.to_element(22), &field.to_element(7));
-//!     Some(field.sub(&a, &field.inv(&field.to_element(3))))
+//!     Some(arith!(field, &22 / &7 - &1 / &3))
 //! })?;
 //! assert_eq!(r, (59, 21));
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -534,11 +533,7 @@
 //!
 //! let mut reconstructor = Rational::reconstructor().cores(4).max_primes(64);
 //! let numbers = reconstructor.reconstruct_multiple(|field, _| {
-//!     let half = field.inv(&field.to_element(2));
-//!     vec![
-//!         Some(field.inv(&field.to_element(3))),
-//!         Some(field.neg(&field.mul(&field.to_element(5), &half))),
-//!     ]
+//!     vec![Some(arith!(field, &1 / &3)), Some(arith!(field, -(&5 / &2)))]
 //! })?;
 //! assert_eq!(numbers[0], Ok((1, 3).into()));
 //! assert_eq!(numbers[1], Ok((-5, 2).into()));
@@ -548,7 +543,7 @@
 //! // 2^-100, from a black box that evaluates batches, here of one point.
 //! let r = Rational::reconstruct(BlackBox::batched(|batch| {
 //!     let field = batch.field();
-//!     let value = field.inv(&field.pow(&field.to_element(2), 100));
+//!     let value = arith!(field, &1 / &(&2 ^ 100));
 //!     batch.points().map(|_| Some(value)).collect::<Vec<_>>()
 //! }))?;
 //! assert_eq!(r, Rational::from((Integer::one(), Integer::from(2).pow(100))));
@@ -814,8 +809,8 @@
 //!     batch
 //!         .points()
 //!         .map(|p| {
-//!             let num = field.add(&field.mul(&p[0], &p[0]), &p[1]);
-//!             let den = field.add(&field.sub(&p[0], &field.mul(&field.to_element(3), &p[1])), &field.one());
+//!             let num = arith!(field, &p[0] ^ 2 + p[1]);
+//!             let den = arith!(field, p[0] - 3 * p[1] + 1);
 //!             (!field.is_zero(&den)).then(|| field.div(&num, &den))
 //!         })
 //!         .collect()
@@ -1013,11 +1008,9 @@
 //! let results = reconstructor.reconstruct_multiple(|field, p| {
 //!     let den = field.sub(&p[0], &p[1]);
 //!     let inverse = (!field.is_zero(&den)).then(|| field.inv(&den))?;
-//!     let half = field.inv(&field.to_element(2));
-//!     let big = field.pow(&field.to_element(10), 30);
 //!     Some(vec![
-//!         Some(field.mul(&field.add(&p[0], &p[1]), &half)),
-//!         Some(field.mul(&big, &inverse)),
+//!         Some(arith!(field, &(p[0] + p[1]) / &2)),
+//!         Some(arith!(field, &10 ^ 30 * inverse)),
 //!     ])
 //! })?;
 //! // The callback saw each result once, as the functions finished.
@@ -1113,7 +1106,7 @@
 //!         let values: Vec<Vec<Option<FiniteFieldElement<u64>>>> = batch
 //!             .points()
 //!             .map(|p| {
-//!                 let den = field.add(&field.mul(&p[0], &p[1]), c);
+//!                 let den = arith!(field, p[0] * p[1] + *c);
 //!                 vec![Some(field.add(&p[0], &p[1])), (!field.is_zero(&den)).then(|| field.inv(&den))]
 //!             })
 //!             .collect();
@@ -1203,8 +1196,8 @@
 //! // the integers: a rational function over Q.
 //! let r: RationalPolynomial<_, u16> = reconstructor.reconstruct(|field, p| {
 //!     let c = field.to_element(12345678901234567890);
-//!     let num = field.add(&field.pow(&p[0], 3), &field.mul(&c, &p[1]));
-//!     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
+//!     let num = arith!(field, &p[0] ^ 3 + c * p[1]);
+//!     let den = arith!(field, p[0] + p[1] + 1);
 //!     (!field.is_zero(&den)).then(|| field.div(&num, &den))
 //! })?;
 //! let expected: RationalPolynomial<_, u16> =
@@ -1248,15 +1241,14 @@
 //! let vars = symbol!("x", "y");
 //! // f = x^100 y / 7 + 3 y^50 + 1
 //! let p: MultivariatePolynomial<_, u16> = MultivariatePolynomial::reconstruct(&Q, vars, |field, p| {
-//!     let t = field.div(&field.mul(&field.pow(&p[0], 100), &p[1]), &field.to_element(7));
-//!     Some(field.add(&field.add(&t, &field.mul(&field.to_element(3), &field.pow(&p[1], 50))), &field.one()))
+//!     Some(arith!(field, &(&p[0] ^ 100 * p[1]) / &7 + 3 * &p[1] ^ 50 + 1))
 //! })?;
 //! assert_eq!(p, parse!("x^100*y/7+3*y^50+1").to_polynomial(&Q, vars));
 //!
 //! let field = Zp64::new(1_000_003);
 //! let f: FactorizedRationalPolynomial<Zp64, u16> = FactorizedRationalPolynomial::reconstruct(&field, vars, |field, p| {
 //!     // 1 / ((x + 1) (x + y))
-//!     let den = field.mul(&field.add(&p[0], &field.one()), &field.add(&p[0], &p[1]));
+//!     let den = arith!(field, (p[0] + 1) * (p[0] + p[1]));
 //!     (!field.is_zero(&den)).then(|| field.inv(&den))
 //! })?;
 //! assert_eq!(f.denominators.len(), 2);
@@ -1419,8 +1411,8 @@
 //! let log = Mutex::new(Vec::<u8>::new());
 //! // (x + 1) / (x y - 7), recorded line by line.
 //! let black_box = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
-//!     let den = field.sub(&field.mul(&p[0], &p[1]), &field.to_element(7));
-//!     let value = (!field.is_zero(&den)).then(|| field.div(&field.add(&p[0], &field.one()), &den));
+//!     let den = arith!(field, p[0] * p[1] - 7);
+//!     let value = (!field.is_zero(&den)).then(|| arith!(field, &(p[0] + 1) / &den));
 //!     let point: Vec<u64> = p.iter().map(|c| field.from_element(c)).collect();
 //!     let entry = (field.get_prime(), point, value.map(|v| field.from_element(&v)));
 //!     writeln!(log.lock().unwrap(), "{}", serde_json::to_string(&entry).unwrap()).unwrap();
@@ -1874,8 +1866,7 @@ pub trait ReconstructionOutput: Sized + sealed::Sealed {
 /// use symbolica::prelude::*;
 ///
 /// let r = Rational::reconstruct(|field, _| {
-///     let a = field.div(&field.to_element(22), &field.to_element(7));
-///     Some(field.sub(&a, &field.inv(&field.to_element(3))))
+///     Some(arith!(field, &22 / &7 - &1 / &3))
 /// })?;
 /// assert_eq!(r, (59, 21));
 /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -1893,7 +1884,7 @@ pub trait RationalReconstruction: ReconstructionOutput {
     ///
     /// let mut reconstructor = Rational::reconstructor().cores(4).max_primes(64);
     /// let r = reconstructor.reconstruct(|field, _| {
-    ///     Some(field.neg(&field.div(&field.to_element(3), &field.to_element(8))))
+    ///     Some(arith!(field, -(&3 / &8)))
     /// })?;
     /// assert_eq!(r, (-3, 8));
     /// // An image and a check.
@@ -1943,8 +1934,7 @@ pub trait RationalReconstruction: ReconstructionOutput {
     ///     if field.is_zero(&seven) {
     ///         return Ok(OracleValue::UnusablePrime);
     ///     }
-    ///     let big = field.pow(&field.to_element(10), 30);
-    ///     Ok::<_, String>(OracleValue::Value(field.neg(&field.div(&big, &seven))))
+    ///     Ok::<_, String>(OracleValue::Value(arith!(field, -(&(&10 ^ 30) / &seven))))
     /// });
     /// let expected = Rational::from((Integer::from(10).pow(30), Integer::from(-7)));
     /// assert_eq!(r, Ok(expected));
@@ -2160,7 +2150,7 @@ impl BlackBox {
     /// let vars = symbol!("x", "y");
     /// // x + y and 1 / (x y + 1) at one point.
     /// let values = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
-    ///     let den = field.add(&field.mul(&p[0], &p[1]), &field.one());
+    ///     let den = arith!(field, p[0] * p[1] + 1);
     ///     vec![Some(field.add(&p[0], &p[1])), (!field.is_zero(&den)).then(|| field.inv(&den))]
     /// };
     /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, vars);
@@ -2369,7 +2359,7 @@ where
     ///         self.buffer.clear();
     ///         self.buffer.push(field.add(x, &self.c));
     ///         let den = &self.buffer[0];
-    ///         (!field.is_zero(den)).then(|| field.mul(&self.c, &field.inv(den)))
+    ///         (!field.is_zero(den)).then(|| arith!(field, &self.c / den))
     ///     }
     /// }
     ///
@@ -3006,7 +2996,7 @@ impl ReplaySample {
 /// let x = symbol!("x");
 /// // f = 1 / (x^2 + 1)
 /// let oracle = |field: &Zp64, p: &[FiniteFieldElement<u64>]| {
-///     let den = field.add(&field.mul(&p[0], &p[0]), &field.one());
+///     let den = arith!(field, &p[0] ^ 2 + 1);
 ///     (!field.is_zero(&den)).then(|| field.inv(&den))
 /// };
 ///
@@ -3550,13 +3540,13 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// let vars = symbol!("x", "y");
     /// let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&Z, vars);
     /// let results = reconstructor.reconstruct_multiple(|field, p| {
-    ///     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
+    ///     let den = arith!(field, p[0] + p[1] + 1);
     ///     if field.is_zero(&den) {
     ///         return None;
     ///     }
     ///     let inverse = field.inv(&den);
     ///     // x / (x + y + 1) and y^2 / (3 (x + y + 1))
-    ///     let second = field.div(&field.mul(&p[1], &p[1]), &field.to_element(3));
+    ///     let second = arith!(field, &(&p[1] ^ 2) / &3);
     ///     Some(vec![
     ///         Some(field.mul(&p[0], &inverse)),
     ///         Some(field.mul(&second, &inverse)),
@@ -4054,10 +4044,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///         if seen.is_empty() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
     ///     });
     /// let results = reconstructor.reconstruct_multiple(|field, p| {
-    ///     let den = field.add(&field.add(&p[0], &p[1]), &field.one());
+    ///     let den = arith!(field, p[0] + p[1] + 1);
     ///     let inverse = (!field.is_zero(&den)).then(|| field.inv(&den))?;
-    ///     let big = field.pow(&field.to_element(10), 40);
-    ///     Some(vec![Some(inverse), Some(field.mul(&field.mul(&big, &p[0]), &inverse))])
+    ///     Some(vec![Some(inverse), Some(arith!(field, &10 ^ 40 * p[0] * inverse))])
     /// })?;
     /// let expected: RationalPolynomial<_, u16> =
     ///     parse!("1/(x+y+1)").to_rational_polynomial(&Q, &Z, vars);
@@ -4221,9 +4210,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///     if *calls > limit {
     ///         return Err(std::io::Error::other("crashed"));
     ///     }
-    ///     let den = field.add(&field.sub(&p[0], &p[1]), &field.one());
-    ///     let value = (!field.is_zero(&den))
-    ///         .then(|| field.div(&field.add(&field.mul(&p[0], &p[0]), &p[1]), &den));
+    ///     let den = arith!(field, p[0] - p[1] + 1);
+    ///     let value = (!field.is_zero(&den)).then(|| arith!(field, &(&p[0] ^ 2 + p[1]) / &den));
     ///     let point: Vec<u64> = p.iter().map(|c| field.from_element(c)).collect();
     ///     let residue = value.map(|v| field.from_element(&v));
     ///     log.lock().unwrap().push((field.get_prime(), point, residue));

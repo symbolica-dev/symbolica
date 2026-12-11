@@ -1,5 +1,6 @@
 use rand::Rng;
 
+use crate::arith;
 use crate::domains::finite_field::{FiniteFieldCore, PrimeIteratorU64, ToFiniteField, Zp};
 use crate::domains::integer::{Integer, IntegerRing, Z};
 use crate::domains::rational::{Q, Rational, RationalField};
@@ -67,12 +68,13 @@ impl<F: Ring> UnivariatePolynomial<F> {
             return Some(self.ring.pow(&other.get_constant(), self.degree() as u64));
         }
 
+        // Both products are parenthesized so that each is rounded separately in
+        // float fields (`add_mul_assign` is a fused multiply-add) and normalized
+        // separately in `AtomField`.
+        let (a, b) = (&self.coefficients, &other.coefficients);
         if other.degree() == 1 {
             if self.degree() == 1 {
-                return Some(self.ring.sub(
-                    &self.ring.mul(&self.coefficients[1], &other.coefficients[0]),
-                    &self.ring.mul(&self.coefficients[0], &other.coefficients[1]),
-                ));
+                return Some(arith!(self.ring, &a[1] * &b[0] - &a[0] * &b[1]));
             }
             return Some(self.resultant_with_linear_second(other));
         }
@@ -90,23 +92,10 @@ impl<F: Ring> UnivariatePolynomial<F> {
             //   = p^2 - q*r,
             // p = a2*b0 - a0*b2, q = a2*b1 - a1*b2,
             // r = a1*b0 - a0*b1.
-            let p = self.ring.sub(
-                &self.ring.mul(&self.coefficients[2], &other.coefficients[0]),
-                &self.ring.mul(&self.coefficients[0], &other.coefficients[2]),
-            );
-            let q = self.ring.sub(
-                &self.ring.mul(&self.coefficients[2], &other.coefficients[1]),
-                &self.ring.mul(&self.coefficients[1], &other.coefficients[2]),
-            );
-            let r = self.ring.sub(
-                &self.ring.mul(&self.coefficients[1], &other.coefficients[0]),
-                &self.ring.mul(&self.coefficients[0], &other.coefficients[1]),
-            );
-
-            return Some(
-                self.ring
-                    .sub(&self.ring.mul(&p, &p), &self.ring.mul(&q, &r)),
-            );
+            let p = arith!(self.ring, &a[2] * &b[0] - &a[0] * &b[2]);
+            let q = arith!(self.ring, &a[2] * &b[1] - &a[1] * &b[2]);
+            let r = arith!(self.ring, &a[1] * &b[0] - &a[0] * &b[1]);
+            return Some(arith!(self.ring, &p * &p - &q * &r));
         }
 
         None
@@ -122,9 +111,11 @@ impl<F: Ring> UnivariatePolynomial<F> {
         let mut result = self.lcoeff();
 
         for (degree, coefficient) in self.coefficients[..self.degree()].iter().enumerate().rev() {
-            result = self.ring.add(
-                &self.ring.mul(&result, &neg_b0),
-                &self.ring.mul(coefficient, &b1_power),
+            // The products are parenthesized as in `resultant_small`.
+            arith!(
+                self.ring,
+                result *= &neg_b0,
+                result += (coefficient * &b1_power)
             );
             if degree != 0 {
                 self.ring.mul_assign(&mut b1_power, b1);
@@ -1380,9 +1371,10 @@ mod linear_sign_tests {
     use std::sync::Arc;
 
     use crate::{
+        arith,
         atom::{Atom, AtomCore},
         domains::{
-            Field, Ring, RingOps,
+            Ring, RingOps,
             finite_field::{Z2, Zp},
             rational::{Q, Rational},
         },
@@ -1450,13 +1442,11 @@ mod linear_sign_tests {
                     .to_univariate_from_univariate(0)
             };
             let g = convert(Atom::num(3) * Atom::var(x) + Atom::one());
-            let root = field.div(&field.neg(&g.coefficients()[0]), &g.coefficients()[1]);
+            let (g0, g1) = (&g.coefficients()[0], &g.coefficients()[1]);
+            let root = arith!(field, &(-g0) / g1);
             for degree in 1..=5 {
                 let f = convert(Atom::var(x).pow(degree as u64) + Atom::num(2));
-                let reverse = field.mul(
-                    &field.pow(&g.coefficients()[1], degree as u64),
-                    &f.evaluate(&root),
-                );
+                let reverse = arith!(field, g1 ^ (degree as u64) * f.evaluate(&root));
                 let forward = if degree % 2 == 0 {
                     reverse
                 } else {

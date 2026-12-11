@@ -167,7 +167,7 @@ fn invalid_settings_are_rejected_before_the_oracle_is_called() {
 fn limits_end_the_search_with_typed_errors() {
     let field = field();
     let x = vars(&["x"]);
-    let polynomial = |f: &Zp64, p: &[Element]| Some(f.add(&f.pow(&p[0], 100), &f.one()));
+    let polynomial = |f: &Zp64, p: &[Element]| Some(arith!(f, &p[0] ^ 100 + 1));
     let (n, d) = (poly(&field, &x, "x^7+3*x+1"), poly(&field, &x, "x+7"));
     for method in METHODS {
         let settings = settings().method(method);
@@ -368,7 +368,7 @@ fn statistics_describe_the_last_call_also_after_an_error() {
     let calls = Calls::new();
     let x7 = |f: &Zp64, p: &[Element]| {
         count(&calls, 10_000);
-        Some(f.add(&f.pow(&p[0], 7), &f.one()))
+        Some(arith!(f, &p[0] ^ 7 + 1))
     };
     let result = reconstructor.reconstruct(x7);
     assert_eq!(result.unwrap_err(), ReconstructionError::DegreeLimit);

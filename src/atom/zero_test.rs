@@ -1,6 +1,7 @@
 //! Test whether expressions are identically zero.
 
 use crate::{
+    arith,
     atom::{Atom, AtomCore, AtomOrView, AtomView, FunctionBuilder, Symbol},
     coefficient::{CoefficientView, ConvertToRing},
     domains::{
@@ -761,8 +762,8 @@ impl AtomView<'_> {
             b: Complex<FiniteFieldElement<u64>>,
         ) -> Complex<FiniteFieldElement<u64>> {
             Complex::new(
-                q.sub(&q.mul(&a.re, &b.re), &q.mul(&a.im, &b.im)),
-                q.add(&q.mul(&a.re, &b.im), &q.mul(&a.im, &b.re)),
+                arith!(q, &a.re * &b.re - &a.im * &b.im),
+                arith!(q, &a.re * &b.im + &a.im * &b.re),
             )
         }
 
@@ -816,13 +817,16 @@ impl AtomView<'_> {
                     Integer::try_from(exponent).map_err(|_| PolyError::NonRationalArgument)?;
                 let mut value = base.sample_rational_exponent(samples, field, q)?;
                 if exponent.is_negative() {
-                    let norm = q.add(&q.mul(&value.re, &value.re), &q.mul(&value.im, &value.im));
+                    let norm = arith!(q, &value.re * &value.re + &value.im * &value.im);
                     if q.is_zero(&norm) {
                         return Err(PolyError::NonInvertibleExponentDenominator {
                             subgroup_order: q.get_prime(),
                         });
                     }
-                    value = Complex::new(q.div(&value.re, &norm), q.neg(&q.div(&value.im, &norm)));
+                    value = Complex::new(
+                        arith!(q, &value.re / &norm),
+                        arith!(q, -(&value.im / &norm)),
+                    );
                 }
                 let mut result = Complex::new(q.one(), q.zero());
                 let mut power = exponent.abs();
@@ -975,7 +979,7 @@ impl AtomView<'_> {
                         let im = field.div(&numi, &deni);
 
                         let i = sample_imaginary_unit(samples, field)?;
-                        res = field.add(&res, &field.mul(&im, &i));
+                        arith!(field, res += &im * &i);
                     }
 
                     Ok(res)
@@ -1004,7 +1008,7 @@ impl AtomView<'_> {
                         let im = field.div(&numi, &deni);
 
                         let i = sample_imaginary_unit(samples, field)?;
-                        res = field.add(&res, &field.mul(&im, &i));
+                        arith!(field, res += &im * &i);
                     }
 
                     Ok(res)
@@ -2513,10 +2517,9 @@ mod tests {
             ("1/10^100+1i/10^100", 9, 9),
             ("10^100", 3, 0),
         ] {
-            let expected = field.add(
-                &field.element_from_integer(re.into()),
-                &field.mul(&field.element_from_integer(im.into()), &i),
-            );
+            let mut re = field.element_from_integer(re.into());
+            let im = field.element_from_integer(im.into());
+            let expected = arith!(field, re += &im * &i, re);
             assert_eq!(
                 crate::parse!(expr)
                     .as_view()
@@ -2626,12 +2629,12 @@ mod tests {
             assert_eq!(field.pow(&sample("exp(x/2)"), 2), x);
             assert_eq!(field.pow(&sample("exp(x/3)"), 3), x);
             let large = sample("exp(18446744073709551616*x)");
-            assert_eq!(large, field.mul(&field.pow(&x, u64::MAX), &x));
+            assert_eq!(large, arith!(field, &(&x ^ (u64::MAX)) * &x));
 
             let e = sample("exp(1)");
-            assert_eq!(sample("exp(x+2)"), field.mul(&x, &field.pow(&e, 2)));
+            assert_eq!(sample("exp(x+2)"), arith!(field, &x * &(&e ^ 2)));
             assert_eq!(field.pow(&sample("exp(1/2)"), 2), e);
-            assert_eq!(sample("exp(-2)"), field.inv(&field.pow(&e, 2)));
+            assert_eq!(sample("exp(-2)"), arith!(field, &1 / &(&e ^ 2)));
             assert_eq!(
                 sample("exp((x+y)^2+1/2)"),
                 sample("exp(x^2)*exp(2*x*y)*exp(y^2)*exp(1/2)"),
@@ -2639,10 +2642,7 @@ mod tests {
 
             let ix = sample("exp(1i*x)");
             assert_eq!(field.pow(&sample("exp(1i*x/2)"), 2), ix);
-            assert_eq!(
-                sample("exp((2+3i)*x)"),
-                field.mul(&field.pow(&x, 2), &field.pow(&ix, 3)),
-            );
+            assert_eq!(sample("exp((2+3i)*x)"), arith!(field, &x ^ 2 * &ix ^ 3));
             assert_eq!(
                 sample("exp((1/10^100+1i/10^100)*x)"),
                 sample("exp(x/10^100)*exp(1i*x/10^100)"),
@@ -3308,7 +3308,7 @@ mod tests {
                 let mut denominator = field.one();
                 for (value, power) in values.iter().zip([32, 16, 8, 8]) {
                     field.mul_assign(&mut perturbation, &field.pow(value, power));
-                    field.add_assign(&mut denominator, &field.mul(value, value));
+                    arith!(field, denominator += value * value);
                 }
                 denominator = field.pow(&denominator, 4);
                 assert!(!field.is_zero(&denominator));

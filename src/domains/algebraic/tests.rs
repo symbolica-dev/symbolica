@@ -48,7 +48,7 @@ fn check_galois_extension_embedding<U: FiniteFieldWorkspace>(
         elements = elements
             .iter()
             .flat_map(|e| (0..p).map(move |c| (e.clone(), c)))
-            .map(|(e, c)| field.add(&e, &field.mul(&power, &field.nth(c.into()))))
+            .map(|(mut e, c)| arith!(field, e += &power * &field.nth(c.into()), e))
             .collect();
     }
     assert_eq!(elements.len(), (p as usize).pow(k as u32));
@@ -68,7 +68,7 @@ fn check_galois_extension_embedding<U: FiniteFieldWorkspace>(
     let q = p.pow(k as u32);
     let mut x = larger.one();
     for _ in 0..50 {
-        x = larger.add(&larger.mul(&x, &larger.generator()), &larger.one());
+        arith!(larger, x *= larger.generator(), x += 1);
         let fixed = larger.pow(&x, q) == x;
         assert_eq!(field.try_downgrade_element(&x, &embedding).is_some(), fixed);
     }
@@ -192,10 +192,7 @@ fn to_alg() {
     let imaginary_unit = ext.imaginary_unit().unwrap();
     assert_eq!(
         b.as_view().to_algebraic(&ext).unwrap(),
-        ext.add(
-            &ext.nth(2.into()),
-            &ext.mul(&ext.nth(3.into()), &imaginary_unit)
-        )
+        arith!(ext, 2 + &3 * &imaginary_unit)
     );
 }
 
@@ -925,10 +922,7 @@ fn extension_sampling_preserves_explicit_coefficient_ranges() {
             &mut rng,
             &AlgebraicSamplingPolicy::new(Integer::from(2)..=Integer::from(2)),
         ),
-        rational.mul(
-            &rational.nth(2.into()),
-            &rational.add(&rational.one(), &rational.generator())
-        ),
+        arith!(rational, 2 * (1 + rational.generator())),
     );
 }
 
@@ -938,24 +932,13 @@ fn extension_sampling_degree_bounds() {
     let field = AlgebraicExtension::galois_field(Z2, 3, PolyVariable::Temporary(0));
     let quotient = AlgebraicQuotient::new(field.poly().clone());
     let mut rng = StdRng::seed_from_u64(44);
+    let g = field.generator();
 
     for (bound, expected) in [
         (Some(0), field.one()),
-        (Some(1), field.add(&field.one(), &field.generator())),
-        (
-            Some(usize::MAX),
-            field.add(
-                &field.add(&field.one(), &field.generator()),
-                &field.pow(&field.generator(), 2),
-            ),
-        ),
-        (
-            None,
-            field.add(
-                &field.add(&field.one(), &field.generator()),
-                &field.pow(&field.generator(), 2),
-            ),
-        ),
+        (Some(1), arith!(field, &1 + &g)),
+        (Some(usize::MAX), arith!(field, 1 ++ g.clone() ++ &g ^ 2)),
+        (None, arith!(field, 1 ++ g.clone() ++ &g ^ 2)),
     ] {
         let policy = AlgebraicSamplingPolicy {
             max_degree: bound,

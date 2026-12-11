@@ -15,6 +15,7 @@ use std::{
 use rand::Rng;
 
 use crate::{
+    arith,
     domains::{RingOps, Set},
     kernels::RingKernels,
     printer::{PrintOptions, PrintState},
@@ -1293,12 +1294,14 @@ impl Integer {
         let x_plus_z = field.add(&p.x, &p.z);
         let x_minus_z = field.sub(&p.x, &p.z);
         let u = field.mul(&x_plus_z, &x_plus_z);
-        let v = field.mul(&x_minus_z, &x_minus_z);
+        let mut v = field.mul(&x_minus_z, &x_minus_z);
         let diff = field.sub(&u, &v);
 
+        let x = field.mul(&u, &v);
+        arith!(field, v += a24 * &diff);
         EcmMontgomeryPoint {
-            x: field.mul(&u, &v),
-            z: field.mul(&diff, &field.add(&v, &field.mul(a24, &diff))),
+            x,
+            z: arith!(field, diff * v),
         }
     }
 
@@ -1308,14 +1311,14 @@ impl Integer {
         diff: &EcmMontgomeryPoint,
         field: &FiniteField<MultiPrecisionInteger>,
     ) -> EcmMontgomeryPoint {
-        let u = field.mul(&field.sub(&p.x, &p.z), &field.add(&q.x, &q.z));
-        let v = field.mul(&field.add(&p.x, &p.z), &field.sub(&q.x, &q.z));
+        let u = arith!(field, (&p.x - &p.z) * (&q.x + &q.z));
+        let v = arith!(field, (&p.x + &p.z) * (&q.x - &q.z));
         let add = field.add(&u, &v);
         let sub = field.sub(&u, &v);
 
         EcmMontgomeryPoint {
-            x: field.mul(&diff.z, &field.mul(&add, &add)),
-            z: field.mul(&diff.x, &field.mul(&sub, &sub)),
+            x: arith!(field, &diff.z * &(&add * &add)),
+            z: arith!(field, &diff.x * &(&sub * &sub)),
         }
     }
 
@@ -1403,16 +1406,11 @@ impl Integer {
                     let delta = prime.abs_diff(center) >> 1;
                     if delta < d {
                         let delta = delta as usize;
-                        let f = field.add(
-                            &field.sub(
-                                &field.mul(
-                                    &field.sub(&giant.x, &baby[delta].x),
-                                    &field.add(&giant.z, &baby[delta].z),
-                                ),
-                                &alpha,
-                            ),
-                            &beta[delta],
+                        let mut f = arith!(
+                            field,
+                            (&giant.x - &baby[delta].x) * (&giant.z + &baby[delta].z)
                         );
+                        arith!(field, f -= &alpha, f += &beta[delta]);
                         field.mul_assign(&mut product, &f);
                     }
                 }
@@ -1430,16 +1428,11 @@ impl Integer {
                         let delta = prime.abs_diff(center) >> 1;
                         if delta < d {
                             let delta = delta as usize;
-                            let f = field.add(
-                                &field.sub(
-                                    &field.mul(
-                                        &field.sub(&giant.x, &baby[delta].x),
-                                        &field.add(&giant.z, &baby[delta].z),
-                                    ),
-                                    &alpha,
-                                ),
-                                &beta[delta],
+                            let mut f = arith!(
+                                field,
+                                (&giant.x - &baby[delta].x) * (&giant.z + &baby[delta].z)
                             );
+                            arith!(field, f -= &alpha, f += &beta[delta]);
                             let g = field.to_integer(&f).gcd(n);
                             if g > 1 && g < *n {
                                 return Some(g);
@@ -1479,26 +1472,17 @@ impl Integer {
         Integer,
     > {
         let sigma = field.to_element(sigma.to_multi_prec());
-        let u = field.sub(
-            &field.mul(&sigma, &sigma),
-            &field.to_element(MultiPrecisionInteger::from(5)),
-        );
-        let v = field.mul(&field.to_element(MultiPrecisionInteger::from(4)), &sigma);
-        let u3 = field.mul(&u, &field.mul(&u, &u));
-        let v3 = field.mul(&v, &field.mul(&v, &v));
+        let u = arith!(field, &sigma * &sigma - 5);
+        let v = arith!(field, &4 * &sigma);
+        let u3 = arith!(field, &(&u * &u) * &u);
+        let v3 = arith!(field, &(&v * &v) * &v);
 
         let v_minus_u = field.sub(&v, &u);
-        let numerator = field.mul(
-            &field.mul(&v_minus_u, &field.mul(&v_minus_u, &v_minus_u)),
-            &field.add(
-                &field.mul(&field.to_element(MultiPrecisionInteger::from(3)), &u),
-                &v,
-            ),
+        let numerator = arith!(
+            field,
+            (&(&v_minus_u * &v_minus_u) * &v_minus_u) * (&(&3 * &u) + &v)
         );
-        let denominator = field.mul(
-            &field.to_element(MultiPrecisionInteger::from(16)),
-            &field.mul(&u3, &v),
-        );
+        let denominator = arith!(field, &(&16 * &u3) * &v);
         let g = field.to_integer(&denominator).gcd(n);
         if g > 1 {
             return Err(g);

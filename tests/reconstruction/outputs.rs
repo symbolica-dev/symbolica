@@ -439,7 +439,7 @@ fn narrow_exponent_types_cap_the_degree_bound() {
     let (narrow, _) =
         reconstruct_as::<RationalPolynomial<Zp64, u8>>(&field, &x, ratio(&n, &d), &settings());
     assert!(same_terms(&narrow.numerator, &n) && same_terms(&narrow.denominator, &d));
-    let x300 = |f: &Zp64, p: &[Element]| Some(f.add(&f.pow(&p[0], 300), &f.one()));
+    let x300 = |f: &Zp64, p: &[Element]| Some(arith!(f, &p[0] ^ 300 + 1));
     // `u16` holds degree 300, `u8` does not.
     reconstruct(&field, &x, x300, &settings());
     let (result, stats) =

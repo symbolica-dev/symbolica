@@ -28,6 +28,7 @@
 //! as without it.
 use super::*;
 use crate::{
+    arith,
     domains::{Field, Ring, RingOps},
     kernels::{DensePolynomialMulRequest, GeometricSequenceStepRequest},
     poly::univariate::DenseFiniteFieldRootContext,
@@ -441,7 +442,7 @@ pub(super) fn recover(
                 let c = if unit {
                     w
                 } else {
-                    f.mul(&w, &f.pow(&scale, u64::from(e)))
+                    arith!(f, w * &scale ^ (u64::from(e)))
                 };
                 (e, c)
             })
@@ -545,7 +546,7 @@ impl LineRace {
             if !run.bm.ready(self.checks) {
                 continue;
             }
-            let x0 = f.mul(&self.start, &f.pow(&self.ratio.ratio, run.first));
+            let x0 = arith!(f, &self.start * &(&self.ratio.ratio ^ (run.first)));
             let terms = recover(template, &run.bm, &mut self.ratio, &x0, self.bound)
                 .filter(|terms| self.agrees_with_known(f, terms, reciprocal));
             match terms {
@@ -561,8 +562,8 @@ impl LineRace {
         let Some((t, y)) = &self.known else {
             return true;
         };
-        let h = terms.iter().fold(f.zero(), |s, (e, c)| {
-            f.add(&s, &f.mul(c, &f.pow(t, u64::from(*e))))
+        let h = terms.iter().fold(f.zero(), |mut s, (e, c)| {
+            arith!(f, s += c * &(t ^ (u64::from(*e))), s)
         });
         if reciprocal {
             f.is_one(&f.mul(&h, y))
@@ -593,10 +594,7 @@ mod tests {
             (1..40u64)
                 .map(|j| {
                     let x = f.pow(&a, j);
-                    f.add(
-                        &f.mul(&f.to_element(3), &f.pow(&x, 2)),
-                        &f.mul(&f.to_element(5), &f.pow(&x, 17)),
-                    )
+                    arith!(f, 3 * &x ^ 2 + 5 * &x ^ 17)
                 })
                 .collect(),
             // pseudo-random
@@ -628,8 +626,8 @@ mod tests {
         let x0 = f.to_element(31415926);
         let terms = [(0u16, 7u64), (5, 11), (999, 13)];
         let h = |x: &Element| {
-            terms.iter().fold(f.zero(), |s, (e, c)| {
-                f.add(&s, &f.mul(&f.to_element(*c), &f.pow(x, u64::from(*e))))
+            terms.iter().fold(f.zero(), |mut s, (e, c)| {
+                arith!(f, s += f.to_element(*c) * x ^ (u64::from(*e)), s)
             })
         };
         let mut bm = OnlineBm::new(&f);

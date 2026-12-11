@@ -4,10 +4,7 @@ use symbolica::prelude::*;
 /// An arbitrarily complicated black-box function.
 fn black_box(field: &Zp64, eval: &[FiniteFieldElement<u64>]) -> FiniteFieldElement<u64> {
     // eval -(x^2+y/3)
-    field.neg(&field.add(
-        &field.mul(&eval[0], &eval[0]),
-        &field.div(&eval[1], &field.to_element(3)),
-    ))
+    arith!(field, -(&eval[0] ^ 2 + &eval[1] / &3))
 }
 
 fn main() {

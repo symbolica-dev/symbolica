@@ -13,6 +13,7 @@ use std::{
 use rand::Rng;
 
 use crate::{
+    arith,
     atom::{Atom, AtomCore, AtomView},
     coefficient::ConvertToRing,
     combinatorics::CombinationIterator,
@@ -1207,9 +1208,10 @@ impl AlgebraicContext {
 
         let mut result = field.zero();
         for coefficient in coefficients.into_iter().rev() {
-            result = field.add(
-                &field.mul(&result, old_generator),
-                &field.constant(coefficient),
+            arith!(
+                field,
+                result *= old_generator,
+                result += field.constant(coefficient)
             );
         }
         result
@@ -1695,7 +1697,7 @@ impl AtomView<'_> {
                             continue;
                         }
 
-                        let root = ring.neg(&ring.div(&factor.get_constant(), &factor.lcoeff()));
+                        let root = arith!(ring, -(&factor.get_constant() / &factor.lcoeff()));
                         if ring.is_positive_real(&root)? {
                             if selected_root.is_some() {
                                 return Err(format!(
@@ -1869,7 +1871,7 @@ impl AtomView<'_> {
                                 continue;
                             }
 
-                            let candidate = c.neg(&c.div(&factor.get_constant(), &factor.lcoeff()));
+                            let candidate = arith!(c, -(&factor.get_constant() / &factor.lcoeff()));
                             if c.is_positive_real(&candidate).ok()? {
                                 contained_root = true;
                                 break;
@@ -3093,19 +3095,18 @@ impl<R: Field + PolynomialGCD<u16>> AlgebraicExtension<R> {
             };
             let constant = to_field_element(constant);
             let linear = to_field_element(linear);
-            field.neg(&field.div(&constant, &linear))
+            arith!(field, -(&constant / &linear))
         } else {
             let mut shifted = g.to_number_field(&field);
             let mut old_minimal_polynomial = self.poly.to_number_field(&field);
 
             shifted.unify_variables(&mut old_minimal_polynomial);
             let gcd = shifted.univariate_gcd(&old_minimal_polynomial);
-            field.neg(&field.div(&gcd.get_constant(), &gcd.lcoeff()))
+            arith!(field, -(&gcd.get_constant() / &gcd.lcoeff()))
         };
-        let primitive_generator = field.generator();
-        let mut new_generator = field.sub(
-            &primitive_generator,
-            &field.mul(&old_generator, &field.nth(s.into())),
+        let mut new_generator = arith!(
+            field,
+            field.generator() - &old_generator * &field.nth(s.into())
         );
 
         if let Some(variable) = &new_symbol {
@@ -3448,7 +3449,7 @@ impl AlgebraicExtension<Q> {
                 continue;
             }
 
-            let candidate = self.neg(&self.div(&factor.get_constant(), &factor.lcoeff()));
+            let candidate = arith!(self, -(&factor.get_constant() / &factor.lcoeff()));
             if self.root_index_of_element(&candidate, polynomial)? == embedding {
                 if selected.is_some() {
                     return Err(format!(
@@ -3505,7 +3506,7 @@ impl AlgebraicExtension<Q> {
         if self.poly.degree(0) == 1 {
             let extension =
                 AlgebraicExtension::from_polynomial_with_embedding(polynomial.clone(), embedding);
-            let old_value = Q.neg(&Q.div(&self.poly.get_constant(), &self.poly.lcoeff()));
+            let old_value = arith!(Q, -(&self.poly.get_constant() / &self.poly.lcoeff()));
             let old_generator = extension.constant(old_value);
             let new_generator = extension.generator();
             return Some((extension, old_generator, new_generator));
@@ -3595,22 +3596,22 @@ impl AlgebraicExtension<Q> {
         let old_power_exponent = (old_exponent - 1) / old_degree;
         let new_power_exponent = (new_exponent - 1) / new_degree;
 
-        let primitive_power = Q.mul(
-            &Q.pow(&old_power, new_degree as u64),
-            &Q.pow(&new_power, old_degree as u64),
+        let primitive_power = arith!(
+            Q,
+            &old_power ^ (new_degree as u64) * &new_power ^ (old_degree as u64)
         );
         let variable = self.fresh_variable();
         let prototype = MultivariatePolynomial::new(&Q, Some(2), Arc::new(vec![variable.clone()]));
         let primitive_polynomial = prototype.monomial(Q.one(), vec![extension_exponent])
             - prototype.constant(primitive_power);
 
-        let old_denominator = Q.mul(
-            &Q.pow(&old_power, old_power_exponent as u64),
-            &Q.pow(&new_power, old_inverse as u64),
+        let old_denominator = arith!(
+            Q,
+            &old_power ^ (old_power_exponent as u64) * &new_power ^ (old_inverse as u64)
         );
-        let new_denominator = Q.mul(
-            &Q.pow(&old_power, new_inverse as u64),
-            &Q.pow(&new_power, new_power_exponent as u64),
+        let new_denominator = arith!(
+            Q,
+            &old_power ^ (new_inverse as u64) * &new_power ^ (new_power_exponent as u64)
         );
 
         let mut extension = AlgebraicExtension::new(primitive_polynomial);
@@ -3644,10 +3645,10 @@ impl AlgebraicExtension<Q> {
         {
             return None;
         }
-        let power = Q.neg(&Q.div(
-            &polynomial.coefficients()[0],
-            &polynomial.coefficients()[degree],
-        ));
+        let power = arith!(
+            Q,
+            -(&polynomial.coefficients()[0] / &polynomial.coefficients()[degree])
+        );
         (!Q.is_zero(&power)).then_some((degree, power))
     }
 
@@ -3927,7 +3928,7 @@ impl AlgebraicExtension<Q> {
             }
 
             let extension = AlgebraicExtension::new(rational_polynomial);
-            let old_value = Q.neg(&Q.div(&self.poly.get_constant(), &self.poly.lcoeff()));
+            let old_value = arith!(Q, -(&self.poly.get_constant() / &self.poly.lcoeff()));
             let old_generator = extension.constant(old_value);
             let new_generator = extension.generator();
             let new_generator_minimal_poly = extension.poly.as_ref().clone();
@@ -4290,8 +4291,10 @@ impl Root<RationalPolynomialField<IntegerRing, u16>> {
         let field = &polynomial.ring;
 
         if polynomial.degree() == 1 {
-            let value =
-                field.neg(field.div(&polynomial.coefficients[0], &polynomial.coefficients[1]));
+            let value = arith!(
+                field,
+                -(&polynomial.coefficients[0] / &polynomial.coefficients[1])
+            );
             return Some(value.to_expression());
         }
 
@@ -4320,11 +4323,9 @@ impl Root<RationalPolynomialField<IntegerRing, u16>> {
             let linear_expression = linear.to_expression();
             if linear_expression.is_real().is_true() {
                 let constant = field.div(c, a);
-                let discriminant = field
-                    .sub(
-                        &field.mul(&linear, &linear),
-                        &field.mul(&field.nth(Integer::from(4)), &constant),
-                    )
+                // `(linear * linear)` is computed first, so that the sum does
+                // not start from a zero rational function.
+                let discriminant = arith!(field, &linear * &linear - &4 * &constant)
                     .to_expression()
                     .sqrt();
                 let numerator = if self.index == 0 {
@@ -4515,8 +4516,7 @@ impl Root<AlgebraicExtension<Q>> {
 
             let degree = factor.degree(0) as usize;
             if degree == 1 {
-                let value =
-                    base_field.neg(&base_field.div(&factor.get_constant(), &factor.lcoeff()));
+                let value = arith!(base_field, -(&factor.get_constant() / &factor.lcoeff()));
                 candidates.push(RootCandidate::from_element(
                     &base_field,
                     &value,

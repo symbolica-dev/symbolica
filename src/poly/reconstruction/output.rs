@@ -772,8 +772,7 @@ impl Reconstructor<Rational> {
     /// let r = reconstructor.reconstruct(
     ///     BlackBox::with_state(|field: &Zp64| Some(field.inv(&field.to_element(3)))).points(
     ///         |third, field, p| {
-    ///             let x2 = field.mul(&p[0], &p[0]);
-    ///             Some(field.neg(&field.add(&x2, &field.mul(&p[1], third))))
+    ///             Some(arith!(field, -(&p[0]^2 + &p[1] * third)))
     ///         },
     ///     ),
     /// )?;

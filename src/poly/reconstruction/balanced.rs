@@ -23,7 +23,10 @@ use super::{
     keys::Role,
     univariate::along,
 };
-use crate::domains::{Field, Ring, RingOps};
+use crate::{
+    arith,
+    domains::{Field, Ring},
+};
 use std::{collections::HashSet, ops::RangeInclusive};
 
 /// The dense-denominator handoff to Cuyt–Lee needs at least this many
@@ -522,7 +525,7 @@ pub(super) fn monomial_nodes(p: &Polynomial, anchors: &[Element], end: usize) ->
     p.into_iter()
         .map(|m| {
             (0..end).fold(f.one(), |r, j| {
-                f.mul(&r, &f.pow(&anchors[j], m.exponents[j] as u64))
+                arith!(f, r * &anchors[j] ^ (m.exponents[j] as u64))
             })
         })
         .collect()

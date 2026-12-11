@@ -12,7 +12,7 @@ use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 use tracing::debug;
 
 use crate::{
-    GLOBAL_SETTINGS,
+    GLOBAL_SETTINGS, arith,
     combinatorics::CombinationIterator,
     domains::{
         EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, Set,
@@ -1963,8 +1963,7 @@ impl EarlyFactorModularProbeContext {
         }
         let four = self.field.to_element(4);
         for (coefficient, product_coefficient) in discriminant.iter_mut().zip(product) {
-            let product_coefficient = self.field.mul(&product_coefficient, &four);
-            self.field.sub_assign(coefficient, &product_coefficient);
+            arith!(self.field, *coefficient -= &product_coefficient * &four);
         }
         let modular_image = EarlyFactorModularImage {
             quadratic_variable,
@@ -2008,9 +2007,10 @@ impl EarlyFactorModularProbeContext {
                 if self.field.is_zero(right_coefficient) {
                     continue;
                 }
-                let term = self.field.mul(left_coefficient, right_coefficient);
-                self.field
-                    .add_assign(&mut product[left_degree + right_degree], &term);
+                arith!(
+                    self.field,
+                    product[left_degree + right_degree] += left_coefficient * right_coefficient
+                );
             }
         }
         self.trim(&mut product);
@@ -2042,9 +2042,7 @@ impl EarlyFactorModularProbeContext {
 
         let mut root = vec![self.field.zero(); root_degree + 1];
         root[root_degree] = leading_root;
-        let denominator = self
-            .field
-            .mul(&self.field.to_element(2), &root[root_degree]);
+        let denominator = arith!(self.field, &2 * &root[root_degree]);
         for root_index in (0..root_degree).rev() {
             let coefficient_degree = root_degree + root_index;
             let mut residual = polynomial[coefficient_degree];
@@ -2053,8 +2051,10 @@ impl EarlyFactorModularProbeContext {
                 if right_index <= root_index || right_index > root_degree {
                     continue;
                 }
-                let product = self.field.mul(&root[left_index], &root[right_index]);
-                self.field.sub_assign(&mut residual, &product);
+                arith!(
+                    self.field,
+                    residual -= &root[left_index] * &root[right_index]
+                );
             }
             root[root_index] = self.field.div(&residual, &denominator);
         }
@@ -2073,9 +2073,10 @@ impl EarlyFactorModularProbeContext {
             let shift = dividend.len() - divisor.len();
             let quotient = self.field.mul(dividend.last().unwrap(), &inverse_leading);
             for (degree, coefficient) in divisor.iter().enumerate() {
-                let product = self.field.mul(&quotient, coefficient);
-                self.field
-                    .sub_assign(&mut dividend[shift + degree], &product);
+                arith!(
+                    self.field,
+                    dividend[shift + degree] -= &quotient * coefficient
+                );
             }
             self.trim(&mut dividend);
         }
@@ -13228,7 +13229,7 @@ mod test {
         GLOBAL_SETTINGS,
         atom::AtomCore,
         domains::{
-            Field, InternalOrdering, Ring, RingOps,
+            InternalOrdering, Ring, RingOps,
             algebraic::{AlgebraicExtension, GaloisField},
             finite_field::{
                 FiniteField, FiniteFieldCore, FiniteFieldElement, PrimeIteratorU64, ToFiniteField,
@@ -18077,11 +18078,8 @@ mod test {
             AlgebraicExtension::galois_field(Z2, 5, crate::poly::PolyVariable::Temporary(0));
         assert_eq!(field.poly().exponents, [0, 2, 5]);
         let alpha = field.generator();
-        let sample_y = field.add(
-            &field.one(),
-            &field.add(&field.pow(&alpha, 2), &field.pow(&alpha, 4)),
-        );
-        let sample_z = field.add(&alpha, &field.pow(&alpha, 3));
+        let sample_y = crate::arith!(field, 1 ++ &alpha ^ 2 ++ &alpha ^ 4);
+        let sample_z = crate::arith!(field, &alpha + &(&alpha ^ 3));
         let variables = Some(Arc::new(
             ["x", "y", "z"].map(|name| symbol!(name).into()).to_vec(),
         ));
@@ -18139,8 +18137,8 @@ mod test {
             &x - &x.constant(conjugate.clone()),
         ];
         let second_orbit = [
-            &x - &x.constant(field.add(&alpha, &field.one())),
-            &x - &x.constant(field.add(&conjugate, &field.one())),
+            &x - &x.constant(crate::arith!(field, &alpha + &1)),
+            &x - &x.constant(crate::arith!(field, &conjugate + &1)),
         ];
         let expected_orbits = [&first_orbit, &second_orbit].map(|orbit| {
             let product = &orbit[0] * &orbit[1];
@@ -18173,7 +18171,7 @@ mod test {
         let last = upgraded.last_mut().unwrap();
         *last = last
             .clone()
-            .mul_coeff(field.mul(&field.inv(&alpha), &field.constant(scalar)));
+            .mul_coeff(crate::arith!(field, &field.constant(scalar) / &alpha));
         let actual = product
             .try_recombine_galois_factors(upgraded, &base.embedding_into(&field))
             .unwrap();
