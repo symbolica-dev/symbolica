@@ -253,3 +253,22 @@ mod polynomial_fixtures {
         bencher.bench_local(|| input.resultant_or_discriminant());
     }
 }
+
+/// Dense random prefixes usually take one Euclidean step per degree.
+#[divan::bench(args = [64, 256, 1024], sample_count = 31)]
+fn mqrr_zp64(bencher: divan::Bencher, order: usize) {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    use symbolica::prelude::{FiniteFieldCore, PolyVariable, UnivariatePolynomial};
+
+    let modulus = 18_446_744_073_709_551_557;
+    let field = Zp64::new(modulus);
+    let mut rng = StdRng::seed_from_u64(1328);
+    let prefix = UnivariatePolynomial::from_coefficients(
+        &field,
+        (0..order)
+            .map(|_| field.to_element(rng.random_range(0..modulus)))
+            .collect(),
+        PolyVariable::Temporary(0).into(),
+    );
+    bencher.bench(|| prefix.rational_reconstruct_mod_pow(order).unwrap());
+}

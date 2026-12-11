@@ -6148,7 +6148,9 @@ where
                     .map(|(x, _)| x)
                     .collect();
 
-                let mut g_lcoeff = Self::lcoeff_reconstruct(&y_polys, d, lc_d);
+                let Some(mut g_lcoeff) = Self::lcoeff_reconstruct(&y_polys, d, lc_d) else {
+                    continue;
+                };
                 g = (&g * &g_lcoeff)
                     .mod_var(interpolation_var, E::from_u32(d + 1))
                     .make_monic();
@@ -6188,16 +6190,16 @@ where
 
     /// Reconstruct the leading coefficient using a Pade approximation with numerator degree `deg_n` and
     /// denominator degree `deg_d`. The resulting denominator should be a factor of the leading coefficient.
-    fn lcoeff_reconstruct(coeffs: &[Self], deg_n: u32, deg_d: u32) -> Self {
+    fn lcoeff_reconstruct(coeffs: &[Self], deg_n: u32, deg_d: u32) -> Option<Self> {
         let mut lcoeff = coeffs[0].constant(coeffs[0].ring().one());
         for x in coeffs {
-            let d = x.rational_approximant_univariate(deg_n, deg_d).unwrap().1;
+            let d = x.rational_approximant_univariate(deg_n, deg_d)?.1;
             if !d.is_one() {
                 let g = d.gcd(&lcoeff);
                 lcoeff = lcoeff * &(d / &g);
             }
         }
-        lcoeff
+        Some(lcoeff)
     }
 
     /// Sort the bivariate factors based on their univariate image so that they are

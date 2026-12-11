@@ -22,7 +22,7 @@ use crate::{
     atom::{Atom, AtomCore, AtomView, FunctionBuilder, Symbol},
     coefficient::CoefficientView,
     domains::{
-        EuclideanDomain, InternalOrdering, Ring, SelfRing,
+        EuclideanDomain, Field, InternalOrdering, Ring, SelfRing,
         atom::AtomField,
         integer::Integer,
         rational::{Q, Rational},
@@ -30,7 +30,10 @@ use crate::{
     printer::{AtomPrinter, PrintOptions, PrintState},
 };
 
-use super::{NonZeroMask, PolyVariable};
+use super::{
+    NonZeroMask, PolyVariable,
+    univariate::{PadeApproximant, UnivariatePolynomial},
+};
 
 /// Errors that can occur during series expansion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -93,6 +96,11 @@ pub enum SeriesError {
     },
     /// Raising the series to zero would require representing one at infinite precision.
     ZeroPowerRequiresInfinitePrecision,
+    /// Padé reconstruction requires an unramified series.
+    RamifiedPadeReconstruction {
+        /// The ramification of the input series.
+        ramification: usize,
+    },
     /// A series inversion or division has a zero divisor.
     DivisionByZero,
 }
@@ -154,6 +162,10 @@ impl std::fmt::Display for SeriesError {
             }
             SeriesError::ZeroPowerRequiresInfinitePrecision => f.write_str(
                 "cannot raise series to the power of zero, as this generates infinite precision 1",
+            ),
+            SeriesError::RamifiedPadeReconstruction { ramification } => write!(
+                f,
+                "Padé reconstruction requires integer powers on a unit grid, got ramification {ramification}"
             ),
             SeriesError::DivisionByZero => {
                 f.write_str("cannot invert series with a zero constant term")
@@ -1405,6 +1417,63 @@ impl<F: EuclideanDomain> Series<F> {
     }
 }
 
+impl<F: Field> Series<F> {
+    /// Reconstruct a rational function in the original variable `x`. In the
+    /// local coordinate `t = x - expansion_point`, MQRR uses the relative
+    /// order after factoring out `t^shift`. The surplus refers to this prefix.
+    ///
+    /// The denominator's lowest nonzero Taylor coefficient at the expansion
+    /// point is one, including when there is a pole there. An empty prefix
+    /// with no known orders or a ramification other than one gives an error.
+    pub fn rational_reconstruct(&self) -> Result<PadeApproximant<F>, SeriesError> {
+        if self.ramification != 1 {
+            return Err(SeriesError::RamifiedPadeReconstruction {
+                ramification: self.ramification,
+            });
+        }
+        // Normalizing a series whose coefficients cancel stores O(t^N) as
+        // an empty vector with shift N and relative order zero.
+        let order = if self.is_zero() && self.order == 0 {
+            self.shift.max(0) as usize
+        } else {
+            self.order
+        };
+        let local = UnivariatePolynomial::from_coefficients(
+            &self.field,
+            self.coefficients.clone(),
+            self.variable.clone(),
+        );
+        let mut result = local.rational_reconstruct_mod_pow(order).ok_or_else(|| {
+            SeriesError::NonPositiveRelativeDepth {
+                depth: SeriesDepth::relative(0),
+            }
+        })?;
+        if result.numerator.is_zero() {
+            return Ok(result);
+        }
+        if self.shift < 0 {
+            let pole = self.shift.unsigned_abs();
+            let cancel = result
+                .numerator
+                .coefficients
+                .iter()
+                .take(pole)
+                .take_while(|c| self.field.is_zero(c))
+                .count();
+            result.numerator.coefficients.drain(..cancel);
+            result.denominator = result.denominator.mul_exp(pole - cancel);
+        } else if self.shift > 0 {
+            result.numerator = result.numerator.mul_exp(self.shift as usize);
+        }
+        if !self.field.is_zero(&self.expansion_point) {
+            let shift = self.field.neg(&self.expansion_point);
+            result.numerator = result.numerator.shift_var(&shift);
+            result.denominator = result.denominator.shift_var(&shift);
+        }
+        Ok(result)
+    }
+}
+
 impl Series<AtomField> {
     /// Remove coefficients at the lowest powers that the zero test proves zero.
     pub(crate) fn normalize_trailing_coefficient(&mut self) {
@@ -1824,6 +1893,72 @@ mod tests {
         symbol,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn pade_restores_laurent_powers_and_expansion_point() {
+        use crate::poly::{PolyVariable, univariate::UnivariatePolynomial};
+
+        let var: Arc<PolyVariable> = PolyVariable::Temporary(0).into();
+        let poly = |coeffs: &[i64]| {
+            UnivariatePolynomial::from_coefficients(
+                &Q,
+                coeffs.iter().copied().map(Into::into).collect(),
+                var.clone(),
+            )
+        };
+        let base = Series::new(&Q, None, var.clone(), 5.into(), 8.into());
+        for (shift, local_value) in [
+            (-2, Rational::from((-3, 4))),
+            (0, (-3).into()),
+            (3, (-24).into()),
+        ] {
+            let mut series = base.clone();
+            // (1 + t)/(1 - t) about x = 5.
+            series.coefficients = vec![2.into(); 8];
+            series.coefficients[0] = 1.into();
+            series.shift = shift;
+            let p = series.rational_reconstruct().unwrap();
+            let mut a = poly(&[-4, 1]);
+            let mut b = poly(&[6, -1]);
+            let power = poly(&[-5, 1]).pow(shift.unsigned_abs());
+            if shift < 0 {
+                b = b * &power;
+            } else {
+                a = a * &power;
+            }
+            assert_eq!((&p.numerator, &p.denominator, p.surplus), (&a, &b, 5));
+            let x = 7.into();
+            assert_eq!(
+                p.numerator.evaluate(&x) / p.denominator.evaluate(&x),
+                local_value
+            );
+        }
+
+        // A numerator with leading zeros can cancel part of the Laurent pole.
+        let mut untrimmed = base.clone();
+        untrimmed.shift = -3;
+        untrimmed.coefficients = vec![0.into(), 1.into()];
+        let p = untrimmed.rational_reconstruct().unwrap();
+        assert_eq!(
+            (p.numerator, p.denominator),
+            (poly(&[1]), poly(&[25, -10, 1]))
+        );
+        assert_eq!(base.rational_reconstruct().unwrap().surplus, 7);
+        let mut empty = base.clone();
+        empty.coefficients.push(0.into());
+        empty.truncate();
+        assert_eq!(empty.rational_reconstruct(), base.rational_reconstruct());
+        empty.shift = 0;
+        assert!(matches!(
+            empty.rational_reconstruct(),
+            Err(super::SeriesError::NonPositiveRelativeDepth { .. })
+        ));
+        let ramified = base.monomial(1.into(), (1, 2).into());
+        assert_eq!(
+            ramified.rational_reconstruct(),
+            Err(super::SeriesError::RamifiedPadeReconstruction { ramification: 2 })
+        );
+    }
 
     #[test]
     fn sum_batches_symbolic_coefficients() {

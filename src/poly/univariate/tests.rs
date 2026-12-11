@@ -240,3 +240,150 @@ fn gcd_over_rationals_uses_polynomial_gcd() {
     assert_eq!(a.gcd(&b), expected);
     assert_eq!(a.gcd_euclidean(&b), expected);
 }
+
+fn check_pade_recovery<F: crate::domains::Field>(field: F, degrees: &[(usize, usize)]) {
+    use super::UnivariatePolynomial;
+    use crate::poly::PolyVariable;
+    use rand::Rng;
+
+    let mut rng = StdRng::seed_from_u64(37461);
+    let mut random_polynomial = |degree| {
+        UnivariatePolynomial::from_coefficients(
+            &field,
+            (0..=degree)
+                .map(|_| field.nth(rng.random_range(1..=7).into()))
+                .collect(),
+            PolyVariable::Temporary(0).into(),
+        )
+    };
+    for &(n, d) in degrees {
+        let num = random_polynomial(n);
+        let mut den = random_polynomial(d);
+        den.coefficients[0] = field.one();
+        let order = n + d + 3;
+        // Independent Taylor expansion by coefficient matching, d(0) = 1.
+        let mut coeffs = vec![];
+        for k in 0..order {
+            let mut c = num
+                .coefficients()
+                .get(k)
+                .cloned()
+                .unwrap_or_else(|| field.zero());
+            for j in 1..=d.min(k) {
+                field.sub_mul_assign(&mut c, &den.coefficients()[j], &coeffs[k - j]);
+            }
+            coeffs.push(c);
+        }
+        let input = UnivariatePolynomial::from_coefficients(&field, coeffs, num.get_vars());
+        let recovered = input.rational_reconstruct_mod_pow(order).unwrap();
+        assert_eq!(recovered.numerator, num, "degrees ({n}, {d})");
+        assert_eq!(recovered.denominator, den);
+        assert_eq!(recovered.surplus, 2);
+        let fixed = input.rational_approximant(n, d).unwrap();
+        assert_eq!(
+            (&fixed.numerator, &fixed.denominator, fixed.surplus),
+            (&num, &den, 0)
+        );
+        let residual = &recovered.denominator * &input - recovered.numerator.clone();
+        assert!(
+            residual
+                .coefficients()
+                .iter()
+                .take(order)
+                .all(|c| field.is_zero(c))
+        );
+
+        let point = field.nth(
+            StdRng::seed_from_u64((order + n) as u64)
+                .random_range(10..=1000)
+                .into(),
+        );
+        assert!(!field.is_zero(&den.evaluate(&point)));
+        let agrees = |p: &super::PadeApproximant<F>| {
+            field.mul(&p.numerator.evaluate(&point), &den.evaluate(&point))
+                == field.mul(&p.denominator.evaluate(&point), &num.evaluate(&point))
+        };
+        assert!(agrees(&recovered));
+        if let Some(short) = input.rational_reconstruct_mod_pow(n + d) {
+            assert!(short.surplus == 0 || !agrees(&short));
+        }
+    }
+}
+
+#[test]
+fn pade_recovers_unknown_degrees_over_zp64() {
+    check_pade_recovery(
+        Zp64::new(18_446_744_073_709_551_557),
+        &[(0, 40), (40, 0), (3, 50), (50, 3), (150, 150)],
+    );
+}
+
+#[test]
+fn pade_recovers_unknown_degrees_over_q() {
+    check_pade_recovery(Q, &[(0, 40), (40, 0), (3, 50), (50, 3), (150, 150)]);
+}
+
+#[test]
+fn pade_skips_a_nonunit_before_the_maximal_admissible_quotient() {
+    use crate::poly::PolyVariable;
+    let field = Zp64::new(5);
+    let poly = |coeffs: &[u64]| {
+        super::UnivariatePolynomial::from_coefficients(
+            &field,
+            coeffs.iter().map(|c| field.to_element(*c)).collect(),
+            PolyVariable::Temporary(0).into(),
+        )
+    };
+    let input = poly(&[1, 4, 2, 1, 3, 3, 3, 1, 2, 1]);
+    // The first quotient of degree two has cofactor 2t+3t²+t³+3t⁴+2t⁵.
+    let result = input.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(result.numerator, poly(&[1, 3]));
+    assert_eq!(result.denominator, poly(&[1, 4, 2, 3, 2, 4, 1, 3]));
+    assert_eq!(result.surplus, 1);
+    assert!(input.rational_approximant(3, 6).is_none());
+    assert!(
+        input
+            .to_multivariate::<u16>()
+            .rational_approximant_univariate(3, 6)
+            .is_none()
+    );
+}
+
+#[test]
+fn pade_thresholds_truncation_and_ties() {
+    use crate::poly::PolyVariable;
+    let poly = |coeffs: &[i64]| {
+        super::UnivariatePolynomial::from_coefficients(
+            &Q,
+            coeffs.iter().copied().map(Into::into).collect(),
+            PolyVariable::Temporary(0).into(),
+        )
+    };
+    let high = poly(&[0, 0, 0, 0, 1]);
+    assert!(high.rational_reconstruct_mod_pow(0).is_none());
+    assert!(high.rational_approximant(usize::MAX, 0).is_none());
+    let zero = high.rational_reconstruct_mod_pow(4).unwrap();
+    assert_eq!(
+        (zero.numerator, zero.denominator, zero.surplus),
+        (high.zero(), high.one(), 3)
+    );
+    let input = poly(&[3, 0, 0, 0, 1]);
+    // The short prefix can have high surplus and still predict the wrong value.
+    let short = input.rational_reconstruct_mod_pow(4).unwrap();
+    assert_eq!(short.numerator, poly(&[3]));
+    assert_eq!(short.surplus, 3);
+    assert_ne!(
+        short.numerator.evaluate(&1.into()),
+        input.evaluate(&1.into())
+    );
+    let tie = poly(&[1, 1]).rational_reconstruct_mod_pow(2).unwrap();
+    assert_eq!((tie.denominator, tie.surplus), (input.one(), 0));
+    let sparse = poly(&[1, 2, 4, 8, 16, 32, 99]).to_multivariate::<u16>();
+    let (a, b) = sparse.rational_approximant_univariate(1, 1).unwrap();
+    assert_eq!(a, poly(&[1]).to_multivariate());
+    assert_eq!(b, poly(&[1, -2]).to_multivariate());
+    assert_eq!(
+        sparse.zero().rational_approximant_univariate(2, 2),
+        Some((sparse.zero(), sparse.one()))
+    );
+}

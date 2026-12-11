@@ -8060,23 +8060,26 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
         ss
     }
 
-    /// Find a rational fraction `n(x)/d(x)`, the Pade approximant,
-    ///  such that `d(x)*self-n(x)=0 mod x^(deg_n+deg_d+1)` and
-    /// `deg(d(x)) <= deg_d` and `deg(n(x) <= deg_n` using the extended Euclidean algorithm.
-    pub fn rational_approximant_univariate(&self, deg_n: u32, deg_d: u32) -> Option<(Self, Self)>
-    where
-        F: PolynomialGCD<E>,
-    {
-        let Some(var) = self.last_exponents().iter().position(|x| *x > E::zero()) else {
+    /// Compute the Padé approximant of a univariate polynomial modulo
+    /// `x^(deg_n + deg_d + 1)` with the given numerator and denominator degree
+    /// bounds. The denominator has constant term one. Returns `None` if no
+    /// such pair exists or the required modulus exponent cannot be represented.
+    pub fn rational_approximant_univariate(&self, deg_n: u32, deg_d: u32) -> Option<(Self, Self)> {
+        if self.is_constant() {
             return Some((self.clone(), self.one()));
-        };
+        }
+        let var = self.last_exponents().iter().position(|x| !x.is_zero())?;
+        if self.degree(var).to_u32() <= deg_n {
+            return Some((self.clone(), self.one()));
+        }
 
-        let mut exp = self.last_exponents().to_vec();
-        exp[var] = E::from_u32(deg_n) + E::from_u32(deg_d) + E::one();
+        let order = deg_n.checked_add(deg_d)?.checked_add(1)?;
+        let power = E::try_from(i32::try_from(order).ok()?).ok()?;
+        let mut exp = vec![E::zero(); self.nvars()];
+        exp[var] = power;
         let mut v0 = self.monomial(self.ring().one(), exp);
         let mut v1 = self.zero();
-
-        let mut w0 = self.clone();
+        let mut w0 = self.mod_var(var, power);
         let mut w1 = self.one();
 
         while w0.degree(var).to_u32() > deg_n {
@@ -8085,10 +8088,12 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
             (v0, w0) = (w0, r);
         }
 
-        // TODO: normalize denominator?
-        let r = w0.gcd(&w1);
-
-        Some((w0 / &r, w1 / &r))
+        let constant = w1.get_constant();
+        if self.ring().is_zero(&constant) {
+            return None;
+        }
+        let inv = self.ring().inv(&constant);
+        Some((w0.mul_coeff(inv.clone()), w1.mul_coeff(inv)))
     }
 
     /// Shift a variable `var` to `var+shift`, using an optimized routine that

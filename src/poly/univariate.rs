@@ -647,6 +647,19 @@ pub struct UnivariatePolynomial<F: Ring> {
     pub(crate) ring: F,
 }
 
+/// A reduced Padé approximant and the number of unused reconstruction orders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadeApproximant<F: Ring> {
+    /// Numerator in the input variable.
+    pub numerator: UnivariatePolynomial<F>,
+    /// Denominator in the input variable, normalized at the expansion point.
+    pub denominator: UnivariatePolynomial<F>,
+    /// Known orders beyond the sum of the two degrees plus one. For series,
+    /// this is measured before restoring the Laurent shift. Zero is tight.
+    /// Even a large surplus can arise by chance in a finite prefix.
+    pub surplus: usize,
+}
+
 impl<R: Ring> InternalOrdering for UnivariatePolynomial<R> {
     /// An ordering of polynomials that has no intuitive meaning.
     fn internal_cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -2239,6 +2252,113 @@ impl<F: EuclideanDomain> UnivariatePolynomial<F> {
 }
 
 impl<F: Field> UnivariatePolynomial<F> {
+    /// Reconstruct a rational function from the coefficients below `t^order`
+    /// by maximal-quotient rational reconstruction. Missing coefficients are zero.
+    ///
+    /// Among admissible Euclidean convergents, choose the one with greatest
+    /// surplus, breaking ties by smallest denominator degree. The denominator
+    /// has constant term one. Returns `None` for order zero. A zero prefix
+    /// yields `0/1` with surplus `order - 1`.
+    ///
+    /// Use the surplus to decide when to check the result at a fresh point
+    /// or against additional coefficients.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let s = UnivariatePolynomial::from_coefficients(
+    ///     &Q, vec![1.into(), 2.into(), 2.into(), 2.into(), 2.into()], PolyVariable::from(symbol!("t")).into(),
+    /// );
+    /// let p = s.rational_reconstruct_mod_pow(5).filter(|p| p.surplus >= 2).unwrap();
+    /// assert_eq!(p.numerator.coefficients(), &[Rational::from(1), Rational::from(1)]);
+    /// assert_eq!(p.denominator.coefficients(), &[Rational::from(1), Rational::from(-1)]);
+    /// ```
+    pub fn rational_reconstruct_mod_pow(&self, order: usize) -> Option<PadeApproximant<F>> {
+        self.pade_approximant(order, None)
+    }
+
+    /// Compute the Padé approximant with numerator degree at most `deg_n`
+    /// and denominator degree at most `deg_d`, using the first
+    /// `deg_n + deg_d + 1` coefficients. The denominator has constant term one.
+    /// Returns `None` if no such pair exists or the order overflows.
+    pub fn rational_approximant(&self, deg_n: usize, deg_d: usize) -> Option<PadeApproximant<F>> {
+        let order = deg_n.checked_add(deg_d)?.checked_add(1)?;
+        self.pade_approximant(order, Some(deg_n))
+    }
+
+    fn pade_approximant(
+        &self,
+        order: usize,
+        numerator_bound: Option<usize>,
+    ) -> Option<PadeApproximant<F>> {
+        let last = order.checked_sub(1)?;
+        let prefix = &self.coefficients[..order.min(self.coefficients.len())];
+        let mut r1 = Self::from_coefficients(&self.ring, prefix.to_vec(), self.variable.clone());
+        let mut b1 = self.one();
+        let degree = r1.degree();
+        // All subsequent quotient degrees sum to at most degree.
+        if r1.is_zero() || numerator_bound.map_or(order - degree >= degree, |bound| degree <= bound)
+        {
+            return Some(PadeApproximant {
+                numerator: r1,
+                denominator: b1,
+                surplus: last - degree,
+            });
+        }
+
+        let mut r0 = self.monomial(self.ring.one(), order);
+        let mut b0 = self.zero();
+        let mut best = None;
+        let mut best_gap = 0;
+        while !r1.is_zero() {
+            // r_i = b_i * input mod t^order and deg(b1) = order - deg(r0).
+            let gap = r0.degree() - r1.degree();
+            let within_bound = numerator_bound.is_none_or(|bound| r1.degree() <= bound);
+            if within_bound && gap > best_gap && !self.ring.is_zero(&b1.coefficients[0]) {
+                best = Some((r1.clone(), b1.clone()));
+                best_gap = gap;
+            }
+            // At the first remainder within the fixed bound the denominator is
+            // still within its bound. Every subsequent denominator exceeds it.
+            if numerator_bound.is_some() && within_bound
+                || numerator_bound.is_none() && best_gap >= r1.degree()
+            {
+                break;
+            }
+
+            // Scale the row to keep intermediate rational coefficients small.
+            let inv = self.ring.inv(&r1.lcoeff());
+            r1 = r1.mul_coeff(&inv);
+            b1 = b1.mul_coeff(&inv);
+            // Apply each quotient term to both columns in place. This avoids
+            // allocating a shifted polynomial for each term of a division.
+            b0.coefficients
+                .resize(b1.coefficients.len() + gap, self.ring.zero());
+            while r0.coefficients.len() >= r1.coefficients.len() {
+                let shift = r0.coefficients.len() - r1.coefficients.len();
+                let q = r0.coefficients.pop().unwrap(); // r1 is monic
+                for (a, b) in r0.coefficients[shift..].iter_mut().zip(&r1.coefficients) {
+                    self.ring.sub_mul_assign(a, b, &q);
+                }
+                for (a, b) in b0.coefficients[shift..].iter_mut().zip(&b1.coefficients) {
+                    self.ring.sub_mul_assign(a, b, &q);
+                }
+                r0.truncate();
+            }
+            std::mem::swap(&mut r0, &mut r1);
+            std::mem::swap(&mut b0, &mut b1);
+        }
+        // Consecutive rows have determinant ±t^order up to a unit. Any
+        // common factor divides t^order, and b(0) != 0 excludes t.
+        let (num, den) = best?;
+        let inv = self.ring.inv(&den.coefficients[0]);
+        Some(PadeApproximant {
+            numerator: num.mul_coeff(&inv),
+            denominator: den.mul_coeff(&inv),
+            surplus: best_gap - 1,
+        })
+    }
+
     /// Make the polynomial monic, i.e., make the leading coefficient `1` by
     /// multiplying all monomials with `1/lcoeff`.
     pub fn make_monic(self) -> Self {
