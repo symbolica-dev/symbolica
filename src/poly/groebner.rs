@@ -100,26 +100,26 @@ impl<R: Field, E: Exponent, O: MonomialOrder> CriticalPair<R, E, O> {
     ) -> CriticalPair<R, E, O> {
         // determine the lcm of leading monomials
         let lcm: Vec<E> = f1
-            .max_exp()
+            .last_exponents()
             .iter()
-            .zip(f2.max_exp())
+            .zip(f2.last_exponents())
             .map(|(e1, e2)| *e1.max(e2))
             .collect();
 
         let lcm_diff_first: Vec<E> = lcm
             .iter()
-            .zip(f1.max_exp())
+            .zip(f1.last_exponents())
             .map(|(e1, e2)| *e1 - *e2)
             .collect();
 
         let lcm_diff_sec: Vec<E> = lcm
             .iter()
-            .zip(f2.max_exp())
+            .zip(f2.last_exponents())
             .map(|(e1, e2)| *e1 - *e2)
             .collect();
 
         CriticalPair {
-            disjoint: lcm_diff_first == f2.max_exp(),
+            disjoint: lcm_diff_first == f2.last_exponents(),
             degree: lcm.iter().cloned().sum::<E>(),
             lcm_diff_first,
             poly_first: f1,
@@ -156,7 +156,7 @@ impl<'a, E: Exponent> DivisorIndex<'a, E> {
     ) -> Self {
         let mut sorted: Vec<_> = polys.enumerate().collect();
         sorted.sort_by_key(|(_, p)| p.nterms());
-        let heads: Vec<_> = sorted.into_iter().map(|(i, p)| (i, p.max_exp())).collect();
+        let heads: Vec<_> = sorted.into_iter().map(|(i, p)| (i, p.last_exponents())).collect();
         let mut masks = Vec::new();
         for group in heads.chunks(64) {
             let mut mask = vec![[0u64; 3]; group[0].1.len()];
@@ -1176,7 +1176,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
             };
             // The selected heads already have reducers.
             for p in &selected_polys {
-                intern(p.max_exp());
+                intern(p.last_exponents());
             }
             let divisors = DivisorIndex::new(basis.iter().map(|(_, g)| g.as_ref()));
             let mut i = 0;
@@ -1186,7 +1186,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                     columns.push(id);
                     if new && let Some(j) = divisors.find(monom) {
                         let (index, g) = &basis[j];
-                        for ((e, pe), ge) in exp.iter_mut().zip(monom).zip(g.max_exp()) {
+                        for ((e, pe), ge) in exp.iter_mut().zip(monom).zip(g.last_exponents()) {
                             *e = *pe - *ge;
                         }
                         new_polys.push(Self::simplify(
@@ -1366,7 +1366,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
 
         self.clone().reduce_with(|head| {
             gs.iter()
-                .filter(|g| head.iter().zip(g.max_exp()).all(|(x, y)| x >= y))
+                .filter(|g| head.iter().zip(g.last_exponents()).all(|(x, y)| x >= y))
                 .min_by_key(|g| g.nterms())
         })
     }
@@ -1382,8 +1382,8 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
         let mut rest_exponents = vec![];
 
         'term: while !r.is_zero() {
-            while let Some(g) = divisor(r.max_exp()) {
-                for ((e, e1), e2) in monom.iter_mut().zip(r.max_exp()).zip(g.max_exp()) {
+            while let Some(g) = divisor(r.last_exponents()) {
+                for ((e, e1), e2) in monom.iter_mut().zip(r.last_exponents()).zip(g.last_exponents()) {
                     *e = *e1 - *e2;
                 }
 
@@ -1469,17 +1469,17 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
         new_pairs.retain(|p| p.1 && !p.0.disjoint);
 
         critical_pairs.retain(|p| {
-            p.lcm.iter().zip(f.max_exp()).any(|(e1, e2)| *e1 < *e2)
+            p.lcm.iter().zip(f.last_exponents()).any(|(e1, e2)| *e1 < *e2)
                 || p.poly_first
-                    .max_exp()
+                    .last_exponents()
                     .iter()
-                    .zip(f.max_exp())
+                    .zip(f.last_exponents())
                     .zip(&p.lcm)
                     .all(|((e1, e2), ecm)| e1.max(e2) == ecm)
                 || p.poly_sec
-                    .max_exp()
+                    .last_exponents()
                     .iter()
-                    .zip(f.max_exp())
+                    .zip(f.last_exponents())
                     .zip(&p.lcm)
                     .all(|((e1, e2), ecm)| e1.max(e2) == ecm)
         });
@@ -1487,9 +1487,9 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
         critical_pairs.extend(new_pairs.into_iter().map(|np| np.0));
 
         basis.retain(|b| {
-            b.1.max_exp()
+            b.1.last_exponents()
                 .iter()
-                .zip(f.max_exp())
+                .zip(f.last_exponents())
                 .any(|(e1, e2)| *e1 < *e2)
         });
 
@@ -1508,9 +1508,9 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
                 if i != j
                     && res[j]
                     && p1
-                        .max_exp()
+                        .last_exponents()
                         .iter()
-                        .zip(p2.max_exp())
+                        .zip(p2.last_exponents())
                         .all(|(h1, h2)| *h1 >= *h2)
                 {
                     res[i] = false;
@@ -1549,7 +1549,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             }
         }
 
-        basis.sort_by(|p1, p2| p2.max_exp().cmp(p1.max_exp()));
+        basis.sort_by(|p1, p2| p2.last_exponents().cmp(p1.last_exponents()));
 
         Self::from_system(basis, self.print_stats)
     }
@@ -1561,22 +1561,22 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
         for (i, p1) in system.iter().enumerate() {
             for p2 in &system[i + 1..] {
                 let lcm: Vec<E> = p1
-                    .max_exp()
+                    .last_exponents()
                     .iter()
-                    .zip(p2.max_exp())
+                    .zip(p2.last_exponents())
                     .map(|(e1, e2)| *e1.max(e2))
                     .collect();
 
                 // construct s-polynomial
                 let extra_factor_f1: Vec<E> = lcm
                     .iter()
-                    .zip(p1.max_exp())
+                    .zip(p1.last_exponents())
                     .map(|(e1, e2)| *e1 - *e2)
                     .collect();
 
                 let extra_factor_f2: Vec<E> = lcm
                     .iter()
-                    .zip(p2.max_exp())
+                    .zip(p2.last_exponents())
                     .map(|(e1, e2)| *e1 - *e2)
                     .collect();
                 let new_f1 = p1
@@ -1689,7 +1689,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             .system()
             .iter()
             .filter(|polynomial| !polynomial.is_zero())
-            .map(|polynomial| polynomial.max_exp().to_vec())
+            .map(|polynomial| polynomial.last_exponents().to_vec())
             .collect::<Vec<_>>();
 
         let mut pure_power_bounds = vec![None; nvars];
@@ -3591,7 +3591,7 @@ mod test {
                 let expected = polys
                     .iter()
                     .enumerate()
-                    .filter(|(_, p)| head.iter().zip(p.max_exp()).all(|(a, b)| a >= b))
+                    .filter(|(_, p)| head.iter().zip(p.last_exponents()).all(|(a, b)| a >= b))
                     .min_by_key(|(_, p)| p.nterms())
                     .map(|(k, _)| k);
                 assert_eq!(index.find(&head), expected);

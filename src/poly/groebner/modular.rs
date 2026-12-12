@@ -280,7 +280,7 @@ fn specialize<E: Exponent, O: MonomialOrder>(
                 return None;
             }
             let image = p.map_coeff(|c| c.to_finite_field(field), field.clone());
-            (!image.is_zero() && image.max_exp() == p.max_exp()).then_some(image)
+            (!image.is_zero() && image.last_exponents() == p.last_exponents()).then_some(image)
         })
         .collect()
 }
@@ -303,8 +303,8 @@ impl<E: Exponent, O: MonomialOrder> Lift<E, O> {
     fn same_heads(&self, basis: &[Poly<Zp, E, O>]) -> bool {
         self.residues
             .iter()
-            .map(|p| p.max_exp())
-            .eq(basis.iter().map(|p| p.max_exp()))
+            .map(|p| p.last_exponents())
+            .eq(basis.iter().map(|p| p.last_exponents()))
     }
 
     fn extend(&mut self, basis: Vec<Poly<Zp, E, O>>, field: &Zp) {
