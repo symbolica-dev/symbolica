@@ -11,7 +11,7 @@
 //!   (symmetric representative) of its coefficient over all primes since the
 //!   last reset, and the product `M` of those primes;
 //! - `previous_guesses`: the rational reconstruction of each coefficient at the
-//!   previous modulus;
+//!   most recent full pass;
 //! - `frozen`: the coefficients assumed known, handed to support reuse at the
 //!   next prime;
 //! - `factors`, `pending_factors`, `factor_search_done`: a one-shot search for
@@ -54,13 +54,15 @@
 //!    `NotAPolynomial`.
 //! 3. A pending factor hypothesis is confirmed by exact division of this
 //!    image. Then the lifting switches to the quotient: the state is rebuilt
-//!    from the quotient of the discovery image alone (earlier CRT work is
-//!    dropped), this image is replaced by its quotient, and later oracle values
+//!    from the quotients at all primes in the current CRT modulus, this
+//!    image is replaced by its quotient, and later oracle values
 //!    are divided by the factors.
 //! 4. If the support of the image differs from the stored one, restart from
 //!    this image (a support reset). Otherwise combine every coefficient by
 //!    Chinese remaindering and multiply `M` by `p`.
-//! 5. Reconstruct every residue with maximal-quotient rational reconstruction.
+//! 5. Reconstruct residues with maximal-quotient rational reconstruction.
+//!    With adaptive lifting, two identical incomplete passes can lead to a
+//!    partial pass (see [`Lifting::defer_guesses`]).
 //! 6. Freeze a coefficient when its guess equals the previous one, or when
 //!    `|num| * den < M / 2^GUESS_MARGIN_BITS`.
 //! 7. If a coefficient has no guess yet, possibly start the factor search
@@ -104,7 +106,7 @@ use super::*;
 use super::{content_factors::Factors, support_reuse};
 use crate::arith;
 use crate::domains::{
-    Ring,
+    Ring, RingOps,
     finite_field::{FiniteFieldCore, ToFiniteField},
     integer::{Integer, Z},
     rational::{Q, Rational, RationalField},
@@ -164,9 +166,13 @@ pub(super) struct Lifting {
     residues: Vec<Integer>,
     modulus: Integer,
     previous_guesses: Vec<Option<Rational>>,
+    /// The last two full passes agreed and still lack coefficients.
+    stalled: bool,
     frozen: Vec<Option<Rational>>,
     factors: Option<Factors>,
-    pending_factors: Option<(Factors, Fraction)>,
+    pending_factors: Option<Factors>,
+    /// Prime factors of the current CRT modulus, used to recover its images.
+    crt_primes: Vec<u64>,
     factor_search_done: bool,
     failed_images: usize,
     /// Successful images do not reset this: an oracle without values at the
@@ -211,9 +217,11 @@ impl Lifting {
             residues: Vec::new(),
             modulus: Integer::one(),
             previous_guesses: Vec::new(),
+            stalled: false,
             frozen: Vec::new(),
             factors: None,
             pending_factors: None,
+            crt_primes: Vec::new(),
             factor_search_done: false,
             failed_images,
             undecided_checks: 0,
@@ -430,6 +438,94 @@ impl Lifting {
         }
     }
 
+    /// Recover the images already combined into the current CRT residues,
+    /// then divide them by the proposed factors without probing the oracle.
+    fn reduced_crt_images(&self, factors: &Factors) -> Option<Vec<Fraction>> {
+        self.crt_primes
+            .iter()
+            .map(|&prime| {
+                let field = Zp64::new(prime);
+                let numerator = Polynomial::new(&field, None, self.variables.clone());
+                let mut sides = [numerator.zero(), numerator];
+                for ((side, exponents), residue) in self.support.iter().zip(&self.residues) {
+                    sides[*side].append_monomial_back(residue.to_finite_field(&field), exponents);
+                }
+                let [numerator, denominator] = sides;
+                factors.reduce(&Fraction {
+                    numerator,
+                    denominator,
+                })
+            })
+            .collect()
+    }
+
+    /// Update the coefficient residues, restarting the CRT on a support change.
+    fn combine_image(&mut self, image: &Fraction) {
+        let prime = image.numerator.ring().get_prime();
+        let image_support = support_of(image);
+        let cs = residues_of(image);
+        if image_support != self.support {
+            self.stats.support_resets += usize::from(!self.support.is_empty());
+            self.support = image_support;
+            self.previous_guesses.clear();
+            self.stalled = false;
+            self.frozen.clear();
+            self.residues = cs;
+            self.modulus = prime.into();
+            self.crt_primes.clear();
+        } else {
+            let p = Integer::from(prime);
+            for (residue, c) in self.residues.iter_mut().zip(cs) {
+                *residue =
+                    Integer::chinese_remainder(c, residue.clone(), p.clone(), self.modulus.clone());
+            }
+            self.modulus *= &p;
+        }
+        self.crt_primes.push(prime);
+    }
+
+    /// A single failed reconstruction rules out a complete candidate at
+    /// this modulus. Rotate through the unresolved coefficients so that a
+    /// newly recoverable group can prompt a full pass even if other groups
+    /// need many more primes. Every success resumes the full search.
+    fn defer_guesses(&self, image: &Fraction) -> bool {
+        // Eight bounds the delay in revisiting an individual coefficient
+        // while avoiding most Euclidean algorithms during a long stall.
+        const STRIDE: usize = 8;
+        let offset = self.crt_primes.len() % STRIDE;
+        let field = image.numerator.ring();
+        let coefficients = image
+            .numerator
+            .coefficients
+            .iter()
+            .chain(&image.denominator.coefficients);
+        let mut unknowns = 0;
+        let mut tested = false;
+        for ((known, residue), value) in self.frozen.iter().zip(&self.residues).zip(coefficients) {
+            if let Some(c) = known {
+                // A rejected reuse can yield a different coefficient on
+                // the same support. Never carry a refuted guess forward.
+                let den = c.denominator_ref().to_finite_field(field);
+                if field.is_zero(&den)
+                    || field.mul(value, &den) != c.numerator_ref().to_finite_field(field)
+                {
+                    return false;
+                }
+            } else {
+                if unknowns % STRIDE == offset {
+                    tested = true;
+                    if Rational::maximal_quotient_reconstruction(residue, &self.modulus, None)
+                        .is_ok()
+                    {
+                        return false;
+                    }
+                }
+                unknowns += 1;
+            }
+        }
+        tested
+    }
+
     /// Combine a successful image with the earlier ones, and set the candidate
     /// when every coefficient has a guess.
     fn lift(&mut self, mut image: Fraction) -> Result<()> {
@@ -439,42 +535,23 @@ impl Lifting {
         if self.settings.polynomial && !image.denominator.is_constant() {
             return Err(Error::NotAPolynomial);
         }
-        if let Some((candidate, previous)) = self.pending_factors.take() {
-            // A second independently reconstructed prime image must be
-            // divisible by the same integer factors. Retain the previous
-            // quotient image so confirmation does not discard its CRT work.
-            if let Some(reduced) = candidate.reduce(&image) {
-                let previous = candidate
-                    .reduce(&previous)
-                    .expect("candidate divided its discovery image");
-                self.support = support_of(&previous);
-                let previous_field = previous.numerator.ring();
-                self.residues = residues_of(&previous);
-                self.modulus = previous_field.get_prime().into();
-                self.previous_guesses.clear();
-                self.frozen.clear();
-                image = reduced;
-                self.factors = Some(candidate);
-                self.stats.factor_reductions += 1;
+        if let Some(candidate) = self.pending_factors.take()
+            && let Some(reduced) = candidate.reduce(&image)
+            && let Some(previous) = self.reduced_crt_images(&candidate)
+        {
+            // Switch representations only after exact division succeeds at
+            // every retained prime and at this independent confirmation prime.
+            self.support.clear();
+            for quotient in previous {
+                self.combine_image(&quotient);
             }
+            image = reduced;
+            self.factors = Some(candidate);
+            self.stats.factor_reductions += 1;
         }
-        let prime = image.numerator.ring().get_prime();
-        let image_support = support_of(&image);
-        let cs = residues_of(&image);
-        if image_support != self.support {
-            self.stats.support_resets += usize::from(!self.support.is_empty());
-            self.support = image_support;
-            self.previous_guesses.clear();
-            self.frozen.clear();
-            self.residues = cs;
-            self.modulus = prime.into();
-        } else {
-            let p = Integer::from(prime);
-            for (residue, c) in self.residues.iter_mut().zip(cs) {
-                *residue =
-                    Integer::chinese_remainder(c, residue.clone(), p.clone(), self.modulus.clone());
-            }
-            self.modulus *= &p;
+        self.combine_image(&image);
+        if self.stalled && self.defer_guesses(&image) {
+            return Ok(());
         }
         let modulus = &self.modulus;
         let reconstruct =
@@ -517,6 +594,13 @@ impl Lifting {
                 }
             })
             .collect();
+        // Only skip after the factor search has had its opportunity and
+        // every previous guess has repeated (hence is frozen).
+        self.stalled = self.settings.adaptive_lifting
+            && self.settings.reuse_coefficients
+            && self.crt_primes.len() >= FACTOR_SEARCH_MIN_IMAGES
+            && guesses.iter().any(Option::is_none)
+            && self.previous_guesses == guesses;
         self.previous_guesses = guesses.clone();
         let Some(coefficients) = guesses.into_iter().collect::<Option<Vec<_>>>() else {
             if self.settings.reuse_coefficients
@@ -525,8 +609,7 @@ impl Lifting {
                 && self.stats.successful_images >= FACTOR_SEARCH_MIN_IMAGES
             {
                 self.factor_search_done = true;
-                self.pending_factors =
-                    Factors::discover(&image).map(|candidate| (candidate, image));
+                self.pending_factors = Factors::discover(&image);
                 self.stats.factor_hypotheses += usize::from(self.pending_factors.is_some());
             }
             return Ok(());

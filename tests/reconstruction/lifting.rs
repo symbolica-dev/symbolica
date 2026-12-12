@@ -178,6 +178,23 @@ fn univariate_factors_shrink_the_lifted_coefficients() {
 }
 
 #[test]
+fn small_factors_lift_when_their_product_has_large_coefficients() {
+    let vars = vars(&["x", "d"]);
+    let expected = q_fraction(
+        &vars,
+        "(d-17)^12*((10^220+37)*x^8+(10^220+38)*x^7+(10^220+40)*x^4+19)",
+        "(d+x+3)^4+1",
+    );
+    let settings = settings().seed(3).initial_degree_bound(32);
+    let (stats, _) = assert_reconstructs_over_q(&expected, &settings);
+    assert_eq!((stats.factor_hypotheses, stats.factor_reductions), (1, 1));
+    // All primes before confirmation still contribute to the quotient CRT.
+    let (unfactored, _) =
+        assert_reconstructs_over_q(&expected, &settings.reuse_rational_factors(false));
+    assert!(stats.successful_images <= unfactored.successful_images);
+}
+
+#[test]
 fn a_factor_seen_only_at_its_discovery_prime_is_rejected() {
     // The term `p*d*x` vanishes modulo the third prime `p`, where the numerator
     // seems to have the factor (d-2)^4.
@@ -194,4 +211,78 @@ fn a_factor_seen_only_at_its_discovery_prime_is_rejected() {
     assert_eq!(stats.factor_hypotheses, 1);
     assert_eq!(stats.factor_reductions, 0);
     assert!(stats.primes <= 32, "{stats:?}");
+}
+
+#[test]
+fn adaptive_lifting_checks_for_completion_at_every_prime() {
+    let vars = vars(&["x"]);
+    let numerator = (0..16)
+        .map(|i| format!("(10^180+{})*x^{i}", 11 + i))
+        .collect::<Vec<_>>()
+        .join("+");
+    let expected = q_fraction(&vars, &numerator, "1");
+    let settings = settings().method(BalancedZippel);
+    let (eager, _) = assert_reconstructs_over_q(&expected, &settings);
+    assert!(eager.successful_images > 6);
+    let (adaptive, _) = assert_reconstructs_over_q(
+        &expected,
+        &settings
+            .adaptive_lifting(true)
+            .max_primes(eager.primes)
+            .max_probes(eager.probes),
+    );
+    assert_eq!(adaptive.probes, eager.probes);
+    assert_eq!(adaptive.used_primes, eager.used_primes);
+    assert_eq!(adaptive.support_reuses, eager.support_reuses);
+}
+
+#[test]
+fn adaptive_lifting_discards_refuted_frozen_coefficients() {
+    let vars = vars(&["x"]);
+    // The constant looks like 7 for four primes, then changes without
+    // changing the support while the higher powers are still unresolved.
+    let product = PrimeIteratorU64::new(1 << 61)
+        .take(4)
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join("*");
+    let numerator = (1..=16)
+        .map(|i| format!("(10^220+{i})*x^{i}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let expected = q_fraction(&vars, &format!("7+{product}+{numerator}"), "1");
+    let (stats, _) = assert_reconstructs_over_q(
+        &expected,
+        &settings().method(BalancedZippel).adaptive_lifting(true),
+    );
+    assert_eq!(stats.support_resets, 0);
+    assert_eq!(stats.support_fallbacks, 1);
+    assert!(stats.support_reuses > 4);
+}
+
+#[test]
+fn adaptive_lifting_can_spend_more_probes_on_mixed_sizes() {
+    let vars = vars(&["x"]);
+    // Only the constant becomes recoverable between full passes. Until
+    // it is found, support reuse must still interpolate it at each prime.
+    let numerator = (1..=16)
+        .map(|i| format!("(10^220+{i})*x^{i}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let expected = q_fraction(&vars, &format!("10^90+11+{numerator}"), "1");
+    let settings = settings().method(BalancedZippel);
+    let (eager, _) = assert_reconstructs_over_q(&expected, &settings);
+    let adaptive = settings.adaptive_lifting(true);
+    let (stats, _) = assert_reconstructs_over_q(&expected, &adaptive);
+    assert_eq!(stats.used_primes, eager.used_primes);
+    assert!(stats.probes > eager.probes && stats.probes <= eager.probes + 7);
+
+    let (result, stats) = try_reconstruct::<QFraction, _>(
+        &adaptive.max_probes(eager.probes),
+        &Z,
+        vars,
+        q_oracle(&expected),
+    );
+    assert_eq!(result.unwrap_err(), ReconstructionError::ProbeLimit);
+    assert_eq!(stats.probes, eager.probes);
 }

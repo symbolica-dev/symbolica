@@ -16,6 +16,7 @@ use super::*;
 use crate::{
     arith,
     domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
+    interpolation::NewtonInterpolator,
     poly::univariate::UnivariatePolynomial,
     tensors::matrix::Matrix,
 };
@@ -447,18 +448,11 @@ impl Context<'_> {
         } else {
             [&powers[0], &powers[1]]
         };
-        if plan.sparse {
-            match self.sparse_row(variable, point, known, ordered, denominator, reciprocal) {
-                Ok(row) => {
-                    self.stats.sparse_rows += 1;
-                    return Ok(row);
-                }
-                Err(error) if !error.is_retryable() => return Err(error),
-                Err(_) => {
-                    self.stats.sparse_row_fallbacks += 1;
-                    self.note_failure();
-                }
-            }
+        if plan.sparse
+            && let Some(row) =
+                self.try_sparse_row(variable, point, known, ordered, denominator, reciprocal)?
+        {
+            return Ok(row);
         }
         let f = self.field.clone();
         let dense = UnivariatePolynomial::new(
@@ -466,8 +460,7 @@ impl Context<'_> {
             None,
             Arc::new(self.template.variables()[variable].clone()),
         );
-        let mut interpolant = dense.zero();
-        let mut modulus = dense.one();
+        let mut newton = NewtonInterpolator::with_capacity(&f, plan.dense_samples);
         // A monomial factor seen in the first generic row predicts zero low
         // coefficients in later rows. Remove it from the interpolation problem;
         // the final verification catches an exceptional row.
@@ -533,14 +526,7 @@ impl Context<'_> {
             let polynomial_value = known_denominator
                 .as_ref()
                 .map_or(y, |d| f.mul(&y, &d.evaluate(&t)));
-            let c = arith!(
-                f,
-                &(polynomial_value - interpolant.evaluate(&t)) / &modulus.evaluate(&t)
-            );
-            if !f.is_zero(&c) {
-                interpolant = interpolant + modulus.clone().mul_coeff(&c);
-            }
-            modulus = modulus * &(dense.monomial(f.one(), 1) - dense.constant(t));
+            newton.push(t, polynomial_value).ok_or(Error::Unlucky)?;
             samples.push((t, y));
             if samples.len() == count {
                 break;
@@ -549,12 +535,16 @@ impl Context<'_> {
         if samples.len() != count {
             return Err(Error::Unlucky);
         }
+        let (coefficients, master) = newton.into_parts();
+        let interpolant =
+            UnivariatePolynomial::from_coefficients(&f, coefficients, dense.variable.clone());
         if let Some(denominator) = denominator {
             return Ok(Fraction {
                 numerator: embed_times_power(&self.template, variable, interpolant, min_degrees.0),
                 denominator: denominator.clone(),
             });
         }
+        let modulus = UnivariatePolynomial::from_coefficients(&f, master, dense.variable.clone());
         let (mut r0, mut r1) = (modulus, interpolant);
         let (mut q0, mut q1) = (dense.zero(), dense.one());
         while !r1.is_zero() && r1.degree() > degrees.0 as usize {
@@ -785,8 +775,7 @@ enum RaceState {
     /// The explicit interpolant, modulus (dense, from the constant term up)
     /// and candidates, and the row searches skipped since the last one.
     Exact {
-        interpolant: Vec<Element>,
-        modulus: Vec<Element>,
+        polynomial: NewtonInterpolator<Zp64>,
         candidates: Vec<Candidate>,
         owed: Vec<Owed>,
     },
@@ -1062,16 +1051,14 @@ impl DegreeRace {
     /// added.
     fn leave_tight(&mut self, survivors: &[usize]) {
         let f = &self.field;
-        let mut interpolant = Vec::with_capacity(self.nodes.len() + 1);
-        let mut modulus = Vec::with_capacity(self.nodes.len() + 1);
-        modulus.push(f.one());
-        for (node, c) in self.nodes.iter().zip(&self.newton) {
-            newton_step(f, &mut interpolant, &mut modulus, c, node);
+        let mut polynomial = NewtonInterpolator::with_capacity(f, self.nodes.len() + 1);
+        for (&node, c) in self.nodes.iter().zip(&self.newton) {
+            polynomial.push_newton_coefficient(node, c);
         }
         let mut candidates = Vec::with_capacity(survivors.len());
         // The rows end at the last survivor.
         if let Some(&last) = survivors.iter().max() {
-            euclid(f, &modulus, &interpolant, last, |r, t| {
+            euclid(&polynomial, last, |r, t| {
                 // `add_exact` checks them at the sample again and counts it.
                 if survivors.contains(&degree(t)) {
                     candidates.push(Candidate::new(r, t));
@@ -1079,8 +1066,7 @@ impl DegreeRace {
             });
         }
         self.state = RaceState::Exact {
-            interpolant,
-            modulus,
+            polynomial,
             candidates,
             owed: Vec::new(),
         };
@@ -1100,23 +1086,16 @@ impl DegreeRace {
                 });
             }
         };
-        let mut interpolant = Vec::new();
-        let mut modulus = vec![f.one()];
+        let mut polynomial = NewtonInterpolator::with_capacity(f, self.nodes.len());
         let mut caught: Vec<Candidate> = Vec::new();
         let mut done = 0;
         for o in owed {
             samples(&mut caught, done..o.samples);
             while done < o.samples {
-                newton_step(
-                    f,
-                    &mut interpolant,
-                    &mut modulus,
-                    &self.newton[done],
-                    &self.nodes[done],
-                );
+                polynomial.push_newton_coefficient(self.nodes[done], &self.newton[done]);
                 done += 1;
             }
-            euclid(f, &modulus, &interpolant, self.bound, |r, t| {
+            euclid(&polynomial, self.bound, |r, t| {
                 let degrees = (degree(r), degree(t));
                 if degrees.0 > degrees.1 + 1
                     && degrees.0 + degrees.1 < o.samples
@@ -1142,8 +1121,7 @@ impl DegreeRace {
     fn add_exact(&mut self, x: Element, y: Element, checks: usize) -> Option<RaceOutcome> {
         let f = self.field.clone();
         let RaceState::Exact {
-            interpolant,
-            modulus,
+            polynomial,
             candidates,
             owed,
         } = &mut self.state
@@ -1173,14 +1151,10 @@ impl DegreeRace {
                 });
             }
         }
-        let c = arith!(
-            f,
-            &(y - evaluate_dense(&f, interpolant, &x)) / &evaluate_dense(&f, modulus, &x)
-        );
         let leading = candidates
             .iter_mut()
             .any(|c| c.good > 0 && c.valid(&f, &self.nodes, &self.values));
-        newton_step(&f, interpolant, modulus, &c, &x);
+        let c = polynomial.push(x, y).expect("distinct degree race nodes");
         self.nodes.push(x);
         self.values.push(y);
         self.newton.push(c);
@@ -1201,8 +1175,7 @@ impl DegreeRace {
             candidates.extend(skipped);
         }
         let RaceState::Exact {
-            interpolant,
-            modulus,
+            polynomial,
             candidates,
             ..
         } = &mut self.state
@@ -1218,7 +1191,7 @@ impl DegreeRace {
             let below = |i: usize| if k >= i { t[k - i] } else { f.zero() };
             [t[k], below(1), below(2)]
         };
-        let last = euclid(&f, modulus, interpolant, self.bound, |r, t| {
+        let last = euclid(polynomial, self.bound, |r, t| {
             if degree(r) > degree(t) + 1
                 && degree(r) + degree(t) < m
                 && !candidates.iter().any(|c| {
@@ -1238,7 +1211,8 @@ impl DegreeRace {
         // leaves only the candidates of this sample.
         if tight.len() == levels + 1 && candidates.iter().all(|c| c.good == 0) {
             let (alpha, beta) = recurrence(&f, &tight);
-            let weight = interpolant.get(m - 1).copied().unwrap_or(f.zero());
+            // The latest Newton coefficient is the coefficient of X^(m-1).
+            let weight = c;
             let fresh = Self::fresh_rows(m, levels);
             debug_assert_eq!(candidates.len(), fresh.len());
             self.state = RaceState::Tight {
@@ -1316,48 +1290,23 @@ fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
     })
 }
 
-/// Add the sample at `node` with Newton coefficient `c` to the dense
-/// `interpolant` and `modulus`: `interpolant += c modulus`, then
-/// `modulus *= x - node`.
-fn newton_step(
-    f: &Zp64,
-    interpolant: &mut Vec<Element>,
-    modulus: &mut Vec<Element>,
-    c: &Element,
-    node: &Element,
-) {
-    if !f.is_zero(c) {
-        // The modulus is monic of a higher degree, so the sum has its degree.
-        interpolant.resize(modulus.len(), f.zero());
-        for (i, m) in interpolant.iter_mut().zip(modulus.iter()) {
-            arith!(f, *i += c * m);
-        }
-    }
-    modulus.push(f.zero());
-    for k in (0..modulus.len()).rev() {
-        let below = if k > 0 { modulus[k - 1] } else { f.zero() };
-        modulus[k] = arith!(f, &below - &(node * &modulus[k]));
-    }
-}
-
 /// The bounded extended Euclidean algorithm on the dense `modulus` and
 /// `interpolant`, of a lower degree: calls `visit(r, t)` for every row
 /// `r = t interpolant mod modulus` with `r != 0` and `deg t <= bound`, in
 /// order, and returns the `t` of the row that ends it.
 fn euclid(
-    f: &Zp64,
-    modulus: &[Element],
-    interpolant: &[Element],
+    polynomial: &NewtonInterpolator<Zp64>,
     bound: usize,
     mut visit: impl FnMut(&[Element], &[Element]),
 ) -> Vec<Element> {
+    let f = polynomial.field();
     let trim = |p: &mut Vec<Element>| {
         while p.last().is_some_and(|c| f.is_zero(c)) {
             p.pop();
         }
     };
-    let (mut r0, mut r1) = (modulus.to_vec(), interpolant.to_vec());
-    trim(&mut r1);
+    let mut r0 = polynomial.master_polynomial().to_vec();
+    let mut r1 = polynomial.coefficients().to_vec();
     let (mut t0, mut t1) = (vec![], vec![f.one()]);
     let mut quotient = vec![];
     let mut t = vec![];
@@ -1469,6 +1418,31 @@ fn embed_times_power(
 }
 
 impl Context<'_> {
+    /// Try a predicted support, leaving its samples cached for ordinary
+    /// interpolation if the independent line checks or the solve fail.
+    pub(super) fn try_sparse_row(
+        &mut self,
+        variable: usize,
+        point: &[Element],
+        known: Element,
+        powers: [&[u16]; 2],
+        denominator: Option<&Polynomial>,
+        reciprocal: bool,
+    ) -> Result<Option<Fraction>> {
+        match self.sparse_row(variable, point, known, powers, denominator, reciprocal) {
+            Ok(row) => {
+                self.stats.sparse_rows += 1;
+                Ok(Some(row))
+            }
+            Err(error) if !error.is_retryable() => Err(error),
+            Err(_) => {
+                self.stats.sparse_row_fallbacks += 1;
+                self.note_failure();
+                Ok(None)
+            }
+        }
+    }
+
     /// Interpolate a row as in [`Self::degree_row`], but only on the exponents
     /// `powers` of an earlier row: one linear system with an unknown per
     /// exponent, checked at fresh points along the row. The checks continue

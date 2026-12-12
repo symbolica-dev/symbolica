@@ -84,6 +84,8 @@ pub(super) enum Role {
     /// The points of the checks of a slice of the BMA methods, keyed further
     /// by the number of variables of the slice.
     SliceCheck = tag(b"slicechk"),
+    /// Independent checks for an additive extension of a balanced slice.
+    AdditiveCheck = tag(b"addcheck"),
     /// The samples along a line, keyed by the line.
     Line = tag(b"line\0\0\0\0"),
 }

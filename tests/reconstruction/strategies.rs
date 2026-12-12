@@ -16,7 +16,7 @@ fn automatic_selects_the_expected_method() {
     // (variables, numerator, denominator, initial degree bound, selected method,
     // probes at most). 2000 is the loose cap these rows always had.
     #[rustfmt::skip]
-    let rows: [(&[&str], &str, &str, u16, ReconstructionMethod, usize); 8] = [
+    let rows: [(&[&str], &str, &str, u16, ReconstructionMethod, usize); 9] = [
         // A denominator that separates into a part in z and a part in x, y.
         (XYZ, "x^2+y*z+1", "(z+1)*(x+y+2)", 10, BalancedZippelSeparated, 2000),
         // Low total degree.
@@ -28,6 +28,10 @@ fn automatic_selects_the_expected_method() {
         (XYZ, "x^20+y^20+z^20", "x^20-y^20+2*z^20", 40, BalancedZippel, 192),
         // The total degree exceeds the bound but every individual degree fits.
         (XYZ, "x*y*z+1", "x+y*z+2", 2, BalancedZippel, 2000),
+        // A factor solely in the last variable leaves the dense earlier
+        // prefixes intact. Keep the selected pruned method for the quotient.
+        (XYZ, "(z-2)*(z-3)*((1+x+y+z)^8-1)", "(1+x+y+z)^8-1+x^8",
+            24, CuytLeePruned, 520),
         // Univariate factors seen in the slices are removed first.
         (XYZ, "x^2*(x+2)^3*(y-3)^2*(z+4)^3*(1+x+y+z)^3",
             "y*(x-5)^2*(y+6)^3*(z-7)^2*(2+x+2*y+3*z)^2", 20, BalancedZippel, 160),
@@ -223,6 +227,39 @@ fn row_support_reuse_saves_probes() {
                 assert!(with.probes < without.probes, "{case}");
             }
         }
+    }
+}
+
+#[test]
+fn sparse_additive_slices_are_checked_for_mixed_terms() {
+    let field = field();
+    let variables = vars(&["a", "b", "c", "d", "e"]);
+    let additive = "a^12+b^12+c^12+d^12+e^12";
+    let mixed = format!("{additive}+a*c^12");
+    let den = "1+a^12-b^12+2*c^12-d^12+e^12";
+    for seed in SEEDS {
+        let settings = settings()
+            .method(BalancedZippel)
+            .initial_degree_bound(32)
+            .seed(seed);
+        let plain = assert_reconstructs_ratio(&field, &variables, additive, den, &settings);
+        let with_product = assert_reconstructs_ratio(&field, &variables, &mixed, den, &settings);
+        // The mixed term forces ordinary lifting at c. Both subsequent
+        // additive extensions still succeed in the same attempt.
+        assert_eq!((plain.attempts, with_product.attempts), (1, 1));
+        assert!(plain.probes < with_product.probes);
+
+        // The last variable has different exponents from the preceding
+        // additive stage. Reject the predicted support and discover its row.
+        let changed = assert_reconstructs_ratio(
+            &field,
+            &variables,
+            &additive.replace("e^12", "e^15"),
+            den,
+            &settings,
+        );
+        assert_eq!(changed.attempts, 1);
+        assert!(changed.sparse_row_fallbacks > 0);
     }
 }
 

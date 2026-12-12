@@ -6,7 +6,6 @@ use smallvec::{SmallVec, smallvec};
 use std::borrow::Cow;
 use std::cmp::{Ordering, max, min};
 use std::mem;
-use std::ops::Add;
 use tracing::{debug, instrument};
 
 use crate::arith;
@@ -26,7 +25,7 @@ use crate::domains::{
 };
 use crate::kernels::{DensePolynomialMulRequest, GeometricSequenceStepRequest};
 use crate::poly::INLINED_EXPONENTS;
-use crate::tensors::matrix::{Matrix, MatrixError};
+use crate::tensors::matrix::{Matrix, MatrixError, VandermondeMatrix};
 use crate::{GLOBAL_SETTINGS, warn};
 
 use super::PositiveExponent;
@@ -2311,7 +2310,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         for (((shape_part, ex), sample_powers), rhs) in
             shape.iter().zip(&row_sample_values).zip(&samples)
         {
-            let coeffs = self.solve_shifted_transposed_vandermonde(sample_powers, rhs);
+            let coeffs = self.solve_shifted_power_sums(sample_powers, rhs);
 
             for (coeff, term) in coeffs.into_iter().zip(shape_part) {
                 let start = exponents.len();
@@ -2322,424 +2321,6 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         }
 
         MultivariatePolynomial::fill_coefficient_list(self.zero(), coefficients, exponents)
-    }
-
-    /// Build the master polynomial and shifted Vandermonde denominators for
-    /// distinct geometric nodes x_i = a*r^i using q-factorials.
-    fn geometric_vandermonde_factors(
-        &self,
-        x: &[F::Element],
-    ) -> Option<(Vec<F::Element>, Vec<F::Element>)> {
-        let len = x.len();
-        let ring = self.ring();
-        if len < 32 || ring.size().is_none() || ring.is_zero(&x[0]) {
-            return None;
-        }
-        let ratio = ring.div(&x[1], &x[0]);
-        if ring.is_zero(&ratio)
-            || x.windows(2)
-                .any(|pair| ring.mul(&pair[0], &ratio) != pair[1])
-        {
-            return None;
-        }
-        let mut powers = Vec::with_capacity(len + 1);
-        powers.push(ring.one());
-        for index in 0..len {
-            powers.push(ring.mul(&powers[index], &ratio));
-        }
-        // F_k = product_{j=1}^k (r^j-1). These factors also check that
-        // the nodes are distinct; r^len=1 is allowed.
-        let mut factorials = Vec::with_capacity(len);
-        factorials.push(ring.one());
-        for index in 1..len {
-            let difference = ring.sub(&powers[index], &ring.one());
-            if ring.is_zero(&difference) {
-                return None;
-            }
-            factorials.push(ring.mul(&factorials[index - 1], &difference));
-        }
-        let mut inverse_factorials = vec![ring.zero(); len];
-        inverse_factorials[len - 1] = ring.inv(&factorials[len - 1]);
-        for index in (1..len).rev() {
-            inverse_factorials[index - 1] =
-                arith!(ring, &inverse_factorials[index] * &(&powers[index] - &1));
-        }
-        // Elementary symmetric coefficients satisfy
-        // e_(k+1)/e_k = a*r^k*(r^(n-k)-1)/(r^(k+1)-1).
-        let mut master = vec![ring.zero(); len + 1];
-        master[len] = ring.one();
-        for k in 0..len - 1 {
-            let mut coefficient = arith!(ring, -&master[len - k]);
-            arith!(
-                ring,
-                coefficient *= &x[0],
-                coefficient *= &powers[k],
-                coefficient *= &(&powers[len - k] - &1),
-                coefficient *= &factorials[k],
-                coefficient *= &inverse_factorials[k + 1],
-            );
-            master[len - k - 1] = coefficient;
-        }
-        // Compute the constant directly, avoiding division by r^len-1
-        // when the points comprise a full multiplicative orbit.
-        master[0] = ring.one();
-        for point in x {
-            ring.mul_assign(&mut master[0], &ring.neg(point));
-        }
-        let mut denominators = Vec::with_capacity(len);
-        let mut weight = ring.pow(&x[0], len as u64);
-        for index in 0..len {
-            // x_i * product_{j!=i}(x_i-x_j) =
-            // (-1)^(n-1-i) a^n r^(i*(2*n-i-1)/2) F_i F_(n-1-i).
-            let mut norm = arith!(
-                ring,
-                &(&weight * &factorials[index]) * &factorials[len - 1 - index]
-            );
-            if (len - 1 - index) % 2 == 1 {
-                norm = ring.neg(&norm);
-            }
-            denominators.push(norm);
-            ring.mul_assign(&mut weight, &powers[len - 1 - index]);
-        }
-        Some((master, denominators))
-    }
-
-    /// Evaluate all interpolation numerators through the ring's multiplication
-    /// kernels. The caller has checked that the nodes form a nonzero geometric
-    /// sequence. Declining a kernel or workspace bound retains direct evaluation.
-    fn geometric_vandermonde_numerators(
-        &self,
-        x: &[F::Element],
-        rhs: &[F::Element],
-        master: &[F::Element],
-    ) -> Option<Vec<F::Element>> {
-        let len = x.len();
-        debug_assert!(len >= 2);
-        debug_assert_eq!(rhs.len(), len);
-        debug_assert_eq!(master.len(), len + 1);
-        let workspace = len.checked_mul(3)?.checked_sub(2)?;
-        if workspace > 1 << 20 {
-            return None;
-        }
-        let ring = self.ring();
-        let kernels = ring.kernels().polynomial()?;
-        let indices = (0..2 * len - 1)
-            .map(|index| index as u32)
-            .collect::<Vec<_>>();
-        let multiply = |left: &[F::Element], right: &[F::Element]| {
-            let output_len = left.len() + right.len() - 1;
-            let coefficients = kernels.try_dense_mul(DensePolynomialMulRequest {
-                output_len,
-                left_coefficients: left,
-                left_indices: &indices[..left.len()],
-                right_coefficients: right,
-                right_indices: &indices[..right.len()],
-            })?;
-            let mut output = vec![ring.zero(); output_len];
-            for (index, coefficient) in coefficients {
-                output[index as usize] = coefficient;
-            }
-            Some(output)
-        };
-        // If M(T) is the master polynomial, the numerator at x_i is N(x_i),
-        // where N_k = sum_j M_(j+k+1) rhs_j. Reversing M forms these
-        // coefficients with one convolution.
-        let reversed_master = master[1..].iter().rev().cloned().collect::<Vec<_>>();
-        let product = multiply(&reversed_master, rhs)?;
-        let ratio = ring.div(&x[1], &x[0]);
-        let inverse_ratio = ring.inv(&ratio);
-        // At x_i = a*r^i, use i*k = C(i+k,2)-C(i,2)-C(k,2).
-        // A second convolution evaluates N at every node without requiring
-        // a square root of r (including in characteristic two).
-        let mut weights = Vec::with_capacity(len);
-        let mut weight = ring.one();
-        let mut step = x[0].clone();
-        for index in 0..len {
-            weights.push(ring.mul(&product[len - 1 - index], &weight));
-            ring.mul_assign(&mut weight, &step);
-            ring.mul_assign(&mut step, &inverse_ratio);
-        }
-        weights.reverse();
-        let mut chirp = Vec::with_capacity(2 * len - 1);
-        let mut value = ring.one();
-        let mut step = ring.one();
-        for _ in 0..2 * len - 1 {
-            chirp.push(value.clone());
-            ring.mul_assign(&mut value, &step);
-            ring.mul_assign(&mut step, &ratio);
-        }
-        let product = multiply(&weights, &chirp)?;
-        let mut values = Vec::with_capacity(len);
-        let mut weight = ring.one();
-        let mut step = ring.one();
-        for index in 0..len {
-            values.push(ring.mul(&product[len - 1 + index], &weight));
-            ring.mul_assign(&mut weight, &step);
-            ring.mul_assign(&mut step, &inverse_ratio);
-        }
-        Some(values)
-    }
-
-    /// Solve `rhs[k] = sum_i c_i * x[i]^(k+1)`.
-    pub(crate) fn solve_shifted_transposed_vandermonde(
-        &self,
-        x: &[F::Element],
-        rhs: &[F::Element],
-    ) -> Vec<F::Element> {
-        debug_assert_eq!(x.len(), rhs.len());
-
-        match x.len() {
-            0 => vec![],
-            1 => vec![self.ring().div(&rhs[0], &x[0])],
-            len => {
-                let (master, geometric_denominators) =
-                    if let Some((master, denominators)) = self.geometric_vandermonde_factors(x) {
-                        (master, Some(denominators))
-                    } else {
-                        let mut master = vec![self.ring().zero(); len + 1];
-                        master[0] = self.ring().one();
-
-                        for (i, x) in x.iter().enumerate() {
-                            let first = &mut master[0];
-                            let mut old_last = first.clone();
-                            self.ring().mul_assign(first, &self.ring().neg(x));
-                            for m in &mut master[1..=i] {
-                                let ov = m.clone();
-                                arith!(self.ring(), *m *= &(-x), *m += &old_last);
-                                old_last = ov;
-                            }
-                            master[i + 1] = self.ring().one();
-                        }
-
-                        (master, None)
-                    };
-
-                let fast_numerators = geometric_denominators
-                    .as_ref()
-                    .and_then(|_| self.geometric_vandermonde_numerators(x, rhs, &master));
-                let mut sol = Vec::with_capacity(len);
-                let mut denominators = Vec::with_capacity(len);
-                for (i, s) in x.iter().enumerate() {
-                    let norm = if let Some(denominators) = &geometric_denominators {
-                        denominators[i].clone()
-                    } else {
-                        // Evaluate the derivative of the master polynomial at s_i.
-                        let mut norm = self.ring().one();
-                        for (j, l) in x.iter().enumerate() {
-                            if j != i {
-                                let diff = self.ring().sub(s, l);
-                                if self.ring().is_zero(&diff) {
-                                    panic!("Vandermonde matrix has duplicate entries");
-                                }
-                                self.ring().mul_assign(&mut norm, &diff);
-                            }
-                        }
-
-                        // Shift from powers k to powers k+1.
-                        self.ring().mul_assign(&mut norm, &x[i]);
-                        norm
-                    };
-
-                    let coeff = if let Some(numerators) = &fast_numerators {
-                        numerators[i].clone()
-                    } else {
-                        // Divide the master polynomial by T-s_i.
-                        let mut coeff = self.ring().zero();
-                        let mut last_q = self.ring().zero();
-                        for (m, rhs) in master.iter().skip(1).zip(rhs).rev() {
-                            last_q = arith!(self.ring(), m + &(s * &last_q));
-                            self.ring().add_mul_assign(&mut coeff, &last_q, rhs);
-                        }
-                        coeff
-                    };
-
-                    denominators.push(norm);
-                    sol.push(coeff);
-                }
-
-                if self.ring().size().is_some() {
-                    // In a finite field, recover every reciprocal from one inversion and a pair
-                    // of prefix/suffix multiplication passes.
-                    let mut prefixes = Vec::with_capacity(len);
-                    prefixes.push(self.ring().one());
-                    let mut product = denominators[0].clone();
-                    for denominator in &denominators[1..] {
-                        prefixes.push(product.clone());
-                        self.ring().mul_assign(&mut product, denominator);
-                    }
-
-                    let mut inverse_suffix = self.ring().inv(&product);
-                    for index in (1..len).rev() {
-                        let inverse_denominator =
-                            self.ring().mul(&prefixes[index], &inverse_suffix);
-                        self.ring()
-                            .mul_assign(&mut sol[index], &inverse_denominator);
-                        self.ring()
-                            .mul_assign(&mut inverse_suffix, &denominators[index]);
-                    }
-                    self.ring().mul_assign(&mut sol[0], &inverse_suffix);
-                } else {
-                    for (coefficient, denominator) in sol.iter_mut().zip(&denominators) {
-                        self.ring().div_assign(coefficient, denominator);
-                    }
-                }
-
-                sol
-            }
-        }
-    }
-
-    /// Interpolate univariate images in a second variable using coefficient arrays.
-    /// Decline sparse or oversized rectangles so they retain the general polynomial path.
-    fn dense_bivariate_newton_interpolation(
-        points: &[F::Element],
-        images: &[Self],
-        main_var: usize,
-        interpolation_var: usize,
-    ) -> Option<Self> {
-        let prototype = images.first()?;
-        let count = points.len();
-        if count != images.len()
-            || main_var >= interpolation_var
-            || interpolation_var >= prototype.nvars()
-        {
-            return None;
-        }
-        E::try_from(i32::try_from(count.checked_sub(1)?).ok()?).ok()?;
-        let field = prototype.ring();
-        let mut width = 1usize;
-        let mut terms = 0usize;
-        for image in images {
-            if image.ring() != field || image.variables() != prototype.variables() {
-                return None;
-            }
-            terms = terms.saturating_add(image.nterms());
-            for term in image {
-                if term
-                    .exponents
-                    .iter()
-                    .enumerate()
-                    .any(|(variable, exponent)| variable != main_var && !exponent.is_zero())
-                {
-                    return None;
-                }
-                width = width.max(term.exponents[main_var].to_u32() as usize + 1);
-            }
-        }
-        if terms == 0 {
-            return Some(prototype.zero());
-        }
-        let cells = count.checked_mul(width)?;
-        if cells > 1 << 20 || cells > terms.saturating_mul(4) {
-            return None;
-        }
-
-        let mut newton: Vec<Vec<F::Element>> = Vec::with_capacity(count);
-        for (k, image) in images.iter().enumerate() {
-            let mut row = vec![field.zero(); width];
-            for term in image {
-                row[term.exponents[main_var].to_u32() as usize] = term.coefficient.clone();
-            }
-            if k > 0 {
-                let mut value = newton[k - 1].clone();
-                let mut denominator = field.one();
-                for point in &points[..k] {
-                    field.mul_assign(&mut denominator, &field.sub(&points[k], point));
-                }
-                let inverse = field.try_inv(&denominator)?;
-                for j in (0..k - 1).rev() {
-                    let scale = field.sub(&points[k], &points[j]);
-                    for (coefficient, previous) in value.iter_mut().zip(&newton[j]) {
-                        field.mul_assign(coefficient, &scale);
-                        field.add_assign(coefficient, previous);
-                    }
-                }
-                for (coefficient, value) in row.iter_mut().zip(&value) {
-                    field.sub_assign(coefficient, value);
-                    field.mul_assign(coefficient, &inverse);
-                }
-            }
-            newton.push(row);
-        }
-
-        // Convert the Newton basis to powers of the interpolation variable.
-        // Each row contains all coefficients of the original main variable.
-        let mut output = vec![field.zero(); cells];
-        output[..width].clone_from_slice(&newton[count - 1]);
-        for k in (0..count - 1).rev() {
-            for power in (1..=count - 1 - k).rev() {
-                for main_degree in 0..width {
-                    let position = power * width + main_degree;
-                    // The product is parenthesized so that this is a plain
-                    // subtraction, which is faster than a sum in the macro.
-                    output[position] = arith!(
-                        field,
-                        &output[position - width] - &(&points[k] * &output[position])
-                    );
-                }
-            }
-            for (coefficient, constant) in output[..width].iter_mut().zip(&newton[k]) {
-                *coefficient = arith!(field, constant - &(&points[k] * &*coefficient));
-            }
-        }
-
-        let mut result = prototype.zero_with_capacity(cells);
-        let mut exponents = vec![E::zero(); prototype.nvars()];
-        for main_degree in 0..width {
-            exponents[main_var] = E::from_u32(main_degree as u32);
-            for power in 0..count {
-                exponents[interpolation_var] = E::from_u32(power as u32);
-                let coefficient = &output[power * width + main_degree];
-                if !field.is_zero(coefficient) {
-                    result.append_monomial_back(coefficient.clone(), &exponents);
-                }
-            }
-        }
-        Some(result)
-    }
-
-    /// Perform Newton interpolation in the variable `x`, by providing
-    /// a list of sample points `a` and their evaluations `u`.
-    pub fn newton_interpolation(
-        a: &[F::Element],
-        u: &[MultivariatePolynomial<F, E>],
-        x: usize, // the variable index to extend the polynomial by
-    ) -> MultivariatePolynomial<F, E> {
-        let field = &u[0].ring();
-
-        // compute inverses
-        let mut gammas = Vec::with_capacity(a.len());
-        for k in 1..a.len() {
-            let mut pr = field.sub(&a[k], &a[0]);
-            for i in 1..k {
-                u[0].ring().mul_assign(&mut pr, &field.sub(&a[k], &a[i]));
-            }
-            gammas.push(u[0].ring().inv(&pr));
-        }
-
-        // compute Newton coefficients
-        let mut v = vec![u[0].clone()];
-        for k in 1..a.len() {
-            let mut tmp = v[k - 1].clone();
-            for j in (0..k - 1).rev() {
-                tmp = tmp.mul_coeff(field.sub(&a[k], &a[j])).add(v[j].clone());
-            }
-
-            let mut r = u[k].clone() - tmp;
-            r = r.mul_coeff(gammas[k - 1].clone());
-            v.push(r);
-        }
-
-        // convert to standard form
-        let mut e = vec![E::zero(); u[0].nvars()];
-        e[x] = E::one();
-        let xp = u[0].monomial(field.one(), e);
-        let mut u = v[v.len() - 1].clone();
-        for k in (0..v.len() - 1).rev() {
-            // TODO: prevent cloning
-            u = u * &(xp.clone() - v[0].constant(a[k].clone())) + v[k].clone();
-        }
-        u
     }
 
     #[instrument(level = "trace", fields(%a, %b))]
@@ -3797,11 +3378,27 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
         let gamma = a
             .lcoeff_last_varorder(vars)
             .univariate_gcd(&b.lcoeff_last_varorder(vars));
-        let expected_evaluations = (tight_bounds[lastvar].to_u32() as usize)
-            .saturating_add(gamma.ldegree_max().to_u32() as usize)
-            .saturating_add(1);
+        // Write A = G U, B = G V, with leading coefficients taken over
+        // F[x_last]. The images reconstruct G * gamma / lc(G). The extra
+        // factor divides both lc(U) and lc(V), so its degree in x_last
+        // cannot exceed either cofactor's degree. Thus the scaled GCD
+        // still has degree at most min(deg A, deg B) in this variable.
+        let gamma_degree = gamma.ldegree_max().to_u32() as usize;
+        let limit = if gamma_degree == 0 {
+            // No scaling degree to add, so skip the two input scans.
+            usize::MAX
+        } else {
+            min(a.degree(lastvar), b.degree(lastvar)).to_u32() as usize
+        };
+        let sample_count = |bound: E| {
+            (bound.to_u32() as usize)
+                .saturating_add(gamma_degree)
+                .min(limit)
+                .saturating_add(1)
+        };
+        let mut samples = sample_count(tight_bounds[lastvar]);
         let mut evaluation_context =
-            RepeatedLastVariableEvaluationContext::new(a, b, lastvar, expected_evaluations);
+            RepeatedLastVariableEvaluationContext::new(a, b, lastvar, samples);
 
         let mut rng = rand::rng();
 
@@ -3816,10 +3413,8 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
                     lastvar, tight_bounds[lastvar], bounds[lastvar]
                 );
                 tight_bounds[lastvar] = bounds[lastvar];
-                let relaxed_evaluations = (tight_bounds[lastvar].to_u32() as usize)
-                    .saturating_add(gamma.ldegree_max().to_u32() as usize)
-                    .saturating_add(1);
-                if relaxed_evaluations > 1 {
+                samples = sample_count(tight_bounds[lastvar]);
+                if samples > 1 {
                     evaluation_context.enable_reuse();
                 }
             }
@@ -3913,22 +3508,11 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
 
             let mut lc = gv.lcoeff_varorder(vars);
 
-            let mut gseq = vec![gv.clone().mul_coeff(gamma.ring().div(&gamma_value, &lc))];
+            let mut gseq = vec![gv.mul_coeff(gamma.ring().div(&gamma_value, &lc))];
             let mut vseq = vec![v];
 
-            // sparse reconstruction
-            debug!(
-                "Sparse reconstruction to bound {} + {}",
-                tight_bounds[lastvar],
-                gamma.ldegree_max()
-            );
-            'newnum: loop {
-                if gseq.len()
-                    == (tight_bounds[lastvar].to_u32() + gamma.ldegree_max().to_u32() + 1) as usize
-                {
-                    break;
-                }
-
+            debug!("Sparse reconstruction from {samples} samples");
+            'newnum: while gseq.len() < samples {
                 let (v, gamma_value) = loop {
                     let v = a.ring().sample_uniform_nonzero(&mut rng);
                     let gamma_value = gamma.evaluate_univariate_horner(lastvar, &v);
@@ -4007,7 +3591,7 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
 
                 lc = gv.lcoeff_varorder(vars);
 
-                gseq.push(gv.clone().mul_coeff(gamma.ring().div(&gamma_value, &lc)));
+                gseq.push(gv.mul_coeff(gamma.ring().div(&gamma_value, &lc)));
                 vseq.push(v);
             }
 
@@ -8004,10 +7588,71 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
         Self::hu_monagan_recurrence_roots(p, coefficients)
     }
 
+    /// Recover one sparse row sampled at `start * alpha^k`. Both image
+    /// layouts use the same recurrence, exponent checks and moment solve.
+    fn hu_monagan_recover_row<U: HuMonaganWorkspace>(
+        p: &FiniteField<U>,
+        row: &[FiniteFieldElement<U>],
+        inverse_start: &FiniteFieldElement<U>,
+        alpha: &FiniteFieldElement<U>,
+        logs: &impl HuMonaganDiscreteLog<U>,
+        range: u64,
+        find_roots: impl FnOnce(
+            &FiniteField<U>,
+            &[FiniteFieldElement<U>],
+        ) -> Option<Vec<FiniteFieldElement<U>>>,
+    ) -> Option<impl Iterator<Item = (FiniteFieldElement<U>, u64)>>
+    where
+        FiniteField<U>: Field + Set<Element = FiniteFieldElement<U>>,
+        FiniteFieldElement<U>: Copy + PartialEq,
+    {
+        let (recurrence, stable) = p.find_linear_recurrence_relation(row);
+        let t = recurrence.len();
+        if t == 0 || t >= row.len() / 2 || stable < 2 || p.is_zero(&recurrence[t - 1]) {
+            debug!(
+                "Failed to find a stable Hu-Monagan recurrence: stable={}",
+                stable
+            );
+            return None;
+        }
+        let mut characteristic: Vec<_> = recurrence.iter().rev().map(|c| p.neg(c)).collect();
+        characteristic.push(p.one());
+        let roots = find_roots(p, &characteristic)?;
+        if roots.len() != t {
+            return None;
+        }
+        let mut terms = Vec::with_capacity(t);
+        for root in roots {
+            let e = logs.discrete_log(&root);
+            // Check the decoded exponent independently, in the full u64 range.
+            if e >= range || p.pow(alpha, e) != root {
+                return None;
+            }
+            terms.push((e, root));
+        }
+        terms.sort_unstable_by_key(|&(e, _)| e);
+        let nodes: Vec<_> = terms.iter().map(|&(_, x)| x).collect();
+        // The unknowns are c_e * start^e. Check the remaining moments
+        // before undoing this common shift, using one inversion per image.
+        let system = VandermondeMatrix::new(p, &nodes).ok()?;
+        let transposed = system.transpose();
+        let (rhs, extra) = row.split_at(t);
+        let coefficients = transposed.solve(rhs).ok()?;
+        if !transposed.check(&coefficients, extra).ok()? {
+            return None;
+        }
+        Some(
+            coefficients
+                .into_iter()
+                .zip(terms)
+                .map(move |(c, (e, _))| (p.mul(&c, &p.pow(inverse_start, e)), e)),
+        )
+    }
+
     fn hu_monagan_sparse_interpolate<PE: PositiveExponent>(
         p: &Zp64,
         images: &[MultivariatePolynomial<Zp64, PE>],
-        sample_points: &[FiniteFieldElement<u64>],
+        inverse_start: &FiniteFieldElement<u64>,
         alpha: &FiniteFieldElement<u64>,
         discrete_log_context: &Zp64DiscreteLogContext<'_>,
         kronecker: &HuMonaganKroneckerMap,
@@ -8017,7 +7662,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
             return None;
         }
 
-        let l = images.len() / 2;
         let mut res = images[0].zero();
         let mut image_exp = vec![PE::zero(); images[0].nvars()];
         let mut result_exp = vec![PE::zero(); images[0].nvars()];
@@ -8032,73 +7676,19 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 continue;
             }
 
-            let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
-            let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
-                debug!(
-                    "Failed to find recurrence relation for row at x^{}: stable={}",
-                    i, stable_count
-                );
-                return None;
-            }
-
-            // The recurrence roots are the distinct monomial evaluations alpha^e. The prime
-            // and Kronecker range checks above guarantee that these are distinct, so the
-            // polynomial is already square-free and completely split into linear factors.
-            let mut bma_coefficients = recurrence
-                .iter()
-                .rev()
-                .map(|coefficient| p.neg(coefficient))
-                .collect::<Vec<_>>();
-            bma_coefficients.push(p.one());
-            let Some(roots) = Self::hu_monagan_recurrence_roots_wide(p, &bma_coefficients) else {
-                debug!("Failed to recover BMA roots at x^{}", i);
-                return None;
-            };
-
-            let mut monomials = Vec::with_capacity(t);
-            for m in roots {
-                let ee = discrete_log_context.discrete_log(&m);
-                if ee >= kronecker.range() {
-                    debug!("Factor too large: {}", ee);
-                    return None;
-                }
-
-                monomials.push(ee);
-            }
-            monomials.sort_unstable();
-
-            let sample_generators = monomials
-                .iter()
-                .map(|e| p.pow(alpha, *e))
-                .collect::<Vec<_>>();
-            let mut sol =
-                images[0].solve_shifted_transposed_vandermonde(&sample_generators, &row[..t]);
-            for ((coeff, sample_generator), e) in
-                sol.iter_mut().zip(&sample_generators).zip(&monomials)
-            {
-                p.mul_assign(coeff, sample_generator);
-                let initial_power = p.pow(&sample_points[0], *e);
-                p.div_assign(coeff, &initial_power);
-            }
-
-            for (sample_point, expected) in sample_points.iter().zip(&row).skip(t) {
-                // Evaluate the encoded exponent directly so values above the signed exponent
-                // range are not truncated by a polynomial substitution.
-                let mut evaluated = p.zero();
-                for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
-                }
-                if evaluated != *expected {
-                    debug!("Sparse interpolation row at x^{} failed sample check", i);
-                    return None;
-                }
-            }
-
+            let terms = Self::hu_monagan_recover_row(
+                p,
+                &row,
+                inverse_start,
+                alpha,
+                discrete_log_context,
+                kronecker.range(),
+                Self::hu_monagan_recurrence_roots_wide,
+            )?;
             let mut row_poly = res.zero();
-            for (coeff, e) in sol.into_iter().zip(&monomials) {
+            for (coeff, e) in terms {
                 result_exp[0] = PE::from_u32(i);
-                kronecker.decode(*e, &mut result_exp)?;
+                kronecker.decode(e, &mut result_exp)?;
                 row_poly.append_monomial(coeff, &result_exp);
             }
 
@@ -8111,7 +7701,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
     fn hu_monagan_sparse_interpolate_bivariate<UField: HuMonaganWorkspace, PE: PositiveExponent>(
         p: &FiniteField<UField>,
         images: &[MultivariatePolynomial<FiniteField<UField>, u32>],
-        sample_points: &[FiniteFieldElement<UField>],
+        inverse_start: &FiniteFieldElement<UField>,
         alpha: &FiniteFieldElement<UField>,
         discrete_log_context: &UField::DiscreteLogContext<'_>,
         kronecker: &HuMonaganKroneckerMap,
@@ -8127,7 +7717,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
             return None;
         }
 
-        let l = images.len() / 2;
         let mut rows = HashSet::default();
         for image in images {
             for m in image {
@@ -8157,77 +7746,20 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 .map(|x| x.coefficient(&image_exp).unwrap_or(p.zero()))
                 .collect::<Vec<_>>();
 
-            let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
-            let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
-                debug!(
-                    "Failed to find recurrence relation for bivariate row x^{} y^{}: stable={}",
-                    e0, e1, stable_count
-                );
-                return None;
-            }
-
-            let mut bma_coefficients = recurrence
-                .iter()
-                .rev()
-                .map(|coefficient| p.neg(coefficient))
-                .collect::<Vec<_>>();
-            bma_coefficients.push(p.one());
-            let Some(roots) = Self::hu_monagan_recurrence_roots(p, &bma_coefficients) else {
-                debug!(
-                    "Failed to recover BMA roots at bivariate row x^{} y^{}",
-                    e0, e1
-                );
-                return None;
-            };
-
-            let mut monomials = Vec::with_capacity(t);
-            for m in roots {
-                let ee = discrete_log_context.discrete_log(&m);
-                if ee >= kronecker.range() {
-                    debug!("Factor too large: {}", ee);
-                    return None;
-                }
-
-                monomials.push(ee);
-            }
-            monomials.sort_unstable();
-
-            let sample_generators = monomials
-                .iter()
-                .map(|e| p.pow(alpha, *e))
-                .collect::<Vec<_>>();
-            let mut sol =
-                images[0].solve_shifted_transposed_vandermonde(&sample_generators, &row[..t]);
-            for ((coeff, sample_generator), e) in
-                sol.iter_mut().zip(&sample_generators).zip(&monomials)
-            {
-                p.mul_assign(coeff, sample_generator);
-                let initial_power = p.pow(&sample_points[0], *e);
-                p.div_assign(coeff, &initial_power);
-            }
-
-            for (sample_point, expected) in sample_points.iter().zip(&row).skip(t) {
-                // Evaluate the encoded exponent directly so values above the signed exponent
-                // range are not truncated by a polynomial substitution.
-                let mut evaluated = p.zero();
-                for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
-                }
-                if evaluated != *expected {
-                    debug!(
-                        "Sparse interpolation bivariate row x^{} y^{} failed sample check",
-                        e0, e1
-                    );
-                    return None;
-                }
-            }
-
+            let terms = Self::hu_monagan_recover_row(
+                p,
+                &row,
+                inverse_start,
+                alpha,
+                discrete_log_context,
+                kronecker.range(),
+                Self::hu_monagan_recurrence_roots,
+            )?;
             let mut row_poly = res.zero();
-            for (coeff, e) in sol.into_iter().zip(&monomials) {
+            for (coeff, e) in terms {
                 result_exp[0] = PE::from_u32(e0);
                 result_exp[1] = PE::from_u32(e1);
-                kronecker.decode(*e, &mut result_exp)?;
+                kronecker.decode(e, &mut result_exp)?;
                 row_poly.append_monomial(coeff, &result_exp);
             }
 
@@ -8436,15 +7968,11 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                 let mut gcd_images = Vec::new();
                 let mut cofactor_images = Vec::new();
-                let mut sample_points = Vec::new();
+                let inverse_start = p.inv(&shifted_betas[0]);
                 let mut next_num_samples = 4usize;
-                let mut sample_point = p.pow(&alpha, shift);
 
                 let selected_image = 'new_sample: loop {
                     for _ in 0..2 {
-                        let current_sample_point = sample_point;
-                        p.mul_assign(&mut sample_point, &alpha);
-
                         let a_j = Self::eval_geometric_image(
                             &a_p,
                             &a_rows,
@@ -8483,8 +8011,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                         gcd_images.push(g_j * &lc_a_j);
                         cofactor_images.push(a_cofactor_j);
-
-                        sample_points.push(current_sample_point);
                     }
 
                     if gcd_images.len() < next_num_samples {
@@ -8505,7 +8031,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                         let gcd_image = Self::hu_monagan_sparse_interpolate(
                             &p,
                             &gcd_images,
-                            &sample_points,
+                            &inverse_start,
                             &alpha,
                             &discrete_log_context,
                             &kronecker,
@@ -8522,7 +8048,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                         let cofactor_image = Self::hu_monagan_sparse_interpolate(
                             &p,
                             &cofactor_images,
-                            &sample_points,
+                            &inverse_start,
                             &alpha,
                             &discrete_log_context,
                             &kronecker,
@@ -8708,13 +8234,11 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
         let mut gcd_images = Vec::new();
         let mut cofactor_images = Vec::new();
-        let mut sample_points = Vec::new();
+        let inverse_start = p.inv(&p.pow(&alpha, shift));
         let mut next_num_samples = HU_MONAGAN_BIVARIATE_INITIAL_SAMPLES;
 
         let selected_image = 'new_sample: loop {
             for _ in 0..2 {
-                let sample_point = p.pow(&alpha, shift + gcd_images.len() as u64);
-
                 let a_j = Self::evaluate_geometric_image_bivariate(
                     &p,
                     &a_p,
@@ -8767,7 +8291,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                 gcd_images.push(g_j * &lc_a_j);
                 cofactor_images.push(a_cofactor_j);
-                sample_points.push(sample_point);
             }
 
             if gcd_images.len() < next_num_samples {
@@ -8781,7 +8304,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 let cofactor_image = Self::hu_monagan_sparse_interpolate_bivariate(
                     &p,
                     &cofactor_images,
-                    &sample_points,
+                    &inverse_start,
                     &alpha,
                     &discrete_log_context,
                     kronecker,
@@ -8802,7 +8325,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 let gcd_image = Self::hu_monagan_sparse_interpolate_bivariate(
                     &p,
                     &gcd_images,
-                    &sample_points,
+                    &inverse_start,
                     &alpha,
                     &discrete_log_context,
                     kronecker,
@@ -10344,6 +9867,51 @@ mod tests {
     use crate::poly::PolyVariable;
 
     #[test]
+    fn modular_gcd_handles_shared_and_extraneous_leading_coefficients() {
+        let f = Zp::new(2_147_483_659);
+        let vars = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let common = parse!("(y^16+1)*x^2 + (y+1)*x + 1").to_polynomial::<_, u32>(&f, vars.clone());
+        let linear = parse!("x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let extraneous = parse!("(y^16+1)*x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let monic = parse!("x^2+(y^16+1)*x+1").to_polynomial::<_, u32>(&f, vars);
+        for (g, left) in [(common, linear), (monic, extraneous)] {
+            let a = &g * &left;
+            let b = &g * &left.add_constant(f.one());
+            let got = MultivariatePolynomial::gcd_shape_modular(
+                &a,
+                &b,
+                &[0, 1],
+                &mut [2, 16],
+                &mut [2, 16],
+            )
+            .unwrap();
+            assert_eq!(got.make_monic(), g.make_monic());
+        }
+    }
+
+    #[test]
+    fn scaled_gcd_fits_in_a_field_too_small_for_the_sum_of_degrees() {
+        // The leading coefficient y^16 belongs to the GCD. Adding its
+        // degree again would require 33 distinct nonzero points in F_31.
+        let f = Zp::new(31);
+        let vars = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let g = parse!("x^2*y^16+x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let x = parse!("x").to_polynomial::<_, u32>(&f, vars);
+        let a = &g * &x;
+        let b = &g * &x.add_constant(f.one());
+        let got =
+            MultivariatePolynomial::gcd_shape_modular(&a, &b, &[0, 1], &mut [2, 16], &mut [2, 16])
+                .unwrap();
+        assert_eq!(got.make_monic(), g.make_monic());
+    }
+
+    #[test]
     fn univariate_content_with_scalar_leading_coefficient() {
         let variables = std::sync::Arc::new(vec![
             PolyVariable::Symbol(crate::symbol!("z")),
@@ -11517,94 +11085,6 @@ mod tests {
     }
 
     #[test]
-    fn dense_bivariate_newton_restores_cancelling_rows_and_unused_coordinates() {
-        use crate::symbol;
-        use std::sync::Arc;
-
-        let variables = Arc::new(vec![
-            PolyVariable::Symbol(symbol!("x")),
-            PolyVariable::Symbol(symbol!("unused")),
-            PolyVariable::Symbol(symbol!("y")),
-        ]);
-        for prime in [17, 2_147_483_659] {
-            let field = Zp::new(prime);
-            let expected = parse!("x^5*(y-1)*(y-2)+x^3*(y^4-3*y+2)+x*y^2+7")
-                .to_polynomial::<_, u32>(&field, variables.clone());
-            let points = [0, 1, 2, 5, 7, 11].map(|value| field.to_element(value));
-            let images = points
-                .iter()
-                .map(|point| expected.replace(2, point))
-                .collect::<Vec<_>>();
-            let actual = MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                &points, &images, 0, 2,
-            )
-            .unwrap();
-            assert_eq!(actual, expected);
-            assert_eq!(actual.variables(), expected.variables());
-            assert_eq!(
-                MultivariatePolynomial::newton_interpolation(&points, &images, 2),
-                expected
-            );
-
-            let zeros = vec![expected.zero(); points.len()];
-            assert_eq!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(&points, &zeros, 0, 2,),
-                Some(expected.zero())
-            );
-            assert_eq!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                    &points[..1],
-                    &images[..1],
-                    0,
-                    2,
-                ),
-                Some(images[0].clone())
-            );
-
-            let repeated_points = [points[0], points[0]];
-            assert!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                    &repeated_points,
-                    &images[..2],
-                    0,
-                    2,
-                )
-                .is_none()
-            );
-            let sparse = parse!("x^100000+1").to_polynomial::<_, u32>(&field, variables.clone());
-            assert!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                    &points[..1],
-                    &[sparse],
-                    0,
-                    2,
-                )
-                .is_none()
-            );
-            assert!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                    &points[..1],
-                    &[expected],
-                    0,
-                    2,
-                )
-                .is_none()
-            );
-
-            let narrow = parse!("x+1").to_polynomial::<_, u8>(&field, variables.clone());
-            assert!(
-                MultivariatePolynomial::dense_bivariate_newton_interpolation(
-                    &vec![field.one(); 257],
-                    &vec![narrow; 257],
-                    0,
-                    2,
-                )
-                .is_none()
-            );
-        }
-    }
-
-    #[test]
     fn dense_univariate_gcd_is_invariant_under_input_scaling() {
         for prime in [3, 17, 2_147_483_659, 4_294_967_291] {
             let field = Zp::new(prime);
@@ -11616,177 +11096,6 @@ mod tests {
             let expected = common.make_monic();
             assert_eq!(left.univariate_gcd(&right), expected);
             assert_eq!(right.univariate_gcd(&left), expected);
-        }
-    }
-
-    #[test]
-    fn shifted_transposed_vandermonde_recovers_coefficients() {
-        let field = Zp::new(2_147_483_659);
-        let polynomial = parse!("x").to_polynomial::<_, u8>(&field, None);
-        assert!(
-            polynomial
-                .solve_shifted_transposed_vandermonde(&[], &[])
-                .is_empty()
-        );
-
-        for len in 1..=12 {
-            let points = (0..len)
-                .map(|index| field.to_element(index as u32 + 2))
-                .collect::<Vec<_>>();
-            let expected = (0..len)
-                .map(|index| field.to_element(if index % 4 == 0 { 0 } else { index as u32 + 11 }))
-                .collect::<Vec<_>>();
-            let rhs = (0..len)
-                .map(|power| {
-                    points.iter().zip(&expected).fold(
-                        field.zero(),
-                        |mut value, (point, coefficient)| {
-                            arith!(field, value += coefficient * &(point ^ (power as u64 + 1)));
-                            value
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            assert_eq!(
-                polynomial.solve_shifted_transposed_vandermonde(&points, &rhs),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn geometric_vandermonde_recovers_full_orbits_and_shifted_nodes() {
-        for prime in [101, 2_147_483_659] {
-            let field = Zp::new(prime);
-            let polynomial = parse!("x").to_polynomial::<_, u8>(&field, None);
-            for len in [32, 64, 100, 192]
-                .into_iter()
-                .filter(|&len| len < prime as usize)
-            {
-                for offset in [1, 7] {
-                    let points = (0..len)
-                        .map(|index| arith!(field, field.to_element(offset) * &2 ^ (index as u64)))
-                        .collect::<Vec<_>>();
-                    let (master, denominators) =
-                        polynomial.geometric_vandermonde_factors(&points).unwrap();
-                    assert_eq!(master.len(), len + 1);
-                    assert!(field.is_one(&master[len]));
-                    for (index, point) in points.iter().enumerate() {
-                        let value = master
-                            .iter()
-                            .rev()
-                            .fold(field.zero(), |value, coefficient| {
-                                arith!(field, &(&value * point) + coefficient)
-                            });
-                        assert!(field.is_zero(&value));
-                        let mut denominator = point.clone();
-                        for (other_index, other) in points.iter().enumerate() {
-                            if index != other_index {
-                                field.mul_assign(&mut denominator, &field.sub(point, other));
-                            }
-                        }
-                        assert_eq!(denominators[index], denominator);
-                    }
-                    let expected = (0..len)
-                        .map(|index| {
-                            field.to_element(if index % 4 == 0 { 0 } else { index as u32 + 11 })
-                        })
-                        .collect::<Vec<_>>();
-                    let rhs = (1..=len)
-                        .map(|power| {
-                            points.iter().zip(&expected).fold(
-                                field.zero(),
-                                |mut value, (point, coefficient)| {
-                                    arith!(field, value += coefficient * &(point ^ (power as u64)));
-                                    value
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    let numerators = polynomial
-                        .geometric_vandermonde_numerators(&points, &rhs, &master)
-                        .unwrap();
-                    assert_eq!(
-                        numerators,
-                        expected
-                            .iter()
-                            .zip(&denominators)
-                            .map(|(coefficient, denominator)| field.mul(coefficient, denominator))
-                            .collect::<Vec<_>>()
-                    );
-                    assert_eq!(
-                        polynomial.solve_shifted_transposed_vandermonde(&points, &rhs),
-                        expected
-                    );
-                }
-            }
-            // A nongeometric row and repeated nodes retain the general path.
-            let points = (1..=32)
-                .map(|index| field.to_element(index))
-                .collect::<Vec<_>>();
-            assert!(polynomial.geometric_vandermonde_factors(&points).is_none());
-            assert!(
-                polynomial
-                    .geometric_vandermonde_factors(&vec![field.one(); 32])
-                    .is_none()
-            );
-            assert!(
-                polynomial
-                    .geometric_vandermonde_factors(&vec![field.zero(); 32])
-                    .is_none()
-            );
-        }
-    }
-
-    #[test]
-    fn geometric_vandermonde_convolution_recovers_word64_coefficients() {
-        let prime = ModularGcdPrimeIterator::for_workspace::<u64>()
-            .next()
-            .unwrap();
-        let field = Zp64::new(prime);
-        let polynomial = parse!("x").to_polynomial::<_, u16>(&field, None);
-        let len = 128;
-        let points = (0..len)
-            .map(|index| arith!(field, 7 * &29 ^ (index as u64)))
-            .collect::<Vec<_>>();
-        let (master, denominators) = polynomial.geometric_vandermonde_factors(&points).unwrap();
-        for zero_rhs in [false, true] {
-            let expected = (0..len)
-                .map(|index| {
-                    field.to_element(if zero_rhs || index % 5 == 0 {
-                        0
-                    } else {
-                        prime - index as u64 - 1
-                    })
-                })
-                .collect::<Vec<_>>();
-            let rhs = (1..=len)
-                .map(|power| {
-                    points.iter().zip(&expected).fold(
-                        field.zero(),
-                        |mut value, (point, coefficient)| {
-                            arith!(field, value += coefficient * &(point ^ (power as u64)));
-                            value
-                        },
-                    )
-                })
-                .collect::<Vec<_>>();
-            let numerators = polynomial
-                .geometric_vandermonde_numerators(&points, &rhs, &master)
-                .unwrap();
-            assert_eq!(
-                numerators,
-                expected
-                    .iter()
-                    .zip(&denominators)
-                    .map(|(coefficient, denominator)| field.mul(coefficient, denominator))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                polynomial.solve_shifted_transposed_vandermonde(&points, &rhs),
-                expected
-            );
         }
     }
 
@@ -13276,23 +12585,28 @@ mod tests {
             PolyVariable::Symbol(crate::symbol!("y")),
         ]);
         let expected = parse!("3+5*y^12+7*y^20").to_polynomial::<_, u16>(&field, variables.clone());
-        let sample_points = (1..=10).map(|k| field.pow(&alpha, k)).collect::<Vec<_>>();
-        let images = sample_points
-            .iter()
-            .map(|s| expected.constant(expected.replace_all(&[field.one(), *s])))
-            .collect::<Vec<_>>();
-
-        let interpolated =
-            MultivariatePolynomial::<IntegerRing, u16>::hu_monagan_sparse_interpolate(
-                &field,
-                &images,
-                &sample_points,
-                &alpha,
-                &discrete_log_context,
-                &kronecker,
-                0,
-            );
-        assert_eq!(interpolated, Some(expected));
+        for start in [1, 17] {
+            let mut images = (start..start + 10)
+                .map(|k| {
+                    expected.constant(expected.replace_all(&[field.one(), field.pow(&alpha, k)]))
+                })
+                .collect::<Vec<_>>();
+            let inverse_start = field.inv(&field.pow(&alpha, start));
+            let interpolate = |images: &[_]| {
+                MultivariatePolynomial::<IntegerRing, u16>::hu_monagan_sparse_interpolate(
+                    &field,
+                    images,
+                    &inverse_start,
+                    &alpha,
+                    &discrete_log_context,
+                    &kronecker,
+                    0,
+                )
+            };
+            assert_eq!(interpolate(&images).as_ref(), Some(&expected));
+            images[9] = &images[9] + &expected.one();
+            assert!(interpolate(&images).is_none());
+        }
     }
 
     #[test]

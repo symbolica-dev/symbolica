@@ -5,6 +5,7 @@ mod benchmark_capture;
 pub mod factor;
 pub mod gcd;
 pub mod groebner;
+mod interpolation;
 pub mod polynomial;
 pub mod reconstruction;
 mod resultant;
