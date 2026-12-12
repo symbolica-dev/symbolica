@@ -204,6 +204,7 @@ fn arithmetic_and_evaluation() {
 
     assert_eq!(&a + &b, expected_sum);
     assert_eq!(&a * &b, expected_product);
+    assert!(a.clone().mul_coeff(&Z.zero()).is_zero());
     assert_eq!(a.quot_rem(&b), (expected_quotient, expected_remainder));
     assert_eq!(a.evaluate(&5.into()), 78178);
 }
