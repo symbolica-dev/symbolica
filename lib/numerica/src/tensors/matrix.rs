@@ -528,7 +528,7 @@ impl Vector<Z> {
     fn approximate_gram_schmidt(system: &[Self]) -> Option<(Vec<f64>, Vec<f64>)> {
         let dimension = system.len();
         let width = system.first().map_or(0, Vector::len);
-        if system.iter().any(|vector| vector.len() != width) {
+        if dimension > width || system.iter().any(|vector| vector.len() != width) {
             return None;
         }
 
@@ -555,7 +555,7 @@ impl Vector<Z> {
             .map(Integer::significant_bits)
             .max()
             .unwrap_or(0);
-        let original = system
+        let mut orthogonal = system
             .iter()
             .map(|vector| {
                 vector
@@ -565,7 +565,6 @@ impl Vector<Z> {
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
-        let mut orthogonal = original.clone();
         let mut mu = vec![0.0_f64; dimension * dimension];
         let mut norms = vec![0.0_f64; dimension];
 
@@ -573,7 +572,8 @@ impl Vector<Z> {
             let (previous, current) = orthogonal.split_at_mut(i);
             let current = &mut current[0];
             for j in 0..i {
-                let numerator = original[i]
+                // Modified Gram–Schmidt projects the residual to limit cancellation.
+                let numerator = current
                     .iter()
                     .zip(&previous[j])
                     .map(|(left, right)| left * right)
@@ -596,26 +596,72 @@ impl Vector<Z> {
         Some((mu, norms))
     }
 
-    /// Apply LLL basis reduction using floating-point Gram-Schmidt data and exact integer row
-    /// operations. Returns `None` if the approximation becomes numerically unreliable.
+    // Verify both LLL inequalities by fraction-free elimination of the Gram matrix.
+    // Before eliminating column j, the remaining inner products are projected off
+    // the first j vectors and scaled by the same positive leading Gram determinant.
+    fn is_lll_reduced(system: &[Self], delta: &Rational) -> bool {
+        let mut gram: Vec<Vec<Integer>> = Vec::with_capacity(system.len());
+        for (i, vector) in system.iter().enumerate() {
+            let mut row: Vec<_> = system[..=i].iter().map(|v| vector.dot(v)).collect();
+            for j in 0..i {
+                let pivot = &gram[j][j];
+                // mu[i,j] = row[j] / pivot.
+                if row[j].abs() * 2 > *pivot {
+                    return false;
+                }
+                // Just before the last projection, row[i] still includes the
+                // component along b*_{i-1}, as required by the Lovász condition.
+                if j + 1 == i && &row[i] * delta.denominator_ref() < pivot * delta.numerator_ref() {
+                    return false;
+                }
+                for k in j + 1..=i {
+                    let cross = if k == i { &row[j] } else { &gram[k][j] };
+                    let value = pivot * &row[k] - &row[j] * cross;
+                    row[k] = if j == 0 {
+                        value
+                    } else {
+                        Z.exact_div_owned(value, &gram[j - 1][j - 1])
+                    };
+                }
+            }
+            if row[i].is_zero() {
+                return false;
+            }
+            gram.push(row);
+        }
+        true
+    }
+
+    /// Apply LLL basis reduction using floating-point Gram–Schmidt data and exact integer row
+    /// operations. Size reduction and the Lovász condition are verified exactly before returning.
+    /// Returns `None` for invalid input, loss of precision, or an exceeded iteration limit.
     ///
-    /// This variant is intended for lattice applications that independently verify their output.
-    /// Use [`Self::basis_reduction`] when an exact reduction is required.
+    /// Use [`Self::basis_reduction`] to perform the entire reduction in exact arithmetic.
     pub fn basis_reduction_approximate(system: &[Self], delta: f64) -> Option<Vec<Vector<Z>>> {
         if !(0.25..1.0).contains(&delta) {
             return None;
         }
-        if system.len() < 2 {
-            return Some(system.to_vec());
-        }
 
+        let exact_delta = Rational::try_from(delta).ok()?;
         let mut result = system.to_vec();
+        // A partially reduced basis can be much better conditioned than the input.
+        // Allow two fresh passes to correct projections lost to rounding.
+        for _ in 0..3 {
+            Self::approximate_lll_pass(&mut result, delta)?;
+            if Self::is_lll_reduced(&result, &exact_delta) {
+                return Some(result);
+            }
+        }
+        None
+    }
+
+    fn approximate_lll_pass(result: &mut [Self], delta: f64) -> Option<()> {
         let dimension = result.len();
         let mut k = 1;
         let mut iterations = 0;
         let iteration_limit = dimension.saturating_mul(dimension).saturating_mul(100);
         let refresh_interval = dimension.saturating_mul(10).max(1);
-        let (mut mu, mut norms) = Self::approximate_gram_schmidt(&result)?;
+        let (mut mu, mut norms) = Self::approximate_gram_schmidt(result)?;
 
         while k < dimension {
             iterations += 1;
@@ -677,11 +723,11 @@ impl Vector<Z> {
             }
 
             if iterations % refresh_interval == 0 {
-                (mu, norms) = Self::approximate_gram_schmidt(&result)?;
+                (mu, norms) = Self::approximate_gram_schmidt(result)?;
             }
         }
 
-        Some(result)
+        Some(())
     }
 
     /// Apply the LLL lattice basis reduction algorithm.
@@ -2278,6 +2324,41 @@ mod test {
 
         // 32.0177 = 5 * pi + 6 * e
         assert_eq!(basis[0].data, &[5, 6, 1, 1]);
+    }
+
+    #[test]
+    fn approximate_basis_reduction_nearly_parallel_rows() {
+        // The other rows retained large projections onto the short first row (#162).
+        let input = [
+            [1, 0, 0, -101366277],
+            [0, 1, 0, 693147181],
+            [0, 0, 1, 1098612289],
+        ]
+        .map(|row| Vector::new(row.into_iter().map(Into::into).collect(), Z));
+
+        let basis = Vector::basis_reduction_approximate(&input, 0.75).unwrap();
+        assert_eq!(basis, Vector::basis_reduction(&input, (3, 4).into()));
+    }
+
+    #[test]
+    fn approximate_basis_reduction_checks_rounding_boundaries() {
+        // Rounding n + 1 to n hides both a size violation after subtracting
+        // the first row and a Lovász violation for the orthogonal pair.
+        let n = 1_i64 << 54;
+        let row = |x: i64, y: i64| Vector::new(vec![x.into(), y.into()], Z);
+        let first = row(n + 1, 0);
+        let size = [first.clone(), row(n / 2, n)];
+        let lovasz = [first, row(0, 3 * n / 4)];
+        // A fresh pass can undo the erroneous subtraction.
+        assert_eq!(
+            Vector::basis_reduction_approximate(&size, 0.75).unwrap(),
+            size
+        );
+        assert!(Vector::basis_reduction_approximate(&lovasz, 0.5625).is_none());
+
+        // Equality in either condition is valid.
+        let boundary = [row(n, 0), row(n / 2, 3 * n / 4)];
+        assert!(Vector::basis_reduction_approximate(&boundary, 0.8125).is_some());
     }
 
     #[test]
