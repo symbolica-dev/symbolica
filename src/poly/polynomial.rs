@@ -8350,6 +8350,91 @@ mod test {
     };
 
     #[test]
+    fn nonzero_child_append_preserves_semantic_zero_removal_and_reinsertion() {
+        use crate::domains::atom::AtomField;
+
+        let field = AtomField::new();
+        let variables = Arc::new(vec![super::PolyVariable::Temporary(0)]);
+        let mut checked = MultivariatePolynomial::<_, u32>::new(&field, None, variables);
+        let mut trusted = checked.zero();
+        let coefficients = [parse!("a^2-1"), parse!("(1-a)*(a+1)"), parse!("7")];
+        // The first two inputs are individually nonzero. Their sum vanishes
+        // semantically without becoming a literal zero under Atom addition.
+        assert!(!(&coefficients[0] + &coefficients[1]).is_zero());
+        for (index, coefficient) in coefficients.into_iter().enumerate() {
+            let child = checked.constant(coefficient);
+            assert_eq!(child.nterms(), 1);
+            let coefficient = child.coefficients.into_iter().next().unwrap();
+            checked.append_monomial_back(coefficient.clone(), &[2]);
+            trusted.append_monomial_back_nonzero(coefficient, &[2]);
+            assert_eq!(trusted, checked);
+            assert_eq!(trusted.nterms(), usize::from(index != 1));
+        }
+        assert_eq!(trusted.coefficients, vec![parse!("7")]);
+        assert_eq!(trusted.exponents, vec![2]);
+        trusted.check_consistency();
+    }
+
+    #[test]
+    fn dense_atom_multiplication_filters_symbolic_coefficient_cancellations() {
+        use crate::domains::atom::AtomField;
+
+        let field = AtomField::new();
+        let variables = Arc::new((0..2).map(super::PolyVariable::Temporary).collect());
+        let mut left = MultivariatePolynomial::<_, u32>::new(&field, None, variables);
+        let mut right = left.zero();
+        left.append_monomial(parse!("a^2-1"), &[0, 1]);
+        left.append_monomial(parse!("a+1"), &[1, 0]);
+        right.append_monomial(parse!("1-a"), &[0, 1]);
+        right.append_monomial(parse!("1"), &[1, 0]);
+
+        // The mixed coefficient requires an algebraic zero test, rather than
+        // a literal-zero test, even though every input coefficient is nonzero.
+        let cancellation = parse!("(a+1)*(1-a)+a^2-1");
+        assert!(!cancellation.is_zero());
+        assert!(field.is_zero(&cancellation));
+
+        let mut expected = left.zero();
+        expected.append_monomial(parse!("(a^2-1)*(1-a)"), &[0, 2]);
+        expected.append_monomial(parse!("a+1"), &[2, 0]);
+        let actual = left.mul_dense(&right).unwrap();
+        actual.check_consistency();
+        assert_eq!(actual, expected);
+        assert_eq!(&left * &right, expected);
+        assert_eq!(&right * &left, expected);
+    }
+
+    #[test]
+    fn dense_univariate_atom_multiplication_preserves_gaps_and_truncation() {
+        use crate::domains::atom::AtomField;
+
+        let field = AtomField::new();
+        // Keep inactive variables on both sides of the active one.
+        let variables = Arc::new((0..3).map(super::PolyVariable::Temporary).collect());
+        let mut left = MultivariatePolynomial::<_, u32>::new(&field, None, variables);
+        let mut right = left.zero();
+        left.append_monomial(parse!("a+1"), &[0, 0, 0]);
+        left.append_monomial(parse!("a^2-1"), &[0, 3, 0]);
+        right.append_monomial(parse!("1"), &[0, 0, 0]);
+        right.append_monomial(parse!("1-a"), &[0, 3, 0]);
+
+        for maximum_power in [None, Some(0), Some(3), Some(5), Some(6)] {
+            let mut expected = left.zero();
+            expected.append_monomial(parse!("a+1"), &[0, 0, 0]);
+            if maximum_power.is_none_or(|maximum| maximum >= 6) {
+                expected.append_monomial(parse!("(a^2-1)*(1-a)"), &[0, 6, 0]);
+            }
+            let actual = left.mul_univariate_dense(&right, maximum_power);
+            actual.check_consistency();
+            assert_eq!(actual, expected);
+            if maximum_power.is_none() {
+                assert_eq!(left.mul_dense(&right).unwrap(), expected);
+                assert_eq!(&left * &right, expected);
+            }
+        }
+    }
+
+    #[test]
     fn packed_u16_exponents_round_trip_all_lengths() {
         let narrow = [0u16, 1, 127, 128, 254, 255, 42, 17];
         let wide = [0u16, 255, 256, u16::MAX];
