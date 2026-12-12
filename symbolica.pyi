@@ -19887,11 +19887,12 @@ class Integer:
     @classmethod
     def solve_integer_relation(
         _cls,
-        x: Sequence[int | float | complex | Float | ComplexFloat | Decimal],
-        tolerance: Float | float | Decimal,
+        x: Sequence[Float | int | float | str | Decimal],
+        tolerance: Float | int | float | str | Decimal,
+        max_iter: int = 1000,
         max_coeff: int | None = None,
-        gamma: Float | float | Decimal | None = None,
-    ) -> Sequence[int]:
+        gamma: Float | int | float | str | Decimal | None = None,
+    ) -> list[int]:
         """
         Use the PSLQ algorithm to find a vector of integers `a` that satisfies `a.x = 0`,
         where every element of `a` is less than `max_coeff`, using a specified tolerance and number
@@ -19901,16 +19902,18 @@ class Integer:
         --------
         Solve a `32.0177=b*pi+c*e` where `b` and `c` are integers:
 
-        >>> r = Integer.solve_integer_relation([-32.0177, 3.1416, 2.7183], 1e-5, 100)
+        >>> r = Integer.solve_integer_relation([-32.0177, 3.1416, 2.7183], 1e-5, max_iter=100)
         >>> print(r)  # [1,5,6]
         Parameters
         ----------
-        x: Sequence[int | float | complex | Float | ComplexFloat | Decimal]
+        x: Sequence[Float | int | float | str | Decimal]
             The numeric vector for which an integer relation is sought.
-        tolerance: Float | float | Decimal
+        tolerance: Float | int | float | str | Decimal
             The tolerance used to accept an integer relation.
+        max_iter: int
+            Maximum number of PSLQ iterations (default 1000).
         max_coeff: int | None
             The maximum coefficient size to consider.
-        gamma: Float | float | Decimal | None
+        gamma: Float | int | float | str | Decimal | None
             The PSLQ gamma parameter controlling the reduction strategy.
         """
