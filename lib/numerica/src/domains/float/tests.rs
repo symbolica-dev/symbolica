@@ -940,6 +940,10 @@ fn complex_gcd() {
     let gcd = Complex::new(Rational::new(3, 2), Rational::new(1, 2))
         .gcd(&Complex::new(Rational::new(1, 1), Rational::new(-1, 1)));
     assert_eq!(gcd, Complex::new((1, 2).into(), (-1, 2).into()));
+
+    // Truncating both quotient coordinates gave zero in both directions.
+    let g = Complex::new(Integer::from(3), Integer::zero()).gcd(Complex::new(2.into(), 2.into()));
+    assert_eq!(&g.re * &g.re + &g.im * &g.im, Integer::one());
 }
 
 #[test]

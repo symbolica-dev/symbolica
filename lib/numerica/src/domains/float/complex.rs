@@ -1526,14 +1526,32 @@ impl Div<&Complex<Integer>> for &Complex<Integer> {
     type Output = Complex<Integer>;
 
     fn div(self, rhs: &Complex<Integer>) -> Self::Output {
-        let n = &rhs.re * &rhs.re + &rhs.im * &rhs.im;
-        let re = &self.re * &rhs.re + &self.im * &rhs.im;
-        let im = &self.im * &rhs.re - &self.re * &rhs.im;
-        Complex::new(&re / &n, &im / &n)
+        self.quotient(rhs, false)
     }
 }
 
 impl Complex<Integer> {
+    fn quotient(&self, rhs: &Self, round: bool) -> Self {
+        let n = &rhs.re * &rhs.re + &rhs.im * &rhs.im;
+        let re = &self.re * &rhs.re + &self.im * &rhs.im;
+        let im = &self.im * &rhs.re - &self.re * &rhs.im;
+        if !round || re.is_zero() || im.is_zero() {
+            return Self::new(&re / &n, &im / &n);
+        }
+
+        // Off the axes, round to the nearest Gaussian integer so the remainder
+        // norm decreases. Break ties toward zero to preserve the GCD's sign.
+        let half = (&n - 1) / 2;
+        let nearest = |x: Integer| {
+            if x.is_negative() {
+                x - &half
+            } else {
+                x + &half
+            }
+        };
+        Self::new(nearest(re) / &n, nearest(im) / &n)
+    }
+
     pub fn gcd(mut self, mut other: Self) -> Self {
         if self.re.is_zero() && self.im.is_zero() {
             return other.clone();
@@ -1543,7 +1561,7 @@ impl Complex<Integer> {
         }
 
         while !other.re.is_zero() || !other.im.is_zero() {
-            let q = &self / &other;
+            let q = self.quotient(&other, true);
             let r = &self - &(&q * &other);
             (self, other) = (other, r);
         }
