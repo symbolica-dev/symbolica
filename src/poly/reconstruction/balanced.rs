@@ -23,6 +23,7 @@ use super::{
     keys::Role,
     univariate::along,
 };
+use crate::tensors::matrix::VandermondeMatrix;
 use crate::{
     arith,
     domains::{Field, Ring},
@@ -166,7 +167,9 @@ impl Context<'_> {
             let lines: Vec<_> = read.map(|variable| along(&anchors, variable)).collect();
             self.hoist_lines(lines, Hook::BalancedRows);
         }
-        for variable in 1..self.template.nvars() {
+        let mut next_support: Option<[Vec<u16>; 2]> = None;
+        'stages: for variable in 1..self.template.nvars() {
+            let predicted = next_support.take();
             let last = variable + 1 == self.template.nvars();
             if last
                 && separate
@@ -302,14 +305,21 @@ impl Context<'_> {
                         std::mem::swap(&mut row.numerator, &mut row.denominator);
                     }
                     row
+                } else if let Some(powers) = &predicted
+                    && let Some(row) = self.try_sparse_row(
+                        variable,
+                        &point,
+                        known,
+                        [&powers[0], &powers[1]],
+                        None,
+                        false,
+                    )?
+                {
+                    row
                 } else {
                     self.thiele_seeded(
                         variable,
-                        |t| {
-                            let mut p = point.clone();
-                            p[variable] = t;
-                            p
-                        },
+                        along(&point, variable),
                         Some((point[variable], known)),
                     )?
                 };
@@ -326,7 +336,7 @@ impl Context<'_> {
                     };
                     min_degrees = (min(&row.numerator), min(&row.denominator));
                 }
-                degrees.get_or_insert((
+                let row_degrees = *degrees.get_or_insert((
                     row.numerator.degree(variable),
                     row.denominator.degree(variable),
                 ));
@@ -345,6 +355,32 @@ impl Context<'_> {
                 }
                 row.numerator = row.numerator.mul_coeff(scale);
                 row.denominator = row.denominator.mul_coeff(scale);
+                // Sparse coordinate slices often come from sums of
+                // single-variable terms. With both slices on the same scale,
+                // inclusion-exclusion recovers each side if the new variable
+                // has no mixed terms. Test before buying the remaining rows.
+                if i == 1
+                    && z >= 3
+                    && min_degrees == (0, 0)
+                    && self
+                        .row_plan(row_degrees, min_degrees, false, false, &row_powers)
+                        .sparse
+                {
+                    let extend = |previous: &Polynomial, slice: &Polynomial| {
+                        previous + slice - slice.constant(slice.replace_all(&point))
+                    };
+                    let candidate = Fraction {
+                        numerator: extend(&result.numerator, &row.numerator),
+                        denominator: extend(&result.denominator, &row.denominator),
+                    };
+                    if self.verify_active(&candidate, variable + 1, base, Role::AdditiveCheck)? {
+                        // Consecutive additive variables can also share their
+                        // exponents. Check that support on the next fresh slice.
+                        next_support = Some(row_powers);
+                        result = candidate;
+                        continue 'stages;
+                    }
+                }
                 rows.push(row);
                 for side in 0..2 {
                     if completed[side].is_none() && rows.len() >= polys[side].nterms() {
@@ -504,12 +540,13 @@ fn lift_rows(
     if old.is_zero() {
         return p;
     }
+    let system = VandermondeMatrix::new(template.ring(), nodes).expect("distinct nonzero nodes");
     for d in 0..=degree {
         let rhs: Vec<_> = parts
             .iter()
             .map(|r| univariate_coefficient(r, variable, d))
             .collect();
-        let cs = template.solve_shifted_transposed_vandermonde(nodes, &rhs);
+        let cs = system.solve_shifted_transposed(&rhs).unwrap();
         for (c, m) in cs.into_iter().zip(old) {
             let mut ex = m.exponents.to_vec();
             ex[variable] = d;

@@ -12,6 +12,7 @@ use crate::domains::{
     rational::{Q, Rational, RationalField},
     rational_polynomial::FromNumeratorAndDenominator,
 };
+use crate::poly::factor::Factorize;
 
 /// The factor search needs at least this many terms in the image (tuned
 /// empirically).
@@ -31,8 +32,8 @@ pub(super) struct Factors([IntegerPolynomial; 2]);
 
 impl Factors {
     /// Candidate factors from one prime image: for each side and variable, the
-    /// content in that variable when it has at least two terms and small
-    /// rational coefficients. Requires at least two variables.
+    /// lift the univariate content or its individual factors when their
+    /// coefficients are small. Requires at least two variables.
     pub(super) fn discover(image: &Fraction) -> Option<Self> {
         let total = image.numerator.nterms() + image.denominator.nterms();
         if image.numerator.nvars() < 2 || total < FACTOR_SEARCH_MIN_TERMS {
@@ -52,32 +53,18 @@ impl Factors {
                 if content.nterms() < 2 {
                     continue;
                 }
-                let mut lifted =
-                    MultivariatePolynomial::new(&Q, None, polynomial.variables().clone());
-                let mut small = true;
-                for term in &content {
-                    let residue = Integer::from(field.from_element(term.coefficient));
-                    let Ok(coefficient) =
-                        Rational::maximal_quotient_reconstruction(&residue, &modulus, None)
-                    else {
-                        small = false;
-                        break;
-                    };
-                    if coefficient.numerator_ref().abs() * coefficient.denominator_ref()
-                        >= SMALL_FACTOR_COEFFICIENT
-                    {
-                        small = false;
-                        break;
-                    }
-                    lifted.append_monomial(coefficient, term.exponents);
-                }
-                if small {
-                    // Any fixed nonzero scalar multiple defines an equivalent
-                    // factor-removal transform; use primitive integer factors.
-                    let denominator = lifted.one();
-                    let factor =
-                        RationalPolynomial::from_num_den(lifted, denominator, &Z, true).numerator;
+                if let Some(factor) = lift_small_factor(&content, &modulus) {
                     factors[side] = &factors[side] * &factor;
+                } else {
+                    // A product can have large coefficients even when its
+                    // individual factors lift from a single prime.
+                    for (part, multiplicity) in content.factor() {
+                        if part.nterms() >= 2
+                            && let Some(factor) = lift_small_factor(&part, &modulus)
+                        {
+                            factors[side] = &factors[side] * &factor.pow(multiplicity);
+                        }
+                    }
                 }
             }
         }
@@ -121,4 +108,23 @@ impl Factors {
         *numerator = &*numerator * &self.0[0].map_coeff(|c| Rational::from(c.clone()), Q);
         *denominator = &*denominator * &self.0[1].map_coeff(|c| Rational::from(c.clone()), Q);
     }
+}
+
+/// Lift a modular factor up to a scalar and make it primitive over Z.
+fn lift_small_factor(factor: &Polynomial, modulus: &Integer) -> Option<IntegerPolynomial> {
+    let field = factor.ring();
+    let mut lifted = MultivariatePolynomial::new(&Q, None, factor.variables().clone());
+    for term in factor {
+        let residue = Integer::from(field.from_element(term.coefficient));
+        let coefficient =
+            Rational::maximal_quotient_reconstruction(&residue, modulus, None).ok()?;
+        if coefficient.numerator_ref().abs() * coefficient.denominator_ref()
+            >= SMALL_FACTOR_COEFFICIENT
+        {
+            return None;
+        }
+        lifted.append_monomial(coefficient, term.exponents);
+    }
+    let denominator = lifted.one();
+    Some(RationalPolynomial::from_num_den(lifted, denominator, &Z, true).numerator)
 }

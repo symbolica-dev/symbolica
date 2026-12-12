@@ -18,7 +18,7 @@
 use super::super::{
     balanced::distinct_nonzero,
     context::{Context, Handover, Hook, LineSamples, evaluate, univariate_coefficient},
-    cuyt_lee::{homogeneous_line, homogeneous_part, line_point},
+    cuyt_lee::{LineProjections, homogeneous_part, line_point},
     keys::Role,
 };
 use super::*;
@@ -159,6 +159,7 @@ fn reconstruct_components(
 ) -> Result<Fraction> {
     let f = ctx.field.clone();
     let mut known = initial.clone();
+    let mut projections = LineProjections::new(initial);
     let mut powers = [Vec::new(), Vec::new()];
     for ((side, degree), _) in components {
         powers[*side].push(*degree);
@@ -189,10 +190,7 @@ fn reconstruct_components(
         for i in 0..exponents.len() {
             let direction: Vec<_> = base.iter().map(|a| f.pow(a, i as u64 + 1)).collect();
             if i == lines.len() {
-                let fixed = [
-                    homogeneous_line(&known[0], &direction),
-                    homogeneous_line(&known[1], &direction),
-                ];
+                let fixed = projections.evaluate(&f, &direction);
                 let mut samples = LineSamples::new(ctx, |t| line_point(&f, &shift, &direction, t));
                 let line = ctx.line_solve(&mut samples, &powers[0], &powers[1], Some(&fixed))?;
                 if lines.is_empty() && check_first_line {
@@ -215,6 +213,7 @@ fn reconstruct_components(
             .template
             .solve_shifted_transposed_vandermonde(&nodes, &values);
         for (ex, c) in exponents.iter().zip(coefficients) {
+            projections.add_term(*side, *degree, ex, c);
             known[*side].append_monomial(c, ex);
         }
         powers[*side].retain(|d| *d != *degree);

@@ -1330,16 +1330,14 @@
 //! one prime field, one per *lane*, so that an evaluator mapped to them
 //! evaluates as many points in one pass, with AVX2 instructions when they are
 //! enabled at compile time (for example with `-C target-cpu=native`, see
-//! [`Zp64Lanes`](crate::domains::finite_field::Zp64Lanes)). A batched black
-//! box fills the lanes with the points of a batch and pads the last chunk
-//! with copies of its last point. An inversion of zero in any lane fails the
-//! whole chunk, and then its points are evaluated one at a time to find
-//! the pole:
+//! [`Zp64Lanes`](crate::domains::finite_field::Zp64Lanes)). [`Batch::evaluate_lanes`]
+//! packs the points and retries a group containing a pole one point at a
+//! time. The same evaluator handles both cases.
 //!
 //! ```
 //! use std::sync::Mutex;
 //! use symbolica::{
-//!     domains::finite_field::{Zp64LaneElement, Zp64x4},
+//!     domains::finite_field::Zp64x4,
 //!     poly::reconstruction::{BlackBox, Reconstructor},
 //!     prelude::*,
 //! };
@@ -1351,32 +1349,14 @@
 //! let f: RationalPolynomial<_, u16> = Reconstructor::new(&Z, vars).reconstruct(
 //!     BlackBox::with_state(|field| {
 //!         let simd = evaluator.clone().map_to_ring(&Zp64x4::from_field(field.clone())).ok()?;
-//!         let scalar = evaluator.clone().map_to_ring(field).ok()?;
-//!         // Batches are evaluated on one thread, so the lock never waits.
-//!         Some(Mutex::new((simd, scalar)))
+//!         Some(Mutex::new(simd))
 //!     })
 //!     .batched(|state, batch| {
-//!         let (simd, scalar) = &mut *state.lock().unwrap();
-//!         let field = batch.field();
-//!         let lanes = Zp64x4::from_field(field.clone());
-//!         let points: Vec<_> = batch.points().collect();
-//!         let mut values = Vec::with_capacity(points.len());
-//!         for chunk in points.chunks(4) {
-//!             let lane = |i: usize| chunk[i.min(chunk.len() - 1)];
-//!             let args: Vec<_> = (0..batch.variables())
-//!                 .map(|v| Zp64LaneElement::<4>::from_lanes(std::array::from_fn(|i| lane(i)[v])))
-//!                 .collect();
-//!             let mut out = [lanes.zero()];
-//!             if simd.try_evaluate_in_ring(&args, &mut out, &lanes).is_ok() {
-//!                 values.extend((0..chunk.len()).map(|i| Some(out[0].lane(i))));
-//!             } else {
-//!                 values.extend(chunk.iter().map(|point| {
-//!                     let mut out = [field.zero()];
-//!                     scalar.try_evaluate_in_ring(point, &mut out, field).ok().map(|_| out[0])
-//!                 }));
-//!             }
-//!         }
-//!         values
+//!         let mut simd = state.lock().unwrap();
+//!         batch.evaluate_lanes::<4>(|ring, args| {
+//!             let mut out = [ring.zero()];
+//!             simd.try_evaluate_in_ring(args, &mut out, ring).ok().map(|_| out[0])
+//!         })
 //!     }),
 //! )?;
 //! assert_eq!(f, parse!("(x^3+2*y)/(x*y-7)").to_rational_polynomial(&Q, &Z, vars));
@@ -1600,7 +1580,7 @@ use crate::{
     domains::{
         Ring,
         factorized_rational_polynomial::FactorizedRationalPolynomial,
-        finite_field::{FiniteFieldCore, FiniteFieldElement, Zp64},
+        finite_field::{FiniteFieldCore, FiniteFieldElement, Zp64, Zp64LaneElement, Zp64Lanes},
         integer::IntegerRing,
         rational::Rational,
         rational_polynomial::RationalPolynomial,
@@ -2622,6 +2602,45 @@ impl<'a> Batch<'a> {
         // of a number.
         let (points, variables) = (self.points, self.variables);
         (0..self.len()).map(move |index| &points[index * variables..(index + 1) * variables])
+    }
+
+    /// Evaluate one function at all points in batch order using [`Zp64Lanes`].
+    /// `N` must be a positive multiple of four. Each argument holds one
+    /// variable across `N` points. The lanes must compute independently.
+    /// See [Several points at once with SIMD](crate::poly::reconstruction#several-points-at-once-with-simd).
+    ///
+    /// Return `None` if any lane encounters a pole. In that case each point
+    /// in the group is retried with the same point in every lane, so only
+    /// poles return `None` in the result. A short last group repeats its
+    /// last point to fill the unused lanes.
+    pub fn evaluate_lanes<const N: usize>(
+        &self,
+        mut evaluate: impl FnMut(&Zp64Lanes<N>, &[Zp64LaneElement<N>]) -> Option<Zp64LaneElement<N>>,
+    ) -> Vec<Option<FiniteFieldElement<u64>>> {
+        let ring = Zp64Lanes::<N>::from_field(self.field.clone());
+        let mut args = vec![ring.zero(); self.variables];
+        let mut values = Vec::with_capacity(self.len());
+        for start in (0..self.len()).step_by(N) {
+            let count = N.min(self.len() - start);
+            for (v, arg) in args.iter_mut().enumerate() {
+                *arg = Zp64LaneElement::from_lanes(std::array::from_fn(|i| {
+                    self.point(start + i.min(count - 1))[v]
+                }));
+            }
+            if let Some(value) = evaluate(&ring, &args) {
+                values.extend(value.to_lanes().into_iter().take(count).map(Some));
+            } else if count == 1 {
+                values.push(None);
+            } else {
+                for i in start..start + count {
+                    for (arg, x) in args.iter_mut().zip(self.point(i)) {
+                        *arg = Zp64LaneElement::splat(x);
+                    }
+                    values.push(evaluate(&ring, &args).map(|value| value.lane(0)));
+                }
+            }
+        }
+        values
     }
 
     /// All coordinates as integers in `[0, p)`, point after point: point `i`
@@ -4408,6 +4427,24 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Spend less time looking for individual rational coefficients when
+    /// successive primes stop yielding new guesses. Off by default.
+    ///
+    /// For functions over the rationals, this retains the learned monomials
+    /// and stable coefficients. After a stall, each new prime tests a rotating
+    /// subset of unresolved coefficients first. Any new guess triggers a
+    /// full pass, so a complete candidate can still be found at every prime.
+    /// The final verification is unchanged.
+    ///
+    /// Useful for cheap oracles and large coefficients. A coefficient found
+    /// later can cost extra probes at intervening primes, which count towards
+    /// [`max_probes`](Self::max_probes). Has no effect over a prime field,
+    /// for a single rational number, or when coefficient reuse is disabled.
+    pub fn adaptive_lifting(mut self, adaptive: bool) -> Self {
+        self.settings.adaptive_lifting = adaptive;
+        self
+    }
+
     // Tuning switches for benchmarks and tests. Their effect may change between
     // versions.
 
@@ -4686,6 +4723,7 @@ struct Settings {
     ben_or_tiwari_race: bool,
     /// See [`Reconstructor::ben_or_tiwari_lines`].
     ben_or_tiwari_lines: bool,
+    adaptive_lifting: bool,
     reuse_coefficients: bool,
     reuse_rational_factors: bool,
     reuse_row_support: bool,
@@ -4750,6 +4788,7 @@ impl Default for Settings {
             degree_race: true,
             ben_or_tiwari_race: false,
             ben_or_tiwari_lines: false,
+            adaptive_lifting: false,
             reuse_coefficients: true,
             reuse_rational_factors: true,
             reuse_row_support: true,

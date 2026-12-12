@@ -46,7 +46,7 @@ pub(super) enum Hook {
     Zippel,
     /// The samples of a BMA sequence up to its next possible recovery.
     BmaHorizon,
-    /// The checks of a slice of the BMA methods (`Context::verify_active`).
+    /// The checks of a partially reconstructed slice (`Context::verify_active`).
     VerifyActive,
     /// The rows of Hu–Monagan up to the next possible recovery of every
     /// coefficient sequence.
@@ -720,6 +720,68 @@ impl Context<'_> {
         Ok(v)
     }
 
+    /// Whether `candidate` agrees with the oracle at `verification_points`
+    /// fresh points that are random in the first `active` coordinates and equal
+    /// to `fixed` in the others. The random coordinates of check `j` are those
+    /// of the point keyed by the epoch, `active` and `j`, so they do not depend
+    /// on the probes before the check.
+    pub(super) fn verify_active(
+        &mut self,
+        candidate: &Fraction,
+        active: usize,
+        fixed: &[Element],
+        role: Role,
+    ) -> Result<bool> {
+        let key = self.epoch_key(role).with(active as u64);
+        let check_point = |ctx: &Self, j: usize| {
+            let mut point = fixed.to_vec();
+            point[..active].copy_from_slice(&ctx.keyed_point(key.with(j as u64))[..active]);
+            point
+        };
+        // Like a check of the output, this reads points until enough of them
+        // have values, unless one refutes the candidate first.
+        // An additive extension is an optional shortcut within a successful
+        // stage. A single mismatch resumes ordinary lifting, so request these
+        // checks on demand instead of queuing the rest of a rejected guess.
+        let forecast = if role == Role::AdditiveCheck {
+            0
+        } else {
+            self.settings.verification_points
+        };
+        let mut announced = self.announce_check_points(
+            0,
+            forecast,
+            Hook::VerifyActive,
+            Self::announce,
+            check_point,
+        );
+        let mut checked = 0;
+        for j in 0..self.verification_samples() {
+            let point = check_point(self, j);
+            if self.has_cached_probe(&point) {
+                continue;
+            }
+            if let Some(y) = self.probe(&point)? {
+                if evaluate(candidate, &point) != Some(y) {
+                    return Ok(false);
+                }
+                checked += 1;
+                if checked == self.settings.verification_points {
+                    return Ok(true);
+                }
+            } else if forecast > 0 {
+                announced = self.announce_check_points(
+                    announced,
+                    1,
+                    Hook::VerifyActive,
+                    Self::announce,
+                    check_point,
+                );
+            }
+        }
+        Ok(false)
+    }
+
     /// The key of the verification points of the current epoch.
     pub(super) fn verification_key(&self) -> Key {
         self.epoch_key(Role::Verification)
@@ -1099,6 +1161,45 @@ mod tests {
         prelude::*,
     };
     use std::{collections::HashSet, result::Result, time::Duration};
+
+    #[test]
+    fn lane_evaluation_preserves_order_and_isolates_poles() {
+        let field = Zp64::new(101);
+        // A pole in the first group and one in the short final group.
+        let residues: Vec<_> = (0..11).flat_map(|i| [i + 1, i % 9]).collect();
+        let points: Vec<_> = residues.iter().map(|&x| field.to_element(x)).collect();
+        let batch = Batch {
+            field: &field,
+            variables: 2,
+            points: &points,
+            residues: &residues,
+            priorities: &[Priority::Certain; 11],
+            blocking: 0,
+            required: 11,
+        };
+        let expected: Vec<_> = batch
+            .points()
+            .map(|p| field.try_div(&p[0], &p[1]))
+            .collect();
+        assert_eq!(
+            batch.evaluate_lanes::<4>(|r, p| r.try_div(&p[0], &p[1])),
+            expected
+        );
+        assert_eq!(
+            batch.evaluate_lanes::<8>(|r, p| r.try_div(&p[0], &p[1])),
+            expected
+        );
+        let mut calls = 0;
+        let sums = batch.evaluate_lanes::<8>(|r, p| {
+            calls += 1;
+            Some(r.add(&p[0], &p[1]))
+        });
+        assert_eq!(calls, 2);
+        assert!(
+            sums.into_iter()
+                .eq(batch.points().map(|p| Some(field.add(&p[0], &p[1]))))
+        );
+    }
 
     /// `reconstructor` with a batched oracle that answers every point with
     /// the value of `num / den` modulo the prime of the batch.

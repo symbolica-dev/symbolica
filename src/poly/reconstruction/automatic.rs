@@ -347,7 +347,7 @@ impl Context<'_> {
     /// Reconstruct with the profile of a `CuytLeePruned` selection: by pruned
     /// Cuyt–Lee, or, when two slices share a factor in the last variable, by
     /// dividing the univariate factors of every variable out of the oracle and
-    /// running balanced Zippel on the rest.
+    /// reconstructing the quotient at its reduced degree bounds.
     pub(super) fn cuyt_lee_or_factored(&mut self, mut profile: DegreeProfile) -> Result<Fraction> {
         let Some(last_factor) = profile.factor_hint.take() else {
             return self.cuyt_lee_profile(true, profile.bounds, profile.minimum);
@@ -402,44 +402,53 @@ impl Context<'_> {
                 factors.push((variable, factor));
             }
         }
-        let (initial_anchor, initial_row) = self.balanced_initial.as_ref().ok_or(Error::Unlucky)?;
-        let transform = |mut row: Fraction, variable: usize| -> Result<Fraction> {
-            for (factor_variable, factor) in &factors {
-                if *factor_variable == variable {
-                    row.numerator = row
-                        .numerator
-                        .try_div(&factor.numerator)
-                        .ok_or(Error::Unlucky)?;
-                    row.denominator = row
-                        .denominator
-                        .try_div(&factor.denominator)
-                        .ok_or(Error::Unlucky)?;
-                } else {
-                    let n = factor.numerator.replace_all(initial_anchor);
-                    let d = factor.denominator.replace_all(initial_anchor);
-                    if self.field.is_zero(&n) || self.field.is_zero(&d) {
-                        return Err(Error::Unlucky);
+        // A factor solely in the last variable leaves every earlier balanced
+        // prefix support unchanged. Keep the pruned strategy selected for
+        // those prefixes and use the reduced bounds. Factors in the earlier
+        // variables can shrink many stages; reuse their slices for balanced
+        // reconstruction in that case.
+        let pruned = factors.iter().all(|(variable, _)| *variable == last);
+        if !pruned {
+            let (initial_anchor, initial_row) =
+                self.balanced_initial.as_ref().ok_or(Error::Unlucky)?;
+            let transform = |mut row: Fraction, variable: usize| -> Result<Fraction> {
+                for (factor_variable, factor) in &factors {
+                    if *factor_variable == variable {
+                        row.numerator = row
+                            .numerator
+                            .try_div(&factor.numerator)
+                            .ok_or(Error::Unlucky)?;
+                        row.denominator = row
+                            .denominator
+                            .try_div(&factor.denominator)
+                            .ok_or(Error::Unlucky)?;
+                    } else {
+                        let n = factor.numerator.replace_all(initial_anchor);
+                        let d = factor.denominator.replace_all(initial_anchor);
+                        if self.field.is_zero(&n) || self.field.is_zero(&d) {
+                            return Err(Error::Unlucky);
+                        }
+                        row.numerator = row.numerator.mul_coeff(d);
+                        row.denominator = row.denominator.mul_coeff(n);
                     }
-                    row.numerator = row.numerator.mul_coeff(d);
-                    row.denominator = row.denominator.mul_coeff(n);
                 }
-            }
-            Ok(Fraction::from_num_den(
-                row.numerator,
-                row.denominator,
-                &self.field,
-                true,
-            ))
-        };
-        let initial = transform(initial_row.clone(), 0)?;
-        let survey: Vec<_> = self
-            .balanced_survey
-            .iter()
-            .enumerate()
-            .map(|(variable, row)| row.clone().map(|r| transform(r, variable)).transpose())
-            .collect::<Result<_>>()?;
-        self.balanced_initial = Some((initial_anchor.clone(), initial));
-        self.balanced_survey = survey;
+                Ok(Fraction::from_num_den(
+                    row.numerator,
+                    row.denominator,
+                    &self.field,
+                    true,
+                ))
+            };
+            let initial = transform(initial_row.clone(), 0)?;
+            let survey: Vec<_> = self
+                .balanced_survey
+                .iter()
+                .enumerate()
+                .map(|(variable, row)| row.clone().map(|r| transform(r, variable)).transpose())
+                .collect::<Result<_>>()?;
+            self.balanced_initial = Some((initial_anchor.clone(), initial));
+            self.balanced_survey = survey;
+        }
         self.removed_factors = factors
             .iter()
             .map(|(variable, factor)| {
@@ -452,8 +461,12 @@ impl Context<'_> {
                 )
             })
             .collect();
-        self.selected_method = Some(ReconstructionMethod::BalancedZippel);
-        let result = self.balanced(false);
+        let result = if pruned {
+            self.cuyt_lee_profile(true, profile.bounds, profile.minimum)
+        } else {
+            self.selected_method = Some(ReconstructionMethod::BalancedZippel);
+            self.balanced(false)
+        };
         // Cached values remain raw. Clear the transformation on errors too.
         self.removed_factors.clear();
         result.and_then(|mut result| {

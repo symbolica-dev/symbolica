@@ -26,6 +26,7 @@ use super::{
     context::{Context, DRAWS_PER_SAMPLE, Hook, LineSamples, univariate_coefficient},
     keys::Role,
 };
+use crate::tensors::matrix::VandermondeMatrix;
 use crate::{
     arith,
     domains::{Field, Ring, RingOps},
@@ -313,6 +314,7 @@ impl Context<'_> {
             .ben_or_tiwari_race
             .then_some(self.settings.verification_points);
         let mut wins = 0;
+        let mut projections = LineProjections::new(&known);
         for (side, d) in components {
             let template = self.template.clone();
             let component = zippel(
@@ -335,10 +337,7 @@ impl Context<'_> {
                             self.announce_line(&line, 0, unknowns, Hook::Zippel);
                             return Ok(f.zero());
                         }
-                        let fixed = [
-                            homogeneous_line(&known[0], direction),
-                            homogeneous_line(&known[1], direction),
-                        ];
+                        let fixed = projections.evaluate(&f, direction);
                         let r = self.line_solve(&mut line, &powers[0], &powers[1], Some(&fixed))?;
                         lines.insert(direction.to_vec(), r);
                     }
@@ -365,6 +364,7 @@ impl Context<'_> {
                 }
                 let mut ex = m.exponents.to_vec();
                 ex[0] = d - sum as u16;
+                projections.add_term(side, d, &ex, *m.coefficient);
                 known[side].append_monomial(*m.coefficient, &ex);
             }
             powers[side].retain(|power| *power != d);
@@ -544,43 +544,95 @@ pub(super) fn homogeneous_sizes(bounds: &[u16], degree: u16) -> Vec<u64> {
     counts
 }
 
-/// The coefficients of `p(t * direction)` as a polynomial in `t`.
-pub(super) fn homogeneous_line(p: &Polynomial, direction: &[Element]) -> Vec<Element> {
-    let f = p.ring();
-    let mut bounds = vec![0; p.nvars()];
-    let mut degree = 0;
-    for m in p {
-        let mut total = 0;
-        for (bound, &e) in bounds.iter_mut().zip(m.exponents) {
-            *bound = (*bound).max(e as usize);
-            total += e as usize;
+/// Project completed homogeneous parts onto each new line. Since the first
+/// coordinate of every direction is one, terms differing only in its exponent
+/// share a monomial value across degrees and across both sides. Record the
+/// products once in prefix order, then evaluate each distinct product once
+/// per direction.
+pub(super) struct LineProjections {
+    indices: HashMap<(usize, usize, u16), usize>,
+    products: Vec<(usize, usize, u16)>,
+    powers: Vec<Vec<Element>>,
+    values: Vec<Element>,
+    parts: [Vec<Vec<(usize, Element)>>; 2],
+}
+
+impl LineProjections {
+    pub(super) fn new(known: &[Polynomial; 2]) -> Self {
+        let field = known[0].ring();
+        let mut projections = Self {
+            indices: HashMap::new(),
+            products: Vec::new(),
+            powers: vec![vec![field.one()]; known[0].nvars()],
+            values: vec![field.one()],
+            parts: [vec![], vec![]],
+        };
+        // The normalized denominator starts with a constant. With support
+        // reuse, the frozen coefficients are already known as well.
+        for (side, polynomial) in known.iter().enumerate() {
+            for term in polynomial {
+                let degree = term.exponents.iter().sum();
+                projections.add_term(side, degree, term.exponents, *term.coefficient);
+            }
         }
-        degree = degree.max(total);
+        projections
     }
-    let powers: Vec<Vec<_>> = bounds
-        .iter()
-        .zip(direction)
-        .map(|(&bound, x)| {
-            let mut powers = vec![f.one(); bound + 1];
+
+    pub(super) fn add_term(
+        &mut self,
+        side: usize,
+        degree: u16,
+        exponents: &[u16],
+        coefficient: Element,
+    ) {
+        let parts = &mut self.parts[side];
+        let degree = usize::from(degree);
+        if degree >= parts.len() {
+            parts.resize_with(degree + 1, Vec::new);
+        }
+        let mut prefix = 0;
+        for (variable, &exponent) in exponents.iter().enumerate().skip(1) {
+            if exponent == 0 {
+                continue;
+            }
+            let product = (prefix, variable, exponent);
+            prefix = *self.indices.entry(product).or_insert_with(|| {
+                let powers = &mut self.powers[variable];
+                if powers.len() <= usize::from(exponent) {
+                    powers.resize(usize::from(exponent) + 1, self.values[0]);
+                }
+                self.products.push(product);
+                self.products.len()
+            });
+        }
+        parts[degree].push((prefix, coefficient));
+    }
+
+    pub(super) fn evaluate(&mut self, f: &Zp64, direction: &[Element]) -> [Vec<Element>; 2] {
+        debug_assert!(f.is_one(&direction[0]));
+        for (powers, x) in self.powers.iter_mut().zip(direction) {
             for i in 1..powers.len() {
                 powers[i] = f.mul(&powers[i - 1], x);
             }
-            powers
-        })
-        .collect();
-    let mut result = vec![f.zero(); degree + 1];
-    for m in p {
-        let mut c = *m.coefficient;
-        let mut degree = 0;
-        for (&e, powers) in m.exponents.iter().zip(&powers) {
-            degree += e as usize;
-            if e != 0 {
-                f.mul_assign(&mut c, &powers[e as usize]);
-            }
         }
-        f.add_assign(&mut result[degree], &c);
+        self.values.truncate(1);
+        for &(prefix, variable, exponent) in &self.products {
+            let power = &self.powers[variable][usize::from(exponent)];
+            self.values.push(f.mul(&self.values[prefix], power));
+        }
+        self.parts.each_ref().map(|parts| {
+            parts
+                .iter()
+                .map(|terms| {
+                    let mut value = f.zero();
+                    for &(index, coefficient) in terms {
+                        f.add_mul_assign(&mut value, &coefficient, &self.values[index]);
+                    }
+                    value
+                })
+                .collect()
+        })
     }
-    result
 }
 
 /// `p(x + shift)`.
@@ -687,11 +739,11 @@ fn zippel(
             widths.push((hi - lo) as usize);
         }
         let mut active: Vec<_> = (0..p.nterms()).collect();
-        let mut values: Vec<Vec<Polynomial>> = vec![Vec::new(); p.nterms()];
+        // Once a coefficient is known, keep its sparse powers of the new
+        // variable together, indexed by the corresponding Vandermonde node.
+        let mut solved: Vec<Option<Vec<(u16, Element)>>> = vec![None; p.nterms()];
         let mut differences: Vec<Vec<Element>> = vec![Vec::new(); p.nterms()];
         let mut zero_runs = vec![0; p.nterms()];
-        let mut finished = vec![false; p.nterms()];
-        let mut solved = template.zero();
         let mut xs = Vec::new();
         let max_width = widths.iter().copied().max().unwrap();
         // The Ben-Or–Tiwari race of each coefficient, dropped once it cannot
@@ -712,6 +764,8 @@ fn zippel(
         } else {
             Vec::new()
         };
+        let mut active_nodes = Vec::new();
+        let mut system = None;
         for j in 0..=max_width {
             if announcing && j > 0 {
                 // A coefficient that is still active takes part in every step
@@ -758,47 +812,80 @@ fn zippel(
             let cs = if j == 0 {
                 p.coefficients.clone()
             } else {
-                let active_nodes: Vec<_> = active.iter().map(|i| nodes[*i]).collect();
-                let mut rhs = Vec::new();
-                for i in 1..=active.len() {
+                // Active indices only disappear. Until one does, every
+                // step uses the same Vandermonde system.
+                if active_nodes.len() != active.len() {
+                    active_nodes = active.iter().map(|i| nodes[*i]).collect();
+                    system =
+                        Some(VandermondeMatrix::new(f, &active_nodes).map_err(|_| Error::Unlucky)?);
+                }
+                // A solved coefficient g_k contributes g_k(x) * node_k^i
+                // to row i. Evaluate it once at this step's x, then advance
+                // all the rows by multiplication.
+                let mut rhs = vec![f.zero(); active.len()];
+                for (terms, node) in solved.iter().zip(&nodes) {
+                    let Some(terms) = terms else { continue };
+                    let mut value = f.zero();
+                    for &(e, c) in terms {
+                        f.add_mul_assign(&mut value, &c, &f.pow(&x, u64::from(e)));
+                    }
+                    for row in &mut rhs {
+                        f.mul_assign(&mut value, node);
+                        f.sub_assign(row, &value);
+                    }
+                }
+                for (i, row) in rhs.iter_mut().enumerate() {
                     // `zippel_direction`, with the power of this step's
                     // anchor computed once.
                     let mut point = anchors.to_vec();
                     for k in 1..variable {
-                        point[k] = f.pow(&anchors[k], i as u64);
+                        point[k] = f.pow(&anchors[k], i as u64 + 1);
                     }
                     point[variable] = x;
-                    rhs.push(f.sub(&oracle(&point, Need::Value)?, &solved.replace_all(&point)));
+                    f.add_assign(row, &oracle(&point, Need::Value)?);
                 }
-                template.solve_shifted_transposed_vandermonde(&active_nodes, &rhs)
+                system
+                    .as_ref()
+                    .unwrap()
+                    .solve_shifted_transposed(&rhs)
+                    .unwrap()
             };
-            let inverse_differences: Vec<_> = if early_checks > 0 {
-                xs[..j].iter().map(|t| f.inv(&f.sub(&x, t))).collect()
-            } else {
-                Vec::new()
-            };
+            let inverse_differences: Vec<_> =
+                xs[..j].iter().map(|t| f.inv(&f.sub(&x, t))).collect();
             for (index, c) in active.iter().copied().zip(cs) {
-                let c = arith!(f, &c / &(&x ^ (lower[index] as u64)));
-                values[index].push(template.constant(c));
-                if early_checks > 0 {
-                    let mut delta = c;
-                    for (old, inverse) in differences[index].iter().zip(&inverse_differences) {
-                        arith!(f, delta -= old, delta *= inverse);
-                    }
-                    zero_runs[index] = if f.is_zero(&delta) {
-                        zero_runs[index] + 1
-                    } else {
-                        0
-                    };
-                    differences[index].push(delta);
+                let c = if lower[index] == 0 {
+                    c
+                } else {
+                    arith!(f, &c / &(&x ^ (lower[index] as u64)))
+                };
+                let mut delta = c;
+                for (old, inverse) in differences[index].iter().zip(&inverse_differences) {
+                    arith!(f, delta -= old, delta *= inverse);
                 }
+                zero_runs[index] = if f.is_zero(&delta) {
+                    zero_runs[index] + 1
+                } else {
+                    0
+                };
+                differences[index].push(delta);
                 if j == widths[index] || (early_checks > 0 && zero_runs[index] >= early_checks) {
-                    let coefficient =
-                        Polynomial::newton_interpolation(&xs, &values[index], variable);
-                    let mut ex = exponents[index].clone();
-                    ex[variable] = lower[index];
-                    solved = solved + coefficient * &template.monomial(f.one(), ex);
-                    finished[index] = true;
+                    // The divided differences already are the Newton
+                    // coefficients. Expand the nested products in place.
+                    let mut coefficients = mem::take(&mut differences[index]);
+                    for k in (0..j).rev() {
+                        for l in k..j {
+                            let next = coefficients[l + 1];
+                            f.sub_mul_assign(&mut coefficients[l], &xs[k], &next);
+                        }
+                    }
+                    solved[index] = Some(
+                        coefficients
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(_, c)| !f.is_zero(c))
+                            .map(|(e, c)| (lower[index] + e as u16, c))
+                            .collect(),
+                    );
                 } else if let (Some(checks), Some(slot)) = (race, bms.get_mut(index))
                     && let Some(bm) = slot
                 {
@@ -815,13 +902,12 @@ fn zippel(
                             &anchors[variable],
                             widths[index] as u16,
                         );
-                        if let Some(terms) = terms {
-                            let mut ex = exponents[index].clone();
-                            for (e, c) in terms {
-                                ex[variable] = lower[index] + e;
-                                solved.append_monomial(c, &ex);
+                        if let Some(mut terms) = terms {
+                            for (e, _) in &mut terms {
+                                *e += lower[index];
                             }
-                            finished[index] = true;
+                            terms.sort_unstable_by_key(|(e, _)| *e);
+                            solved[index] = Some(terms);
                             *wins += 1;
                         } else {
                             *slot = None;
@@ -829,12 +915,57 @@ fn zippel(
                     }
                 }
             }
-            active.retain(|i| !finished[*i]);
+            active.retain(|i| solved[*i].is_none());
             if active.is_empty() {
                 break;
             }
         }
-        p = solved;
+        // Prefixes and the powers within each prefix are in lexicographic order.
+        p = template.zero();
+        for (mut ex, terms) in exponents.into_iter().zip(solved) {
+            for (e, c) in terms.ok_or(Error::Unlucky)? {
+                ex[variable] = e;
+                p.append_monomial_back(c, &ex);
+            }
+        }
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incremental_projections_match_direct_substitution() {
+        let f = Zp64::new(101);
+        let vars = crate::symbol!("x", "y", "z")
+            .into_var_map()
+            .unwrap()
+            .unwrap();
+        let p = Polynomial::new(&f, None, vars);
+        let mut known = [p.zero(), p.one()];
+        known[1].append_monomial(f.to_element(5), &[0, 2, 1]);
+        let mut projections = LineProjections::new(&known);
+        // Share y²z across sides and degrees, then extend the cached powers.
+        for (side, ex, c) in [(0, [3, 2, 1], 7), (1, [1, 2, 1], 2), (0, [0, 2, 4], 11)] {
+            known[side].append_monomial(f.to_element(c), &ex);
+            projections.add_term(side, ex.iter().sum(), &ex, f.to_element(c));
+            for direction in [[1, 2, 3], [1, 7, 0], [1, 5, 11]] {
+                let direction = direction.map(|x| f.to_element(x));
+                let fixed = projections.evaluate(&f, &direction);
+                for t in 0..=6 {
+                    let t = f.to_element(t);
+                    let point = line_point(&f, &[f.zero(); 3], &direction, t);
+                    for (coeffs, p) in fixed.iter().zip(&known) {
+                        let value = coeffs
+                            .iter()
+                            .rev()
+                            .fold(f.zero(), |v, c| f.add(&f.mul(&v, &t), c));
+                        assert_eq!(value, p.replace_all(&point));
+                    }
+                }
+            }
+        }
+    }
 }

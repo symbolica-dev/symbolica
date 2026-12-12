@@ -35,6 +35,7 @@ use crate::{
         rational_polynomial::FromNumeratorAndDenominator,
     },
     poly::{gcd::HuMonaganKroneckerMap, univariate::DenseFiniteFieldRootContext},
+    tensors::matrix::VandermondeMatrix,
 };
 use std::collections::VecDeque;
 
@@ -398,7 +399,7 @@ enum Recovery {
 
 /// Recover a polynomial from its consecutive samples at `shift * alpha^k`,
 /// `k = 0, 1, ...`, with the linear recurrence, root finding, discrete
-/// logarithms and the shifted Vandermonde solver of the Hu–Monagan GCD.
+/// logarithms and a transposed Vandermonde solve starting at power zero.
 fn recover(
     template: &Polynomial,
     samples: &[Element],
@@ -440,11 +441,11 @@ fn recover(
     if encoded.iter().any(|&e| e >= geometry.map.range()) {
         return Recovery::Refuted;
     }
-    let mut coefficients = template.solve_shifted_transposed_vandermonde(&roots, &samples[..terms]);
-    // That solver starts at power one; our first sample is at power zero.
-    for (c, root) in coefficients.iter_mut().zip(&roots) {
-        f.mul_assign(c, root);
-    }
+    let Ok(coefficients) =
+        VandermondeMatrix::new(f, &roots).and_then(|v| v.solve_transposed(&samples[..terms]))
+    else {
+        return Recovery::Refuted;
+    };
     let mut current = coefficients.clone();
     for expected in samples {
         if current.iter().fold(f.zero(), |s, c| f.add(&s, c)) != *expected {
@@ -615,59 +616,6 @@ impl Context<'_> {
         }
     }
 
-    /// Whether `candidate` agrees with the oracle at `verification_points`
-    /// fresh points that are random in the first `active` coordinates and equal
-    /// to `fixed` in the others. The random coordinates of check `j` are those
-    /// of the point keyed by the epoch, `active` and `j`, so they do not depend
-    /// on the probes before the check.
-    fn verify_active(
-        &mut self,
-        candidate: &Fraction,
-        active: usize,
-        fixed: &[Element],
-    ) -> Result<bool> {
-        let key = self.epoch_key(Role::SliceCheck).with(active as u64);
-        let check_point = |ctx: &Self, j: usize| {
-            let mut point = fixed.to_vec();
-            point[..active].copy_from_slice(&ctx.keyed_point(key.with(j as u64))[..active]);
-            point
-        };
-        // Like a check of the output, this reads points until enough of them
-        // have values, unless one refutes the candidate first.
-        let mut announced = self.announce_check_points(
-            0,
-            self.settings.verification_points,
-            Hook::VerifyActive,
-            Self::announce,
-            check_point,
-        );
-        let mut checked = 0;
-        for j in 0..self.verification_samples() {
-            let point = check_point(self, j);
-            if self.has_cached_probe(&point) {
-                continue;
-            }
-            if let Some(y) = self.probe(&point)? {
-                if evaluate(candidate, &point) != Some(y) {
-                    return Ok(false);
-                }
-                checked += 1;
-                if checked == self.settings.verification_points {
-                    return Ok(true);
-                }
-            } else {
-                announced = self.announce_check_points(
-                    announced,
-                    1,
-                    Hook::VerifyActive,
-                    Self::announce,
-                    check_point,
-                );
-            }
-        }
-        Ok(false)
-    }
-
     /// Reconstruct the function of the first `active` variables, with the
     /// others at `fixed`: try a short polynomial probe first, then Thiele rows
     /// along variable `active - 1` with BMA in the variables before it.
@@ -676,7 +624,9 @@ impl Context<'_> {
             // The polynomial probe is optional. Its box covers one more variable
             // than the rational rows and need not fit the field.
             match self.bma_polynomial(active, fixed, self.settings.bma_polynomial_probe_limit) {
-                Ok(Some(candidate)) if self.verify_active(&candidate, active, fixed)? => {
+                Ok(Some(candidate))
+                    if self.verify_active(&candidate, active, fixed, Role::SliceCheck)? =>
+                {
                     return Ok(candidate);
                 }
                 Ok(_) => self.note_failure(),
@@ -704,7 +654,7 @@ impl Context<'_> {
         if slice.numerator.is_zero() {
             // A zero specialization has lost the denominator normalization.
             // Distinguish an identically zero function from an unlucky anchor.
-            if self.verify_active(&slice, active, fixed)? {
+            if self.verify_active(&slice, active, fixed, Role::SliceCheck)? {
                 return Ok(slice);
             }
             return Err(Error::Unlucky);
@@ -800,7 +750,7 @@ impl Context<'_> {
                         numerator,
                         denominator,
                     };
-                    if self.verify_active(&candidate, active, fixed)? {
+                    if self.verify_active(&candidate, active, fixed, Role::SliceCheck)? {
                         return Ok(candidate);
                     }
                     // A stable but invalid support/normalization hypothesis

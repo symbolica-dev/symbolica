@@ -447,18 +447,11 @@ impl Context<'_> {
         } else {
             [&powers[0], &powers[1]]
         };
-        if plan.sparse {
-            match self.sparse_row(variable, point, known, ordered, denominator, reciprocal) {
-                Ok(row) => {
-                    self.stats.sparse_rows += 1;
-                    return Ok(row);
-                }
-                Err(error) if !error.is_retryable() => return Err(error),
-                Err(_) => {
-                    self.stats.sparse_row_fallbacks += 1;
-                    self.note_failure();
-                }
-            }
+        if plan.sparse
+            && let Some(row) =
+                self.try_sparse_row(variable, point, known, ordered, denominator, reciprocal)?
+        {
+            return Ok(row);
         }
         let f = self.field.clone();
         let dense = UnivariatePolynomial::new(
@@ -1469,6 +1462,31 @@ fn embed_times_power(
 }
 
 impl Context<'_> {
+    /// Try a predicted support, leaving its samples cached for ordinary
+    /// interpolation if the independent line checks or the solve fail.
+    pub(super) fn try_sparse_row(
+        &mut self,
+        variable: usize,
+        point: &[Element],
+        known: Element,
+        powers: [&[u16]; 2],
+        denominator: Option<&Polynomial>,
+        reciprocal: bool,
+    ) -> Result<Option<Fraction>> {
+        match self.sparse_row(variable, point, known, powers, denominator, reciprocal) {
+            Ok(row) => {
+                self.stats.sparse_rows += 1;
+                Ok(Some(row))
+            }
+            Err(error) if !error.is_retryable() => Err(error),
+            Err(_) => {
+                self.stats.sparse_row_fallbacks += 1;
+                self.note_failure();
+                Ok(None)
+            }
+        }
+    }
+
     /// Interpolate a row as in [`Self::degree_row`], but only on the exponents
     /// `powers` of an earlier row: one linear system with an unknown per
     /// exponent, checked at fresh points along the row. The checks continue
