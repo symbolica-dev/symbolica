@@ -15,7 +15,10 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
     /// Retain one vector component without executing instructions exclusive to
     /// other components. Keep control-flow instructions and their conditions so
     /// singular expressions in inactive branches remain unevaluated.
-    fn retain_vector_component(&mut self, component: usize) {
+    ///
+    /// Also compacts unused input slots in `0..self.reserved_indices` and
+    /// returns the original input indices kept (in order).
+    fn retain_vector_component(&mut self, component: usize) -> Vec<usize> {
         self.result_indices = vec![self.result_indices[component]];
         self.undo_stack_optimization();
         let mut needed = vec![false; self.stack.len()];
@@ -67,6 +70,62 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
         self.undo_stack_optimization();
         self.optimize_stack();
         self.fix_labels();
+
+        // Compact unused inputs (0..reserved_indices) so callers do not pass
+        // dead dual components (e.g. derivative slots for primal helpers or
+        // zero-tangent slots for derivative helpers).
+        let old_reserved = self.reserved_indices;
+        let used_inputs: Vec<usize> = (0..old_reserved).filter(|&i| needed[i]).collect();
+        if used_inputs.len() < old_reserved {
+            let mut input_map = vec![usize::MAX; old_reserved];
+            for (new_idx, &old_idx) in used_inputs.iter().enumerate() {
+                input_map[old_idx] = new_idx;
+            }
+            let new_reserved = used_inputs.len();
+            let shift = old_reserved - new_reserved;
+            let remap = |slot: &mut usize| {
+                if *slot < old_reserved {
+                    *slot = input_map[*slot];
+                } else {
+                    *slot -= shift;
+                }
+            };
+            for (instr, _) in &mut self.instructions {
+                match instr {
+                    Instr::Add(out, args)
+                    | Instr::Mul(out, args)
+                    | Instr::ExternalFun(out, _, args) => {
+                        remap(out);
+                        for arg in args {
+                            remap(arg);
+                        }
+                    }
+                    Instr::Pow(out, arg, _) | Instr::BuiltinFun(out, _, arg) => {
+                        remap(out);
+                        remap(arg);
+                    }
+                    Instr::Powf(out, a, b) => {
+                        remap(out);
+                        remap(a);
+                        remap(b);
+                    }
+                    Instr::Join(out, c, a, b) => {
+                        remap(out);
+                        remap(c);
+                        remap(a);
+                        remap(b);
+                    }
+                    Instr::IfElse(c, _) => remap(c),
+                    Instr::Goto(_) | Instr::Label(_) => {}
+                }
+            }
+            remap(&mut self.result_indices[0]);
+            self.param_count = new_reserved;
+            self.reserved_indices = new_reserved;
+            let new_stack_len = self.stack.len().saturating_sub(shift).max(new_reserved);
+            self.stack.truncate(new_stack_len);
+        }
+        used_inputs
     }
 
     /// Redefine every operation to take `n` components in and
@@ -109,14 +168,14 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
     /// assert!(dest.iter().all(|x| x.abs() < 1e-10));
     /// ```
     pub fn vectorize<V: Vectorize<T>>(self, v: &V) -> Result<ExpressionEvaluator<T>, String> {
-        self.vectorize_impl(v, &mut HashMap::default(), false)
+        self.vectorize_impl(v, &mut HashMap::default(), None)
     }
 
     fn vectorize_impl<V: Vectorize<T>>(
         mut self,
         v: &V,
-        bodies: &mut HashMap<usize, ExpressionEvaluator<T>>,
-        function_scope: bool,
+        bodies: &mut HashMap<(usize, Vec<(usize, usize)>), ExpressionEvaluator<T>>,
+        function_zero_components: Option<&HashSet<(usize, usize)>>,
     ) -> Result<ExpressionEvaluator<T>, String> {
         let mut new_external_fns = vec![];
         let mut external_fn_index_map = HashMap::default();
@@ -221,8 +280,109 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             dim: v.get_dimension(),
         };
 
+        #[derive(Clone)]
+        enum ComponentDispatch {
+            Direct(usize),
+            Call {
+                fn_index: usize,
+                used_inputs: Vec<usize>,
+            },
+        }
+        let dim = v.get_dimension();
+        // Pre-compute the intersection of guaranteed-zero argument components across
+        // all call sites of each shared body so every callee emits at most one
+        // specialization (preventing code-size multiplication when orientations pass
+        // slightly different subsets of extra zeros).
+        let mut common_zero_masks: HashMap<usize, Option<Vec<(usize, usize)>>> = HashMap::default();
+        if self.external_fns.iter().any(|e| e.body.is_some()) {
+            let orig_reserved = self.reserved_indices / dim;
+            let mut slot_zeros = vec![vec![false; dim]; self.stack.len()];
+            for s in 0..orig_reserved {
+                let slot = get_slot!(slot_map[&s]);
+                for k in 0..dim {
+                    let comp = slot.index(k);
+                    slot_zeros[s][k] = match function_zero_components {
+                        Some(zeros) => v.is_zero_slot_in_function(&comp, &ins, zeros),
+                        None => v.is_zero_slot(&comp, &ins),
+                    };
+                }
+            }
+            for (instr, _) in &self.instructions {
+                match instr {
+                    Instr::Add(o, args) => {
+                        let next: Vec<bool> = (0..dim)
+                            .map(|k| args.iter().all(|a| slot_zeros[*a][k]))
+                            .collect();
+                        slot_zeros[*o] = next;
+                    }
+                    Instr::Mul(o, args) => {
+                        if args.iter().any(|a| slot_zeros[*a].iter().all(|&z| z)) {
+                            slot_zeros[*o].fill(true);
+                        } else {
+                            let zero_primal = args.iter().any(|a| slot_zeros[*a][0]);
+                            let const_derivs = !v.duplicate_constants()
+                                && args.iter().all(|a| (1..dim).all(|k| slot_zeros[*a][k]));
+                            slot_zeros[*o][0] = zero_primal;
+                            for k in 1..dim {
+                                slot_zeros[*o][k] = const_derivs;
+                            }
+                        }
+                    }
+                    Instr::Pow(o, a, _) | Instr::BuiltinFun(o, _, a) => {
+                        let const_derivs =
+                            !v.duplicate_constants() && (1..dim).all(|k| slot_zeros[*a][k]);
+                        slot_zeros[*o][0] = false;
+                        for k in 1..dim {
+                            slot_zeros[*o][k] = const_derivs;
+                        }
+                    }
+                    Instr::Powf(o, a, b) => {
+                        let const_derivs = !v.duplicate_constants()
+                            && (1..dim).all(|k| slot_zeros[*a][k] && slot_zeros[*b][k]);
+                        slot_zeros[*o][0] = false;
+                        for k in 1..dim {
+                            slot_zeros[*o][k] = const_derivs;
+                        }
+                    }
+                    Instr::Join(o, _, a, b) => {
+                        let next: Vec<bool> = (0..dim)
+                            .map(|k| slot_zeros[*a][k] && slot_zeros[*b][k])
+                            .collect();
+                        slot_zeros[*o] = next;
+                    }
+                    Instr::ExternalFun(o, f, a) => {
+                        if self.external_fns[*f].body.is_some() {
+                            let mut call_mask = Vec::new();
+                            for (arg_pos, x) in a.iter().enumerate() {
+                                for k in 0..dim {
+                                    if slot_zeros[*x][k] {
+                                        call_mask.push((arg_pos, k));
+                                    }
+                                }
+                            }
+                            common_zero_masks
+                                .entry(*f)
+                                .and_modify(|existing| {
+                                    if let Some(mask) = existing {
+                                        mask.retain(|item| call_mask.binary_search(item).is_ok());
+                                    }
+                                })
+                                .or_insert(Some(call_mask));
+                        }
+                        let const_derivs = !v.duplicate_constants()
+                            && a.iter().all(|x| (1..dim).all(|k| slot_zeros[*x][k]));
+                        slot_zeros[*o][0] = false;
+                        for k in 1..dim {
+                            slot_zeros[*o][k] = const_derivs;
+                        }
+                    }
+                    Instr::IfElse(_, _) | Instr::Goto(_) | Instr::Label(_) => {}
+                }
+            }
+        }
         let mut generated_functions = HashMap::default();
-        let mut shared_functions: HashMap<usize, (Vec<usize>, Vec<Slot>)> = HashMap::default();
+        let mut shared_functions: HashMap<usize, (Vec<ComponentDispatch>, Vec<Slot>)> =
+            HashMap::default();
         let mut next_label = self
             .instructions
             .iter()
@@ -256,10 +416,15 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                 }
                 Instr::ExternalFun(o, f, a) => {
                     if let Some(body) = &self.external_fns[f].body {
-                        let (functions, constants) = match shared_functions.entry(f) {
+                        let mask_key = common_zero_masks
+                            .get(&f)
+                            .and_then(|m| m.as_ref())
+                            .cloned()
+                            .unwrap_or_default();
+                        let (dispatches, constants) = match shared_functions.entry(f) {
                             Entry::Occupied(entry) => entry.into_mut(),
                             Entry::Vacant(entry) => {
-                                let key = Arc::as_ptr(body) as usize;
+                                let key = (Arc::as_ptr(body) as usize, mask_key.clone());
                                 if !bodies.contains_key(&key) {
                                     let mut external_fns = self.external_fns[..f].to_vec();
                                     // The function's existing constants are captured
@@ -268,6 +433,8 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                     for external in &mut external_fns {
                                         external.constant_index = None;
                                     }
+                                    let zero_set: HashSet<(usize, usize)> =
+                                        mask_key.iter().copied().collect();
                                     let evaluator = ExpressionEvaluator {
                                         stack: vec![T::default(); body.stack_size],
                                         param_count: body.param_count,
@@ -278,8 +445,8 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                         settings: self.settings.clone(),
                                         function_stacks: FunctionStacks::new(),
                                     }
-                                    .vectorize_impl(v, bodies, true)?;
-                                    bodies.insert(key, evaluator);
+                                    .vectorize_impl(v, bodies, Some(&zero_set))?;
+                                    bodies.insert(key.clone(), evaluator);
                                 }
                                 let generated = &bodies[&key];
                                 let (constants, function_indices) = generated.import_context(
@@ -287,17 +454,34 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                     &mut new_external_fns,
                                     |ins, value| v.import_scalar_constant(value, ins),
                                 );
-                                let mut functions = Vec::with_capacity(v.get_dimension());
-                                for component in 0..v.get_dimension() {
+                                let mut dispatches = Vec::with_capacity(dim);
+                                for component in 0..dim {
                                     let mut evaluator = generated.clone();
-                                    evaluator.retain_vector_component(component);
+                                    let used_inputs = evaluator.retain_vector_component(component);
+                                    let direct_src = match evaluator.instructions.as_slice() {
+                                        [] => Some(evaluator.result_indices[0]),
+                                        [(Instr::Add(out, args), _)]
+                                        | [(Instr::Mul(out, args), _)]
+                                            if *out == evaluator.result_indices[0]
+                                                && args.len() == 1
+                                                && args[0] < evaluator.reserved_indices =>
+                                        {
+                                            Some(args[0])
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(src) = direct_src {
+                                        dispatches
+                                            .push(ComponentDispatch::Direct(used_inputs[src]));
+                                        continue;
+                                    }
                                     // Exported functions are identified by symbol and
                                     // tags. Distinguish components and vectorization
                                     // rules, including different Dual shapes with the
                                     // same dimension, when exporting or merging.
                                     let mut signature =
                                         std::collections::hash_map::DefaultHasher::new();
-                                    format!("{:?}", evaluator.instructions).hash(&mut signature);
+                                    evaluator.instructions.hash(&mut signature);
                                     evaluator.reserved_indices.hash(&mut signature);
                                     evaluator.result_indices.hash(&mut signature);
                                     evaluator.external_fns.hash(&mut signature);
@@ -329,26 +513,38 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                             new_external_fns.push(external);
                                             new_external_fns.len() - 1
                                         });
-                                    functions.push(index);
+                                    dispatches.push(ComponentDispatch::Call {
+                                        fn_index: index,
+                                        used_inputs,
+                                    });
                                 }
-                                entry.insert((functions, constants))
+                                entry.insert((dispatches, constants))
                             }
                         };
-                        let args = a
+                        let full_args = a
                             .iter()
                             .flat_map(|x| {
                                 let slot = get_slot!(slot_map[x]);
-                                (0..v.get_dimension()).map(move |k| slot.index(k))
+                                (0..dim).map(move |k| slot.index(k))
                             })
                             .chain(constants.iter().copied())
                             .collect::<Vec<_>>();
-                        for function in functions {
-                            ins.add(VectorInstruction::ExternalFun(*function, args.clone()));
+                        for dispatch in dispatches {
+                            match dispatch {
+                                ComponentDispatch::Direct(orig_idx) => {
+                                    ins.add(VectorInstruction::Assign(full_args[*orig_idx]));
+                                }
+                                ComponentDispatch::Call {
+                                    fn_index,
+                                    used_inputs,
+                                } => {
+                                    let call_args =
+                                        used_inputs.iter().map(|&idx| full_args[idx]).collect();
+                                    ins.add(VectorInstruction::ExternalFun(*fn_index, call_args));
+                                }
+                            }
                         }
-                        slot_map.insert(
-                            o,
-                            ins.instructions.len() + self.reserved_indices - v.get_dimension(),
-                        );
+                        slot_map.insert(o, ins.instructions.len() + self.reserved_indices - dim);
                         continue;
                     }
                     if !external_fn_index_map.contains_key(&(self.external_fns[f].clone(), 0)) {
@@ -448,10 +644,9 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                 ),
             };
 
-            let r = if function_scope {
-                v.map_instruction_in_function(&instr, &mut ins)
-            } else {
-                v.map_instruction(&instr, &mut ins)
+            let r = match function_zero_components {
+                Some(zeros) => v.map_instruction_in_function_with_zeros(&instr, &mut ins, zeros),
+                None => v.map_instruction(&instr, &mut ins),
             };
             assert_eq!(r.len(), v.get_dimension());
             for ii in r {
@@ -479,7 +674,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             results,
             self.settings,
         );
-        if function_scope {
+        if function_zero_components.is_some() {
             evaluator.optimize_instructions();
         } else {
             evaluator.remove_common_pairs();
@@ -530,6 +725,35 @@ pub trait Vectorize<T> {
         self.map_instruction(instr, instr_addr)
     }
 
+    /// Map an instruction in a shared function body whose parameter components
+    /// listed in `zero_components` (`(arg_index, component_index)`) are known
+    /// to evaluate to zero at the call site.
+    fn map_instruction_in_function_with_zeros(
+        &self,
+        instr: &VectorInstruction,
+        instr_addr: &mut InstructionList<T>,
+        _zero_components: &HashSet<(usize, usize)>,
+    ) -> Vec<VectorInstruction> {
+        self.map_instruction_in_function(instr, instr_addr)
+    }
+
+    /// Return whether `slot` is statically known to evaluate to zero in the
+    /// root scope.
+    fn is_zero_slot(&self, _slot: &Slot, _instr_addr: &InstructionList<T>) -> bool {
+        false
+    }
+
+    /// Return whether `slot` is statically known to evaluate to zero inside a
+    /// shared function body given its known-zero parameter components.
+    fn is_zero_slot_in_function(
+        &self,
+        _slot: &Slot,
+        _instr_addr: &InstructionList<T>,
+        _zero_components: &HashSet<(usize, usize)>,
+    ) -> bool {
+        false
+    }
+
     /// Get the dimension of the vectorization.
     fn get_dimension(&self) -> usize;
 
@@ -565,6 +789,34 @@ impl<T: DualNumberStructure> Dualizer<T> {
             zero_components: zero_components_per_parameter.into_iter().collect(),
         }
     }
+
+    fn is_zero_slot_with_zeros(
+        dim: usize,
+        zero_components: &HashSet<(usize, usize)>,
+        slot: &Slot,
+        instrs: &InstructionList<Complex<Rational>>,
+    ) -> bool {
+        let mut cur = *slot;
+        loop {
+            if instrs.is_zero(&cur) {
+                return true;
+            }
+            match cur {
+                Slot::Param(x) => {
+                    return zero_components.contains(&(x / dim, x % dim));
+                }
+                Slot::Temp(t) => match instrs.instructions.get(t) {
+                    Some(VectorInstruction::Assign(src)) => cur = *src,
+                    Some(VectorInstruction::Join(_, a, b)) => {
+                        return Self::is_zero_slot_with_zeros(dim, zero_components, a, instrs)
+                            && Self::is_zero_slot_with_zeros(dim, zero_components, b, instrs);
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
 }
 
 impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
@@ -590,6 +842,37 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             zero_components: HashSet::default(),
         }
         .map_instruction(instr, instr_addr)
+    }
+
+    fn map_instruction_in_function_with_zeros(
+        &self,
+        instr: &VectorInstruction,
+        instr_addr: &mut InstructionList<Complex<Rational>>,
+        zero_components: &HashSet<(usize, usize)>,
+    ) -> Vec<VectorInstruction> {
+        Self {
+            dual: self.dual.clone(),
+            zero_components: zero_components.clone(),
+        }
+        .map_instruction(instr, instr_addr)
+    }
+
+    fn is_zero_slot(&self, slot: &Slot, instr_addr: &InstructionList<Complex<Rational>>) -> bool {
+        Self::is_zero_slot_with_zeros(
+            self.get_dimension(),
+            &self.zero_components,
+            slot,
+            instr_addr,
+        )
+    }
+
+    fn is_zero_slot_in_function(
+        &self,
+        slot: &Slot,
+        instr_addr: &InstructionList<Complex<Rational>>,
+        zero_components: &HashSet<(usize, usize)>,
+    ) -> bool {
+        Self::is_zero_slot_with_zeros(self.get_dimension(), zero_components, slot, instr_addr)
     }
 
     fn vectorize_function(
@@ -687,17 +970,16 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             dualizer: &Dualizer<T>,
             instrs: &InstructionList<Complex<Rational>>,
         ) -> bool {
-            if instrs.is_zero(a) {
-                return true;
-            }
+            Dualizer::<T>::is_zero_slot_with_zeros(
+                dualizer.get_dimension(),
+                &dualizer.zero_components,
+                a,
+                instrs,
+            )
+        }
 
-            if let Slot::Param(x) = a {
-                dualizer
-                    .zero_components
-                    .contains(&(*x / dualizer.get_dimension(), *x % dualizer.get_dimension()))
-            } else {
-                false
-            }
+        fn canonical_zero(instrs: &mut InstructionList<Complex<Rational>>) -> Slot {
+            instrs.add_repeated_constant(Complex::new_zero())
         }
 
         fn scalar_add<T: DualNumberStructure>(
@@ -707,8 +989,12 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             instrs: &mut InstructionList<Complex<Rational>>,
         ) -> Slot {
             if is_zero(a, dualizer, instrs) {
-                *b
-            } else if instrs.is_zero(b) {
+                if is_zero(b, dualizer, instrs) {
+                    canonical_zero(instrs)
+                } else {
+                    *b
+                }
+            } else if is_zero(b, dualizer, instrs) {
                 *a
             } else {
                 instrs.add(VectorInstruction::Add(*a, *b))
@@ -722,7 +1008,11 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             instrs: &mut InstructionList<Complex<Rational>>,
         ) -> VectorInstruction {
             if is_zero(a, dualizer, instrs) {
-                VectorInstruction::Assign(*b)
+                if is_zero(b, dualizer, instrs) {
+                    VectorInstruction::Assign(canonical_zero(instrs))
+                } else {
+                    VectorInstruction::Assign(*b)
+                }
             } else if is_zero(b, dualizer, instrs) {
                 VectorInstruction::Assign(*a)
             } else {
@@ -736,9 +1026,11 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             dualizer: &Dualizer<T>,
             instrs: &mut InstructionList<Complex<Rational>>,
         ) -> Slot {
-            if is_zero(a, dualizer, instrs) || instrs.is_one(b) {
+            if is_zero(a, dualizer, instrs) || is_zero(b, dualizer, instrs) {
+                canonical_zero(instrs)
+            } else if instrs.is_one(b) {
                 *a
-            } else if is_zero(b, dualizer, instrs) || instrs.is_one(a) {
+            } else if instrs.is_one(a) {
                 *b
             } else {
                 instrs.add(VectorInstruction::Mul(*a, *b))
@@ -751,9 +1043,11 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             dualizer: &Dualizer<T>,
             instrs: &mut InstructionList<Complex<Rational>>,
         ) -> VectorInstruction {
-            if is_zero(a, dualizer, instrs) || instrs.is_one(b) {
+            if is_zero(a, dualizer, instrs) || is_zero(b, dualizer, instrs) {
+                VectorInstruction::Assign(canonical_zero(instrs))
+            } else if instrs.is_one(b) {
                 VectorInstruction::Assign(*a)
-            } else if is_zero(b, dualizer, instrs) || instrs.is_one(a) {
+            } else if instrs.is_one(a) {
                 VectorInstruction::Assign(*b)
             } else {
                 VectorInstruction::Mul(*a, *b)
@@ -826,6 +1120,13 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             }
             VectorInstruction::BuiltinFun(f, a) => match f.get_id() {
                 Symbol::SQRT_ID => {
+                    if (1..self.dual.get_len()).all(|j| is_zero(&a.index(j), self, instrs)) {
+                        let zero = canonical_zero(instrs);
+                        let mut out = Vec::with_capacity(self.dual.get_len());
+                        out.push(VectorInstruction::BuiltinFun(*f, *a));
+                        out.resize_with(self.dual.get_len(), || VectorInstruction::Assign(zero));
+                        return out;
+                    }
                     let e = instrs.add(VectorInstruction::BuiltinFun(*f, *a));
                     let norm = instrs.add(VectorInstruction::Pow(*a, -1)); // TODO: check 0?
 
@@ -864,6 +1165,13 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
                         .collect()
                 }
                 Symbol::EXP_ID => {
+                    if (1..self.dual.get_len()).all(|j| is_zero(&a.index(j), self, instrs)) {
+                        let zero = canonical_zero(instrs);
+                        let mut out = Vec::with_capacity(self.dual.get_len());
+                        out.push(VectorInstruction::BuiltinFun(*f, *a));
+                        out.resize_with(self.dual.get_len(), || VectorInstruction::Assign(zero));
+                        return out;
+                    }
                     let e = instrs.add(VectorInstruction::BuiltinFun(*f, *a));
 
                     let one =
@@ -894,6 +1202,13 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
                         .collect()
                 }
                 Symbol::LOG_ID => {
+                    if (1..self.dual.get_len()).all(|j| is_zero(&a.index(j), self, instrs)) {
+                        let zero = canonical_zero(instrs);
+                        let mut out = Vec::with_capacity(self.dual.get_len());
+                        out.push(VectorInstruction::BuiltinFun(*f, *a));
+                        out.resize_with(self.dual.get_len(), || VectorInstruction::Assign(zero));
+                        return out;
+                    }
                     let e = instrs.add(VectorInstruction::BuiltinFun(*f, *a));
 
                     let norm = instrs.add(VectorInstruction::Pow(*a, -1)); // TODO: check 0?
@@ -1043,6 +1358,13 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             },
             VectorInstruction::Pow(a, b) => {
                 assert_eq!(*b, -1); // only b = -1 is used in practice
+                if (1..self.dual.get_len()).all(|j| is_zero(&a.index(j), self, instrs)) {
+                    let zero = canonical_zero(instrs);
+                    let mut out = Vec::with_capacity(self.dual.get_len());
+                    out.push(VectorInstruction::Pow(*a, -1));
+                    out.resize_with(self.dual.get_len(), || VectorInstruction::Assign(zero));
+                    return out;
+                }
                 let a_inv = instrs.add(VectorInstruction::Pow(*a, -1));
 
                 let zero = instrs.add_repeated_constant(Complex::new_zero());
@@ -1817,5 +2139,372 @@ mod test {
         let mut out = vec![0.; 2];
         evaluator.evaluate(&[2., 1.], &mut out);
         assert_eq!(out, [25.132741228718345, 25.132741228718345]);
+    }
+
+    #[test]
+    fn shared_dual_propagates_zero_components_and_compacts_dead_parameters() {
+        let f = symbol!("dual_zero_prop::f");
+        let g = symbol!("dual_zero_prop::g");
+        let build = |zero_components: Vec<(usize, usize)>| {
+            parse!("dual_zero_prop::f(c, x) + dual_zero_prop::f(c, x + 1) + dual_zero_prop::g(c)")
+                .evaluator(&[parse!("c"), parse!("x")])
+                .add_function_with_options(
+                    f,
+                    vec![symbol!("a"), symbol!("b")],
+                    parse!("sqrt(a^4 + 1) * b + a^3"),
+                    FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+                )
+                .unwrap()
+                .add_function_with_options(
+                    g,
+                    vec![symbol!("a")],
+                    parse!("a^4 + sqrt(a^2 + 1)"),
+                    FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .vectorize(&Dualizer::new(
+                    HyperDual::<Complex<Rational>>::new(vec![vec![0], vec![1]]),
+                    zero_components,
+                ))
+                .unwrap()
+        };
+
+        let generic = build(vec![]);
+        let specialized = build(vec![(0, 1)]);
+
+        let generic_exported = generic.export_instructions();
+        let specialized_exported = specialized.export_instructions();
+
+        // Constant-only helper `g(c)` folds its derivative component to zero,
+        // so it emits only 1 sub-evaluator instead of 2.
+        let count_for = |exported: &crate::evaluate::ExportedInstructions<_>, sym: Symbol| {
+            exported
+                .sub_evaluators
+                .iter()
+                .filter(|sub| sub.symbol == sym)
+                .count()
+        };
+        assert_eq!(count_for(&generic_exported, g), 2);
+        assert_eq!(count_for(&specialized_exported, g), 1);
+
+        // `f`'s primal sub-evaluator compacts dead derivative parameters (`3` live
+        // inputs `[a_0, b_0, const_1]` instead of `6`), and its derivative sub-evaluator
+        // drops `a_1` and `b_0` (`3` live inputs vs `5` generic) and far fewer ops.
+        let specialized_f: Vec<_> = specialized_exported
+            .sub_evaluators
+            .iter()
+            .filter(|sub| sub.symbol == f)
+            .collect();
+        let generic_f: Vec<_> = generic_exported
+            .sub_evaluators
+            .iter()
+            .filter(|sub| sub.symbol == f)
+            .collect();
+        assert_eq!(specialized_f.len(), 2);
+        assert_eq!(specialized_f[0].instructions.input_count, 3);
+        assert!(
+            specialized_f[1].instructions.input_count < generic_f[1].instructions.input_count,
+            "expected specialized derivative helper to compact dead parameters: {} vs {}",
+            specialized_f[1].instructions.input_count,
+            generic_f[1].instructions.input_count
+        );
+        let specialized_f_deriv_ops = specialized_f[1].instructions.instructions.len();
+        let generic_f_deriv_ops = generic_f[1].instructions.instructions.len();
+        assert!(
+            specialized_f_deriv_ops < generic_f_deriv_ops / 2,
+            "expected specialized derivative helper to drop constant-param work: {specialized_f_deriv_ops} vs {generic_f_deriv_ops}"
+        );
+
+        let mut generic_f64 = generic.map_coeff(&|r| r.re.to_f64());
+        let mut specialized_f64 = specialized.map_coeff(&|r| r.re.to_f64());
+        for (c, x) in [(1.5_f64, 0.7_f64), (-2.2, 3.1)] {
+            let expected_val = (c.powi(4) + 1.0).sqrt() * (2.0 * x + 1.0)
+                + 2.0 * c.powi(3)
+                + c.powi(4)
+                + (c * c + 1.0).sqrt();
+            let expected_dx = 2.0 * (c.powi(4) + 1.0).sqrt();
+            let mut out_g = [0.; 2];
+            let mut out_s = [0.; 2];
+            generic_f64.evaluate(&[c, 0.0, x, 1.0], &mut out_g);
+            specialized_f64.evaluate(&[c, 0.0, x, 1.0], &mut out_s);
+            assert!((out_s[0] - expected_val).abs() < 1e-12);
+            assert!((out_s[1] - expected_dx).abs() < 1e-12);
+            assert!((out_s[0] - out_g[0]).abs() < 1e-12);
+            assert!((out_s[1] - out_g[1]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn shared_dual_intersects_zero_masks_without_duplicating_bodies() {
+        let h = symbol!("dual_zero_intersect::h");
+        let build = |zero_components: Vec<(usize, usize)>| {
+            // Three call sites with three different zero masks, all sharing `(0, 1)`.
+            parse!("dual_zero_intersect::h(c, x, c) + dual_zero_intersect::h(c, c, y) + dual_zero_intersect::h(c, x, y)")
+                .evaluator(&[parse!("c"), parse!("x"), parse!("y")])
+                .add_function_with_options(
+                    h,
+                    vec![symbol!("a"), symbol!("b"), symbol!("d")],
+                    parse!("sqrt(a^4 + 1) * (b + d) + a^3"),
+                    FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .vectorize(&Dualizer::new(
+                    HyperDual::<Complex<Rational>>::new(vec![vec![0], vec![1]]),
+                    zero_components,
+                ))
+                .unwrap()
+        };
+
+        let generic = build(vec![]);
+        let specialized = build(vec![(0, 1)]);
+
+        let generic_h: Vec<_> = generic
+            .export_instructions()
+            .sub_evaluators
+            .into_iter()
+            .filter(|sub| sub.symbol == h)
+            .collect();
+        let specialized_h: Vec<_> = specialized
+            .export_instructions()
+            .sub_evaluators
+            .into_iter()
+            .filter(|sub| sub.symbol == h)
+            .collect();
+
+        // Must emit at most 1 primal + 1 derivative helper (never 3 specializations).
+        assert_eq!(specialized_h.len(), 2);
+        assert!(
+            specialized_h[1].instructions.input_count < generic_h[1].instructions.input_count,
+            "expected intersected zero mask to still compact dead constant derivative: {} vs {}",
+            specialized_h[1].instructions.input_count,
+            generic_h[1].instructions.input_count
+        );
+
+        let mut generic_f64 = generic.map_coeff(&|r| r.re.to_f64());
+        let mut specialized_f64 = specialized.map_coeff(&|r| r.re.to_f64());
+        let inputs = [1.4_f64, 0.0, 0.8, 1.0, -1.7, 0.5];
+        let mut out_g = [0.0; 2];
+        let mut out_s = [0.0; 2];
+        generic_f64.evaluate(&inputs, &mut out_g);
+        specialized_f64.evaluate(&inputs, &mut out_s);
+        assert!((out_s[0] - out_g[0]).abs() < 1e-12);
+        assert!((out_s[1] - out_g[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn set_real_params_propagates_into_shared_sub_evaluators_and_asm() {
+        let f = symbol!("real_sub_eval::f");
+        let build = |mark_real: bool| {
+            let mut ev = parse!("real_sub_eval::f(x, y) + real_sub_eval::f(y, x)")
+                .evaluator(&[parse!("x"), parse!("y")])
+                .add_function_with_options(
+                    f,
+                    vec![symbol!("u"), symbol!("v")],
+                    parse!("sqrt(u^2 + v^2) * u^3 + 𝑖 * u * v"),
+                    FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .map_coeff(&|r| Complex::new(r.re.to_f64(), r.im.to_f64()));
+            if mark_real {
+                ev.set_real_params(
+                    &[0, 1],
+                    crate::evaluate::ComplexEvaluatorSettings::new(true, false, false, false),
+                )
+                .unwrap();
+            }
+            ev
+        };
+
+        let mut plain = build(false);
+        let real_opt = build(true);
+
+        // Verify that the shared helper's body instructions received ComplexPhase::Real tags.
+        let body = real_opt.external_fns[0].body.as_ref().unwrap();
+        assert!(
+            body.instructions.iter().any(|(instr, phase)| matches!(
+                instr,
+                crate::evaluate::Instr::BuiltinFun(_, s, _) if s.get_id() == Symbol::SQRT_ID
+            ) && *phase
+                == crate::evaluate::ComplexPhase::Real),
+            "expected sqrt inside shared sub-evaluator to be tagged ComplexPhase::Real"
+        );
+        assert!(
+            body.instructions.iter().any(|(instr, phase)| matches!(
+                instr,
+                crate::evaluate::Instr::Mul(..)
+            ) && matches!(
+                phase,
+                crate::evaluate::ComplexPhase::Real | crate::evaluate::ComplexPhase::PartialReal(_)
+            )),
+            "expected multiplications inside shared sub-evaluator to be tagged Real/PartialReal"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tmp = std::env::temp_dir()
+                .join(format!("symbolica_real_sub_eval_{}", std::process::id()));
+            let cpp_path = tmp.with_extension("cpp");
+            let so_path = tmp.with_extension("so");
+            let exported = real_opt
+                .export_cpp::<Complex<f64>>(
+                    &cpp_path,
+                    "real_sub_eval_fn",
+                    crate::evaluate::ExportSettings::new()
+                        .inline_asm(crate::evaluate::InlineASM::X64),
+                )
+                .unwrap();
+            let source = std::fs::read_to_string(&cpp_path).unwrap();
+            assert!(
+                source.contains("sqrtsd"),
+                "expected inline sqrtsd inside shared sub-evaluator ASM"
+            );
+            let mut compiled = exported
+                .compile(&so_path, crate::evaluate::CompileOptions::default())
+                .unwrap()
+                .load()
+                .unwrap();
+            for (x, y) in [(1.3_f64, 2.7_f64), (0.4, 3.5)] {
+                let inputs = [Complex::new(x, 0.0), Complex::new(y, 0.0)];
+                let expected = plain.evaluate_single(&inputs);
+                let mut actual = [Complex::new(0.0, 0.0)];
+                compiled.evaluate(&inputs, &mut actual);
+                assert!((actual[0].re - expected.re).abs() < 1e-12);
+                assert!((actual[0].im - expected.im).abs() < 1e-12);
+            }
+            let _ = std::fs::remove_file(&cpp_path);
+            let _ = std::fs::remove_file(&so_path);
+        }
+    }
+
+    #[test]
+    fn dual_propagates_zero_through_deep_constant_chains_and_scalar_add_rhs() {
+        // `c1, c2, c3` are constant (zero derivative); `x` varies.
+        // Derivative of `x + (c1 * c2 + c3) + sqrt(c1^2 + c2^2) + 1 / (c1 + c3)` must fold to `dx`
+        // with no derivative ops emitted for the constant sub-expressions.
+        let build = |zero_components: Vec<(usize, usize)>| {
+            parse!("x + (c1 * c2 + c3) + sqrt(c1^2 + c2^2) + 1 / (c1 + c3)")
+                .evaluator(&[parse!("c1"), parse!("c2"), parse!("c3"), parse!("x")])
+                .build()
+                .unwrap()
+                .vectorize(&Dualizer::new(
+                    HyperDual::<Complex<Rational>>::new(vec![vec![0], vec![1]]),
+                    zero_components,
+                ))
+                .unwrap()
+        };
+
+        let generic = build(vec![]);
+        let specialized = build(vec![(0, 1), (1, 1), (2, 1)]);
+
+        let generic_ops = generic.export_instructions().instructions.len();
+        let specialized_ops = specialized.export_instructions().instructions.len();
+        assert!(
+            specialized_ops < generic_ops,
+            "expected deep constant chain + scalar_add RHS zero elimination to shrink IR: {specialized_ops} vs {generic_ops}"
+        );
+
+        let mut generic_f64 = generic.map_coeff(&|r| r.re.to_f64());
+        let mut specialized_f64 = specialized.map_coeff(&|r| r.re.to_f64());
+        let inputs = [1.2_f64, 0.0, 2.3, 0.0, 0.7, 0.0, -4.5, 1.0];
+        let mut out_g = [0.0; 2];
+        let mut out_s = [0.0; 2];
+        generic_f64.evaluate(&inputs, &mut out_g);
+        specialized_f64.evaluate(&inputs, &mut out_s);
+        assert!((out_s[0] - out_g[0]).abs() < 1e-12);
+        assert!((out_s[1] - 1.0).abs() < 1e-12);
+        assert!((out_s[1] - out_g[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn set_real_params_imag_product_and_partial_real_asm_accuracy() {
+        // Exercises:
+        // 1. `Imag * Imag -> Real` and `Pow(Imag, 2) -> Real`
+        // 2. `real_acc * complex` (`acc_real` 2-instruction `unpcklpd; mulpd` fast path in X64 ASM)
+        let build = |mark_real: bool| {
+            let mut ev =
+                parse!("(x * y) * z + (𝑖 * x) * (𝑖 * y) + (𝑖 * x)^2 * z + x * (y + z) * (x - z)")
+                    .evaluator(&[parse!("x"), parse!("y"), parse!("z")])
+                    .build()
+                    .unwrap()
+                    .map_coeff(&|r| Complex::new(r.re.to_f64(), r.im.to_f64()));
+            if mark_real {
+                ev.set_real_params(
+                    &[0, 1],
+                    crate::evaluate::ComplexEvaluatorSettings::new(false, false, false, false),
+                )
+                .unwrap();
+            }
+            ev
+        };
+
+        let mut plain = build(false);
+        let real_opt = build(true);
+
+        assert!(
+            real_opt.instructions.iter().any(|(instr, phase)| matches!(
+                instr,
+                crate::evaluate::Instr::Mul(..)
+            ) && matches!(
+                phase,
+                crate::evaluate::ComplexPhase::PartialReal(_)
+            )),
+            "expected PartialReal multiplication in real * complex expression"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tmp = std::env::temp_dir()
+                .join(format!("symbolica_partial_real_asm_{}", std::process::id()));
+            let cpp_path = tmp.with_extension("cpp");
+            let so_path = tmp.with_extension("so");
+            let exported = real_opt
+                .export_cpp::<Complex<f64>>(
+                    &cpp_path,
+                    "partial_real_asm_fn",
+                    crate::evaluate::ExportSettings::new()
+                        .inline_asm(crate::evaluate::InlineASM::X64),
+                )
+                .unwrap();
+            let source = std::fs::read_to_string(&cpp_path).unwrap();
+            assert!(
+                source.contains("unpcklpd"),
+                "expected 2-instruction unpcklpd; mulpd real_acc * complex fast path in X64 ASM"
+            );
+            let mut compiled = exported
+                .compile(&so_path, crate::evaluate::CompileOptions::default())
+                .unwrap()
+                .load()
+                .unwrap();
+            for (x, y, z) in [
+                (1.7_f64, -2.3_f64, Complex::new(0.5, -1.25)),
+                (-0.4, 3.1, Complex::new(-2.1, 4.7)),
+                (0.0, 2.5, Complex::new(1.0, 3.0)),
+            ] {
+                let inputs = [Complex::new(x, 0.0), Complex::new(y, 0.0), z];
+                let expected = plain.evaluate_single(&inputs);
+                let mut actual = [Complex::new(0.0, 0.0)];
+                compiled.evaluate(&inputs, &mut actual);
+                assert!(
+                    (actual[0].re - expected.re).abs() < 1e-11,
+                    "re mismatch: actual={} expected={}",
+                    actual[0].re,
+                    expected.re
+                );
+                assert!(
+                    (actual[0].im - expected.im).abs() < 1e-11,
+                    "im mismatch: actual={} expected={}",
+                    actual[0].im,
+                    expected.im
+                );
+            }
+            let _ = std::fs::remove_file(&cpp_path);
+            let _ = std::fs::remove_file(&so_path);
+        }
     }
 }

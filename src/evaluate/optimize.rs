@@ -86,8 +86,7 @@ impl<T: Default + PartialEq> ExpressionEvaluator<Complex<T>> {
         real_params: &[usize],
         settings: ComplexEvaluatorSettings,
     ) -> Result<(), String> {
-        let mut subcomponents = vec![ComplexPhase::Any; self.stack.len()];
-
+        let mut root_init = vec![ComplexPhase::Any; self.reserved_indices];
         for i in real_params {
             if *i >= self.param_count {
                 return Err(format!(
@@ -95,11 +94,10 @@ impl<T: Default + PartialEq> ExpressionEvaluator<Complex<T>> {
                     i, self.param_count
                 ));
             }
-
-            subcomponents[*i] = ComplexPhase::Real;
+            root_init[*i] = ComplexPhase::Real;
         }
 
-        for (s, c) in subcomponents
+        for (s, c) in root_init
             .iter_mut()
             .zip(self.stack.iter())
             .skip(self.param_count)
@@ -112,110 +110,275 @@ impl<T: Default + PartialEq> ExpressionEvaluator<Complex<T>> {
             }
         }
 
-        let mut div_components = 0;
-        let mut mul_components = 0;
+        let has_body: Vec<bool> = self.external_fns.iter().map(|e| e.body.is_some()).collect();
+        let n_ext = self.external_fns.len();
 
-        for (instr, sc) in &mut self.instructions {
-            let is_add = matches!(instr, Instr::Add(_, _));
+        let meet_phase = |a: ComplexPhase, b: ComplexPhase| -> ComplexPhase {
+            if a == b { a } else { ComplexPhase::Any }
+        };
+
+        let compute_op_phases = |instr: &Instr,
+                                 subcomponents: &[ComplexPhase],
+                                 fn_result_phase: &[ComplexPhase],
+                                 settings: &ComplexEvaluatorSettings|
+         -> (ComplexPhase, ComplexPhase) {
             match instr {
-                Instr::Add(r, args) | Instr::Mul(r, args) => {
+                Instr::Add(_, args) => {
                     let real_parts = args
                         .iter()
                         .filter(|x| subcomponents[**x] == ComplexPhase::Real)
                         .count();
-
-                    if real_parts > 0 && real_parts != args.len() {
-                        args.sort_by_key(|x| !matches!(subcomponents[*x], ComplexPhase::Real)); // sort real components first
-                    }
-
-                    if !is_add && real_parts > 1 {
-                        mul_components += real_parts - 1;
-                    }
-
                     if real_parts == args.len() {
-                        *sc = ComplexPhase::Real;
+                        (ComplexPhase::Real, ComplexPhase::Real)
                     } else if args.iter().all(|x| subcomponents[*x] == ComplexPhase::Imag) {
-                        *sc = ComplexPhase::Imag;
+                        (ComplexPhase::Imag, ComplexPhase::Imag)
                     } else if real_parts > 0 {
-                        *sc = ComplexPhase::PartialReal(real_parts);
+                        (ComplexPhase::PartialReal(real_parts), ComplexPhase::Any)
                     } else {
-                        *sc = ComplexPhase::Any;
+                        (ComplexPhase::Any, ComplexPhase::Any)
                     }
-
-                    subcomponents[*r] = *sc;
                 }
-                Instr::Pow(r, b, _) => {
-                    if subcomponents[*b] == ComplexPhase::Real {
-                        *sc = ComplexPhase::Real;
-                        div_components += 1;
+                Instr::Mul(_, args) => {
+                    let real_parts = args
+                        .iter()
+                        .filter(|x| subcomponents[**x] == ComplexPhase::Real)
+                        .count();
+                    let imag_parts = args
+                        .iter()
+                        .filter(|x| subcomponents[**x] == ComplexPhase::Imag)
+                        .count();
+                    let tag = if real_parts == args.len() {
+                        ComplexPhase::Real
+                    } else if real_parts > 0 {
+                        ComplexPhase::PartialReal(real_parts)
                     } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
+                        ComplexPhase::Any
+                    };
+                    let out = if real_parts + imag_parts == args.len() {
+                        if imag_parts % 2 == 0 {
+                            ComplexPhase::Real
+                        } else {
+                            ComplexPhase::Imag
+                        }
+                    } else {
+                        ComplexPhase::Any
+                    };
+                    (tag, out)
                 }
-                Instr::BuiltinFun(r, s, a) => {
+                Instr::Pow(_, b, e) => match subcomponents[*b] {
+                    ComplexPhase::Real => (ComplexPhase::Real, ComplexPhase::Real),
+                    ComplexPhase::Imag => (
+                        ComplexPhase::Any,
+                        if e % 2 == 0 {
+                            ComplexPhase::Real
+                        } else {
+                            ComplexPhase::Imag
+                        },
+                    ),
+                    _ => (ComplexPhase::Any, ComplexPhase::Any),
+                },
+                Instr::BuiltinFun(_, s, a) => {
                     if s.is_real() {
-                        *sc = ComplexPhase::Real;
-                        subcomponents[*r] = *sc;
-                        continue;
+                        return (ComplexPhase::Real, ComplexPhase::Real);
                     }
-
                     if subcomponents[*a] != ComplexPhase::Real {
-                        subcomponents[*r] = ComplexPhase::Any;
-                        *sc = ComplexPhase::Any;
-                        continue;
+                        return (ComplexPhase::Any, ComplexPhase::Any);
                     }
-
-                    match s.get_id() {
+                    let phase = match s.get_id() {
                         Symbol::EXP_ID | Symbol::CONJ_ID | Symbol::SIN_ID | Symbol::COS_ID => {
-                            *sc = ComplexPhase::Real;
+                            ComplexPhase::Real
                         }
-                        Symbol::SQRT_ID if settings.sqrt_real => {
-                            *sc = ComplexPhase::Real;
-                        }
-                        Symbol::LOG_ID if settings.log_real => {
-                            *sc = ComplexPhase::Real;
-                        }
-                        _ => {
-                            *sc = ComplexPhase::Any;
-                        }
-                    }
-
-                    subcomponents[*r] = *sc;
+                        Symbol::SQRT_ID if settings.sqrt_real => ComplexPhase::Real,
+                        Symbol::LOG_ID if settings.log_real => ComplexPhase::Real,
+                        _ => ComplexPhase::Any,
+                    };
+                    (phase, phase)
                 }
-                Instr::Join(r, _, t, f) => {
-                    if subcomponents[*t] == subcomponents[*f] {
-                        *sc = subcomponents[*t];
+                Instr::Join(_, _, t, f) => {
+                    let phase = if subcomponents[*t] == subcomponents[*f] {
+                        subcomponents[*t]
                     } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
+                        ComplexPhase::Any
+                    };
+                    (phase, phase)
                 }
-                Instr::Powf(r, b, e) => {
-                    if settings.powf_real
+                Instr::Powf(_, b, e) => {
+                    let phase = if settings.powf_real
                         && subcomponents[*b] == ComplexPhase::Real
                         && subcomponents[*e] == ComplexPhase::Real
                     {
-                        *sc = ComplexPhase::Real;
+                        ComplexPhase::Real
                     } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
+                        ComplexPhase::Any
+                    };
+                    (phase, phase)
                 }
-                Instr::ExternalFun(r, _, a) => {
-                    if settings.real_if_args_real
+                Instr::ExternalFun(_, f, a) => {
+                    if has_body[*f] {
+                        let phase = fn_result_phase[*f];
+                        (phase, phase)
+                    } else if settings.real_if_args_real
                         && !a.is_empty()
                         && a.iter().all(|x| subcomponents[*x] == ComplexPhase::Real)
                     {
-                        *sc = ComplexPhase::Real;
+                        (ComplexPhase::Real, ComplexPhase::Real)
                     } else {
-                        *sc = ComplexPhase::Any;
+                        (ComplexPhase::Any, ComplexPhase::Any)
                     }
-                    subcomponents[*r] = *sc;
                 }
                 Instr::IfElse(..) | Instr::Goto(..) | Instr::Label(..) => {
-                    *sc = ComplexPhase::Any;
+                    (ComplexPhase::Any, ComplexPhase::Any)
                 }
+            }
+        };
+
+        // Fixed-point propagation across root and shared function bodies:
+        // callees always appear at smaller external_fns indices than callers,
+        // so walking root then external_fns in reverse propagates call-site
+        // argument phases downward while the outer loop propagates return
+        // phases upward.
+        let mut fn_result_phase = vec![ComplexPhase::Any; n_ext];
+        let mut fn_arg_phases: Vec<Option<Vec<ComplexPhase>>> = vec![None; n_ext];
+        if has_body.iter().any(|&b| b) {
+            for _ in 0..=n_ext + 1 {
+                let mut next_arg_phases: Vec<Option<Vec<ComplexPhase>>> = vec![None; n_ext];
+                let mut next_result_phase = vec![ComplexPhase::Any; n_ext];
+
+                let analyze_one = |instructions: &[(Instr, ComplexPhase)],
+                                   stack_len: usize,
+                                   init: &[ComplexPhase],
+                                   result_slot: Option<usize>,
+                                   next_arg_phases: &mut [Option<Vec<ComplexPhase>>]|
+                 -> ComplexPhase {
+                    let mut subcomponents = vec![ComplexPhase::Any; stack_len];
+                    subcomponents[..init.len()].copy_from_slice(init);
+                    for (instr, _) in instructions {
+                        if let Instr::ExternalFun(_, f, args) = instr
+                            && has_body[*f]
+                        {
+                            match &mut next_arg_phases[*f] {
+                                Some(existing) => {
+                                    for (dst, arg) in existing.iter_mut().zip(args) {
+                                        *dst = meet_phase(*dst, subcomponents[*arg]);
+                                    }
+                                }
+                                None => {
+                                    next_arg_phases[*f] =
+                                        Some(args.iter().map(|arg| subcomponents[*arg]).collect());
+                                }
+                            }
+                        }
+                        let (_, out) =
+                            compute_op_phases(instr, &subcomponents, &fn_result_phase, &settings);
+                        match instr {
+                            Instr::Add(r, _)
+                            | Instr::Mul(r, _)
+                            | Instr::Pow(r, _, _)
+                            | Instr::Powf(r, _, _)
+                            | Instr::BuiltinFun(r, _, _)
+                            | Instr::ExternalFun(r, _, _)
+                            | Instr::Join(r, _, _, _) => subcomponents[*r] = out,
+                            Instr::IfElse(..) | Instr::Goto(..) | Instr::Label(..) => {}
+                        }
+                    }
+                    result_slot.map_or(ComplexPhase::Any, |slot| subcomponents[slot])
+                };
+
+                analyze_one(
+                    &self.instructions,
+                    self.stack.len(),
+                    &root_init,
+                    None,
+                    &mut next_arg_phases,
+                );
+                for f in (0..n_ext).rev() {
+                    if let Some(body) = &self.external_fns[f].body
+                        && let Some(arg_phases) = next_arg_phases[f].clone()
+                    {
+                        next_result_phase[f] = analyze_one(
+                            &body.instructions,
+                            body.stack_size,
+                            &arg_phases,
+                            Some(body.result_index),
+                            &mut next_arg_phases,
+                        );
+                    }
+                }
+                let changed =
+                    next_result_phase != fn_result_phase || next_arg_phases != fn_arg_phases;
+                fn_result_phase = next_result_phase;
+                fn_arg_phases = next_arg_phases;
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        let mut div_components = 0;
+        let mut mul_components = 0;
+
+        let apply_one = |instructions: &mut [(Instr, ComplexPhase)],
+                         stack_len: usize,
+                         init: &[ComplexPhase],
+                         mul_components: &mut usize,
+                         div_components: &mut usize| {
+            let mut subcomponents = vec![ComplexPhase::Any; stack_len];
+            subcomponents[..init.len()].copy_from_slice(init);
+            for (instr, sc) in instructions {
+                let is_add = matches!(instr, Instr::Add(_, _));
+                match instr {
+                    Instr::Add(_, args) | Instr::Mul(_, args) => {
+                        let real_parts = args
+                            .iter()
+                            .filter(|x| subcomponents[**x] == ComplexPhase::Real)
+                            .count();
+                        if real_parts > 0 && real_parts != args.len() {
+                            args.sort_by_key(|x| !matches!(subcomponents[*x], ComplexPhase::Real));
+                        }
+                        if !is_add && real_parts > 1 {
+                            *mul_components += real_parts - 1;
+                        }
+                    }
+                    Instr::Pow(_, b, _) if subcomponents[*b] == ComplexPhase::Real => {
+                        *div_components += 1;
+                    }
+                    _ => {}
+                }
+                let (tag, out) =
+                    compute_op_phases(instr, &subcomponents, &fn_result_phase, &settings);
+                *sc = tag;
+                match instr {
+                    Instr::Add(r, _)
+                    | Instr::Mul(r, _)
+                    | Instr::Pow(r, _, _)
+                    | Instr::Powf(r, _, _)
+                    | Instr::BuiltinFun(r, _, _)
+                    | Instr::ExternalFun(r, _, _)
+                    | Instr::Join(r, _, _, _) => subcomponents[*r] = out,
+                    Instr::IfElse(..) | Instr::Goto(..) | Instr::Label(..) => {}
+                }
+            }
+        };
+
+        apply_one(
+            &mut self.instructions,
+            self.stack.len(),
+            &root_init,
+            &mut mul_components,
+            &mut div_components,
+        );
+        for f in 0..n_ext {
+            if let Some(body_arc) = &mut self.external_fns[f].body
+                && let Some(arg_phases) = &fn_arg_phases[f]
+            {
+                let body = Arc::make_mut(body_arc);
+                apply_one(
+                    &mut body.instructions,
+                    body.stack_size,
+                    arg_phases,
+                    &mut mul_components,
+                    &mut div_components,
+                );
             }
         }
 

@@ -759,7 +759,7 @@ pub struct Label(pub(super) usize);
 /// An evaluation instruction.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "bincode", derive(bincode::Encode, bincode::Decode))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub(super) enum Instr {
     Add(usize, Vec<usize>),
     Mul(usize, Vec<usize>),
