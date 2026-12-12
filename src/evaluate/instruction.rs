@@ -362,15 +362,17 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
         settings: OptimizationSettings,
     ) -> Self {
         let reserved_indices = param_count + instructions.constants.len();
-        let index = |slot| match slot {
+        let mut temps = Vec::with_capacity(instructions.instructions.len());
+        let index = |slot, temps: &[usize]| match slot {
             Slot::Param(index) => index,
             Slot::Const(index) => param_count + index,
-            Slot::Temp(index) => reserved_indices + index,
+            Slot::Temp(index) => temps[index],
             Slot::Out(_) => unreachable!("instruction lists do not use output slots"),
         };
         let mut lowered = Vec::with_capacity(instructions.instructions.len());
         for instruction in instructions.instructions {
             let out = reserved_indices + lowered.len();
+            let index = |slot| index(slot, &temps);
             let instruction = match instruction {
                 VectorInstruction::Add(a, b) | VectorInstruction::Mul(a, b) => {
                     let mut inputs = vec![index(a), index(b)];
@@ -381,7 +383,10 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                         Instr::Mul(out, inputs)
                     }
                 }
-                VectorInstruction::Assign(a) => Instr::Add(out, vec![index(a)]),
+                VectorInstruction::Assign(a) => {
+                    temps.push(index(a));
+                    continue;
+                }
                 VectorInstruction::Pow(a, power) => Instr::Pow(out, index(a), power),
                 VectorInstruction::Powf(a, b) => Instr::Powf(out, index(a), index(b)),
                 VectorInstruction::BuiltinFun(symbol, a) => {
@@ -399,6 +404,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                     Instr::Join(out, index(condition), index(a), index(b))
                 }
             };
+            temps.push(out);
             lowered.push((instruction, ComplexPhase::Any));
         }
         let mut stack = vec![T::default(); param_count];
@@ -409,7 +415,10 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             param_count,
             reserved_indices,
             instructions: lowered,
-            result_indices: outputs.into_iter().map(index).collect(),
+            result_indices: outputs
+                .into_iter()
+                .map(|slot| index(slot, &temps))
+                .collect(),
             external_fns,
             settings,
             function_stacks: FunctionStacks::new(),
@@ -664,8 +673,23 @@ pub struct InstructionList<T> {
 impl<T> InstructionList<T> {
     /// Append an instruction and return the temporary slot containing its result.
     pub fn add(&mut self, instr: VectorInstruction) -> Slot {
+        let instr = match instr {
+            VectorInstruction::Assign(a) => VectorInstruction::Assign(self.resolve(a)),
+            other => other,
+        };
         self.instructions.push(instr);
         Slot::Temp(self.instructions.len() - 1)
+    }
+
+    // Assignments keep vector components adjacent. Flatten them on insertion
+    // so looking through any number of copies takes constant time.
+    pub(super) fn resolve(&self, slot: Slot) -> Slot {
+        if let Slot::Temp(i) = slot
+            && let VectorInstruction::Assign(a) = self.instructions[i]
+        {
+            return a;
+        }
+        slot
     }
 }
 
@@ -759,7 +783,7 @@ pub struct Label(pub(super) usize);
 /// An evaluation instruction.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "bincode", derive(bincode::Encode, bincode::Decode))]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Hash)]
 pub(super) enum Instr {
     Add(usize, Vec<usize>),
     Mul(usize, Vec<usize>),
@@ -774,6 +798,38 @@ pub(super) enum Instr {
 }
 
 impl Instr {
+    pub(super) fn output(&self) -> Option<usize> {
+        match self {
+            Self::Add(r, _)
+            | Self::Mul(r, _)
+            | Self::Pow(r, ..)
+            | Self::Powf(r, ..)
+            | Self::BuiltinFun(r, ..)
+            | Self::ExternalFun(r, ..)
+            | Self::Join(r, ..) => Some(*r),
+            Self::IfElse(..) | Self::Goto(_) | Self::Label(_) => None,
+        }
+    }
+
+    pub(super) fn visit_inputs_mut(&mut self, mut visit: impl FnMut(&mut usize)) {
+        match self {
+            Self::Add(_, a) | Self::Mul(_, a) | Self::ExternalFun(_, _, a) => {
+                a.iter_mut().for_each(visit)
+            }
+            Self::Pow(_, a, _) | Self::BuiltinFun(_, _, a) | Self::IfElse(a, _) => visit(a),
+            Self::Powf(_, a, b) => {
+                visit(a);
+                visit(b);
+            }
+            Self::Join(_, c, a, b) => {
+                visit(c);
+                visit(a);
+                visit(b);
+            }
+            Self::Goto(_) | Self::Label(_) => {}
+        }
+    }
+
     /// Return whether the instruction calls a function through a symbol that is not a fixed built-in.
     pub(super) fn uses_symbolic_state(&self) -> bool {
         matches!(self, Instr::BuiltinFun(_, symbol, _) if !symbol.is_fixed_builtin())

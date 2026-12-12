@@ -11,62 +11,110 @@ fn dual_arg_symbol() -> Symbol {
     *DUAL_ARG.get_or_init(|| crate::symbol!("symbolica::evaluate::dual_arg"))
 }
 
+/// A scalar component either forwards an input (including a captured constant)
+/// or calls a helper with the live subset of the flattened arguments.
+enum Component {
+    Input(usize),
+    Call { function: usize, inputs: Vec<usize> },
+}
+
+impl Component {
+    fn emit(&self, args: &[Slot]) -> VectorInstruction {
+        match self {
+            Self::Input(i) => VectorInstruction::Assign(args[*i]),
+            Self::Call { function, inputs } => {
+                VectorInstruction::ExternalFun(*function, inputs.iter().map(|&i| args[i]).collect())
+            }
+        }
+    }
+}
+
 impl<T: Default + Clone> ExpressionEvaluator<T> {
-    /// Retain one vector component without executing instructions exclusive to
-    /// other components. Keep control-flow instructions and their conditions so
-    /// singular expressions in inactive branches remain unevaluated.
-    fn retain_vector_component(&mut self, component: usize) {
-        self.result_indices = vec![self.result_indices[component]];
-        self.undo_stack_optimization();
+    /// Slice a single component while the generated body is still in SSA.
+    /// All reserved slots, including generated constants, become arguments.
+    fn vector_component(
+        &self,
+        component: usize,
+        source: &ExternalFunctionContainer<T>,
+        functions: &[usize],
+        destination: &mut Vec<ExternalFunctionContainer<T>>,
+    ) -> Component {
+        let result = self.result_indices[component];
+        if result < self.reserved_indices {
+            return Component::Input(result);
+        }
         let mut needed = vec![false; self.stack.len()];
-        needed[self.result_indices[0]] = true;
-        self.instructions = self
-            .instructions
-            .drain(..)
-            .rev()
-            .filter_map(|entry| {
-                match &entry.0 {
-                    Instr::Add(out, args)
-                    | Instr::Mul(out, args)
-                    | Instr::ExternalFun(out, _, args) => {
-                        if !needed[*out] {
-                            return None;
-                        }
-                        for arg in args {
-                            needed[*arg] = true;
-                        }
-                    }
-                    Instr::Pow(out, arg, _) | Instr::BuiltinFun(out, _, arg) => {
-                        if !needed[*out] {
-                            return None;
-                        }
-                        needed[*arg] = true;
-                    }
-                    Instr::Powf(out, a, b) => {
-                        if !needed[*out] {
-                            return None;
-                        }
-                        needed[*a] = true;
-                        needed[*b] = true;
-                    }
-                    Instr::Join(out, c, a, b) => {
-                        if !needed[*out] {
-                            return None;
-                        }
-                        needed[*c] = true;
-                        needed[*a] = true;
-                        needed[*b] = true;
-                    }
-                    Instr::IfElse(c, _) => needed[*c] = true,
-                    Instr::Goto(_) | Instr::Label(_) => {}
+        needed[result] = true;
+        let mut instructions = Vec::new();
+        for (instr, phase) in self.instructions.iter().rev() {
+            // Keep control flow and its conditions to preserve lazy branches.
+            if instr.output().is_some_and(|out| !needed[out]) {
+                continue;
+            }
+            let mut instr = instr.clone();
+            instr.visit_inputs_mut(|i| needed[*i] = true);
+            instructions.push((instr, *phase));
+        }
+        instructions.reverse();
+        let inputs: Vec<_> = (0..self.reserved_indices).filter(|&i| needed[i]).collect();
+        let mut remap = vec![0; self.reserved_indices];
+        for (new, &old) in inputs.iter().enumerate() {
+            remap[old] = new;
+        }
+        for (instr, _) in &mut instructions {
+            instr.visit_inputs_mut(|i| {
+                if *i < remap.len() {
+                    *i = remap[*i];
                 }
-                Some(entry)
-            })
-            .collect();
-        self.instructions.reverse();
-        self.undo_stack_optimization();
-        self.optimize_stack();
-        self.fix_labels();
+            });
+        }
+        // Temporary indices can stay sparse until stack allocation.
+        let mut evaluator = ExpressionEvaluator {
+            stack: vec![(); self.stack.len()],
+            param_count: inputs.len(),
+            reserved_indices: inputs.len(),
+            result_indices: vec![result],
+            instructions,
+            external_fns: vec![],
+            settings: self.settings.clone(),
+            function_stacks: FunctionStacks::new(),
+        };
+        evaluator.optimize_stack();
+        evaluator.fix_labels();
+
+        // Hash local instructions before rebasing calls into the destination.
+        // Distinct dual shapes can have the same dimension and source symbol.
+        let mut signature = std::collections::hash_map::DefaultHasher::new();
+        evaluator.instructions.hash(&mut signature);
+        inputs.hash(&mut signature);
+        evaluator.result_indices.hash(&mut signature);
+        for (instr, _) in &mut evaluator.instructions {
+            if let Instr::ExternalFun(_, f, _) = instr {
+                self.external_fns[*f].hash(&mut signature);
+                *f = functions[*f];
+            }
+        }
+        let mut tags = source.tags.clone();
+        tags.push(signature.finish().into());
+        tags.push(component.into());
+        let external = ExternalFunctionContainer::with_body(
+            source.symbol,
+            tags,
+            Arc::new(FunctionBody {
+                instructions: evaluator.instructions,
+                param_count: inputs.len(),
+                result_index: evaluator.result_indices[0],
+                stack_size: evaluator.stack.len(),
+            }),
+        );
+        let function = destination
+            .iter()
+            .position(|f| f == &external)
+            .unwrap_or_else(|| {
+                destination.push(external);
+                destination.len() - 1
+            });
+        Component::Call { function, inputs }
     }
 
     /// Redefine every operation to take `n` components in and
@@ -81,8 +129,8 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
     /// is the flattened vector of all components of all parameters,
     /// followed by all previously computed output components.
     /// Shared function bodies are transformed recursively and remain shared.
-    /// Each result component has its own scalar body, with unused instructions
-    /// removed. Components can still repeat common intermediate work.
+    /// Each component retains only the instructions and inputs it uses.
+    /// Components that forward an input or a constant need no separate body.
     ///
     /// # Example
     ///
@@ -109,14 +157,16 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
     /// assert!(dest.iter().all(|x| x.abs() < 1e-10));
     /// ```
     pub fn vectorize<V: Vectorize<T>>(self, v: &V) -> Result<ExpressionEvaluator<T>, String> {
-        self.vectorize_impl(v, &mut HashMap::default(), false)
+        let specializations = v.specialize_functions(&self);
+        self.vectorize_impl(v, &specializations, &mut HashMap::default(), None)
     }
 
     fn vectorize_impl<V: Vectorize<T>>(
         mut self,
         v: &V,
+        specializations: &[Option<V>],
         bodies: &mut HashMap<usize, ExpressionEvaluator<T>>,
-        function_scope: bool,
+        scope: Option<usize>,
     ) -> Result<ExpressionEvaluator<T>, String> {
         let mut new_external_fns = vec![];
         let mut external_fn_index_map = HashMap::default();
@@ -222,7 +272,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
         };
 
         let mut generated_functions = HashMap::default();
-        let mut shared_functions: HashMap<usize, (Vec<usize>, Vec<Slot>)> = HashMap::default();
+        let mut shared_functions: HashMap<usize, (Vec<Component>, Vec<Slot>)> = HashMap::default();
         let mut next_label = self
             .instructions
             .iter()
@@ -233,6 +283,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             .max()
             .unwrap_or(0);
 
+        let local = scope.and_then(|f| specializations.get(f)?.as_ref());
         for (i, _sc) in self.instructions.drain(..) {
             let (o, instr) = match i {
                 Instr::Add(o, args) | Instr::Mul(o, args) if args.len() == 1 => {
@@ -259,8 +310,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                         let (functions, constants) = match shared_functions.entry(f) {
                             Entry::Occupied(entry) => entry.into_mut(),
                             Entry::Vacant(entry) => {
-                                let key = Arc::as_ptr(body) as usize;
-                                if !bodies.contains_key(&key) {
+                                if !bodies.contains_key(&f) {
                                     let mut external_fns = self.external_fns[..f].to_vec();
                                     // The function's existing constants are captured
                                     // parameters. They are resolved in the root, not
@@ -278,59 +328,25 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                                         settings: self.settings.clone(),
                                         function_stacks: FunctionStacks::new(),
                                     }
-                                    .vectorize_impl(v, bodies, true)?;
-                                    bodies.insert(key, evaluator);
+                                    .vectorize_impl(v, specializations, bodies, Some(f))?;
+                                    bodies.insert(f, evaluator);
                                 }
-                                let generated = &bodies[&key];
+                                let generated = &bodies[&f];
                                 let (constants, function_indices) = generated.import_context(
                                     &mut ins,
                                     &mut new_external_fns,
                                     |ins, value| v.import_scalar_constant(value, ins),
                                 );
-                                let mut functions = Vec::with_capacity(v.get_dimension());
-                                for component in 0..v.get_dimension() {
-                                    let mut evaluator = generated.clone();
-                                    evaluator.retain_vector_component(component);
-                                    // Exported functions are identified by symbol and
-                                    // tags. Distinguish components and vectorization
-                                    // rules, including different Dual shapes with the
-                                    // same dimension, when exporting or merging.
-                                    let mut signature =
-                                        std::collections::hash_map::DefaultHasher::new();
-                                    format!("{:?}", evaluator.instructions).hash(&mut signature);
-                                    evaluator.reserved_indices.hash(&mut signature);
-                                    evaluator.result_indices.hash(&mut signature);
-                                    evaluator.external_fns.hash(&mut signature);
-                                    let signature = signature.finish();
-                                    let mut tags = self.external_fns[f].tags.clone();
-                                    tags.push(signature.into());
-                                    tags.push(component.into());
-                                    for (instruction, _) in &mut evaluator.instructions {
-                                        if let Instr::ExternalFun(_, function, _) = instruction {
-                                            *function = function_indices[*function];
-                                        }
-                                    }
-                                    let external = ExternalFunctionContainer::with_body(
-                                        self.external_fns[f].symbol,
-                                        tags,
-                                        Arc::new(FunctionBody {
-                                            instructions: evaluator.instructions,
-                                            // Newly generated constants are explicit
-                                            // scalar captures after the flattened inputs.
-                                            param_count: evaluator.reserved_indices,
-                                            result_index: evaluator.result_indices[0],
-                                            stack_size: evaluator.stack.len(),
-                                        }),
-                                    );
-                                    let index = new_external_fns
-                                        .iter()
-                                        .position(|f| f == &external)
-                                        .unwrap_or_else(|| {
-                                            new_external_fns.push(external);
-                                            new_external_fns.len() - 1
-                                        });
-                                    functions.push(index);
-                                }
+                                let functions = (0..v.get_dimension())
+                                    .map(|component| {
+                                        generated.vector_component(
+                                            component,
+                                            &self.external_fns[f],
+                                            &function_indices,
+                                            &mut new_external_fns,
+                                        )
+                                    })
+                                    .collect();
                                 entry.insert((functions, constants))
                             }
                         };
@@ -343,7 +359,7 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                             .chain(constants.iter().copied())
                             .collect::<Vec<_>>();
                         for function in functions {
-                            ins.add(VectorInstruction::ExternalFun(*function, args.clone()));
+                            ins.add(function.emit(&args));
                         }
                         slot_map.insert(
                             o,
@@ -448,10 +464,10 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
                 ),
             };
 
-            let r = if function_scope {
-                v.map_instruction_in_function(&instr, &mut ins)
-            } else {
-                v.map_instruction(&instr, &mut ins)
+            let r = match (scope, local) {
+                (_, Some(local)) => local.map_instruction(&instr, &mut ins),
+                (Some(_), None) => v.map_instruction_in_function(&instr, &mut ins),
+                (None, None) => v.map_instruction(&instr, &mut ins),
             };
             assert_eq!(r.len(), v.get_dimension());
             for ii in r {
@@ -479,13 +495,13 @@ impl<T: Default + Clone> ExpressionEvaluator<T> {
             results,
             self.settings,
         );
-        if function_scope {
+        if scope.is_some() {
             evaluator.optimize_instructions();
         } else {
             evaluator.remove_common_pairs();
+            evaluator.optimize_stack();
+            evaluator.fix_labels();
         }
-        evaluator.optimize_stack();
-        evaluator.fix_labels();
         Ok(evaluator)
     }
 }
@@ -519,6 +535,15 @@ pub trait Vectorize<T> {
         instr_addr: &mut InstructionList<T>,
     ) -> Vec<VectorInstruction>;
 
+    /// Optionally provide local vectorizers for shared bodies in the evaluator's
+    /// function table. Missing entries use [Self::map_instruction_in_function].
+    fn specialize_functions(&self, _evaluator: &ExpressionEvaluator<T>) -> Vec<Option<Self>>
+    where
+        Self: Sized,
+    {
+        Vec::new()
+    }
+
     /// Map an instruction in a shared function body. Parameter indices here
     /// refer to that function's arguments and captures, not the root inputs.
     /// Override this when root-parameter assumptions affect instruction mapping.
@@ -549,16 +574,16 @@ pub trait Vectorize<T> {
 /// A dualizer that maps coefficients and instructions to dual number components.
 ///
 /// You can specify which components of the dual numbers are always zero
-/// by providing a list of `(component index, dual index)` pairs in the constructor.
+/// by providing a list of `(parameter index, component index)` pairs in the constructor.
 pub struct Dualizer<T: DualNumberStructure> {
     dual: Arc<T>,
-    zero_components: HashSet<(usize, usize)>, // component, index
+    zero_components: HashSet<(usize, usize)>, // parameter, component
 }
 
 impl<T: DualNumberStructure> Dualizer<T> {
     /// Create a new dualizer for the given dual number structure.
     /// You can specify which components are always zero
-    /// by providing a list of `(component index, dual index)` pairs.
+    /// by providing a list of `(parameter index, component index)` pairs.
     pub fn new(dual: T, zero_components_per_parameter: Vec<(usize, usize)>) -> Self {
         Self {
             dual: Arc::new(dual),
@@ -578,6 +603,51 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
         instructions: &mut InstructionList<Complex<Rational>>,
     ) -> Slot {
         instructions.add_constant_in_first_component(value)
+    }
+
+    fn specialize_functions(
+        &self,
+        evaluator: &ExpressionEvaluator<Complex<Rational>>,
+    ) -> Vec<Option<Self>> {
+        if !evaluator.external_fns.iter().any(|f| f.body.is_some()) {
+            return Vec::new();
+        }
+        // A scalar argument has no derivative components. This property is
+        // closed under the dual operations, irrespective of the dual shape.
+        // Opaque _v callbacks may implement arbitrary component mappings.
+        let dim = self.get_dimension();
+        let mut scalar = vec![true; evaluator.reserved_indices];
+        for (i, input) in scalar[..evaluator.param_count].iter_mut().enumerate() {
+            *input = (1..dim).all(|j| self.zero_components.contains(&(i, j)));
+        }
+        let calls = evaluator.analyze_calls(
+            &scalar,
+            true,
+            |a, b| a && b,
+            |instr, values| match instr {
+                Instr::Add(_, args) | Instr::Mul(_, args) => args.iter().all(|&a| values[a]),
+                Instr::Pow(_, a, _) | Instr::BuiltinFun(_, _, a) => values[*a],
+                Instr::Powf(_, a, b) | Instr::Join(_, _, a, b) => values[*a] && values[*b],
+                _ => false,
+            },
+        );
+        calls
+            .into_iter()
+            .map(|call| {
+                let call = call?;
+                let zero_components = call
+                    .inputs
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, scalar)| *scalar)
+                    .flat_map(|(i, _)| (1..dim).map(move |j| (i, j)))
+                    .collect();
+                Some(Self {
+                    dual: self.dual.clone(),
+                    zero_components,
+                })
+            })
+            .collect()
     }
 
     fn map_instruction_in_function(
@@ -687,6 +757,7 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
             dualizer: &Dualizer<T>,
             instrs: &InstructionList<Complex<Rational>>,
         ) -> bool {
+            let a = &instrs.resolve(*a);
             if instrs.is_zero(a) {
                 return true;
             }
@@ -708,7 +779,7 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
         ) -> Slot {
             if is_zero(a, dualizer, instrs) {
                 *b
-            } else if instrs.is_zero(b) {
+            } else if is_zero(b, dualizer, instrs) {
                 *a
             } else {
                 instrs.add(VectorInstruction::Add(*a, *b))
@@ -800,6 +871,17 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
                 current_index[*index] = scalar_add(&current_index[*index], &tmp, dualizer, instrs);
             }
             current_index
+        }
+
+        // Scalar inputs need only the primal operation. In particular, avoid
+        // forming a reciprocal for the derivative of a constant square root.
+        if let VectorInstruction::BuiltinFun(_, a) | VectorInstruction::Pow(a, -1) = i
+            && (1..self.get_dimension()).all(|j| is_zero(&a.index(j), self, instrs))
+        {
+            let zero = instrs.add_repeated_constant(Complex::new_zero());
+            let mut result = vec![VectorInstruction::Assign(zero); self.get_dimension()];
+            result[0] = i.clone();
+            return result;
         }
 
         let mult_table = self.dual.get_multiplication_table();
@@ -1096,7 +1178,13 @@ impl<T: DualNumberStructure> Vectorize<Complex<Rational>> for Dualizer<T> {
                 self.map_instruction(&exp_in, instrs)
             }
             VectorInstruction::Join(c, a, b) => (0..self.dual.get_len())
-                .map(|j| VectorInstruction::Join(c.index(0), a.index(j), b.index(j)))
+                .map(|j| {
+                    if is_zero(&a.index(j), self, instrs) && is_zero(&b.index(j), self, instrs) {
+                        VectorInstruction::Assign(instrs.add_repeated_constant(Complex::new_zero()))
+                    } else {
+                        VectorInstruction::Join(*c, a.index(j), b.index(j))
+                    }
+                })
                 .collect(),
             VectorInstruction::Assign(a) => (0..self.dual.get_len())
                 .map(|j| VectorInstruction::Assign(a.index(j)))
@@ -1615,6 +1703,64 @@ mod test {
                 assert!((a - b).abs() < 1e-10, "shared {a} != inline {b}");
             }
         }
+    }
+
+    #[test]
+    fn shared_components_keep_only_live_inputs_across_callers() {
+        let f = symbol!("dual_live::f");
+        let g = symbol!("dual_live::g");
+        let mut functions = FunctionMap::new();
+        for (name, body) in [(f, "sqrt(a)*b"), (g, "dual_live::f(a,b)+a")] {
+            functions
+                .add_function_with_options(
+                    name,
+                    vec![symbol!("a"), symbol!("b")],
+                    parse!(body),
+                    FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+                )
+                .unwrap();
+        }
+        // f sees a scalar first argument at both sites, but b varies only
+        // inside g. Its derivative must keep b' and can discard a' and b.
+        let build = |root: &str| {
+            parse!(root)
+                .evaluator(&[parse!("c"), parse!("x")])
+                .function_map(functions.clone())
+                .build()
+                .unwrap()
+                .vectorize(&Dualizer::new(
+                    HyperDual::<f64>::new(vec![vec![0], vec![1]]),
+                    vec![(0, 1)],
+                ))
+                .unwrap()
+        };
+        let mixed = build("dual_live::f(c,c)+dual_live::g(c,x)");
+        let arities = mixed
+            .external_fns
+            .iter()
+            .filter(|fun| fun.symbol == f)
+            .map(|fun| fun.body.as_ref().unwrap().param_count)
+            .collect::<Vec<_>>();
+        assert_eq!(arities, [2, 2]);
+        let mut out = [0.; 2];
+        mixed
+            .map_coeff(&|v| v.re.to_f64())
+            .evaluate(&[4., 0., 3., 1.], &mut out);
+        assert_eq!(out, [18., 2.]);
+
+        let scalar = build("dual_live::g(if(x,c,c*c),c)");
+        assert_eq!(
+            scalar
+                .external_fns
+                .iter()
+                .filter(|fun| fun.body.is_some())
+                .count(),
+            2
+        );
+        scalar
+            .map_coeff(&|v| v.re.to_f64())
+            .evaluate(&[0., 0., 3., 1.], &mut out);
+        assert_eq!(out, [0., 0.]);
     }
 
     #[test]
