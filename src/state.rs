@@ -59,6 +59,23 @@ pub struct StateMap {
     imported_variable_lists: HashMap<u64, Vec<ImportedPolyVariable>>,
 }
 
+// Source IDs may be sparse and need not match the local symbol table.
+#[derive(Default)]
+pub(crate) struct ImportedSymbols {
+    full_count: u64,
+    partial: HashSet<u32>,
+}
+
+impl ImportedSymbols {
+    pub(crate) fn check(&self, id: u32) -> Result<(), std::string::String> {
+        if u64::from(id) < self.full_count || self.partial.contains(&id) {
+            Ok(())
+        } else {
+            Err(format!("Undefined symbol index {id} in imported state"))
+        }
+    }
+}
+
 enum ImportedPolyVariable {
     Symbol(u32),
     Temporary(usize),
@@ -1428,6 +1445,17 @@ impl State {
         source: &mut R,
         conflict_fn: Option<Box<dyn Fn(&str) -> String>>,
     ) -> Result<StateMap, std::io::Error> {
+        Self::import_with_payload(source, conflict_fn, |_, _| Ok(())).map(|(map, ())| map)
+    }
+
+    // Validate references in both the state and its optional payload before
+    // registering anything. A Read stream need not support seeking or replay.
+    pub(crate) fn import_with_payload<R: Read, T>(
+        source: &mut R,
+        conflict_fn: Option<Box<dyn Fn(&str) -> String>>,
+        read_payload: impl FnOnce(&mut R, &ImportedSymbols) -> std::io::Result<T>,
+    ) -> std::io::Result<(StateMap, T)> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
         let magic = source.read_u32::<LittleEndian>()?;
 
         if magic != SYMBOLICA_MAGIC {
@@ -1457,24 +1485,31 @@ impl State {
         };
 
         let n_symbols = source.read_u64::<LittleEndian>()?;
-        let mut imported_symbols = Vec::with_capacity(n_symbols as usize);
+        let mut source_symbols = ImportedSymbols::default();
+        let mut imported_symbols = Vec::new();
         for mut index in 0..n_symbols {
             if !is_full_state {
                 index = source.read_u32::<LittleEndian>()? as u64
             }
 
-            imported_symbols.push((index, Symbol::import_impl(source)?));
+            // Symbol data can only reference earlier definitions.
+            let symbol = Symbol::import_impl(source, Some(&source_symbols))?;
+            if is_full_state {
+                source_symbols.full_count += 1;
+            } else if !source_symbols.partial.insert(index as u32) {
+                return Err(invalid(format!("Duplicate symbol index {index}")));
+            }
+            imported_symbols.push((index, symbol));
         }
 
         let n_finite_fields = source.read_u64::<LittleEndian>()?;
-        for x in 0..n_finite_fields {
+        let mut primes = Vec::new();
+        for _ in 0..n_finite_fields {
             let prime = source.read_u64::<LittleEndian>()?;
-            let id = State::get_or_insert_finite_field(Zp64::new(prime));
-            if x != id.0 as u64 {
-                state_map
-                    .finite_fields
-                    .insert(FiniteFieldIndex(x as usize), id);
+            if prime < 3 || prime.is_multiple_of(2) {
+                return Err(invalid(format!("Unsupported Zp64 modulus {prime}")));
             }
+            primes.push(prime);
         }
 
         let n_variable_lists = source.read_u64::<LittleEndian>()?;
@@ -1485,6 +1520,7 @@ impl State {
                 match source.read_u8()? {
                     0 => {
                         let id = source.read_u32::<LittleEndian>()?;
+                        source_symbols.check(id).map_err(invalid)?;
                         variables.push(ImportedPolyVariable::Symbol(id));
                     }
                     1 => {
@@ -1493,13 +1529,14 @@ impl State {
                     }
                     2 => {
                         let id = source.read_u32::<LittleEndian>()?;
+                        source_symbols.check(id).map_err(invalid)?;
                         let mut f = Atom::new();
-                        f.read(&mut *source)?;
+                        f.read_with_symbols(source, Some(&source_symbols))?;
                         variables.push(ImportedPolyVariable::Function(id, f));
                     }
                     3 => {
                         let mut f = Atom::new();
-                        f.read(&mut *source)?;
+                        f.read_with_symbols(source, Some(&source_symbols))?;
                         variables.push(ImportedPolyVariable::Power(f));
                     }
                     _ => {
@@ -1512,6 +1549,15 @@ impl State {
             }
 
             state_map.imported_variable_lists.insert(x, variables);
+        }
+
+        let payload = read_payload(source, &source_symbols)?;
+
+        for (x, prime) in primes.into_iter().enumerate() {
+            let id = State::get_or_insert_finite_field(Zp64::new(prime));
+            if x != id.0 {
+                state_map.finite_fields.insert(FiniteFieldIndex(x), id);
+            }
         }
 
         for (index, (mut name, namespace, attributes, tags, extra_data, aliases, is_exportable)) in
@@ -1590,7 +1636,7 @@ impl State {
         }
         state_map.imported_variable_lists.clear();
 
-        Ok(state_map)
+        Ok((state_map, payload))
     }
 }
 
@@ -1815,6 +1861,26 @@ mod tests {
                 .expect("unsupported state format was accepted");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    fn reject_invalid_imports() {
+        let mut header = super::SYMBOLICA_MAGIC.to_le_bytes().to_vec();
+        header.extend(super::EXPORT_FORMAT_VERSION.to_le_bytes());
+        header.push(super::FULL_STATE_EXPORT_FLAG);
+        header.extend(0u64.to_le_bytes()); // no symbols
+
+        let mut field = header.clone();
+        field.extend(1u64.to_le_bytes());
+        field.extend(2u64.to_le_bytes());
+        let err = State::import(&mut field.as_slice(), None).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        header.extend([0; 16]); // no fields or variable lists
+        header.extend(1u64.to_le_bytes());
+        parse!("x").as_view().write(&mut header).unwrap();
+        let err = Atom::import(&mut header.as_slice(), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

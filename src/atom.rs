@@ -1897,6 +1897,7 @@ impl Symbol {
 
     pub(crate) fn import_impl<R: Read>(
         source: &mut R,
+        symbols: Option<&crate::state::ImportedSymbols>,
     ) -> Result<
         (
             String,
@@ -1956,7 +1957,7 @@ impl Symbol {
             aliases.push(alias);
         }
 
-        let extra_data = UserData::read(&mut *source)?;
+        let extra_data = UserData::read_with_symbols(source, symbols)?;
 
         let is_exportable = source.read_u8()? != 0;
 
@@ -2003,7 +2004,7 @@ impl Symbol {
     /// Import a symbol from a binary format. The symbol must have been exported with the [export](Self::export) function.
     pub fn import<R: Read>(source: &mut R) -> Result<Symbol, std::io::Error> {
         let (name, namespace, attributes, tags, extra_data, aliases, is_exportable) =
-            Self::import_impl(source)?;
+            Self::import_impl(source, None)?;
 
         match SymbolBuilder::new(NamespacedSymbol {
             symbol: name.clone().into(),
