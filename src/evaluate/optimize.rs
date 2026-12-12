@@ -1,5 +1,91 @@
 use super::*;
 
+/// One signature per shared body, including its captured arguments.
+pub(super) struct CallFacts<V> {
+    pub(super) inputs: Vec<V>,
+    result: V,
+}
+
+impl<T> ExpressionEvaluator<T> {
+    /// Start with optimistic facts and only weaken them as more calls become
+    /// known. Even without recursion the data dependencies can be cyclic:
+    /// in f(f(x)) the result of f contributes to its own input signature.
+    /// Revisit a body when its inputs change and its callers when its result
+    /// changes. The root occupies the last index and has no callers.
+    pub(super) fn analyze_calls<V: Copy + PartialEq>(
+        &self,
+        inputs: &[V],
+        initial: V,
+        merge: impl Fn(V, V) -> V,
+        transfer: impl Fn(&Instr, &[V]) -> V,
+    ) -> Vec<Option<CallFacts<V>>> {
+        let root = self.external_fns.len();
+        let mut facts: Vec<Option<CallFacts<V>>> = (0..root).map(|_| None).collect();
+        if !self.external_fns.iter().any(|f| f.body.is_some()) {
+            return facts;
+        }
+
+        let mut callers = vec![HashSet::default(); root];
+        // Process siblings before revisiting their caller, so a wide fan-out
+        // does not cost one scan of the root per function.
+        let mut pending = std::collections::VecDeque::from([root]);
+        let mut queued = vec![false; root + 1];
+        while let Some(index) = pending.pop_front() {
+            queued[index] = false;
+            let mut enqueue = |i: usize| {
+                if !queued[i] {
+                    queued[i] = true;
+                    pending.push_back(i);
+                }
+            };
+            let (program, mut values) = if index == root {
+                (self.program(), inputs.to_vec())
+            } else {
+                let body = self.external_fns[index].body.as_ref().unwrap();
+                (
+                    body.program(),
+                    facts[index].as_ref().unwrap().inputs.clone(),
+                )
+            };
+            values.resize(program.stack_size, initial);
+            for (instr, _) in program.instructions {
+                let Some(out) = instr.output() else { continue };
+                values[out] = if let Instr::ExternalFun(_, f, args) = instr
+                    && self.external_fns[*f].body.is_some()
+                {
+                    callers[*f].insert(index);
+                    let call = facts[*f].get_or_insert_with(|| {
+                        enqueue(*f);
+                        CallFacts {
+                            inputs: vec![initial; args.len()],
+                            result: initial,
+                        }
+                    });
+                    for (input, arg) in call.inputs.iter_mut().zip(args) {
+                        let merged = merge(*input, values[*arg]);
+                        if *input != merged {
+                            *input = merged;
+                            enqueue(*f);
+                        }
+                    }
+                    call.result
+                } else {
+                    transfer(instr, &values)
+                };
+            }
+            if index != root {
+                let result = &mut facts[index].as_mut().unwrap().result;
+                let value = values[program.result_indices[0]];
+                if *result != value {
+                    *result = value;
+                    callers[index].iter().copied().for_each(enqueue);
+                }
+            }
+        }
+        facts
+    }
+}
+
 /// Settings for operation realness of complex evaluators, used in [ExpressionEvaluator::set_real_params].
 #[derive(Clone, Debug)]
 pub struct ComplexEvaluatorSettings {
@@ -79,6 +165,8 @@ impl<T: Default + PartialEq> ExpressionEvaluator<Complex<T>> {
     /// You can also set if all encountered sqrt, log, powf, and custom evaluator
     /// operations with real arguments are expected to yield real results.
     ///
+    /// Shared functions use only assumptions valid at every call site.
+    ///
     /// Must be called after all optimization functions and merging are performed
     /// on the evaluator, or the registration will be lost.
     pub fn set_real_params(
@@ -86,147 +174,182 @@ impl<T: Default + PartialEq> ExpressionEvaluator<Complex<T>> {
         real_params: &[usize],
         settings: ComplexEvaluatorSettings,
     ) -> Result<(), String> {
-        let mut subcomponents = vec![ComplexPhase::Any; self.stack.len()];
-
-        for i in real_params {
-            if *i >= self.param_count {
+        use ValuePhase::*;
+        let mut inputs = vec![Any; self.reserved_indices];
+        for &i in real_params {
+            if i >= self.param_count {
                 return Err(format!(
                     "Real parameter index {} out of bounds (parameter count {})",
                     i, self.param_count
                 ));
             }
-
-            subcomponents[*i] = ComplexPhase::Real;
+            inputs[i] = Real;
         }
-
-        for (s, c) in subcomponents
-            .iter_mut()
-            .zip(self.stack.iter())
-            .skip(self.param_count)
-            .take(self.reserved_indices - self.param_count)
-        {
+        for (phase, c) in inputs.iter_mut().zip(&self.stack).skip(self.param_count) {
             if c.im == T::default() {
-                *s = ComplexPhase::Real;
+                *phase = Real;
             } else if c.re == T::default() {
-                *s = ComplexPhase::Imag;
+                *phase = Imag;
             }
         }
+        // A registered constant may still be a zero placeholder before map_coeff.
+        for f in &self.external_fns {
+            if let Some(i) = f.constant_index {
+                inputs[self.param_count + i] = Any;
+            }
+        }
+
+        let calls = self.analyze_calls(&inputs, Pending, ValuePhase::join, |instr, values| {
+            settings.phases(instr, values).1
+        });
 
         let mut div_components = 0;
         let mut mul_components = 0;
-
-        for (instr, sc) in &mut self.instructions {
-            let is_add = matches!(instr, Instr::Add(_, _));
-            match instr {
-                Instr::Add(r, args) | Instr::Mul(r, args) => {
-                    let real_parts = args
-                        .iter()
-                        .filter(|x| subcomponents[**x] == ComplexPhase::Real)
-                        .count();
-
-                    if real_parts > 0 && real_parts != args.len() {
-                        args.sort_by_key(|x| !matches!(subcomponents[*x], ComplexPhase::Real)); // sort real components first
-                    }
-
-                    if !is_add && real_parts > 1 {
-                        mul_components += real_parts - 1;
-                    }
-
-                    if real_parts == args.len() {
-                        *sc = ComplexPhase::Real;
-                    } else if args.iter().all(|x| subcomponents[*x] == ComplexPhase::Imag) {
-                        *sc = ComplexPhase::Imag;
-                    } else if real_parts > 0 {
-                        *sc = ComplexPhase::PartialReal(real_parts);
-                    } else {
-                        *sc = ComplexPhase::Any;
-                    }
-
-                    subcomponents[*r] = *sc;
+        let mut annotate = |instructions: &mut [(Instr, ComplexPhase)],
+                            size,
+                            args: &[ValuePhase]| {
+            let mut values = args.to_vec();
+            values.resize(size, Any);
+            for (instr, tag) in instructions {
+                let Some(out) = instr.output() else {
+                    *tag = ComplexPhase::Any;
+                    continue;
+                };
+                let (operation, result) = if let Instr::ExternalFun(_, f, _) = instr
+                    && let Some(call) = &calls[*f]
+                {
+                    (call.result.tag(), call.result)
+                } else {
+                    settings.phases(instr, &values)
+                };
+                if let ComplexPhase::PartialReal(_) = operation
+                    && let Instr::Mul(_, args) | Instr::Add(_, args) = instr
+                {
+                    args.sort_by_key(|&i| values[i] != Real);
                 }
-                Instr::Pow(r, b, _) => {
-                    if subcomponents[*b] == ComplexPhase::Real {
-                        *sc = ComplexPhase::Real;
-                        div_components += 1;
-                    } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
+                match (&*instr, operation) {
+                    (Instr::Mul(_, args), ComplexPhase::Real) => mul_components += args.len() - 1,
+                    (Instr::Mul(..), ComplexPhase::PartialReal(n)) => mul_components += n - 1,
+                    (Instr::Pow(..), ComplexPhase::Real) => div_components += 1,
+                    _ => {}
                 }
-                Instr::BuiltinFun(r, s, a) => {
-                    if s.is_real() {
-                        *sc = ComplexPhase::Real;
-                        subcomponents[*r] = *sc;
-                        continue;
-                    }
-
-                    if subcomponents[*a] != ComplexPhase::Real {
-                        subcomponents[*r] = ComplexPhase::Any;
-                        *sc = ComplexPhase::Any;
-                        continue;
-                    }
-
-                    match s.get_id() {
-                        Symbol::EXP_ID | Symbol::CONJ_ID | Symbol::SIN_ID | Symbol::COS_ID => {
-                            *sc = ComplexPhase::Real;
-                        }
-                        Symbol::SQRT_ID if settings.sqrt_real => {
-                            *sc = ComplexPhase::Real;
-                        }
-                        Symbol::LOG_ID if settings.log_real => {
-                            *sc = ComplexPhase::Real;
-                        }
-                        _ => {
-                            *sc = ComplexPhase::Any;
-                        }
-                    }
-
-                    subcomponents[*r] = *sc;
-                }
-                Instr::Join(r, _, t, f) => {
-                    if subcomponents[*t] == subcomponents[*f] {
-                        *sc = subcomponents[*t];
-                    } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
-                }
-                Instr::Powf(r, b, e) => {
-                    if settings.powf_real
-                        && subcomponents[*b] == ComplexPhase::Real
-                        && subcomponents[*e] == ComplexPhase::Real
-                    {
-                        *sc = ComplexPhase::Real;
-                    } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
-                }
-                Instr::ExternalFun(r, _, a) => {
-                    if settings.real_if_args_real
-                        && !a.is_empty()
-                        && a.iter().all(|x| subcomponents[*x] == ComplexPhase::Real)
-                    {
-                        *sc = ComplexPhase::Real;
-                    } else {
-                        *sc = ComplexPhase::Any;
-                    }
-                    subcomponents[*r] = *sc;
-                }
-                Instr::IfElse(..) | Instr::Goto(..) | Instr::Label(..) => {
-                    *sc = ComplexPhase::Any;
-                }
+                *tag = operation;
+                values[out] = result;
+            }
+        };
+        annotate(&mut self.instructions, self.stack.len(), &inputs);
+        for (external, call) in self.external_fns.iter_mut().zip(&calls) {
+            if let (Some(body), Some(call)) = (&mut external.body, call) {
+                let body = Arc::make_mut(body);
+                annotate(&mut body.instructions, body.stack_size, &call.inputs);
             }
         }
-
         if settings.verbose {
             info!(
                 "Changed {} mul ops and {} div ops from complex to double",
                 mul_components, div_components
             );
         }
-
         Ok(())
+    }
+}
+
+/// A property of a value, independent of how its producing instruction runs.
+/// Pending is the identity for joining calls whose results are not yet known.
+#[derive(Clone, Copy, PartialEq)]
+enum ValuePhase {
+    Pending,
+    Real,
+    Imag,
+    Any,
+}
+
+impl ValuePhase {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Pending, x) | (x, Self::Pending) => x,
+            (a, b) if a == b => a,
+            _ => Self::Any,
+        }
+    }
+
+    fn real_only(self) -> Self {
+        if self == Self::Imag { Self::Any } else { self }
+    }
+
+    fn tag(self) -> ComplexPhase {
+        match self {
+            Self::Real => ComplexPhase::Real,
+            Self::Imag => ComplexPhase::Imag,
+            Self::Any | Self::Pending => ComplexPhase::Any,
+        }
+    }
+}
+
+impl ComplexEvaluatorSettings {
+    /// Return the code generation hint and the phase seen by consumers.
+    /// For example, squaring an imaginary input requires a complex operation
+    /// even though its result is real.
+    fn phases(&self, instr: &Instr, values: &[ValuePhase]) -> (ComplexPhase, ValuePhase) {
+        use ValuePhase::*;
+        let result = match instr {
+            Instr::Add(_, args) | Instr::Mul(_, args) => {
+                let mut real = 0;
+                let mut imag = 0;
+                for &i in args {
+                    match values[i] {
+                        Real => real += 1,
+                        Imag => imag += 1,
+                        Pending => return (ComplexPhase::Any, Pending),
+                        Any => {}
+                    }
+                }
+                if real == args.len() {
+                    return (ComplexPhase::Real, Real);
+                }
+                let operation = if real > 0 {
+                    ComplexPhase::PartialReal(real)
+                } else {
+                    ComplexPhase::Any
+                };
+                let result = if real + imag < args.len() {
+                    Any
+                } else if matches!(instr, Instr::Mul(..)) {
+                    if imag % 2 == 0 { Real } else { Imag }
+                } else if real == 0 {
+                    Imag
+                } else {
+                    Any
+                };
+                return (operation, result);
+            }
+            Instr::Pow(_, b, power) => match values[*b] {
+                Imag => return (ComplexPhase::Any, if power % 2 == 0 { Real } else { Imag }),
+                phase => phase,
+            },
+            Instr::BuiltinFun(_, symbol, a) => {
+                let input = values[*a];
+                match symbol.get_id() {
+                    _ if symbol.is_real() && input != Real => return (ComplexPhase::Any, Real),
+                    Symbol::CONJ_ID => input,
+                    _ if input == Pending => Pending,
+                    _ if input != Real => Any,
+                    Symbol::EXP_ID | Symbol::SIN_ID | Symbol::COS_ID => Real,
+                    Symbol::SQRT_ID if self.sqrt_real => Real,
+                    Symbol::LOG_ID if self.log_real => Real,
+                    _ if symbol.is_real() => Real,
+                    _ => Any,
+                }
+            }
+            Instr::Join(_, _, t, f) => values[*t].join(values[*f]),
+            Instr::Powf(_, a, b) if self.powf_real => values[*a].join(values[*b]).real_only(),
+            Instr::ExternalFun(_, _, args) if self.real_if_args_real && !args.is_empty() => args
+                .iter()
+                .fold(Pending, |v, &a| v.join(values[a]))
+                .real_only(),
+            _ => Any,
+        };
+        (result.tag(), result)
     }
 }
 
@@ -684,6 +807,57 @@ impl<T: Default> ExpressionEvaluator<T> {
 
         for _ in 0..self.instructions.len() {
             self.stack.push(T::default());
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use crate::{parse, symbol};
+
+    #[test]
+    fn shared_phases_use_all_calls_and_reset_on_reannotation() {
+        let mut ev = parse!("exp(phase_test::f(phase_test::f(x)) + phase_test::f(y))")
+            .evaluator(&[parse!("x"), parse!("y")])
+            .add_function_with_options(
+                symbol!("phase_test::f"),
+                vec![symbol!("a")],
+                parse!("sqrt(a)"),
+                FunctionRegistrationOptions::new().inlining(InliningPolicy::Never),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        let plain = ev.clone();
+        for (params, expected) in [
+            (&[0, 1][..], ComplexPhase::Real),
+            (&[0][..], ComplexPhase::Any),
+        ] {
+            ev.set_real_params(params, ComplexEvaluatorSettings::default().sqrt_real())
+                .unwrap();
+            let body = ev.external_fns[0].body.as_ref().unwrap();
+            assert_eq!(body.instructions[0].1, expected);
+            assert_eq!(ev.instructions.last().unwrap().1, expected);
+            assert_eq!(
+                plain.external_fns[0].body.as_ref().unwrap().instructions[0].1,
+                ComplexPhase::Any
+            );
+        }
+    }
+
+    #[test]
+    fn real_results_can_require_complex_operands() {
+        use ValuePhase::*;
+        let settings = ComplexEvaluatorSettings::default();
+        for instr in [
+            Instr::Mul(2, vec![0, 1]),
+            Instr::Pow(2, 0, 2),
+            Instr::BuiltinFun(2, Symbol::ABS, 0),
+        ] {
+            let (tag, output) = settings.phases(&instr, &[Imag, Imag]);
+            assert_eq!(tag, ComplexPhase::Any);
+            assert!(output == Real);
         }
     }
 }
