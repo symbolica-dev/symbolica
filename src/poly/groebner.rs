@@ -942,7 +942,12 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                     // search for a reducer and select the smallest for better performance
                     if let Some((index, g)) = basis
                         .iter()
-                        .filter(|g| monom.iter().zip(g.1.last_exponents()).all(|(pe, ge)| *pe >= *ge))
+                        .filter(|g| {
+                            monom
+                                .iter()
+                                .zip(g.1.last_exponents())
+                                .all(|(pe, ge)| *pe >= *ge)
+                        })
                         .min_by_key(|g| g.1.nterms())
                     {
                         for ((e, pe), ge) in exp.iter_mut().zip(monom).zip(g.last_exponents()) {
@@ -1132,7 +1137,11 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
                 })
                 .min_by_key(|g| g.nterms())
             {
-                for ((e, e1), e2) in monom.iter_mut().zip(r.last_exponents()).zip(g.last_exponents()) {
+                for ((e, e1), e2) in monom
+                    .iter_mut()
+                    .zip(r.last_exponents())
+                    .zip(g.last_exponents())
+                {
                     *e = *e1 - *e2;
                 }
 
@@ -1193,7 +1202,10 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
         new_pairs.retain(|p| p.1 && !p.0.disjoint);
 
         critical_pairs.retain(|p| {
-            p.lcm.iter().zip(f.last_exponents()).any(|(e1, e2)| *e1 < *e2)
+            p.lcm
+                .iter()
+                .zip(f.last_exponents())
+                .any(|(e1, e2)| *e1 < *e2)
                 || p.poly_first
                     .last_exponents()
                     .iter()

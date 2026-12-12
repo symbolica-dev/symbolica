@@ -1223,10 +1223,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
     ///
     /// Panics if the polynomial is zero.
     pub fn last_exponents(&self) -> &[E] {
-        if self.coefficients.is_empty() {
-            panic!("Cannot get last exponent of empty polynomial");
-        }
-        //assert!(self.nterms() > 0);
+        assert!(
+            !self.coefficients.is_empty(),
+            "Cannot get last exponent of empty polynomial"
+        );
         &self.exponents[(self.nterms() - 1) * self.nvars()..self.nterms() * self.nvars()]
     }
 
@@ -2572,6 +2572,17 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
     /// Panics if the polynomial is zero.
     pub fn max_coeff(&self) -> &F::Element {
         self.coefficients.last().unwrap()
+    }
+
+    /// Deprecated alias for [`Self::last_exponents`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the polynomial is zero.
+    #[deprecated(note = "Use `last_exponents()` instead.")]
+    #[inline]
+    pub fn max_exp(&self) -> &[E] {
+        self.last_exponents()
     }
 
     /// Add a new monomial with coefficient `other` and exponent one.
