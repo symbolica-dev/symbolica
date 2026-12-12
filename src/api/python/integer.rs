@@ -81,7 +81,7 @@ impl PythonInteger {
     /// --------
     /// Solve a `32.0177=b*pi+c*e` where `b` and `c` are integers:
     ///
-    /// >>> r = Integer.solve_integer_relation([-32.0177, 3.1416, 2.7183], 1e-5, 100)
+    /// >>> r = Integer.solve_integer_relation([-32.0177, 3.1416, 2.7183], 1e-5, max_iter=100)
     /// >>> print(r)
     ///
     /// yields `[1,5,6]`.

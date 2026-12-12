@@ -10,6 +10,7 @@ from pathlib import Path
 
 
 TARGETS = {
+    ("Integer", "solve_integer_relation"),
     ("Expression", "solve"), ("Solution", "as_dict"), ("SolutionSet", "dimension"),
     (None, "S"), ("Expression", "symbol"), ("Expression", "to_polynomial"),
     ("Series", "rational_reconstruct"),
