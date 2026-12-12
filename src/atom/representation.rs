@@ -18,7 +18,7 @@ use crate::{
     atom::{UserData, UserDataKey},
     coefficient::{Coefficient, CoefficientView},
     domains::integer::Integer,
-    state::{State, StateMap, Workspace},
+    state::{ImportedSymbols, State, StateMap, Workspace},
     utils::Settable,
 };
 
@@ -214,9 +214,24 @@ fn validate_atom_data(data: &[u8]) -> Result<(), std::string::String> {
     validate_atom_data_format(data, ATOM_EXPORT_FORMAT)
 }
 
+#[cfg(any(test, feature = "bincode"))]
 fn validate_atom_data_format(data: &[u8], format: u8) -> Result<(), std::string::String> {
-    fn variable_payload(data: &[u8]) -> Result<&[u8], std::string::String> {
-        let (_, _, rest) = read_packed_pair_checked(data)?;
+    validate_atom_with_symbols(data, format, None)
+}
+
+fn validate_atom_with_symbols(
+    data: &[u8],
+    format: u8,
+    symbols: Option<&ImportedSymbols>,
+) -> Result<(), std::string::String> {
+    fn variable_payload<'a>(
+        data: &'a [u8],
+        symbols: Option<&ImportedSymbols>,
+    ) -> Result<&'a [u8], std::string::String> {
+        let (id, _, rest) = read_packed_pair_checked(data)?;
+        if let Some(symbols) = symbols {
+            symbols.check(u32::try_from(id).map_err(|_| format!("Invalid symbol index {id}"))?)?;
+        }
         // The variable scanner indexes its width table without masking a sign.
         if data[0] & 0x80 != 0 {
             return Err("Signed variable metadata is not canonical".to_owned());
@@ -271,14 +286,14 @@ fn validate_atom_data_format(data: &[u8], format: u8) -> Result<(), std::string:
                 position = end - remaining.len();
             }
             VAR_ID => {
-                position = end - variable_payload(rest)?.len();
+                position = end - variable_payload(rest, symbols)?.len();
             }
             POW_ID => {
                 if tag & !(TYPE_MASK | NOT_NORMALIZED | POW_HAS_SMALL_INT_FLAG) != 0 {
                     return Err("Noncanonical power flags".to_owned());
                 }
                 let exponent = if rest.first().is_some_and(|base| base & TYPE_MASK == VAR_ID) {
-                    Some(variable_payload(&rest[1..])?)
+                    Some(variable_payload(&rest[1..], symbols)?)
                 } else {
                     None
                 };
@@ -326,8 +341,12 @@ fn validate_atom_data_format(data: &[u8], format: u8) -> Result<(), std::string:
                     .filter(|&payload_end| payload_end <= end)
                     .ok_or_else(|| "Truncated atom container".to_owned())?;
                 if tag & TYPE_MASK == FUN_ID {
-                    let (_, arguments, rest) =
+                    let (id_and_attrs, arguments, rest) =
                         read_packed_pair_checked(&data[position..payload_end])?;
+                    if let Some(symbols) = symbols {
+                        // The upper 32 bits encode function attributes.
+                        symbols.check(id_and_attrs as u32)?;
+                    }
                     count = arguments;
                     position = payload_end - rest.len();
                 }
@@ -576,6 +595,13 @@ impl UserDataKey {
     /// refer to the current symbol state; invalid tags, UTF-8, or truncated data
     /// produce an I/O error.
     pub fn read<R: Read>(source: &mut R) -> Result<UserDataKey, std::io::Error> {
+        Self::read_with_symbols(source, None)
+    }
+
+    pub(super) fn read_with_symbols<R: Read>(
+        source: &mut R,
+        symbols: Option<&ImportedSymbols>,
+    ) -> std::io::Result<Self> {
         let tag = source.read_u8()?;
         match tag {
             1 => {
@@ -592,7 +618,7 @@ impl UserDataKey {
             }
             3 => {
                 let mut a = Atom::new();
-                a.read(source)?;
+                a.read_with_symbols(source, symbols)?;
                 Ok(UserDataKey::Atom(a))
             }
             _ => Err(std::io::Error::new(
@@ -627,6 +653,13 @@ impl UserData {
     /// Read user data written by [`Self::write`], recursively decoding lists
     /// and maps. Embedded expressions require the corresponding symbol state.
     pub fn read<R: Read>(source: &mut R) -> Result<UserData, std::io::Error> {
+        Self::read_with_symbols(source, None)
+    }
+
+    pub(super) fn read_with_symbols<R: Read>(
+        source: &mut R,
+        symbols: Option<&ImportedSymbols>,
+    ) -> std::io::Result<Self> {
         let tag = source.read_u8()?;
         match tag {
             0 => Ok(UserData::None),
@@ -644,14 +677,14 @@ impl UserData {
             }
             3 => {
                 let mut a = Atom::Zero;
-                a.read(source)?;
+                a.read_with_symbols(source, symbols)?;
                 Ok(UserData::Atom(a))
             }
             4 => {
                 let len = source.read_u32::<LittleEndian>()? as usize;
                 let mut list = Vec::with_capacity(len);
                 for _ in 0..len {
-                    list.push(UserData::read(source)?);
+                    list.push(UserData::read_with_symbols(source, symbols)?);
                 }
                 Ok(UserData::List(list))
             }
@@ -659,8 +692,8 @@ impl UserData {
                 let len = source.read_u32::<LittleEndian>()? as usize;
                 let mut map = HashMap::default();
                 for _ in 0..len {
-                    let key = UserDataKey::read(source)?;
-                    let value = UserData::read(source)?;
+                    let key = UserDataKey::read_with_symbols(source, symbols)?;
+                    let value = UserData::read_with_symbols(source, symbols)?;
                     map.insert(key, value);
                 }
                 Ok(UserData::Map(map))
@@ -1021,6 +1054,14 @@ impl Atom {
     /// Read an expression in the current storage format without normalization.
     /// Imported symbols must be remapped before using the expression.
     pub(crate) fn read<R: Read>(&mut self, source: &mut R) -> Result<(), std::io::Error> {
+        self.read_with_symbols(source, None)
+    }
+
+    pub(crate) fn read_with_symbols<R: Read>(
+        &mut self,
+        source: &mut R,
+        symbols: Option<&ImportedSymbols>,
+    ) -> std::io::Result<()> {
         let format = source.read_u8()?;
         check_atom_format(format)?;
 
@@ -1035,7 +1076,7 @@ impl Atom {
 
         dest.resize(n_size, 0);
         source.read_exact(&mut dest)?;
-        validate_atom_data_format(&dest, format)
+        validate_atom_with_symbols(&dest, format, symbols)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         if format == 5 {
             dest = convert_legacy_atom(&dest);
@@ -1065,35 +1106,24 @@ impl Atom {
         source: &mut R,
         conflict_fn: Option<Box<dyn Fn(&str) -> String>>,
     ) -> Result<Atom, std::io::Error> {
-        let state_map = State::import(source, conflict_fn)?;
-
-        let n_terms = source.read_u64::<LittleEndian>()?;
-        if n_terms == 1 {
-            let mut a = Atom::new();
-            a.read(source)?;
-            Ok(a.as_view().rename(&state_map))
-        } else {
-            let mut res = Atom::new();
-            let a = res.to_add();
-
-            let mut tmp = Atom::new();
-            let mut tmp2 = Atom::new();
-
-            Workspace::get_local().with(|ws| {
-                for _ in 0..n_terms {
-                    tmp.read(&mut *source)?;
-
-                    let mut settable = Settable::from(&mut tmp2);
-
-                    tmp.as_view().rename_no_norm(&state_map, ws, &mut settable);
-
-                    a.extend(settable.as_view_or(tmp.as_view()));
+        let (state_map, atom) =
+            State::import_with_payload(source, conflict_fn, |source, symbols| {
+                let n_terms = source.read_u64::<LittleEndian>()?;
+                let mut atom = Atom::new();
+                if n_terms == 1 {
+                    atom.read_with_symbols(source, Some(symbols))?;
+                } else {
+                    // Assemble the raw sum without normalizing foreign symbols.
+                    let sum = atom.to_add();
+                    let mut term = Atom::new();
+                    for _ in 0..n_terms {
+                        term.read_with_symbols(source, Some(symbols))?;
+                        sum.extend(term.as_view());
+                    }
                 }
-
-                a.as_view().normalize(ws, &mut tmp);
-                Ok(tmp)
-            })
-        }
+                Ok(atom)
+            })?;
+        Ok(atom.as_view().rename(&state_map))
     }
 
     /// Read a stateless expression from a binary stream, renaming the symbols using the provided state map.
