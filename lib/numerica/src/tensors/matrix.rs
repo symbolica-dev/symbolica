@@ -18,6 +18,9 @@
 //! assert_eq!(r.into_vec(), [4, 0, -1]);
 //! ```
 
+mod vandermonde;
+pub use vandermonde::VandermondeMatrix;
+
 use std::{
     fmt::Display,
     ops::{Add, AddAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},

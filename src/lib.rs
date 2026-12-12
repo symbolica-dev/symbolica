@@ -191,7 +191,7 @@ pub mod prelude {
 
     pub use crate::tensors::{
         CanonicalTensor,
-        matrix::{Matrix, Vector},
+        matrix::{Matrix, VandermondeMatrix, Vector},
     };
 
     pub use crate::transcendental::TranscendentalFunctions;
