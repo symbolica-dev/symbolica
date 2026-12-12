@@ -918,6 +918,11 @@ impl<F: Ring> UnivariatePolynomial<F> {
 
     /// Multiply by a coefficient `coeff`.
     pub fn mul_coeff(mut self, coeff: &F::Element) -> Self {
+        if self.ring.is_zero(coeff) {
+            self.coefficients.clear();
+            return self;
+        }
+
         for c in &mut self.coefficients {
             if !self.ring.is_zero(c) {
                 self.ring.mul_assign(c, coeff);
