@@ -7585,10 +7585,69 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
         Self::hu_monagan_recurrence_roots(p, coefficients)
     }
 
+    /// Recover one sparse row sampled at `start * alpha^k`. Both image
+    /// layouts use the same recurrence, exponent checks and moment solve.
+    fn hu_monagan_recover_row<U: HuMonaganWorkspace>(
+        p: &FiniteField<U>,
+        row: &[FiniteFieldElement<U>],
+        inverse_start: &FiniteFieldElement<U>,
+        alpha: &FiniteFieldElement<U>,
+        logs: &impl HuMonaganDiscreteLog<U>,
+        range: u64,
+        find_roots: impl FnOnce(
+            &FiniteField<U>,
+            &[FiniteFieldElement<U>],
+        ) -> Option<Vec<FiniteFieldElement<U>>>,
+    ) -> Option<impl Iterator<Item = (FiniteFieldElement<U>, u64)>>
+    where
+        FiniteField<U>: Field + Set<Element = FiniteFieldElement<U>>,
+        FiniteFieldElement<U>: Copy + PartialEq,
+    {
+        let (recurrence, stable) = p.find_linear_recurrence_relation(row);
+        let t = recurrence.len();
+        if t == 0 || t >= row.len() / 2 || stable < 2 || p.is_zero(&recurrence[t - 1]) {
+            debug!(
+                "Failed to find a stable Hu-Monagan recurrence: stable={}",
+                stable
+            );
+            return None;
+        }
+        let mut characteristic: Vec<_> = recurrence.iter().rev().map(|c| p.neg(c)).collect();
+        characteristic.push(p.one());
+        let roots = find_roots(p, &characteristic)?;
+        if roots.len() != t {
+            return None;
+        }
+        let mut terms = Vec::with_capacity(t);
+        for root in roots {
+            let e = logs.discrete_log(&root);
+            // Check the decoded exponent independently, in the full u64 range.
+            if e >= range || p.pow(alpha, e) != root {
+                return None;
+            }
+            terms.push((e, root));
+        }
+        terms.sort_unstable_by_key(|&(e, _)| e);
+        let nodes: Vec<_> = terms.iter().map(|&(_, x)| x).collect();
+        // The unknowns are c_e * start^e. Check the remaining moments
+        // before undoing this common shift, using one inversion per image.
+        let coefficients = VandermondeMatrix::new(p, &nodes)
+            .ok()?
+            .transpose()
+            .solve_checked(row)
+            .ok()?;
+        Some(
+            coefficients
+                .into_iter()
+                .zip(terms)
+                .map(move |(c, (e, _))| (p.mul(&c, &p.pow(inverse_start, e)), e)),
+        )
+    }
+
     fn hu_monagan_sparse_interpolate<PE: PositiveExponent>(
         p: &Zp64,
         images: &[MultivariatePolynomial<Zp64, PE>],
-        sample_points: &[FiniteFieldElement<u64>],
+        inverse_start: &FiniteFieldElement<u64>,
         alpha: &FiniteFieldElement<u64>,
         discrete_log_context: &Zp64DiscreteLogContext<'_>,
         kronecker: &HuMonaganKroneckerMap,
@@ -7598,7 +7657,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
             return None;
         }
 
-        let l = images.len() / 2;
         let mut res = images[0].zero();
         let mut image_exp = vec![PE::zero(); images[0].nvars()];
         let mut result_exp = vec![PE::zero(); images[0].nvars()];
@@ -7613,73 +7671,19 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 continue;
             }
 
-            let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
-            let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
-                debug!(
-                    "Failed to find recurrence relation for row at x^{}: stable={}",
-                    i, stable_count
-                );
-                return None;
-            }
-
-            // The recurrence roots are the distinct monomial evaluations alpha^e. The prime
-            // and Kronecker range checks above guarantee that these are distinct, so the
-            // polynomial is already square-free and completely split into linear factors.
-            let mut bma_coefficients = recurrence
-                .iter()
-                .rev()
-                .map(|coefficient| p.neg(coefficient))
-                .collect::<Vec<_>>();
-            bma_coefficients.push(p.one());
-            let Some(roots) = Self::hu_monagan_recurrence_roots_wide(p, &bma_coefficients) else {
-                debug!("Failed to recover BMA roots at x^{}", i);
-                return None;
-            };
-
-            let mut monomials = Vec::with_capacity(t);
-            for m in roots {
-                let ee = discrete_log_context.discrete_log(&m);
-                if ee >= kronecker.range() {
-                    debug!("Factor too large: {}", ee);
-                    return None;
-                }
-
-                monomials.push(ee);
-            }
-            monomials.sort_unstable();
-
-            let sample_generators = monomials
-                .iter()
-                .map(|e| p.pow(alpha, *e))
-                .collect::<Vec<_>>();
-            let mut sol = VandermondeMatrix::new(p, &sample_generators)
-                .ok()?
-                .transpose()
-                .solve(&row[..t])
-                .ok()?;
-            for (coeff, e) in sol.iter_mut().zip(&monomials) {
-                let initial_power = p.pow(&sample_points[0], *e);
-                p.div_assign(coeff, &initial_power);
-            }
-
-            for (sample_point, expected) in sample_points.iter().zip(&row).skip(t) {
-                // Evaluate the encoded exponent directly so values above the signed exponent
-                // range are not truncated by a polynomial substitution.
-                let mut evaluated = p.zero();
-                for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
-                }
-                if evaluated != *expected {
-                    debug!("Sparse interpolation row at x^{} failed sample check", i);
-                    return None;
-                }
-            }
-
+            let terms = Self::hu_monagan_recover_row(
+                p,
+                &row,
+                inverse_start,
+                alpha,
+                discrete_log_context,
+                kronecker.range(),
+                Self::hu_monagan_recurrence_roots_wide,
+            )?;
             let mut row_poly = res.zero();
-            for (coeff, e) in sol.into_iter().zip(&monomials) {
+            for (coeff, e) in terms {
                 result_exp[0] = PE::from_u32(i);
-                kronecker.decode(*e, &mut result_exp)?;
+                kronecker.decode(e, &mut result_exp)?;
                 row_poly.append_monomial(coeff, &result_exp);
             }
 
@@ -7692,7 +7696,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
     fn hu_monagan_sparse_interpolate_bivariate<UField: HuMonaganWorkspace, PE: PositiveExponent>(
         p: &FiniteField<UField>,
         images: &[MultivariatePolynomial<FiniteField<UField>, u32>],
-        sample_points: &[FiniteFieldElement<UField>],
+        inverse_start: &FiniteFieldElement<UField>,
         alpha: &FiniteFieldElement<UField>,
         discrete_log_context: &UField::DiscreteLogContext<'_>,
         kronecker: &HuMonaganKroneckerMap,
@@ -7708,7 +7712,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
             return None;
         }
 
-        let l = images.len() / 2;
         let mut rows = HashSet::default();
         for image in images {
             for m in image {
@@ -7738,77 +7741,20 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 .map(|x| x.coefficient(&image_exp).unwrap_or(p.zero()))
                 .collect::<Vec<_>>();
 
-            let (recurrence, stable_count) = p.find_linear_recurrence_relation(&row);
-            let t = recurrence.len();
-            if t == 0 || t >= l || stable_count < 2 || p.is_zero(&recurrence[t - 1]) {
-                debug!(
-                    "Failed to find recurrence relation for bivariate row x^{} y^{}: stable={}",
-                    e0, e1, stable_count
-                );
-                return None;
-            }
-
-            let mut bma_coefficients = recurrence
-                .iter()
-                .rev()
-                .map(|coefficient| p.neg(coefficient))
-                .collect::<Vec<_>>();
-            bma_coefficients.push(p.one());
-            let Some(roots) = Self::hu_monagan_recurrence_roots(p, &bma_coefficients) else {
-                debug!(
-                    "Failed to recover BMA roots at bivariate row x^{} y^{}",
-                    e0, e1
-                );
-                return None;
-            };
-
-            let mut monomials = Vec::with_capacity(t);
-            for m in roots {
-                let ee = discrete_log_context.discrete_log(&m);
-                if ee >= kronecker.range() {
-                    debug!("Factor too large: {}", ee);
-                    return None;
-                }
-
-                monomials.push(ee);
-            }
-            monomials.sort_unstable();
-
-            let sample_generators = monomials
-                .iter()
-                .map(|e| p.pow(alpha, *e))
-                .collect::<Vec<_>>();
-            let mut sol = VandermondeMatrix::new(p, &sample_generators)
-                .ok()?
-                .transpose()
-                .solve(&row[..t])
-                .ok()?;
-            for (coeff, e) in sol.iter_mut().zip(&monomials) {
-                let initial_power = p.pow(&sample_points[0], *e);
-                p.div_assign(coeff, &initial_power);
-            }
-
-            for (sample_point, expected) in sample_points.iter().zip(&row).skip(t) {
-                // Evaluate the encoded exponent directly so values above the signed exponent
-                // range are not truncated by a polynomial substitution.
-                let mut evaluated = p.zero();
-                for (coefficient, exponent) in sol.iter().zip(&monomials) {
-                    arith!(p, evaluated += coefficient * &(sample_point ^ (*exponent)));
-                }
-                if evaluated != *expected {
-                    debug!(
-                        "Sparse interpolation bivariate row x^{} y^{} failed sample check",
-                        e0, e1
-                    );
-                    return None;
-                }
-            }
-
+            let terms = Self::hu_monagan_recover_row(
+                p,
+                &row,
+                inverse_start,
+                alpha,
+                discrete_log_context,
+                kronecker.range(),
+                Self::hu_monagan_recurrence_roots,
+            )?;
             let mut row_poly = res.zero();
-            for (coeff, e) in sol.into_iter().zip(&monomials) {
+            for (coeff, e) in terms {
                 result_exp[0] = PE::from_u32(e0);
                 result_exp[1] = PE::from_u32(e1);
-                kronecker.decode(*e, &mut result_exp)?;
+                kronecker.decode(e, &mut result_exp)?;
                 row_poly.append_monomial(coeff, &result_exp);
             }
 
@@ -8017,15 +7963,11 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                 let mut gcd_images = Vec::new();
                 let mut cofactor_images = Vec::new();
-                let mut sample_points = Vec::new();
+                let inverse_start = p.inv(&shifted_betas[0]);
                 let mut next_num_samples = 4usize;
-                let mut sample_point = p.pow(&alpha, shift);
 
                 let selected_image = 'new_sample: loop {
                     for _ in 0..2 {
-                        let current_sample_point = sample_point;
-                        p.mul_assign(&mut sample_point, &alpha);
-
                         let a_j = Self::eval_geometric_image(
                             &a_p,
                             &a_rows,
@@ -8064,8 +8006,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                         gcd_images.push(g_j * &lc_a_j);
                         cofactor_images.push(a_cofactor_j);
-
-                        sample_points.push(current_sample_point);
                     }
 
                     if gcd_images.len() < next_num_samples {
@@ -8086,7 +8026,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                         let gcd_image = Self::hu_monagan_sparse_interpolate(
                             &p,
                             &gcd_images,
-                            &sample_points,
+                            &inverse_start,
                             &alpha,
                             &discrete_log_context,
                             &kronecker,
@@ -8103,7 +8043,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                         let cofactor_image = Self::hu_monagan_sparse_interpolate(
                             &p,
                             &cofactor_images,
-                            &sample_points,
+                            &inverse_start,
                             &alpha,
                             &discrete_log_context,
                             &kronecker,
@@ -8289,13 +8229,11 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
         let mut gcd_images = Vec::new();
         let mut cofactor_images = Vec::new();
-        let mut sample_points = Vec::new();
+        let inverse_start = p.inv(&p.pow(&alpha, shift));
         let mut next_num_samples = HU_MONAGAN_BIVARIATE_INITIAL_SAMPLES;
 
         let selected_image = 'new_sample: loop {
             for _ in 0..2 {
-                let sample_point = p.pow(&alpha, shift + gcd_images.len() as u64);
-
                 let a_j = Self::evaluate_geometric_image_bivariate(
                     &p,
                     &a_p,
@@ -8348,7 +8286,6 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
 
                 gcd_images.push(g_j * &lc_a_j);
                 cofactor_images.push(a_cofactor_j);
-                sample_points.push(sample_point);
             }
 
             if gcd_images.len() < next_num_samples {
@@ -8362,7 +8299,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 let cofactor_image = Self::hu_monagan_sparse_interpolate_bivariate(
                     &p,
                     &cofactor_images,
-                    &sample_points,
+                    &inverse_start,
                     &alpha,
                     &discrete_log_context,
                     kronecker,
@@ -8383,7 +8320,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 let gcd_image = Self::hu_monagan_sparse_interpolate_bivariate(
                     &p,
                     &gcd_images,
-                    &sample_points,
+                    &inverse_start,
                     &alpha,
                     &discrete_log_context,
                     kronecker,
@@ -12598,23 +12535,28 @@ mod tests {
             PolyVariable::Symbol(crate::symbol!("y")),
         ]);
         let expected = parse!("3+5*y^12+7*y^20").to_polynomial::<_, u16>(&field, variables.clone());
-        let sample_points = (1..=10).map(|k| field.pow(&alpha, k)).collect::<Vec<_>>();
-        let images = sample_points
-            .iter()
-            .map(|s| expected.constant(expected.replace_all(&[field.one(), *s])))
-            .collect::<Vec<_>>();
-
-        let interpolated =
-            MultivariatePolynomial::<IntegerRing, u16>::hu_monagan_sparse_interpolate(
-                &field,
-                &images,
-                &sample_points,
-                &alpha,
-                &discrete_log_context,
-                &kronecker,
-                0,
-            );
-        assert_eq!(interpolated, Some(expected));
+        for start in [1, 17] {
+            let mut images = (start..start + 10)
+                .map(|k| {
+                    expected.constant(expected.replace_all(&[field.one(), field.pow(&alpha, k)]))
+                })
+                .collect::<Vec<_>>();
+            let inverse_start = field.inv(&field.pow(&alpha, start));
+            let interpolate = |images: &[_]| {
+                MultivariatePolynomial::<IntegerRing, u16>::hu_monagan_sparse_interpolate(
+                    &field,
+                    images,
+                    &inverse_start,
+                    &alpha,
+                    &discrete_log_context,
+                    &kronecker,
+                    0,
+                )
+            };
+            assert_eq!(interpolate(&images).as_ref(), Some(&expected));
+            images[9] = &images[9] + &expected.one();
+            assert!(interpolate(&images).is_none());
+        }
     }
 
     #[test]
