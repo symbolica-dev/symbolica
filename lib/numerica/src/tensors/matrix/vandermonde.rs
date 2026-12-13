@@ -1,9 +1,51 @@
 //! Vandermonde systems over a field.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt::Display};
 
 use super::MatrixError;
-use crate::{arith, domains::Field, kernels::DensePolynomialMulRequest};
+use crate::{
+    arith,
+    domains::{Field, Ring},
+    kernels::DensePolynomialMulRequest,
+};
+
+/// Error returned by [`VandermondeMatrix::solve_many_checked`].
+#[derive(Debug)]
+pub enum VandermondeCheckError<F: Ring> {
+    /// A shape or singularity error occurred in the underlying matrix operation.
+    Matrix(MatrixError<F>),
+    /// An extra evaluation row disagreed with the polynomial interpolated from the square node block.
+    InconsistentExtraRow {
+        /// Zero-based index into `extra_nodes` (and into each column of `extra_cols`).
+        row: usize,
+        /// Zero-based index of the first inconsistent column in that row.
+        col: usize,
+        /// Value of the interpolated polynomial evaluated at `extra_nodes[row]`.
+        evaluated: F::Element,
+        /// Supplied target value `extra_cols[col][row]`.
+        expected: F::Element,
+    },
+}
+
+impl<F: Ring> From<MatrixError<F>> for VandermondeCheckError<F> {
+    fn from(error: MatrixError<F>) -> Self {
+        Self::Matrix(error)
+    }
+}
+
+impl<F: Ring> Display for VandermondeCheckError<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Matrix(err) => write!(f, "{err}"),
+            Self::InconsistentExtraRow { row, col, .. } => write!(
+                f,
+                "Overdetermined Vandermonde check failed at extra row {row}, column {col}"
+            ),
+        }
+    }
+}
+
+impl<F: Ring> std::error::Error for VandermondeCheckError<F> {}
 
 /// A Vandermonde matrix `V[i,j] = nodes[i]^j` with zero-based indices.
 ///
@@ -207,6 +249,41 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         rhs: &[&[F::Element]],
     ) -> Result<Vec<Vec<F::Element>>, MatrixError<F>> {
         self.batch::<false>(rhs, false)
+    }
+
+    /// Interpolate with [`Self::solve_many`], then check the results at extra nodes.
+    /// `extra_cols[col][row]` is the expected value of polynomial `col` at
+    /// `extra_nodes[row]`. Returns the first mismatch in row order, breaking
+    /// ties by column. Uses exact equality, so prefer exact fields.
+    pub fn solve_many_checked(
+        &self,
+        rhs: &[&[F::Element]],
+        extra_nodes: &[F::Element],
+        extra_cols: &[&[F::Element]],
+    ) -> Result<Vec<Vec<F::Element>>, VandermondeCheckError<F>> {
+        if extra_cols.len() != rhs.len() || extra_cols.iter().any(|c| c.len() != extra_nodes.len())
+        {
+            return Err(MatrixError::ShapeMismatch.into());
+        }
+        let result = self.solve_many(rhs)?;
+        for (row, x) in extra_nodes.iter().enumerate() {
+            for (col, poly) in result.iter().enumerate() {
+                let mut evaluated = self.field.zero();
+                for c in poly.iter().rev() {
+                    self.field.mul_assign(&mut evaluated, x);
+                    self.field.add_assign(&mut evaluated, c);
+                }
+                if evaluated != extra_cols[col][row] {
+                    return Err(VandermondeCheckError::InconsistentExtraRow {
+                        row,
+                        col,
+                        evaluated,
+                        expected: extra_cols[col][row].clone(),
+                    });
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Solve `Vᵀ C = Y` for several columns, each of length [`Self::len`].
@@ -980,5 +1057,35 @@ mod tests {
             v.solve_shifted_transposed_many(rhs),
             Err(MatrixError::ShapeMismatch)
         ));
+    }
+
+    #[test]
+    fn checked_solve_reports_first_mismatch_in_row_order() {
+        use crate::domains::rational::{Q, Rational};
+        let nodes = [(-1).into(), 0.into(), 1.into(), 2.into()];
+        let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
+        // 2 + x² and x³ - x.
+        let a = [3.into(), 2.into(), 3.into(), 6.into()];
+        let b = [0.into(), 0.into(), 0.into(), 6.into()];
+        let rhs = &[&a[..], &b[..]];
+        let extra = [3.into(), (-2).into()];
+        let mut y = [11.into(), 6.into()];
+        let mut z = [24.into(), (-6).into()];
+        let result = v.solve_many_checked(rhs, &extra, &[&y, &z]).unwrap();
+        assert_eq!(result[0], [2, 0, 1, 0]);
+        assert_eq!(result[1], [0, -1, 0, 1]);
+        y[1] = Q.zero();
+        z[0] = Q.zero();
+        assert!(matches!(v.solve_many_checked(rhs, &extra, &[&y,&z]),
+            Err(VandermondeCheckError::InconsistentExtraRow {
+                row: 0, col: 1, evaluated, expected,
+            }) if evaluated == Rational::from(24) && expected == Q.zero()));
+        for bad in [&[&y[..]][..], &[&y[..], &z[..1]]] {
+            assert!(matches!(
+                v.solve_many_checked(rhs, &extra, bad),
+                Err(VandermondeCheckError::Matrix(MatrixError::ShapeMismatch))
+            ));
+        }
+        assert_eq!(v.solve_many_checked(rhs, &[], &[&[], &[]]).unwrap(), result);
     }
 }
