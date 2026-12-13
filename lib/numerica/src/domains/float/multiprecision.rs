@@ -729,6 +729,16 @@ impl Float {
         self.0.div_round(&rhs.0, prec, direction).into()
     }
 
+    /// Raises `self` to the power `exponent`, rounding the result to `prec`
+    /// binary digits in `direction`.
+    ///
+    /// Both operands are treated as their exact represented values. Unlike
+    /// [`ElementaryFunctions::powf`], the output precision is independent of the
+    /// input precisions and the size of the exponent.
+    pub fn powf_round(&self, exponent: &Self, prec: u32, direction: RoundingDirection) -> Self {
+        self.0.powf_round(&exponent.0, prec, direction).into()
+    }
+
     /// Converts the exact rational `value` to `prec` binary digits, rounding
     /// in `direction`.
     ///

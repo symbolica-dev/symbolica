@@ -56,6 +56,7 @@ pub(crate) trait MultiPrecisionFloatRounding {
     fn sub_round(&self, rhs: &Self, prec: u32, direction: RoundingDirection) -> Self;
     fn mul_round(&self, rhs: &Self, prec: u32, direction: RoundingDirection) -> Self;
     fn div_round(&self, rhs: &Self, prec: u32, direction: RoundingDirection) -> Self;
+    fn powf_round(&self, exponent: &Self, prec: u32, direction: RoundingDirection) -> Self;
 }
 
 /// Integer operations shared by independently selected integer and float backends.
@@ -105,6 +106,10 @@ impl MultiPrecisionFloatRounding for MultiPrecisionFloat {
 
     fn div_round(&self, rhs: &Self, prec: u32, direction: RoundingDirection) -> Self {
         Self::with_val_round(prec, self / rhs, rug_rounding_direction(direction)).0
+    }
+
+    fn powf_round(&self, exponent: &Self, prec: u32, direction: RoundingDirection) -> Self {
+        Self::with_val_round(prec, self.pow(exponent), rug_rounding_direction(direction)).0
     }
 }
 
@@ -1099,6 +1104,80 @@ mod astro {
                 prec,
             }
         }
+
+        fn powf_round(&self, exponent: &Self, prec: u32, direction: RoundingDirection) -> Self {
+            let p = precision(prec);
+            let rm = rounding_mode(direction);
+            if exponent.is_zero() || (exponent.is_nan() && self.value == BigFloat::from(1u8)) {
+                return Self::with_val(prec, 1u32);
+            }
+            if exponent.value.is_inf() && !self.is_nan() {
+                let one = Self::with_val(prec, 1u32).value;
+                let magnitude = self.clone().abs().value;
+                let value = if magnitude == one {
+                    one
+                } else if (magnitude > one) != exponent.is_sign_negative() {
+                    INF_POS
+                } else {
+                    BigFloat::new(p)
+                };
+                return Self { value, prec };
+            }
+            if self.value.is_inf_neg() && exponent.value.is_negative() {
+                // Astro loses the sign of zero for negative odd exponents.
+                let value = with_constants(|cc| {
+                    self.value
+                        .pow(&BigFloat::neg(&exponent.value), p, rm, cc)
+                        .reciprocal(p, rm)
+                });
+                return Self { value, prec };
+            }
+
+            let dyadic = exponent.small_dyadic();
+            let finite_nonzero = self.is_finite() && !self.is_zero() && exponent.is_finite();
+            // Astro rounds powers to whole words. Enclose the exact power and
+            // refine until both endpoints round identically at the requested
+            // bit precision, including for inputs very close to a midpoint.
+            let mut work = guard_precision(prec);
+            loop {
+                let bound = |mode| {
+                    let mut value = self.power_bound(exponent, dyadic, work, mode);
+                    let negative = value.is_negative();
+                    if finite_nonzero && value.is_inf() {
+                        return out_of_range(negative, true, true, p, rm);
+                    }
+                    if finite_nonzero && value.is_zero() {
+                        // A nonzero power below the working range still rounds
+                        // away from zero in one of the directed modes.
+                        value = BigFloat::min_positive(work);
+                        if negative {
+                            value.set_sign(Sign::Neg);
+                        }
+                    }
+                    match value.set_precision(p, rm) {
+                        Ok(()) => value,
+                        Err(astro_float::Error::ExponentOverflow(_)) => {
+                            out_of_range(negative, true, true, p, rm)
+                        }
+                        Err(_) => NAN,
+                    }
+                };
+                // For a single directed backend power, rounding again in
+                // the same direction is exact. This also avoids refining
+                // all the way to |log2(exponent)| bits for tiny exponents.
+                if dyadic.is_none() && direction != RoundingDirection::Nearest {
+                    return Self {
+                        value: bound(rm),
+                        prec,
+                    };
+                }
+                let value = bound(RoundingMode::Down);
+                if value.is_nan() || value == bound(RoundingMode::Up) {
+                    return Self { value, prec };
+                }
+                work = work.checked_mul(2).expect("power precision overflow");
+            }
+        }
     }
 
     impl super::MultiPrecisionFloatInteger for MultiPrecisionFloat {
@@ -1528,44 +1607,95 @@ mod astro {
             result
         }
 
+        // Astro's general power can loop while trying to prove rounding of
+        // exact roots (for example 4**0.5). Extract small dyadic exponents
+        // as |exponent| = power / 2^roots without expanding huge exponents.
+        fn small_dyadic(&self) -> Option<(u64, u32)> {
+            if !self.get_exp().is_some_and(|e| (-32..=64).contains(&e)) {
+                return None;
+            }
+            let (num, den) = rational_into_integer_ratio(finite_to_rational(&self.value)?);
+            let power = if self.is_sign_negative() { -num } else { num }.to_u64()?;
+            let den = den.to_u64()?;
+            (den.is_power_of_two() && den.trailing_zeros() <= 32)
+                .then_some((power, den.trailing_zeros()))
+        }
+
+        fn unsigned_power(
+            mut base: BigFloat,
+            mut power: u64,
+            work: usize,
+            mode: RoundingMode,
+        ) -> BigFloat {
+            let mut value = BigFloat::from_u8(1, work);
+            while power != 0 {
+                if power & 1 != 0 {
+                    value = value.mul(&base, work, mode);
+                }
+                power >>= 1;
+                if power != 0 {
+                    base = base.mul(&base, work, mode);
+                }
+            }
+            value
+        }
+
+        fn power_bound(
+            &self,
+            rhs: &Self,
+            dyadic: Option<(u64, u32)>,
+            work: usize,
+            mode: RoundingMode,
+        ) -> BigFloat {
+            if self.is_finite()
+                && !self.is_zero()
+                && let Some((power, roots)) = dyadic
+                && (!self.is_sign_negative() || roots == 0)
+            {
+                // All products are nonnegative. Negation and reciprocation
+                // each reverse the direction of a bound.
+                let reverse = |mode| match mode {
+                    RoundingMode::Up => RoundingMode::Down,
+                    RoundingMode::Down => RoundingMode::Up,
+                    other => other,
+                };
+                let negative = self.is_sign_negative() && power & 1 != 0;
+                let mode = if negative { reverse(mode) } else { mode };
+                let root_mode = if rhs.is_sign_negative() {
+                    reverse(mode)
+                } else {
+                    mode
+                };
+                let mut base = self.clone().abs().value;
+                for _ in 0..roots {
+                    base = base.sqrt(work, root_mode);
+                }
+                if rhs.is_sign_negative() {
+                    base = base.reciprocal(work, mode);
+                }
+                let value = Self::unsigned_power(base, power, work, mode);
+                return if negative { value.neg() } else { value };
+            }
+            with_constants(|constants| self.value.pow(&rhs.value, work, mode, constants))
+        }
+
         pub fn pow(&self, rhs: &Self) -> Self {
             let prec = self.prec;
-            // Astro's general power can loop while trying to prove rounding of
-            // exact roots (for example 4**0.5). Small dyadic exponents can be
-            // evaluated directly by square roots and integer exponentiation.
             if !self.is_sign_negative()
                 && self.is_finite()
-                && rhs.get_exp().is_some_and(|e| (-32..=64).contains(&e))
-                && let Some(ratio) = finite_to_rational(&rhs.value)
+                && let Some((power, roots)) = rhs.small_dyadic()
             {
-                let (num, den) = rational_into_integer_ratio(ratio);
-                let num = if rhs.is_sign_negative() { -num } else { num };
-                if let (Some(mut power), Some(den)) = (num.to_u64(), den.to_u64())
-                    && den.is_power_of_two()
-                    && den.trailing_zeros() <= 32
-                {
-                    let work = guard_precision(prec).saturating_add(64);
-                    let mut base = self.value.clone();
-                    let _ = base.set_precision(work, ROUNDING_MODE);
-                    for _ in 0..den.trailing_zeros() {
-                        base = base.sqrt(work, ROUNDING_MODE);
-                    }
-                    let mut value = BigFloat::from_u8(1, work);
-                    while power != 0 {
-                        if power & 1 != 0 {
-                            value = value.mul(&base, work, ROUNDING_MODE);
-                        }
-                        power >>= 1;
-                        if power != 0 {
-                            base = base.mul(&base, work, ROUNDING_MODE);
-                        }
-                    }
-                    if rhs.is_sign_negative() {
-                        value = value.reciprocal(work, ROUNDING_MODE);
-                    }
-                    let _ = value.set_precision(precision(prec), ROUNDING_MODE);
-                    return Self { value, prec };
+                let work = guard_precision(prec).saturating_add(64);
+                let mut base = self.value.clone();
+                let _ = base.set_precision(work, ROUNDING_MODE);
+                for _ in 0..roots {
+                    base = base.sqrt(work, ROUNDING_MODE);
                 }
+                let mut value = Self::unsigned_power(base, power, work, ROUNDING_MODE);
+                if rhs.is_sign_negative() {
+                    value = value.reciprocal(work, ROUNDING_MODE);
+                }
+                return rounded_value(value, prec);
             }
             let value = with_constants(|constants| {
                 self.value

@@ -851,6 +851,117 @@ fn tracked_exp_of_small_argument_keeps_its_value() {
 }
 
 #[test]
+fn powf_round_keeps_requested_precision() {
+    use RoundingDirection::{Down, Nearest, Up};
+    let base = Float::from_rational_round(&(Rational::one() + pow2(-255)), 256, Nearest);
+    let exponent = Float::from_rational_round(&pow2(255), 256, Nearest);
+    assert_eq!(base.powf(&exponent).prec(), 1);
+
+    // Significand from MPFR at 256 bits, with the power evaluated directly.
+    let significand = Integer::from_str(
+        "78688883013276200091698248537162581920209762369847930022367595957783191892987",
+    )
+    .unwrap();
+    let lower = Rational::from(significand) * pow2(-254);
+    for direction in [Down, Nearest, Up] {
+        let result = base.powf_round(&exponent, 256, direction);
+        assert_eq!(result.prec(), 256);
+        let expected = if direction == Up {
+            &lower + &pow2(-254)
+        } else {
+            lower.clone()
+        };
+        assert_eq!(result.to_rational(), expected);
+    }
+}
+
+#[test]
+fn powf_round_matches_exact_powers() {
+    use RoundingDirection::{Down, Nearest, Up};
+    for (base, exponent, exact) in [
+        (3, 2., Rational::from(9)),
+        (-3, 3., Rational::from(-27)),
+        (-3, -3., Rational::new(-1, 27)),
+        (16, -0.25, Rational::new(1, 2)),
+        (81, 0.75, Rational::from(27)),
+        (0, 0., Rational::one()),
+    ] {
+        let base = Float::with_val(12, base);
+        let exponent = Float::with_val(53, exponent);
+        for prec in [1, 2, 3, 4, 53, 64, 127] {
+            for direction in [Down, Nearest, Up] {
+                let result = base.powf_round(&exponent, prec, direction);
+                assert_eq!(result.prec(), prec);
+                assert!(
+                    result.is_finite(),
+                    "{base}^{exponent} at {prec} bits, {direction:?}"
+                );
+                assert_eq!(
+                    result.to_rational(),
+                    round_to_bits_in(&exact, prec, direction),
+                    "{base}^{exponent} at {prec} bits, {direction:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn powf_round_handles_special_values() {
+    use RoundingDirection::Nearest;
+    let pow =
+        |x: f64, y: f64| Float::with_val(53, x).powf_round(&Float::with_val(53, y), 53, Nearest);
+    for (x, y, expected) in [
+        (f64::NAN, 0., 1.0f64),
+        (1., f64::NAN, 1.),
+        (-1., f64::INFINITY, 1.),
+        (0.5, f64::NEG_INFINITY, f64::INFINITY),
+        (2., f64::NEG_INFINITY, 0.),
+        (f64::NEG_INFINITY, -3., -0.),
+        (-0., -3., f64::NEG_INFINITY),
+    ] {
+        assert_eq!(pow(x, y).to_f64().to_bits(), expected.to_bits(), "{x}^{y}");
+    }
+    assert!(pow(-2., 0.5).to_f64().is_nan());
+}
+
+#[test]
+fn powf_round_directed_range_limits() {
+    use RoundingDirection::{Down, Nearest, Up};
+    let two = Float::with_val(64, 2);
+    let huge = Float::with_val(64, 1u64 << 32);
+    let pow = |e: &Float, direction| two.powf_round(e, 53, direction);
+    assert!(pow(&huge, Down).is_finite());
+    assert!(!pow(&huge, Up).is_finite());
+    let tiny = -huge;
+    assert_eq!(pow(&tiny, Nearest), Float::new(53));
+    assert_eq!(pow(&tiny, Down), Float::new(53));
+    assert!(pow(&tiny, Up) > Float::new(53));
+}
+
+#[test]
+fn powf_round_resolves_near_halfway_roots() {
+    use RoundingDirection::{Down, Nearest, Up};
+    // sqrt(25/16) = 1.25, exactly halfway between 1 and 1.5 at two bits.
+    let half = Float::with_val(8, 0.5);
+    for delta in [-pow2(-400), Rational::zero(), pow2(-400)] {
+        let x = Float::from_rational_round(&(Rational::new(25, 16) + &delta), 402, Nearest);
+        let lower = Float::with_val(2, 1);
+        let upper = Float::with_val(2, 1.5);
+        assert_eq!(x.powf_round(&half, 2, Down), lower);
+        assert_eq!(x.powf_round(&half, 2, Up), upper);
+        assert_eq!(
+            x.powf_round(&half, 2, Nearest),
+            if delta > Rational::zero() {
+                upper
+            } else {
+                lower
+            }
+        );
+    }
+}
+
+#[test]
 fn powf_rounds_only_the_result() {
     // The result has 84 bits; rounding the base to 84 bits first would give 1.
     let x = Float::from_rational_round(
