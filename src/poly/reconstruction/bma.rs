@@ -444,9 +444,14 @@ fn recover(
     let Ok(system) = VandermondeMatrix::new(f, &roots) else {
         return Recovery::Refuted;
     };
-    let Ok(coefficients) = system.transpose().solve_checked(samples) else {
+    let transposed = system.transpose();
+    let (rhs, extra) = samples.split_at(terms);
+    let Ok(coefficients) = transposed.solve(rhs) else {
         return Recovery::Refuted;
     };
+    if !matches!(transposed.check(&coefficients, extra), Ok(true)) {
+        return Recovery::Refuted;
+    }
     let mut result = template.zero();
     for (mut coefficient, exponent) in coefficients.into_iter().zip(encoded) {
         let mut powers = vec![0u16; template.nvars()];

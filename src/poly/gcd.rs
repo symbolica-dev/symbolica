@@ -7631,11 +7631,13 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
         let nodes: Vec<_> = terms.iter().map(|&(_, x)| x).collect();
         // The unknowns are c_e * start^e. Check the remaining moments
         // before undoing this common shift, using one inversion per image.
-        let coefficients = VandermondeMatrix::new(p, &nodes)
-            .ok()?
-            .transpose()
-            .solve_checked(row)
-            .ok()?;
+        let system = VandermondeMatrix::new(p, &nodes).ok()?;
+        let transposed = system.transpose();
+        let (rhs, extra) = row.split_at(t);
+        let coefficients = transposed.solve(rhs).ok()?;
+        if !transposed.check(&coefficients, extra).ok()? {
+            return None;
+        }
         Some(
             coefficients
                 .into_iter()

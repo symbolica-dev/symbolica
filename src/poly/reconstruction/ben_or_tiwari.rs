@@ -418,12 +418,13 @@ pub(super) fn recover(
     let found = exponents(f, &lambda, &ratio.ratio, bound)?;
     let roots: Vec<_> = found.iter().map(|(_, r)| *r).collect();
     // `s_j = sum_i w_i r_i^(j+1)` with `w_i = c_e x0^e / r_i`.
-    let weights = VandermondeMatrix::new(f, &roots)
-        .ok()?
-        .transpose()
-        .shifted()
-        .solve_checked(&bm.samples)
-        .ok()?;
+    let system = VandermondeMatrix::new(f, &roots).ok()?;
+    let shifted = system.transpose().shifted();
+    let (rhs, extra) = bm.samples.split_at_checked(system.len())?;
+    let weights = shifted.solve(rhs).ok()?;
+    if !shifted.check(&weights, extra).ok()? {
+        return None;
+    }
     // `c_e = w_i (ratio / x0)^e`.
     let scale = f.div(&ratio.ratio, x0);
     let unit = f.is_one(&scale);

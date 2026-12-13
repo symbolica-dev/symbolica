@@ -1,52 +1,9 @@
 //! Vandermonde systems over a field.
 
-use std::{borrow::Cow, fmt::Display};
+use std::borrow::Cow;
 
 use super::{Matrix, MatrixError};
-use crate::{
-    arith,
-    domains::{Field, Ring},
-    kernels::DensePolynomialMulRequest,
-};
-
-/// Error returned by [`VandermondeMatrix::solve_many_checked`] or
-/// [`TransposedVandermondeMatrix::solve_checked`].
-#[derive(Debug)]
-pub enum VandermondeCheckError<F: Ring> {
-    /// The supplied matrix has the wrong shape or coefficient field.
-    Matrix(MatrixError<F>),
-    /// An extra evaluation or moment disagreed with the solution.
-    InconsistentExtraRow {
-        /// Zero-based index among the extra rows, after the square system.
-        row: usize,
-        /// Zero-based column index, always zero for a single right-hand side.
-        col: usize,
-        /// Value predicted by the solution.
-        evaluated: F::Element,
-        /// Supplied target value.
-        expected: F::Element,
-    },
-}
-
-impl<F: Ring> From<MatrixError<F>> for VandermondeCheckError<F> {
-    fn from(error: MatrixError<F>) -> Self {
-        Self::Matrix(error)
-    }
-}
-
-impl<F: Ring> Display for VandermondeCheckError<F> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Matrix(err) => write!(f, "{err}"),
-            Self::InconsistentExtraRow { row, col, .. } => write!(
-                f,
-                "Overdetermined Vandermonde check failed at extra row {row}, column {col}"
-            ),
-        }
-    }
-}
-
-impl<F: Ring> std::error::Error for VandermondeCheckError<F> {}
+use crate::{arith, domains::Field, kernels::DensePolynomialMulRequest};
 
 /// A Vandermonde matrix `V[i,j] = nodes[i]^j` with zero-based indices.
 ///
@@ -93,7 +50,7 @@ pub struct TransposedVandermondeMatrix<'a, F: Field, const SHIFTED: bool = false
 
 impl<'a, F: Field> TransposedVandermondeMatrix<'a, F> {
     /// Return a view starting at power one, reusing the same prepared system.
-    /// Solving this system returns [`MatrixError::Singular`] if any node is zero.
+    /// Solving or checking this system returns [`MatrixError::Singular`] if any node is zero.
     pub fn shifted(&self) -> TransposedVandermondeMatrix<'a, F, true> {
         TransposedVandermondeMatrix(self.0)
     }
@@ -114,72 +71,111 @@ impl<F: Field, const SHIFTED: bool> TransposedVandermondeMatrix<'_, F, SHIFTED> 
         self.system()?.solve_column::<true, SHIFTED>(rhs)
     }
 
-    /// Recover coefficients from the first `n` consecutive moments, then
-    /// verify all remaining moments in order using exact equality. The
-    /// first moment has order zero, or one for a shifted view.
-    ///
-    /// Fewer than `n` samples give [`MatrixError::ShapeMismatch`]. On a
-    /// mismatch, `row` counts from the first extra sample (`samples[n]`).
-    ///
-    /// ```
-    /// use numerica::{domains::rational::Q, tensors::matrix::VandermondeMatrix};
-    /// let nodes = [2.into(), 3.into()];
-    /// let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
-    /// // 2^k + 2 * 3^k at k = 0, 1, 2, 3.
-    /// let samples = [3.into(), 8.into(), 22.into(), 62.into()];
-    /// assert_eq!(v.transpose().solve_checked(&samples).unwrap(), [1, 2]);
-    /// assert_eq!(v.transpose().shifted().solve_checked(&samples[1..]).unwrap(), [1, 2]);
-    /// ```
-    pub fn solve_checked(
-        &self,
-        samples: &[F::Element],
-    ) -> Result<Vec<F::Element>, VandermondeCheckError<F>> {
-        let n = self.0.len();
-        let (rhs, extra) = samples
-            .split_at_checked(n)
-            .ok_or(MatrixError::ShapeMismatch)?;
-        let coefficients = self.solve(rhs)?;
-        if extra.is_empty() {
-            return Ok(coefficients);
-        }
-
-        // Jump to the first unused moment, then advance each term by
-        // one multiplication per sample. Check the actual coefficients
-        // independently of any recurrence used to discover the nodes.
-        let f = self.0.field;
-        let power = n as u64 + u64::from(SHIFTED);
-        let mut terms: Vec<_> = coefficients
-            .iter()
-            .zip(self.0.nodes())
-            .map(|(c, x)| f.mul(c, &f.pow(x, power)))
-            .collect();
-        for (row, expected) in extra.iter().enumerate() {
-            let mut evaluated = f.zero();
-            for term in &terms {
-                f.add_assign(&mut evaluated, term);
-            }
-            if evaluated != *expected {
-                return Err(VandermondeCheckError::InconsistentExtraRow {
-                    row,
-                    col: 0,
-                    evaluated,
-                    expected: expected.clone(),
-                });
-            }
-            if row + 1 < extra.len() {
-                for (term, x) in terms.iter_mut().zip(self.0.nodes()) {
-                    f.mul_assign(term, x);
-                }
-            }
-        }
-        Ok(coefficients)
-    }
-
     /// Solve for each column of `rhs`. The first row gives the moments of
     /// order zero or, for the shifted view, order one. Result rows correspond
     /// to the nodes.
     pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
         self.system()?.batch::<true, SHIFTED>(rhs)
+    }
+
+    /// Check consecutive extra moments against one coefficient per node.
+    /// The first extra moment has order `n`, or `n + 1` for a shifted view.
+    /// Returns `false` on the first mismatch. Uses exact equality.
+    ///
+    /// ```
+    /// use numerica::{domains::rational::Q, tensors::matrix::VandermondeMatrix};
+    /// let nodes = [2.into(), 3.into()];
+    /// let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
+    /// let t = v.transpose();
+    /// // 2^k + 2 * 3^k at k = 0, 1, 2, 3.
+    /// let samples = [3.into(), 8.into(), 22.into(), 62.into()];
+    /// let (rhs, extra) = samples.split_at(v.len());
+    /// let coefficients = t.solve(rhs).unwrap();
+    /// assert!(t.check(&coefficients, extra).unwrap());
+    /// ```
+    pub fn check(
+        &self,
+        coefficients: &[F::Element],
+        extra: &[F::Element],
+    ) -> Result<bool, MatrixError<F>> {
+        let v = self.system()?;
+        if coefficients.len() != v.len() {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        if extra.is_empty() {
+            return Ok(true);
+        }
+        let mut terms: Vec<_> = coefficients
+            .iter()
+            .zip(self.first_powers())
+            .map(|(c, power)| v.field.mul(c, &power))
+            .collect();
+        Ok(self.check_terms(&mut terms, extra.iter()))
+    }
+
+    /// Check each column independently as in [`Self::check`]. Rows of `extra`
+    /// are consecutive moments starting at order `n` (shifted: `n + 1`).
+    /// Returns one validity flag per column, in input order.
+    pub fn check_many(
+        &self,
+        coefficients: &Matrix<F>,
+        extra: &Matrix<F>,
+    ) -> Result<Vec<bool>, MatrixError<F>> {
+        let v = self.system()?;
+        v.validate_check(coefficients, extra)?;
+        if extra.data.is_empty() {
+            return Ok(vec![true; coefficients.ncols()]);
+        }
+        // Share the initial powers and reuse one column of scratch space.
+        let powers: Vec<_> = self.first_powers().collect();
+        let mut terms = Vec::with_capacity(v.len());
+        Ok((0..coefficients.ncols())
+            .map(|col| {
+                terms.clear();
+                terms.extend(
+                    coefficients
+                        .row_iter()
+                        .zip(&powers)
+                        .map(|(row, power)| v.field.mul(&row[col], power)),
+                );
+                self.check_terms(&mut terms, extra.row_iter().map(|row| &row[col]))
+            })
+            .collect())
+    }
+
+    fn first_powers(&self) -> impl Iterator<Item = F::Element> {
+        let power = self.0.len() as u64 + u64::from(SHIFTED);
+        self.0
+            .nodes()
+            .iter()
+            .map(move |x| self.0.field.pow(x, power))
+    }
+
+    // Advance each term by one multiplication per subsequent moment.
+    fn check_terms<'b>(
+        &self,
+        terms: &mut [F::Element],
+        extra: impl Iterator<Item = &'b F::Element>,
+    ) -> bool
+    where
+        F::Element: 'b,
+    {
+        let f = self.0.field;
+        for (row, expected) in extra.enumerate() {
+            if row != 0 {
+                for (term, x) in terms.iter_mut().zip(self.0.nodes()) {
+                    f.mul_assign(term, x);
+                }
+            }
+            let mut evaluated = f.zero();
+            for term in terms.iter() {
+                f.add_assign(&mut evaluated, term);
+            }
+            if evaluated != *expected {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -362,6 +358,11 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// The solve takes at most O(n² k) field operations for k columns.
     /// All batch solves require the same field and row count as the system.
     ///
+    /// For polynomials with different degree bounds sampled at the same nodes,
+    /// group columns by bound `d`. Solve on the first `d + 1` nodes and use
+    /// [`Self::check_many`] on the remaining samples. Process groups in decreasing
+    /// order of `d` to reuse the system by [removing](Self::remove) trailing nodes.
+    ///
     /// ```
     /// use numerica::{domains::rational::Q, tensors::matrix::{Matrix, VandermondeMatrix}};
     /// let nodes = [1.into(), 2.into()];
@@ -371,57 +372,89 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     ///     vec![8.into(), 1.into()],
     /// ], Q).unwrap();
     /// // Columns represent 2 + 3x and 3 - x.
-    /// assert_eq!(v.solve_many(&rhs).unwrap().into_vec(), [2, 3, 3, -1]);
+    /// let coefficients = v.solve_many(&rhs).unwrap();
+    /// let extra = Matrix::from_nested_vec(vec![vec![11.into(), 1.into()]], Q).unwrap();
+    /// // Only the first polynomial agrees at x = 3.
+    /// assert_eq!(v.check_many(&coefficients, &[3.into()], &extra).unwrap(), [true, false]);
+    /// assert_eq!(coefficients.into_vec(), [2, 3, 3, -1]);
     /// ```
     pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
         self.batch::<false, false>(rhs)
     }
 
-    /// Interpolate with [`Self::solve_many`], then check each polynomial at
-    /// `extra_nodes`. Row `i` of `extra` gives the expected values at node `i`.
-    /// Returns the first mismatch in row order, breaking ties by column.
+    /// Check a polynomial in ascending degree order against additional
+    /// evaluations. Expects one coefficient per node of this system and
+    /// one target per extra node. Returns `false` on the first mismatch.
     /// Uses exact equality, so prefer exact fields.
-    pub fn solve_many_checked(
+    pub fn check(
         &self,
-        rhs: &Matrix<F>,
+        coefficients: &[F::Element],
+        extra_nodes: &[F::Element],
+        extra: &[F::Element],
+    ) -> Result<bool, MatrixError<F>> {
+        if coefficients.len() != self.len() || extra_nodes.len() != extra.len() {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        Ok(extra_nodes.iter().zip(extra).all(|(x, target)| {
+            let mut value = self.field.zero();
+            for c in coefficients.iter().rev() {
+                self.field.mul_assign(&mut value, x);
+                self.field.add_assign(&mut value, c);
+            }
+            value == *target
+        }))
+    }
+
+    /// Check each polynomial column independently as in [`Self::check`].
+    /// Row `i` of `extra` gives the expected values at `extra_nodes[i]`.
+    /// Returns one validity flag per column, in input order.
+    pub fn check_many(
+        &self,
+        coefficients: &Matrix<F>,
         extra_nodes: &[F::Element],
         extra: &Matrix<F>,
-    ) -> Result<Matrix<F>, VandermondeCheckError<F>> {
-        if extra.nrows() != extra_nodes.len() || extra.ncols() != rhs.ncols() {
-            return Err(MatrixError::ShapeMismatch.into());
+    ) -> Result<Vec<bool>, MatrixError<F>> {
+        if extra.nrows() != extra_nodes.len() {
+            return Err(MatrixError::ShapeMismatch);
         }
-        if extra.field() != self.field {
-            return Err(MatrixError::FieldMismatch.into());
-        }
-        let result = self.solve_many(rhs)?;
+        self.validate_check(coefficients, extra)?;
+        let mut valid = vec![true; coefficients.ncols()];
         if extra.data.is_empty() {
-            return Ok(result);
+            return Ok(valid);
         }
-        let mut values = vec![self.field.zero(); rhs.ncols()];
-        for (row, (x, targets)) in extra_nodes.iter().zip(extra.row_iter()).enumerate() {
+        let mut values = vec![self.field.zero(); coefficients.ncols()];
+        for (x, targets) in extra_nodes.iter().zip(extra.row_iter()) {
             // Horner evaluation across all columns, reading contiguous rows.
-            let mut coefficients = result.row_iter().rev();
-            if let Some(leading) = coefficients.next() {
+            let mut rows = coefficients.row_iter().rev();
+            if let Some(leading) = rows.next() {
                 values.clone_from_slice(leading);
             }
-            for coefficients in coefficients {
-                for (v, c) in values.iter_mut().zip(coefficients) {
+            for row in rows {
+                for (v, c) in values.iter_mut().zip(row) {
                     self.field.mul_assign(v, x);
                     self.field.add_assign(v, c);
                 }
             }
-            for (col, (v, target)) in values.iter().zip(targets).enumerate() {
-                if v != target {
-                    return Err(VandermondeCheckError::InconsistentExtraRow {
-                        row,
-                        col,
-                        evaluated: v.clone(),
-                        expected: target.clone(),
-                    });
-                }
+            for ((ok, value), target) in valid.iter_mut().zip(&values).zip(targets) {
+                *ok &= value == target;
             }
         }
-        Ok(result)
+        Ok(valid)
+    }
+
+    fn validate_check(
+        &self,
+        coefficients: &Matrix<F>,
+        extra: &Matrix<F>,
+    ) -> Result<(), MatrixError<F>> {
+        self.validate_batch(coefficients)?;
+        if extra.ncols() != coefficients.ncols() {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        if extra.field() != self.field {
+            return Err(MatrixError::FieldMismatch);
+        }
+        Ok(())
     }
 
     fn solve_column<const TRANSPOSED: bool, const SHIFTED: bool>(
@@ -434,16 +467,21 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         Ok(self.solve_rows::<TRANSPOSED, SHIFTED>(rhs, 1))
     }
 
-    fn batch<const TRANSPOSED: bool, const SHIFTED: bool>(
-        &self,
-        rhs: &Matrix<F>,
-    ) -> Result<Matrix<F>, MatrixError<F>> {
+    fn validate_batch(&self, rhs: &Matrix<F>) -> Result<(), MatrixError<F>> {
         if rhs.nrows() != self.len() {
             return Err(MatrixError::ShapeMismatch);
         }
         if rhs.field() != self.field {
             return Err(MatrixError::FieldMismatch);
         }
+        Ok(())
+    }
+
+    fn batch<const TRANSPOSED: bool, const SHIFTED: bool>(
+        &self,
+        rhs: &Matrix<F>,
+    ) -> Result<Matrix<F>, MatrixError<F>> {
+        self.validate_batch(rhs)?;
         Ok(Matrix {
             data: self.solve_rows::<TRANSPOSED, SHIFTED>(&rhs.data, rhs.ncols()),
             nrows: rhs.nrows,
@@ -923,55 +961,64 @@ mod tests {
     };
 
     #[test]
-    fn checked_moments_report_the_first_extra_mismatch() {
+    fn check_consecutive_moments() {
         use crate::domains::rational::Q;
         let nodes = [2.into(), 3.into()];
         let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
-        // 2^k + 2 * 3^k. The last two samples are both wrong.
-        let samples = [
-            3.into(),
-            8.into(),
-            22.into(),
-            62.into(),
-            179.into(),
-            0.into(),
-        ];
+        // 2^k + 2 * 3^k. The last sample is wrong.
+        let samples = [3.into(), 8.into(), 22.into(), 62.into(), 179.into()];
         let t = v.transpose();
         let shifted = t.shifted();
-        for result in [
-            t.solve_checked(&samples[..4]),
-            shifted.solve_checked(&samples[1..4]),
-            t.solve_checked(&samples[..2]),
-            shifted.solve_checked(&samples[1..3]),
-        ] {
-            assert_eq!(result.unwrap(), [1, 2]);
-        }
-        for (result, offset) in [
-            (t.solve_checked(&samples), 2),
-            (shifted.solve_checked(&samples[1..]), 1),
-        ] {
-            assert!(
-                matches!(result, Err(VandermondeCheckError::InconsistentExtraRow {
-                row, col: 0, evaluated, expected,
-            }) if row == offset && evaluated == 178 && expected == 179)
-            );
-        }
+        let coefficients = t.solve(&samples[..2]).unwrap();
+        assert_eq!(coefficients, shifted.solve(&samples[1..3]).unwrap());
+        assert!(t.check(&coefficients, &samples[2..4]).unwrap());
+        assert!(shifted.check(&coefficients, &samples[3..4]).unwrap());
+        assert!(!t.check(&coefficients, &samples[2..]).unwrap());
+        assert!(!shifted.check(&coefficients, &samples[3..]).unwrap());
+        assert!(t.check(&coefficients, &[]).unwrap());
         assert!(matches!(
-            t.solve_checked(&samples[..1]),
-            Err(VandermondeCheckError::Matrix(MatrixError::ShapeMismatch))
+            t.check(&coefficients[..1], &[]),
+            Err(MatrixError::ShapeMismatch)
         ));
         let empty = VandermondeMatrix::new(&Q, &[]).unwrap();
-        assert!(
+        assert!(empty.transpose().check(&[], &[Q.zero()]).unwrap());
+        assert!(!empty.transpose().check(&[], &[Q.one()]).unwrap());
+    }
+
+    #[test]
+    fn check_moment_columns_independently() {
+        use crate::domains::rational::{Q, Rational};
+        let nodes = [2.into(), 3.into()];
+        let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
+        let t = v.transpose();
+        let matrix = |data: [i64; 4]| {
+            Matrix::from_linear(data.map(Rational::from).to_vec(), 2, 2, Q).unwrap()
+        };
+        // Columns are 2^k + 2 * 3^k and 3^k - 2^k.
+        let coefficients = t.solve_many(&matrix([3, 0, 8, 1])).unwrap();
+        let mut extra = matrix([22, 5, 62, 19]);
+        assert_eq!(t.check_many(&coefficients, &extra).unwrap(), [true, true]);
+        extra[(0, 1)] = Q.zero();
+        assert_eq!(t.check_many(&coefficients, &extra).unwrap(), [true, false]);
+        let shifted = t.shifted();
+        assert_eq!(
+            shifted
+                .check_many(&coefficients, &matrix([62, 19, 179, 65]))
+                .unwrap(),
+            [false, true]
+        );
+        assert_eq!(
+            t.check_many(&coefficients, &Matrix::new(0, 2, Q)).unwrap(),
+            [true, true]
+        );
+        let empty = VandermondeMatrix::new(&Q, &[]).unwrap();
+        assert_eq!(
             empty
                 .transpose()
-                .solve_checked(&[Q.zero()])
-                .unwrap()
-                .is_empty()
+                .check_many(&Matrix::new(0, 2, Q), &matrix([0, 0, 0, 1]))
+                .unwrap(),
+            [true, false]
         );
-        assert!(matches!(
-            empty.transpose().solve_checked(&[Q.one()]),
-            Err(VandermondeCheckError::InconsistentExtraRow { row: 0, .. })
-        ));
     }
 
     #[test]
@@ -982,8 +1029,8 @@ mod tests {
         let mut v = VandermondeMatrix::new(&f, &nodes).unwrap();
         assert!(v.remove(nodes.len()).is_none());
         assert!(matches!(
-            v.transpose().shifted().solve_checked(&nodes),
-            Err(VandermondeCheckError::Matrix(MatrixError::Singular))
+            v.transpose().shifted().check(&nodes, &[]),
+            Err(MatrixError::Singular)
         ));
         let mut remaining = nodes.clone();
         // Delete the zero, break a progression, restore it by dropping a
@@ -1449,20 +1496,45 @@ mod tests {
         for result in solve_all(&wrong_field) {
             assert!(matches!(result, Err(MatrixError::FieldMismatch)));
         }
+        let check_all = |coefficients: &Matrix<_>, extra: &Matrix<_>| {
+            [
+                v.check_many(coefficients, &nodes, extra),
+                v.transpose().check_many(coefficients, extra),
+                v.transpose().shifted().check_many(coefficients, extra),
+            ]
+        };
+        for result in check_all(&rhs, &wrong_field)
+            .into_iter()
+            .chain(check_all(&wrong_field, &rhs))
+        {
+            assert!(matches!(result, Err(MatrixError::FieldMismatch)));
+        }
+        for result in check_all(&wrong_rows, &rhs)
+            .into_iter()
+            .chain(check_all(&rhs, &Matrix::new(2, 1, f.clone())))
+        {
+            assert!(matches!(result, Err(MatrixError::ShapeMismatch)));
+        }
         assert!(matches!(
-            v.solve_many_checked(&rhs, &nodes, &wrong_field),
-            Err(VandermondeCheckError::Matrix(MatrixError::FieldMismatch))
+            v.check_many(&rhs, &nodes, &wrong_rows),
+            Err(MatrixError::ShapeMismatch)
         ));
-        for bad in [wrong_rows, Matrix::new(2, 1, f.clone())] {
-            assert!(matches!(
-                v.solve_many_checked(&rhs, &nodes, &bad),
-                Err(VandermondeCheckError::Matrix(MatrixError::ShapeMismatch))
-            ));
+        assert!(matches!(
+            v.check(&nodes, &nodes, &[]),
+            Err(MatrixError::ShapeMismatch)
+        ));
+        assert!(matches!(
+            v.check(&[], &[], &[]),
+            Err(MatrixError::ShapeMismatch)
+        ));
+        let no_columns = Matrix::new(2, 0, f.clone());
+        for result in check_all(&no_columns, &no_columns) {
+            assert!(result.unwrap().is_empty());
         }
     }
 
     #[test]
-    fn checked_solve_reports_first_mismatch_in_row_order() {
+    fn check_interpolated_columns_independently() {
         use crate::domains::rational::{Q, Rational};
         let nodes = [(-1).into(), 0.into(), 1.into(), 2.into()];
         let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
@@ -1475,21 +1547,33 @@ mod tests {
         let mut targets =
             Matrix::from_linear(vec![11.into(), 24.into(), 6.into(), (-6).into()], 2, 2, Q)
                 .unwrap();
-        let result = v.solve_many_checked(&rhs, &extra, &targets).unwrap();
+        let result = v.solve_many(&rhs).unwrap();
         assert_eq!(result, matrix([2, 0, 0, -1, 1, 0, 0, 1]));
-        targets[(1, 0)] = Q.zero();
-        targets[(0, 1)] = Q.zero();
-        assert!(matches!(v.solve_many_checked(&rhs, &extra, &targets),
-            Err(VandermondeCheckError::InconsistentExtraRow {
-                row: 0, col: 1, evaluated, expected,
-            }) if evaluated == 24 && expected == Q.zero()));
-        let empty = Matrix::new(0, 2, Q);
-        assert_eq!(v.solve_many_checked(&rhs, &[], &empty).unwrap(), result);
-        let zero = VandermondeMatrix::new(&Q, &[]).unwrap();
+        let first: Vec<_> = result.row_iter().map(|row| row[0].clone()).collect();
+        assert!(v.check(&first, &extra, &[11.into(), 6.into()]).unwrap());
+        assert!(!v.check(&first, &extra, &[11.into(), 7.into()]).unwrap());
         assert_eq!(
-            zero.solve_many_checked(&empty, &extra, &Matrix::new(2, 2, Q))
+            v.check_many(&result, &extra, &targets).unwrap(),
+            [true, true]
+        );
+        targets[(0, 1)] = Q.zero();
+        assert_eq!(
+            v.check_many(&result, &extra, &targets).unwrap(),
+            [true, false]
+        );
+        targets[(1, 0)] = Q.zero();
+        assert_eq!(
+            v.check_many(&result, &extra, &targets).unwrap(),
+            [false, false]
+        );
+        let empty = Matrix::new(0, 2, Q);
+        assert_eq!(v.check_many(&result, &[], &empty).unwrap(), [true, true]);
+        let zero = VandermondeMatrix::new(&Q, &[]).unwrap();
+        assert!(zero.check(&[], &extra, &[Q.zero(), Q.zero()]).unwrap());
+        assert_eq!(
+            zero.check_many(&empty, &extra, &Matrix::new(2, 2, Q))
                 .unwrap(),
-            empty
+            [true, true]
         );
     }
 }
