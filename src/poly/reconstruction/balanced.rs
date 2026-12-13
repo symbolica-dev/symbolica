@@ -23,7 +23,7 @@ use super::{
     keys::Role,
     univariate::along,
 };
-use crate::tensors::matrix::VandermondeMatrix;
+use crate::tensors::matrix::{Matrix, VandermondeMatrix};
 use crate::{
     arith,
     domains::{Field, Ring},
@@ -531,29 +531,41 @@ fn lift_rows(
     let system = VandermondeMatrix::new(template.ring(), nodes).expect("distinct nonzero nodes");
     // A power can cancel in some rows. Collect the union of their supports
     // so gaps in the degrees cost no solves or storage.
-    let mut columns = BTreeMap::new();
-    for (i, row) in rows.iter().take(nodes.len()).enumerate() {
-        let part = if side == 0 {
-            &row.numerator
+    let parts = rows[..nodes.len()].iter().map(|r| {
+        if side == 0 {
+            &r.numerator
         } else {
-            &row.denominator
-        };
+            &r.denominator
+        }
+    });
+    let mut columns = BTreeMap::new();
+    for part in parts.clone() {
         for m in part {
-            let column = columns
-                .entry(m.exponents[variable])
-                .or_insert_with(|| vec![template.ring().zero(); nodes.len()]);
-            column[i] = *m.coefficient;
+            columns.insert(m.exponents[variable], 0);
         }
     }
-    let rhs: Vec<_> = columns.values().map(Vec::as_slice).collect();
+    for (i, column) in columns.values_mut().enumerate() {
+        *column = i as u32;
+    }
+    let powers: Vec<_> = columns.keys().copied().collect();
+    let mut rhs = Matrix::new(
+        nodes.len().try_into().unwrap(),
+        powers.len() as u32,
+        template.ring().clone(),
+    );
+    for (i, part) in parts.enumerate() {
+        for m in part {
+            rhs[(i as u32, columns[&m.exponents[variable]])] = *m.coefficient;
+        }
+    }
     let coefficients = system.solve_shifted_transposed_many(&rhs).unwrap();
     // All previous variables precede this one in lexicographic order.
     // Visiting their terms first lets us append the new powers in order.
-    for (i, m) in old.into_iter().enumerate() {
+    for (m, row) in old.into_iter().zip(coefficients.row_iter()) {
         let mut exponents = m.exponents.to_vec();
-        for (&d, column) in columns.keys().zip(&coefficients) {
+        for (&d, &c) in powers.iter().zip(row) {
             exponents[variable] = d;
-            p.append_monomial_back(column[i], &exponents);
+            p.append_monomial_back(c, &exponents);
         }
     }
     p
