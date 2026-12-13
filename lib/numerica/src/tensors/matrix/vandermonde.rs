@@ -1,5 +1,7 @@
 //! Vandermonde systems over a field.
 
+use std::borrow::Cow;
+
 use super::MatrixError;
 use crate::{arith, domains::Field, kernels::DensePolynomialMulRequest};
 
@@ -26,7 +28,7 @@ use crate::{arith, domains::Field, kernels::DensePolynomialMulRequest};
 #[derive(Debug)]
 pub struct VandermondeMatrix<'a, F: Field> {
     field: &'a F,
-    nodes: &'a [F::Element],
+    nodes: Cow<'a, [F::Element]>,
     master: Vec<F::Element>,
     // When possible, include the shift in the denominator before batch
     // inversion. Multiplication by x_i then recovers the ordinary weight.
@@ -47,22 +49,94 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
                 let (master, weights) = vandermonde_factors(field, nodes, shifted);
                 (master, weights, false)
             };
-        if field.size().is_some() {
-            invert_all(field, &mut weights).ok_or(MatrixError::Singular)?;
-        } else {
-            // Avoid forming a potentially huge product over fields like Q.
-            for w in &mut weights {
-                *w = field.try_inv(w).ok_or(MatrixError::Singular)?;
-            }
-        }
+        invert_all(field, &mut weights).ok_or(MatrixError::Singular)?;
         Ok(Self {
             field,
-            nodes,
+            nodes: Cow::Borrowed(nodes),
             master,
             weights,
             shifted,
             geometric,
         })
+    }
+
+    /// Number of nodes, also the number of rows and columns.
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether this system has no nodes.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    /// The field over which the system is defined.
+    pub fn field(&self) -> &'a F {
+        self.field
+    }
+
+    /// Evaluation nodes in row order.
+    pub fn nodes(&self) -> &[F::Element] {
+        &self.nodes
+    }
+
+    /// Coefficients of `M(T) = product_i (T - x_i)` in ascending degree.
+    pub fn master_polynomial(&self) -> &[F::Element] {
+        &self.master
+    }
+
+    /// Ordinary barycentric weights `1 / M'(x_i)` in row order.
+    pub fn ordinary_weights(&self) -> impl ExactSizeIterator<Item = F::Element> + '_ {
+        self.weights.iter().zip(self.nodes.iter()).map(|(w, x)| {
+            if self.shifted {
+                self.field.mul(w, x)
+            } else {
+                w.clone()
+            }
+        })
+    }
+
+    /// Append a node and extend the system by one row and one power in O(n)
+    /// field operations. The first insertion copies the borrowed nodes.
+    /// A repeated node returns [`MatrixError::Singular`] without changing the system.
+    ///
+    /// ```
+    /// use numerica::{domains::rational::Q, tensors::matrix::VandermondeMatrix};
+    /// let mut v = VandermondeMatrix::new(&Q, &[]).unwrap();
+    /// v.push(1.into()).unwrap();
+    /// v.push(2.into()).unwrap();
+    /// assert_eq!(v.solve(&[5.into(), 8.into()]).unwrap(), [2, 3]);
+    /// ```
+    pub fn push(&mut self, node: F::Element) -> Result<(), MatrixError<F>> {
+        let f = self.field;
+        let shifted = self.shifted && !f.is_zero(&node);
+        // M_new'(x_i) = (x_i - node) M'(x_i), M_new'(node) = M(node).
+        // Invert all factors before committing any change to the system.
+        let mut factors = Vec::with_capacity(self.len() + 1);
+        let mut denominator = if shifted { node.clone() } else { f.one() };
+        for x in self.nodes.iter() {
+            let difference = f.sub(x, &node);
+            f.mul_assign(&mut denominator, &difference);
+            factors.push(difference);
+        }
+        if self.len() % 2 == 1 {
+            denominator = f.neg(&denominator);
+        }
+        factors.push(denominator);
+        invert_all(f, &mut factors).ok_or(MatrixError::Singular)?;
+        let weight = factors.pop().unwrap();
+        // When adding zero, the old shifted weights already include 1/x_i.
+        if self.shifted == shifted {
+            for (w, inverse) in self.weights.iter_mut().zip(factors) {
+                f.mul_assign(w, &inverse);
+            }
+        }
+        self.weights.push(weight);
+        self.shifted = shifted;
+        multiply_linear(f, &mut self.master, &node);
+        self.nodes.to_mut().push(node);
+        self.geometric = shifted && is_geometric(f, &self.nodes);
+        Ok(())
     }
 
     /// Solve `V c = rhs`. Returns the coefficients in ascending degree
@@ -96,7 +170,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     pub fn solve_transposed(&self, rhs: &[F::Element]) -> Result<Vec<F::Element>, MatrixError<F>> {
         let mut result = self.transposed(rhs)?;
         if self.shifted {
-            for (c, x) in result.iter_mut().zip(self.nodes) {
+            for (c, x) in result.iter_mut().zip(self.nodes.iter()) {
                 self.field.mul_assign(c, x);
             }
         }
@@ -126,7 +200,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             return Ok(Vec::new());
         }
         let fast = if self.geometric {
-            geometric_vandermonde_numerators(field, self.nodes, rhs, &self.master)
+            geometric_vandermonde_numerators(field, &self.nodes, rhs, &self.master)
         } else {
             None
         };
@@ -171,6 +245,18 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     }
 }
 
+// Multiply a monic polynomial by T - x, in place.
+fn multiply_linear<F: Field>(f: &F, master: &mut Vec<F::Element>, x: &F::Element) {
+    let neg = f.neg(x);
+    for j in (1..master.len()).rev() {
+        let (lower, upper) = master.split_at_mut(j);
+        f.mul_assign(&mut upper[0], &neg);
+        f.add_assign(&mut upper[0], &lower[j - 1]);
+    }
+    f.mul_assign(&mut master[0], &neg);
+    master.push(f.one());
+}
+
 /// Compute M(T) = product_i (T - x_i) and M'(x_i), optionally scaled by x_i.
 fn vandermonde_factors<F: Field>(
     field: &F,
@@ -178,22 +264,15 @@ fn vandermonde_factors<F: Field>(
     shifted: bool,
 ) -> (Vec<F::Element>, Vec<F::Element>) {
     let n = nodes.len();
-    let mut master = vec![field.zero(); n + 1];
-    master[0] = field.one();
+    let mut master = Vec::with_capacity(n + 1);
+    master.push(field.one());
     let mut weights = if shifted {
         nodes.to_vec()
     } else {
         vec![field.one(); n]
     };
     for (i, x) in nodes.iter().enumerate() {
-        let neg = field.neg(x);
-        for j in (1..=i).rev() {
-            field.mul_assign(&mut master[j], &neg);
-            let (lower, upper) = master.split_at_mut(j);
-            field.add_assign(&mut upper[0], &lower[j - 1]);
-        }
-        field.mul_assign(&mut master[0], &neg);
-        master[i + 1] = field.one();
+        multiply_linear(field, &mut master, x);
 
         // Each pair contributes the same difference with opposite signs.
         // Apply the signs once per node below.
@@ -210,8 +289,15 @@ fn vandermonde_factors<F: Field>(
     (master, weights)
 }
 
-/// Replace nonzero elements by their reciprocals with one inversion.
+/// Invert all elements, using a single inversion over finite fields.
 fn invert_all<F: Field>(field: &F, values: &mut [F::Element]) -> Option<()> {
+    if field.size().is_none() {
+        // Avoid forming a potentially huge product over fields like Q.
+        for w in values {
+            *w = field.try_inv(w)?;
+        }
+        return Some(());
+    }
     let Some((first, tail)) = values.split_first_mut() else {
         return Some(());
     };
@@ -232,6 +318,17 @@ fn invert_all<F: Field>(field: &F, values: &mut [F::Element]) -> Option<()> {
     Some(())
 }
 
+// Check the ratio without an additional inversion.
+fn is_geometric<F: Field>(f: &F, x: &[F::Element]) -> bool {
+    x.len() >= 32
+        && f.size().is_some()
+        && !f.is_zero(&x[0])
+        && !f.is_zero(&x[1])
+        && x[1..]
+            .windows(2)
+            .all(|p| f.mul(&p[0], &x[1]) == f.mul(&p[1], &x[0]))
+}
+
 /// Build the master polynomial and shifted Vandermonde denominators for
 /// distinct geometric nodes x_i = a*r^i using q-factorials.
 fn geometric_vandermonde_factors<F: Field>(
@@ -239,16 +336,10 @@ fn geometric_vandermonde_factors<F: Field>(
     x: &[F::Element],
 ) -> Option<(Vec<F::Element>, Vec<F::Element>)> {
     let len = x.len();
-    if len < 32 || ring.size().is_none() || ring.is_zero(&x[0]) {
+    if !is_geometric(ring, x) {
         return None;
     }
     let ratio = ring.div(&x[1], &x[0]);
-    if ring.is_zero(&ratio)
-        || x.windows(2)
-            .any(|pair| ring.mul(&pair[0], &ratio) != pair[1])
-    {
-        return None;
-    }
     let mut powers = Vec::with_capacity(len + 1);
     powers.push(ring.one());
     for index in 0..len {
@@ -628,5 +719,54 @@ mod tests {
                 expected
             );
         }
+    }
+
+    fn check_prefixes<F: Field>(field: &F, nodes: &[F::Element]) {
+        let mut v = VandermondeMatrix::new(field, &nodes[..1]).unwrap();
+        for (i, node) in nodes.iter().enumerate().skip(1) {
+            v.push(node.clone()).unwrap();
+            assert!(matches!(v.push(node.clone()), Err(MatrixError::Singular)));
+            let fresh = VandermondeMatrix::new(field, &nodes[..=i]).unwrap();
+            assert_eq!(v.nodes(), fresh.nodes());
+            assert_eq!(v.master_polynomial(), fresh.master_polynomial());
+            assert_eq!(v.weights, fresh.weights);
+            assert_eq!(v.geometric, fresh.geometric);
+            assert_eq!(v.shifted, fresh.shifted);
+            let rhs = &nodes[..=i];
+            assert_eq!(v.solve(rhs).unwrap(), fresh.solve(rhs).unwrap());
+            assert_eq!(
+                v.solve_transposed(rhs).unwrap(),
+                fresh.solve_transposed(rhs).unwrap()
+            );
+            for (x, w) in v.nodes().iter().zip(v.ordinary_weights()) {
+                let mut product = w;
+                for y in v.nodes().iter().filter(|y| *y != x) {
+                    field.mul_assign(&mut product, &field.sub(x, y));
+                }
+                assert!(field.is_one(&product));
+            }
+        }
+    }
+
+    #[test]
+    fn pushing_nodes_matches_rebuilding() {
+        use crate::domains::rational::Q;
+        check_prefixes(&Q, &[(-2).into(), (3, 2).into(), Q.zero(), Q.one()]);
+        let f = Zp::new(101);
+        let mut nodes: Vec<_> = (0..34).map(|k| f.pow(&f.to_element(2), k)).collect();
+        nodes.swap(32, 33);
+        // Enter the geometric fast path at 32 nodes, then leave it.
+        nodes.extend([f.zero(), f.to_element(100)]);
+        check_prefixes(&f, &nodes);
+        let mut v = VandermondeMatrix::new(&f, &[]).unwrap();
+        assert!(v.is_empty());
+        v.push(f.zero()).unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v.field(), &f);
+        assert_eq!(v.solve(&[f.one()]).unwrap(), [f.one()]);
+        assert!(matches!(
+            v.solve_shifted_transposed(&[f.one()]),
+            Err(MatrixError::Singular)
+        ));
     }
 }
