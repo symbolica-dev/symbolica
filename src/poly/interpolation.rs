@@ -15,7 +15,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
             0 => Vec::new(),
             1 => vec![self.ring().div(&rhs[0], &x[0])],
             _ => VandermondeMatrix::new(self.ring(), x)
-                .and_then(|v| v.transpose().solve_shifted(rhs))
+                .and_then(|v| v.transpose().shifted().solve(rhs))
                 .expect("distinct nonzero interpolation nodes"),
         }
     }

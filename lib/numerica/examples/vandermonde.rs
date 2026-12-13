@@ -102,10 +102,10 @@ fn main() {
             || {
                 columns
                     .iter()
-                    .map(|c| v.transpose().solve_shifted(c).unwrap())
+                    .map(|c| v.transpose().shifted().solve(c).unwrap())
                     .collect()
             },
-            || v.transpose().solve_shifted_many(&rhs).unwrap(),
+            || v.transpose().shifted().solve_many(&rhs).unwrap(),
         );
     }
 }

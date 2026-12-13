@@ -67,7 +67,7 @@ impl<F: Ring> std::error::Error for VandermondeCheckError<F> {}
 /// assert_eq!(v.solve(&[6.into(), 12.into(), 20.into()]).unwrap(), [2, 3, 1]);
 /// // Recover the same coefficients from sums of powers starting at 0 or 1.
 /// assert_eq!(v.transpose().solve(&[6.into(), 11.into(), 23.into()]).unwrap(), [2, 3, 1]);
-/// assert_eq!(v.transpose().solve_shifted(&[11.into(), 23.into(), 53.into()]).unwrap(), [2, 3, 1]);
+/// assert_eq!(v.transpose().shifted().solve(&[11.into(), 23.into(), 53.into()]).unwrap(), [2, 3, 1]);
 /// ```
 #[derive(Debug)]
 pub struct VandermondeMatrix<'a, F: Field> {
@@ -77,46 +77,47 @@ pub struct VandermondeMatrix<'a, F: Field> {
     // When possible, include the shift in the denominator before batch
     // inversion. Multiplication by x_i then recovers the ordinary weight.
     weights: Vec<F::Element>,
-    shifted: bool,
+    weights_include_shift: bool,
     // Eligible for geometric algorithms (finite field, at least MIN_GEOMETRIC_NODES).
     geometric: bool,
 }
 
 /// A borrowed view of a transposed Vandermonde system, obtained with
 /// [`VandermondeMatrix::transpose`]. Its columns correspond to the nodes.
+/// Row `k` uses power `k` by default and `k + 1` after [`Self::shifted`].
 #[derive(Debug)]
-pub struct TransposedVandermondeMatrix<'a, F: Field>(&'a VandermondeMatrix<'a, F>);
+pub struct TransposedVandermondeMatrix<'a, F: Field, const SHIFTED: bool = false>(
+    &'a VandermondeMatrix<'a, F>,
+);
 
-impl<F: Field> TransposedVandermondeMatrix<'_, F> {
-    /// Solve `Vᵀ c = rhs`, i.e. `rhs[k] = sum_i c[i] * nodes[i]^k`.
+impl<'a, F: Field> TransposedVandermondeMatrix<'a, F> {
+    /// Return a view starting at power one, reusing the same prepared system.
+    /// Solving this system returns [`MatrixError::Singular`] if any node is zero.
+    pub fn shifted(&self) -> TransposedVandermondeMatrix<'a, F, true> {
+        TransposedVandermondeMatrix(self.0)
+    }
+}
+
+impl<F: Field, const SHIFTED: bool> TransposedVandermondeMatrix<'_, F, SHIFTED> {
+    fn system(&self) -> Result<&VandermondeMatrix<'_, F>, MatrixError<F>> {
+        if SHIFTED && !self.0.weights_include_shift {
+            return Err(MatrixError::Singular);
+        }
+        Ok(self.0)
+    }
+
+    /// Solve `rhs[k] = sum_i c[i] * nodes[i]^(k+s)`, where `s` is zero
+    /// for the ordinary transpose and one for the shifted view.
     /// Returns [`MatrixError::ShapeMismatch`] for a wrong-length right-hand side.
     pub fn solve(&self, rhs: &[F::Element]) -> Result<Vec<F::Element>, MatrixError<F>> {
-        self.0.solve_column::<true>(rhs, false)
+        self.system()?.solve_column::<true, SHIFTED>(rhs)
     }
 
-    /// Solve `rhs[k] = sum_i c[i] * nodes[i]^(k+1)`, starting at power one.
-    /// Returns [`MatrixError::Singular`] if any node is zero and
-    /// [`MatrixError::ShapeMismatch`] for a wrong-length right-hand side.
-    pub fn solve_shifted(&self, rhs: &[F::Element]) -> Result<Vec<F::Element>, MatrixError<F>> {
-        if !self.0.shifted {
-            return Err(MatrixError::Singular);
-        }
-        self.0.solve_column::<true>(rhs, true)
-    }
-
-    /// Solve `Vᵀ C = Y` for the columns of `rhs`. Row `k` of `rhs` gives
-    /// the moments of order `k`. Result rows correspond to the nodes.
+    /// Solve for each column of `rhs`. The first row gives the moments of
+    /// order zero or, for the shifted view, order one. Result rows correspond
+    /// to the nodes.
     pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
-        self.0.batch::<true>(rhs, false)
-    }
-
-    /// Solve the transposed system starting at power one for each column.
-    /// Returns [`MatrixError::Singular`] if any node is zero.
-    pub fn solve_shifted_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
-        if !self.0.shifted {
-            return Err(MatrixError::Singular);
-        }
-        self.0.batch::<true>(rhs, true)
+        self.system()?.batch::<true, SHIFTED>(rhs)
     }
 }
 
@@ -124,12 +125,12 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// Prepare a system on distinct nodes. Repeated nodes give
     /// [`MatrixError::Singular`]. An empty system is allowed.
     pub fn new(field: &'a F, nodes: &'a [F::Element]) -> Result<Self, MatrixError<F>> {
-        let shifted = !nodes.iter().any(|x| field.is_zero(x));
+        let weights_include_shift = !nodes.iter().any(|x| field.is_zero(x));
         let (master, mut weights, geometric) =
             if let Some((master, weights)) = geometric_vandermonde_factors(field, nodes) {
                 (master, weights, true)
             } else {
-                let (master, weights) = vandermonde_factors(field, nodes, shifted);
+                let (master, weights) = vandermonde_factors(field, nodes, weights_include_shift);
                 (master, weights, false)
             };
         if field.size().is_some() {
@@ -145,7 +146,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             nodes: Cow::Borrowed(nodes),
             master,
             weights,
-            shifted,
+            weights_include_shift,
             geometric,
         })
     }
@@ -177,11 +178,11 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
 
     /// Ordinary barycentric weights `1 / M'(x_i)` in row order.
     pub fn ordinary_weights(&self) -> impl ExactSizeIterator<Item = F::Element> + '_ {
-        (0..self.len()).map(|i| self.weight(i, false))
+        (0..self.len()).map(|i| self.weight::<false>(i))
     }
 
-    fn weight(&self, i: usize, shifted: bool) -> F::Element {
-        if self.shifted && !shifted {
+    fn weight<const SHIFTED: bool>(&self, i: usize) -> F::Element {
+        if self.weights_include_shift && !SHIFTED {
             self.field.mul(&self.weights[i], &self.nodes[i])
         } else {
             self.weights[i].clone()
@@ -207,14 +208,14 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             let weight = f.try_inv(&self.master[0]).ok_or(MatrixError::Singular)?;
             self.weights.push(weight);
             self.master.insert(0, f.zero());
-            self.shifted = false;
+            self.weights_include_shift = false;
         } else {
             // M_new'(x_i) = (x_i - node) M'(x_i). The inverse product of
             // these differences gives the new weight up to sign. Include
             // the shift in that product before its single inversion.
             let mut factors = Vec::with_capacity(self.len() + 1);
             factors.extend(self.nodes.iter().map(|x| f.sub(x, &node)));
-            if self.shifted {
+            if self.weights_include_shift {
                 factors.push(node.clone());
             }
             let mut weight = if f.size().is_some() {
@@ -254,7 +255,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// of the polynomial taking value `rhs[i]` at `nodes[i]`.
     /// Returns [`MatrixError::ShapeMismatch`] for a wrong-length right-hand side.
     pub fn solve(&self, rhs: &[F::Element]) -> Result<Vec<F::Element>, MatrixError<F>> {
-        self.solve_column::<false>(rhs, false)
+        self.solve_column::<false, false>(rhs)
     }
 
     /// Borrow the transposed system. This reuses the nodes, weights and
@@ -280,7 +281,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// assert_eq!(v.solve_many(&rhs).unwrap().into_vec(), [2, 3, 3, -1]);
     /// ```
     pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
-        self.batch::<false>(rhs, false)
+        self.batch::<false, false>(rhs)
     }
 
     /// Interpolate with [`Self::solve_many`], then check each polynomial at
@@ -330,21 +331,19 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         Ok(result)
     }
 
-    fn solve_column<const TRANSPOSED: bool>(
+    fn solve_column<const TRANSPOSED: bool, const SHIFTED: bool>(
         &self,
         rhs: &[F::Element],
-        shifted: bool,
     ) -> Result<Vec<F::Element>, MatrixError<F>> {
         if rhs.len() != self.len() {
             return Err(MatrixError::ShapeMismatch);
         }
-        Ok(self.solve_rows::<TRANSPOSED>(rhs, 1, shifted))
+        Ok(self.solve_rows::<TRANSPOSED, SHIFTED>(rhs, 1))
     }
 
-    fn batch<const TRANSPOSED: bool>(
+    fn batch<const TRANSPOSED: bool, const SHIFTED: bool>(
         &self,
         rhs: &Matrix<F>,
-        shifted: bool,
     ) -> Result<Matrix<F>, MatrixError<F>> {
         if rhs.nrows() != self.len() {
             return Err(MatrixError::ShapeMismatch);
@@ -353,7 +352,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             return Err(MatrixError::FieldMismatch);
         }
         Ok(Matrix {
-            data: self.solve_rows::<TRANSPOSED>(&rhs.data, rhs.ncols(), shifted),
+            data: self.solve_rows::<TRANSPOSED, SHIFTED>(&rhs.data, rhs.ncols()),
             nrows: rhs.nrows,
             ncols: rhs.ncols,
             field: self.field.clone(),
@@ -363,16 +362,15 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     // Let Q[k,i] be coefficient k of M(T)/(T-x_i) and W the diagonal
     // weight matrix. Interpolation computes Q (W Y), transposed solves
     // compute W (Qᵀ Y). All columns of a row are contiguous.
-    fn solve_rows<const TRANSPOSED: bool>(
+    fn solve_rows<const TRANSPOSED: bool, const SHIFTED: bool>(
         &self,
         rhs: &[F::Element],
         width: usize,
-        shifted: bool,
     ) -> Vec<F::Element> {
         if rhs.is_empty() {
             return Vec::new();
         }
-        if let Some(transform) = self.geometric_transform(width, shifted)
+        if let Some(transform) = self.geometric_transform::<SHIFTED>(width)
             && let Some(result) = transform.apply_columns::<TRANSPOSED>(rhs, width)
         {
             return result;
@@ -381,21 +379,21 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         // A single transposed column can accumulate straight into the
         // output, keeping four independent Horner chains in registers.
         if TRANSPOSED && width == 1 {
-            return self.direct_transposed_column(rhs, shifted);
+            return self.direct_transposed_column::<SHIFTED>(rhs);
         }
 
         // A kernel may decline a product even partway through a batch.
         // Start with a clean output for the direct solve.
         let mut out = vec![self.field.zero(); rhs.len()];
-        self.solve_blocks::<4, TRANSPOSED>(0, shifted, rhs, width, &mut out);
+        self.solve_blocks::<4, TRANSPOSED, SHIFTED>(0, rhs, width, &mut out);
         let tail = self.len() % 4;
         if tail != 0 {
-            self.solve_blocks::<1, TRANSPOSED>(self.len() - tail, shifted, rhs, width, &mut out);
+            self.solve_blocks::<1, TRANSPOSED, SHIFTED>(self.len() - tail, rhs, width, &mut out);
         }
         out
     }
 
-    fn direct_transposed_column(&self, rhs: &[F::Element], shifted: bool) -> Vec<F::Element> {
+    fn direct_transposed_column<const SHIFTED: bool>(&self, rhs: &[F::Element]) -> Vec<F::Element> {
         let n = self.len();
         let mut sums = vec![rhs[n - 1].clone(); n];
         let (blocks, tail) = self.nodes.as_chunks::<4>();
@@ -407,7 +405,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             self.dot_quotients(std::array::from_ref(x), rhs, std::array::from_mut(y));
         }
         for (i, v) in sums.iter_mut().enumerate() {
-            self.field.mul_assign(v, &self.weight(i, shifted));
+            self.field.mul_assign(v, &self.weight::<SHIFTED>(i));
         }
         sums
     }
@@ -432,10 +430,9 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         }
     }
 
-    fn solve_blocks<const N: usize, const TRANSPOSED: bool>(
+    fn solve_blocks<const N: usize, const TRANSPOSED: bool, const SHIFTED: bool>(
         &self,
         start: usize,
-        shifted: bool,
         rhs: &[F::Element],
         width: usize,
         out: &mut [F::Element],
@@ -446,19 +443,18 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         let mut work = std::array::from_fn(|_| self.field.zero());
         // Keep a single column on the stack with a compile-time known width.
         if width == 1 {
-            self.direct::<N, TRANSPOSED>(start, shifted, rhs, out, std::slice::from_mut(&mut work));
+            self.direct::<N, TRANSPOSED, SHIFTED>(start, rhs, out, std::slice::from_mut(&mut work));
         } else {
-            self.direct::<N, TRANSPOSED>(start, shifted, rhs, out, &mut vec![work; width]);
+            self.direct::<N, TRANSPOSED, SHIFTED>(start, rhs, out, &mut vec![work; width]);
         }
     }
 
     // Run N independent synthetic divisions together. Consume each quotient
     // coefficient across all columns as soon as it is available.
     #[inline(always)]
-    fn direct<const N: usize, const TRANSPOSED: bool>(
+    fn direct<const N: usize, const TRANSPOSED: bool, const SHIFTED: bool>(
         &self,
         start: usize,
-        shifted: bool,
         rhs: &[F::Element],
         out: &mut [F::Element],
         work: &mut [[F::Element; N]],
@@ -476,7 +472,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
                 }
             } else {
                 for j in 0..N {
-                    let weight = self.weight(i + j, shifted);
+                    let weight = self.weight::<SHIFTED>(i + j);
                     let row = &rhs[(i + j) * width..(i + j + 1) * width];
                     for ((s, y), c) in work.iter_mut().zip(row).zip(&mut out[last..]) {
                         s[j] = f.mul(&weight, y);
@@ -507,7 +503,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             }
             if TRANSPOSED {
                 for j in 0..N {
-                    let weight = self.weight(i + j, shifted);
+                    let weight = self.weight::<SHIFTED>(i + j);
                     let row = &mut out[(i + j) * width..(i + j + 1) * width];
                     for (value, s) in row.iter_mut().zip(work.iter()) {
                         *value = f.mul(&s[j], &weight);
@@ -517,10 +513,9 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         }
     }
 
-    fn geometric_transform(
+    fn geometric_transform<const SHIFTED: bool>(
         &self,
         columns: usize,
-        shifted: bool,
     ) -> Option<GeometricTransform<'_, F>> {
         if !self.geometric
             || !self
@@ -534,7 +529,7 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         let mut transform = GeometricTransform::new(self.field, &self.nodes, &self.master)?;
         // Fuse the weights into the node scaling once for all columns.
         for (i, factor) in transform.node_scale.iter_mut().enumerate() {
-            self.field.mul_assign(factor, &self.weight(i, shifted));
+            self.field.mul_assign(factor, &self.weight::<SHIFTED>(i));
         }
         Some(transform)
     }
@@ -556,12 +551,12 @@ fn multiply_linear<F: Field>(f: &F, master: &mut Vec<F::Element>, x: &F::Element
 fn vandermonde_factors<F: Field>(
     field: &F,
     nodes: &[F::Element],
-    shifted: bool,
+    include_shift: bool,
 ) -> (Vec<F::Element>, Vec<F::Element>) {
     let n = nodes.len();
     let mut master = Vec::with_capacity(n + 1);
     master.push(field.one());
-    let mut weights = if shifted {
+    let mut weights = if include_shift {
         nodes.to_vec()
     } else {
         vec![field.one(); n]
@@ -857,6 +852,8 @@ mod tests {
                 .unwrap()
             };
             let v = dense(0);
+            let transposed = system.transpose();
+            let shifted = transposed.shifted();
             for rhs in [
                 [2.into(), (-3).into(), 4.into()],
                 [Q.zero(), Q.one(), Q.zero()],
@@ -864,17 +861,14 @@ mod tests {
                 let b = Matrix::new_vec(rhs.to_vec(), Q);
                 assert_eq!(system.solve(&rhs).unwrap(), v.solve(&b).unwrap().into_vec());
                 assert_eq!(
-                    system.transpose().solve(&rhs).unwrap(),
+                    transposed.solve(&rhs).unwrap(),
                     v.transpose().solve(&b).unwrap().into_vec()
                 );
                 if zero {
-                    assert!(matches!(
-                        system.transpose().solve_shifted(&rhs),
-                        Err(MatrixError::Singular)
-                    ));
+                    assert!(matches!(shifted.solve(&rhs), Err(MatrixError::Singular)));
                 } else {
                     assert_eq!(
-                        system.transpose().solve_shifted(&rhs).unwrap(),
+                        shifted.solve(&rhs).unwrap(),
                         dense(1).transpose().solve(&b).unwrap().into_vec()
                     );
                 }
@@ -888,7 +882,7 @@ mod tests {
         let empty = VandermondeMatrix::new(&f, &[]).unwrap();
         assert!(empty.solve(&[]).unwrap().is_empty());
         assert!(empty.transpose().solve(&[]).unwrap().is_empty());
-        assert!(empty.transpose().solve_shifted(&[]).unwrap().is_empty());
+        assert!(empty.transpose().shifted().solve(&[]).unwrap().is_empty());
         for x in [f.zero(), f.one()] {
             assert!(matches!(
                 VandermondeMatrix::new(&f, &[x, x]),
@@ -906,7 +900,7 @@ mod tests {
             ));
             if !f.is_zero(&x) {
                 assert!(matches!(
-                    one.transpose().solve_shifted(&[]),
+                    one.transpose().shifted().solve(&[]),
                     Err(MatrixError::ShapeMismatch)
                 ));
             }
@@ -939,7 +933,8 @@ mod tests {
                 VandermondeMatrix::new(&field, &points)
                     .unwrap()
                     .transpose()
-                    .solve_shifted(&rhs)
+                    .shifted()
+                    .solve(&rhs)
                     .unwrap(),
                 expected
             );
@@ -1020,7 +1015,7 @@ mod tests {
                             .map(|(coefficient, denominator)| field.mul(coefficient, denominator))
                             .collect::<Vec<_>>()
                     );
-                    assert_eq!(v.transpose().solve_shifted(&rhs).unwrap(), expected);
+                    assert_eq!(v.transpose().shifted().solve(&rhs).unwrap(), expected);
                 }
             }
             // A nongeometric row and repeated nodes retain the general path.
@@ -1080,7 +1075,8 @@ mod tests {
                 VandermondeMatrix::new(&field, &points)
                     .unwrap()
                     .transpose()
-                    .solve_shifted(&rhs)
+                    .shifted()
+                    .solve(&rhs)
                     .unwrap(),
                 expected
             );
@@ -1097,7 +1093,7 @@ mod tests {
             assert_eq!(v.master_polynomial(), fresh.master_polynomial());
             assert_eq!(v.weights, fresh.weights);
             assert_eq!(v.geometric, fresh.geometric);
-            assert_eq!(v.shifted, fresh.shifted);
+            assert_eq!(v.weights_include_shift, fresh.weights_include_shift);
             let rhs = &nodes[..=i];
             assert_eq!(v.solve(rhs).unwrap(), fresh.solve(rhs).unwrap());
             assert_eq!(
@@ -1142,7 +1138,7 @@ mod tests {
         assert_eq!(v.field(), &f);
         assert_eq!(v.solve(&[f.one()]).unwrap(), [f.one()]);
         assert!(matches!(
-            v.transpose().solve_shifted(&[f.one()]),
+            v.transpose().shifted().solve(&[f.one()]),
             Err(MatrixError::Singular)
         ));
     }
@@ -1150,7 +1146,7 @@ mod tests {
     fn check_batch<F: Field>(v: &VandermondeMatrix<F>, rhs: &Matrix<F>) {
         let ordinary = v.solve_many(rhs).unwrap();
         let transposed = v.transpose().solve_many(rhs).unwrap();
-        let shifted = v.transpose().solve_shifted_many(rhs);
+        let shifted = v.transpose().shifted().solve_many(rhs);
         for result in [&ordinary, &transposed] {
             assert_eq!(result.nrows(), rhs.nrows());
             assert_eq!(result.ncols(), rhs.ncols());
@@ -1168,7 +1164,7 @@ mod tests {
             assert_eq!(column(&ordinary), v.solve(&b).unwrap());
             assert_eq!(column(&transposed), v.transpose().solve(&b).unwrap());
             if let Some(result) = &shifted {
-                assert_eq!(column(result), v.transpose().solve_shifted(&b).unwrap());
+                assert_eq!(column(result), v.transpose().shifted().solve(&b).unwrap());
             }
         }
     }
@@ -1211,18 +1207,18 @@ mod tests {
             rhs[(i, 2)] = nodes[i as usize];
         }
         assert_eq!(
-            v.geometric_transform(3, true).is_some(),
+            v.geometric_transform::<true>(3).is_some(),
             cfg!(feature = "integer-gmp")
         );
         let ordinary = v.solve_many(&rhs).unwrap();
         let transposed = v.transpose().solve_many(&rhs).unwrap();
-        let shifted = v.transpose().solve_shifted_many(&rhs).unwrap();
+        let shifted = v.transpose().shifted().solve_many(&rhs).unwrap();
         let column: Vec<_> = rhs.row_iter().map(|row| row[0]).collect();
         let scalar = v.solve(&column).unwrap();
         v.geometric = false;
         assert_eq!(ordinary, v.solve_many(&rhs).unwrap());
         assert_eq!(transposed, v.transpose().solve_many(&rhs).unwrap());
-        assert_eq!(shifted, v.transpose().solve_shifted_many(&rhs).unwrap());
+        assert_eq!(shifted, v.transpose().shifted().solve_many(&rhs).unwrap());
         assert_eq!(scalar, v.solve(&column).unwrap());
     }
 
@@ -1238,7 +1234,7 @@ mod tests {
             [
                 v.solve_many(rhs),
                 v.transpose().solve_many(rhs),
-                v.transpose().solve_shifted_many(rhs),
+                v.transpose().shifted().solve_many(rhs),
             ]
         };
         for result in solve_all(&wrong_rows) {
