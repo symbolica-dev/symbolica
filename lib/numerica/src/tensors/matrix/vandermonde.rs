@@ -91,7 +91,14 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
                 let (master, weights) = vandermonde_factors(field, nodes, shifted);
                 (master, weights, false)
             };
-        invert_all(field, &mut weights).ok_or(MatrixError::Singular)?;
+        if field.size().is_some() {
+            batch_invert(field, &mut weights).ok_or(MatrixError::Singular)?;
+        } else {
+            // The product of all denominators can be huge over fields like Q.
+            for w in &mut weights {
+                *w = field.try_inv(w).ok_or(MatrixError::Singular)?;
+            }
+        }
         Ok(Self {
             field,
             nodes: Cow::Borrowed(nodes),
@@ -151,33 +158,44 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// ```
     pub fn push(&mut self, node: F::Element) -> Result<(), MatrixError<F>> {
         let f = self.field;
-        let shifted = self.shifted && !f.is_zero(&node);
-        // M_new'(x_i) = (x_i - node) M'(x_i), M_new'(node) = M(node).
-        // Invert all factors before committing any change to the system.
-        let mut factors = Vec::with_capacity(self.len() + 1);
-        let mut denominator = if shifted { node.clone() } else { f.one() };
-        for x in self.nodes.iter() {
-            let difference = f.sub(x, &node);
-            f.mul_assign(&mut denominator, &difference);
-            factors.push(difference);
-        }
-        if self.len() % 2 == 1 {
-            denominator = f.neg(&denominator);
-        }
-        factors.push(denominator);
-        invert_all(f, &mut factors).ok_or(MatrixError::Singular)?;
-        let weight = factors.pop().unwrap();
-        // When adding zero, the old shifted weights already include 1/x_i.
-        if self.shifted == shifted {
+        if f.is_zero(&node) {
+            // For T M(T) the old shifted weights already equal the new
+            // ordinary weights. M(0) vanishes exactly for a repeated zero.
+            let weight = f.try_inv(&self.master[0]).ok_or(MatrixError::Singular)?;
+            self.weights.push(weight);
+            self.master.insert(0, f.zero());
+            self.shifted = false;
+        } else {
+            // M_new'(x_i) = (x_i - node) M'(x_i). The inverse product of
+            // these differences gives the new weight up to sign. Include
+            // the shift in that product before its single inversion.
+            let mut factors = Vec::with_capacity(self.len() + 1);
+            factors.extend(self.nodes.iter().map(|x| f.sub(x, &node)));
+            if self.shifted {
+                factors.push(node.clone());
+            }
+            let mut weight = if f.size().is_some() {
+                batch_invert(f, &mut factors).ok_or(MatrixError::Singular)?
+            } else {
+                let mut product = f.one();
+                for factor in &mut factors {
+                    *factor = f.try_inv(factor).ok_or(MatrixError::Singular)?;
+                    f.mul_assign(&mut product, &*factor);
+                }
+                product
+            };
+            if self.len() % 2 == 1 {
+                weight = f.neg(&weight);
+            }
+            // All inversions succeeded, so we can commit the update.
             for (w, inverse) in self.weights.iter_mut().zip(factors) {
                 f.mul_assign(w, &inverse);
             }
+            self.weights.push(weight);
+            multiply_linear(f, &mut self.master, &node);
         }
-        self.weights.push(weight);
-        self.shifted = shifted;
-        multiply_linear(f, &mut self.master, &node);
         self.nodes.to_mut().push(node);
-        self.geometric = shifted && is_geometric(f, &self.nodes);
+        self.geometric = self.shifted && is_geometric(f, &self.nodes);
         Ok(())
     }
 
@@ -189,22 +207,48 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         if rhs.len() != n {
             return Err(MatrixError::ShapeMismatch);
         }
-        let f = self.field;
-        let mut coefficients = vec![f.zero(); n];
-        // Sum the Lagrange basis polynomials rhs[i] M(T) / ((T-x_i) M'(x_i)).
-        for ((x, w), y) in self.nodes.iter().zip(&self.weights).zip(rhs) {
-            let mut scale = f.mul(w, y);
-            if self.shifted {
-                f.mul_assign(&mut scale, x);
-            }
-            let mut q = f.zero();
-            for (c, m) in coefficients.iter_mut().zip(&self.master[1..]).rev() {
-                f.mul_assign(&mut q, x);
-                f.add_assign(&mut q, m);
-                f.add_mul_assign(c, &q, &scale);
-            }
+        let mut coefficients = vec![self.field.zero(); n];
+        let (blocks, tail) = self.nodes.as_chunks::<4>();
+        for (i, nodes) in blocks.iter().enumerate() {
+            self.add_interpolants(nodes, 4 * i, rhs, &mut coefficients);
+        }
+        for (i, x) in tail.iter().enumerate() {
+            self.add_interpolants(
+                std::array::from_ref(x),
+                4 * blocks.len() + i,
+                rhs,
+                &mut coefficients,
+            );
         }
         Ok(coefficients)
+    }
+
+    // Sum the Lagrange basis polynomials rhs[i] M(T) / ((T-x_i) M'(x_i)).
+    // Independent synthetic divisions hide the latency of field multiplication.
+    #[inline]
+    fn add_interpolants<const N: usize>(
+        &self,
+        nodes: &[F::Element; N],
+        start: usize,
+        rhs: &[F::Element],
+        coefficients: &mut [F::Element],
+    ) {
+        let f = self.field;
+        let scales: [_; N] = std::array::from_fn(|j| {
+            let mut scale = f.mul(&self.weights[start + j], &rhs[start + j]);
+            if self.shifted {
+                f.mul_assign(&mut scale, &nodes[j]);
+            }
+            scale
+        });
+        let mut q: [_; N] = std::array::from_fn(|_| f.zero());
+        for (c, m) in coefficients.iter_mut().zip(&self.master[1..]).rev() {
+            for j in 0..N {
+                f.mul_assign(&mut q[j], &nodes[j]);
+                f.add_assign(&mut q[j], m);
+                f.add_mul_assign(c, &q[j], &scales[j]);
+            }
+        }
     }
 
     /// Solve `Vᵀ c = rhs`, i.e. `rhs[k] = sum_i c[i] * nodes[i]^k`.
@@ -430,11 +474,11 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
             None
         };
         let mut sol = fast.unwrap_or_else(|| {
-            // Two independent Horner chains hide the latency of field
+            // Four independent Horner chains hide the latency of field
             // multiplication. The tail uses the same recurrence one at a time.
             let mut sums = vec![rhs[n - 1].clone(); n];
-            let (blocks, tail) = self.nodes.as_chunks::<2>();
-            let (out, rest) = sums.as_chunks_mut::<2>();
+            let (blocks, tail) = self.nodes.as_chunks::<4>();
+            let (out, rest) = sums.as_chunks_mut::<4>();
             for (xs, ys) in blocks.iter().zip(out) {
                 self.dot_quotients(xs, rhs, ys);
             }
@@ -514,17 +558,11 @@ fn vandermonde_factors<F: Field>(
     (master, weights)
 }
 
-/// Invert all elements, using a single inversion over finite fields.
-fn invert_all<F: Field>(field: &F, values: &mut [F::Element]) -> Option<()> {
-    if field.size().is_none() {
-        // Avoid forming a potentially huge product over fields like Q.
-        for w in values {
-            *w = field.try_inv(w)?;
-        }
-        return Some(());
-    }
+/// Invert a finite-field slice with one inversion, returning the inverse
+/// of the original product as well.
+fn batch_invert<F: Field>(field: &F, values: &mut [F::Element]) -> Option<F::Element> {
     let Some((first, tail)) = values.split_first_mut() else {
-        return Some(());
+        return Some(field.one());
     };
     let mut prefix = Vec::with_capacity(tail.len());
     let mut product = first.clone();
@@ -533,14 +571,15 @@ fn invert_all<F: Field>(field: &F, values: &mut [F::Element]) -> Option<()> {
         prefix.push(product);
         product = next;
     }
-    let mut inverse = field.try_inv(&product)?;
+    let inverse_product = field.try_inv(&product)?;
+    let mut inverse = inverse_product.clone();
     for (v, p) in tail.iter_mut().zip(prefix).rev() {
         let next = field.mul(&inverse, v);
         *v = field.mul(&inverse, &p);
         inverse = next;
     }
     *first = inverse;
-    Some(())
+    Some(inverse_product)
 }
 
 // Check the ratio without an additional inversion.
@@ -947,8 +986,8 @@ mod tests {
     }
 
     fn check_prefixes<F: Field>(field: &F, nodes: &[F::Element]) {
-        let mut v = VandermondeMatrix::new(field, &nodes[..1]).unwrap();
-        for (i, node) in nodes.iter().enumerate().skip(1) {
+        let mut v = VandermondeMatrix::new(field, &[]).unwrap();
+        for (i, node) in nodes.iter().enumerate() {
             v.push(node.clone()).unwrap();
             assert!(matches!(v.push(node.clone()), Err(MatrixError::Singular)));
             let fresh = VandermondeMatrix::new(field, &nodes[..=i]).unwrap();
@@ -976,6 +1015,14 @@ mod tests {
     #[test]
     fn pushing_nodes_matches_rebuilding() {
         use crate::domains::rational::Q;
+        let borrowed = [Q.one(), (2, 3).into()];
+        let mut extended = VandermondeMatrix::new(&Q, &borrowed).unwrap();
+        extended.push(Q.zero()).unwrap();
+        assert_eq!(extended.nodes(), &[Q.one(), (2, 3).into(), Q.zero()]);
+        assert_eq!(
+            extended.master_polynomial(),
+            &[Q.zero(), (2, 3).into(), (-5, 3).into(), Q.one()]
+        );
         check_prefixes(&Q, &[(-2).into(), (3, 2).into(), Q.zero(), Q.one()]);
         let f = Zp::new(101);
         let mut nodes: Vec<_> = (0..34).map(|k| f.pow(&f.to_element(2), k)).collect();
