@@ -577,7 +577,7 @@ impl Store {
 fn evaluate(
     store: &mut Store,
     oracle: &mut impl FnMut(&Batch<'_>) -> Vec<Answer>,
-    deadline: Deadline,
+    deadline: &Deadline,
 ) -> Result<()> {
     deadline.check()?;
     let field = store.field().expect("points wait only at a prime").clone();
@@ -716,7 +716,7 @@ where
             if state.stop.is_none() {
                 debug_assert!(state.store.waiting(), "a lane waits for a point");
                 let oracle = &mut self.oracle;
-                let deadline = self.deadline;
+                let deadline = &self.deadline;
                 let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
                     evaluate(&mut state.store, oracle, deadline)
                 }));
@@ -758,7 +758,7 @@ where
         }
         if !self.store.request(output, point, ahead)? {
             // The time limit fails before the oracle sees the point.
-            evaluate(&mut self.store, &mut self.oracle, self.deadline)?;
+            evaluate(&mut self.store, &mut self.oracle, &self.deadline)?;
         }
         self.store.take(output, point)
     }
@@ -779,7 +779,7 @@ where
         // `Store`).
         self.store.drop_speculative();
         let drained = if self.store.waiting() {
-            evaluate(&mut self.store, &mut self.oracle, self.deadline)
+            evaluate(&mut self.store, &mut self.oracle, &self.deadline)
         } else {
             Ok(())
         };
@@ -1027,7 +1027,7 @@ impl Values for BatchLane<'_> {
 
     fn failed(&mut self, output: usize, error: &Error) {
         let mut state = self.lanes.lock();
-        if *error == Error::TimeLimit {
+        if matches!(error, Error::TimeLimit | Error::Cancelled) {
             self.lanes.stop(&mut state, error.clone());
             return;
         }

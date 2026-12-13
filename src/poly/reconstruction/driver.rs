@@ -103,6 +103,9 @@ impl Settings {
                 return invalid(format!("{name} must be positive"));
             }
         }
+        if over_q && self.verification_primes == 0 {
+            return invalid("verification_primes must be positive".into());
+        }
         if over_q && self.max_primes.is_some_and(|primes| primes < 2) {
             return invalid("max_primes must be at least 2: one image and one check".into());
         }

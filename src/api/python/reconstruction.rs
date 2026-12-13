@@ -719,6 +719,8 @@ fn error_kind<E>(error: &ReconstructionError<E>) -> &'static str {
         ReconstructionError::ProbeLimit => "probe_limit",
         ReconstructionError::AttemptLimit => "attempt_limit",
         ReconstructionError::TimeLimit => "time_limit",
+        ReconstructionError::Interrupted => "interrupted",
+        ReconstructionError::BadPrimeLimit => "bad_prime_limit",
         ReconstructionError::Stopped => "stopped",
         ReconstructionError::PrimeLimit => "prime_limit",
         ReconstructionError::DegreeLimit => "degree_limit",
