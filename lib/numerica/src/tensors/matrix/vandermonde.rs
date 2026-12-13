@@ -9,20 +9,21 @@ use crate::{
     kernels::DensePolynomialMulRequest,
 };
 
-/// Error returned by [`VandermondeMatrix::solve_many_checked`].
+/// Error returned by [`VandermondeMatrix::solve_many_checked`] or
+/// [`TransposedVandermondeMatrix::solve_checked`].
 #[derive(Debug)]
 pub enum VandermondeCheckError<F: Ring> {
     /// The supplied matrix has the wrong shape or coefficient field.
     Matrix(MatrixError<F>),
-    /// An extra evaluation row disagreed with the polynomial interpolated from the square node block.
+    /// An extra evaluation or moment disagreed with the solution.
     InconsistentExtraRow {
-        /// Zero-based index into `extra_nodes`.
+        /// Zero-based index among the extra rows, after the square system.
         row: usize,
-        /// Zero-based index of the first inconsistent column in that row.
+        /// Zero-based column index, always zero for a single right-hand side.
         col: usize,
-        /// Value of the interpolated polynomial evaluated at `extra_nodes[row]`.
+        /// Value predicted by the solution.
         evaluated: F::Element,
-        /// Supplied target value `extra[(row, col)]`.
+        /// Supplied target value.
         expected: F::Element,
     },
 }
@@ -113,6 +114,67 @@ impl<F: Field, const SHIFTED: bool> TransposedVandermondeMatrix<'_, F, SHIFTED> 
         self.system()?.solve_column::<true, SHIFTED>(rhs)
     }
 
+    /// Recover coefficients from the first `n` consecutive moments, then
+    /// verify all remaining moments in order using exact equality. The
+    /// first moment has order zero, or one for a shifted view.
+    ///
+    /// Fewer than `n` samples give [`MatrixError::ShapeMismatch`]. On a
+    /// mismatch, `row` counts from the first extra sample (`samples[n]`).
+    ///
+    /// ```
+    /// use numerica::{domains::rational::Q, tensors::matrix::VandermondeMatrix};
+    /// let nodes = [2.into(), 3.into()];
+    /// let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
+    /// // 2^k + 2 * 3^k at k = 0, 1, 2, 3.
+    /// let samples = [3.into(), 8.into(), 22.into(), 62.into()];
+    /// assert_eq!(v.transpose().solve_checked(&samples).unwrap(), [1, 2]);
+    /// assert_eq!(v.transpose().shifted().solve_checked(&samples[1..]).unwrap(), [1, 2]);
+    /// ```
+    pub fn solve_checked(
+        &self,
+        samples: &[F::Element],
+    ) -> Result<Vec<F::Element>, VandermondeCheckError<F>> {
+        let n = self.0.len();
+        let (rhs, extra) = samples
+            .split_at_checked(n)
+            .ok_or(MatrixError::ShapeMismatch)?;
+        let coefficients = self.solve(rhs)?;
+        if extra.is_empty() {
+            return Ok(coefficients);
+        }
+
+        // Jump to the first unused moment, then advance each term by
+        // one multiplication per sample. Check the actual coefficients
+        // independently of any recurrence used to discover the nodes.
+        let f = self.0.field;
+        let power = n as u64 + u64::from(SHIFTED);
+        let mut terms: Vec<_> = coefficients
+            .iter()
+            .zip(self.0.nodes())
+            .map(|(c, x)| f.mul(c, &f.pow(x, power)))
+            .collect();
+        for (row, expected) in extra.iter().enumerate() {
+            let mut evaluated = f.zero();
+            for term in &terms {
+                f.add_assign(&mut evaluated, term);
+            }
+            if evaluated != *expected {
+                return Err(VandermondeCheckError::InconsistentExtraRow {
+                    row,
+                    col: 0,
+                    evaluated,
+                    expected: expected.clone(),
+                });
+            }
+            if row + 1 < extra.len() {
+                for (term, x) in terms.iter_mut().zip(self.0.nodes()) {
+                    f.mul_assign(term, x);
+                }
+            }
+        }
+        Ok(coefficients)
+    }
+
     /// Solve for each column of `rhs`. The first row gives the moments of
     /// order zero or, for the shifted view, order one. Result rows correspond
     /// to the nodes.
@@ -126,13 +188,12 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
     /// [`MatrixError::Singular`]. An empty system is allowed.
     pub fn new(field: &'a F, nodes: &'a [F::Element]) -> Result<Self, MatrixError<F>> {
         let weights_include_shift = !nodes.iter().any(|x| field.is_zero(x));
-        let (master, mut weights, geometric) =
-            if let Some((master, weights)) = geometric_vandermonde_factors(field, nodes) {
-                (master, weights, true)
-            } else {
-                let (master, weights) = vandermonde_factors(field, nodes, weights_include_shift);
-                (master, weights, false)
-            };
+        let geometric = is_geometric(field, nodes);
+        let (master, mut weights) = if geometric {
+            geometric_vandermonde_factors(field, nodes).ok_or(MatrixError::Singular)?
+        } else {
+            vandermonde_factors(field, nodes, weights_include_shift)
+        };
         if field.size().is_some() {
             batch_invert(field, &mut weights).ok_or(MatrixError::Singular)?;
         } else {
@@ -249,6 +310,38 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
                 == f.mul(&self.nodes[n - 1], &self.nodes[0]);
         }
         Ok(())
+    }
+
+    /// Remove and return the node at `index`, preserving the order of the
+    /// other nodes. Returns `None` without modifying the system if out of bounds.
+    /// Takes O(n) field operations and no inversions. The first mutation
+    /// copies the nodes if they are borrowed.
+    pub fn remove(&mut self, index: usize) -> Option<F::Element> {
+        if index >= self.len() {
+            return None;
+        }
+        let f = self.field;
+        let removed = self.nodes.to_mut().remove(index);
+        self.weights.remove(index);
+        self.master.remove(0);
+        if f.is_zero(&removed) {
+            // Undo multiplication by T. The old ordinary weights already
+            // include the factor 1/x_i required by the shifted system.
+            self.weights_include_shift = true;
+        } else {
+            // Synthetic division by T - removed, with zero remainder.
+            for k in (1..self.master.len()).rev() {
+                let (lower, upper) = self.master.split_at_mut(k);
+                f.add_mul_assign(&mut lower[k - 1], &removed, &upper[0]);
+            }
+            // M_old'(x_i) = (x_i - removed) M_new'(x_i).
+            for (w, x) in self.weights.iter_mut().zip(self.nodes.iter()) {
+                f.mul_assign(w, &f.sub(x, &removed));
+            }
+        }
+        // Removing an outlier can restore a geometric progression.
+        self.geometric = is_geometric(f, &self.nodes);
+        Some(removed)
     }
 
     /// Solve `V c = rhs`. Returns the coefficients in ascending degree
@@ -617,15 +710,13 @@ fn is_geometric<F: Field>(f: &F, x: &[F::Element]) -> bool {
 }
 
 /// Build the master polynomial and shifted Vandermonde denominators for
-/// distinct geometric nodes x_i = a*r^i using q-factorials.
+/// geometric nodes x_i = a*r^i using q-factorials. The caller has checked
+/// the progression. A vanishing factorial means a repeated node.
 fn geometric_vandermonde_factors<F: Field>(
     ring: &F,
     x: &[F::Element],
 ) -> Option<(Vec<F::Element>, Vec<F::Element>)> {
     let len = x.len();
-    if !is_geometric(ring, x) {
-        return None;
-    }
     let ratio = ring.div(&x[1], &x[0]);
     let mut powers = Vec::with_capacity(len + 1);
     powers.push(ring.one());
@@ -832,6 +923,118 @@ mod tests {
     };
 
     #[test]
+    fn checked_moments_report_the_first_extra_mismatch() {
+        use crate::domains::rational::Q;
+        let nodes = [2.into(), 3.into()];
+        let v = VandermondeMatrix::new(&Q, &nodes).unwrap();
+        // 2^k + 2 * 3^k. The last two samples are both wrong.
+        let samples = [
+            3.into(),
+            8.into(),
+            22.into(),
+            62.into(),
+            179.into(),
+            0.into(),
+        ];
+        let t = v.transpose();
+        let shifted = t.shifted();
+        for result in [
+            t.solve_checked(&samples[..4]),
+            shifted.solve_checked(&samples[1..4]),
+            t.solve_checked(&samples[..2]),
+            shifted.solve_checked(&samples[1..3]),
+        ] {
+            assert_eq!(result.unwrap(), [1, 2]);
+        }
+        for (result, offset) in [
+            (t.solve_checked(&samples), 2),
+            (shifted.solve_checked(&samples[1..]), 1),
+        ] {
+            assert!(
+                matches!(result, Err(VandermondeCheckError::InconsistentExtraRow {
+                row, col: 0, evaluated, expected,
+            }) if row == offset && evaluated == 178 && expected == 179)
+            );
+        }
+        assert!(matches!(
+            t.solve_checked(&samples[..1]),
+            Err(VandermondeCheckError::Matrix(MatrixError::ShapeMismatch))
+        ));
+        let empty = VandermondeMatrix::new(&Q, &[]).unwrap();
+        assert!(
+            empty
+                .transpose()
+                .solve_checked(&[Q.zero()])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            empty.transpose().solve_checked(&[Q.one()]),
+            Err(VandermondeCheckError::InconsistentExtraRow { row: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn removing_nodes_matches_rebuilding() {
+        let f = Zp::new(101);
+        let mut nodes: Vec<_> = (0..36).map(|i| f.pow(&f.to_element(2), i)).collect();
+        nodes.insert(8, f.zero());
+        let mut v = VandermondeMatrix::new(&f, &nodes).unwrap();
+        assert!(v.remove(nodes.len()).is_none());
+        assert!(matches!(
+            v.transpose().shifted().solve_checked(&nodes),
+            Err(VandermondeCheckError::Matrix(MatrixError::Singular))
+        ));
+        let mut remaining = nodes.clone();
+        // Delete the zero, break a progression, restore it by dropping a
+        // prefix, and eventually delete the last remaining node.
+        while !remaining.is_empty() {
+            let index = match remaining.len() {
+                37 => 8,
+                36 => 1,
+                35 => 0,
+                n => n / 2,
+            };
+            assert_eq!(v.remove(index), Some(remaining.remove(index)));
+            let fresh = VandermondeMatrix::new(&f, &remaining).unwrap();
+            assert_eq!(v.nodes(), remaining);
+            assert_eq!(v.weights, fresh.weights);
+            assert_eq!(v.master_polynomial(), fresh.master_polynomial());
+            assert_eq!(v.geometric, fresh.geometric);
+            assert_eq!(v.weights_include_shift, fresh.weights_include_shift);
+            assert_eq!(
+                v.transpose().shifted().solve(&remaining).unwrap(),
+                fresh.transpose().shifted().solve(&remaining).unwrap()
+            );
+        }
+        assert!(v.remove(0).is_none());
+        assert_eq!(v.master_polynomial(), &[f.one()]);
+        for &x in &nodes {
+            v.push(x).unwrap();
+        }
+        assert_eq!(v.remove(v.len() - 1), nodes.last().copied());
+        let fresh = VandermondeMatrix::new(&f, &nodes[..nodes.len() - 1]).unwrap();
+        assert_eq!(v.weights, fresh.weights);
+        assert_eq!(v.master_polynomial(), fresh.master_polynomial());
+        assert!(matches!(
+            v.transpose().shifted().solve(v.nodes()),
+            Err(MatrixError::Singular)
+        ));
+    }
+
+    #[test]
+    fn geometric_progression_rejects_a_second_orbit() {
+        let f = Zp::new(101);
+        let points: Vec<_> = (0..101).map(|i| f.pow(&f.to_element(2), i)).collect();
+        assert!(is_geometric(&f, &points));
+        assert!(VandermondeMatrix::new(&f, &points[..100]).is_ok());
+        assert!(matches!(
+            VandermondeMatrix::new(&f, &points),
+            Err(MatrixError::Singular)
+        ));
+    }
+
+    #[test]
     fn ordinary_and_transposed_match_dense_solves() {
         use crate::{domains::rational::Q, tensors::matrix::Matrix};
         for zero in [false, true] {
@@ -1018,13 +1221,16 @@ mod tests {
                     assert_eq!(v.transpose().shifted().solve(&rhs).unwrap(), expected);
                 }
             }
-            // A nongeometric row and repeated nodes retain the general path.
+            // Only geometric rows enter the fast factorization.
             let points = (1..=32)
                 .map(|index| field.to_element(index))
                 .collect::<Vec<_>>();
-            assert!(geometric_vandermonde_factors(&field, &points).is_none());
-            assert!(geometric_vandermonde_factors(&field, &[field.one(); 32]).is_none());
-            assert!(geometric_vandermonde_factors(&field, &[field.zero(); 32]).is_none());
+            assert!(!is_geometric(&field, &points));
+            assert!(matches!(
+                VandermondeMatrix::new(&field, &[field.one(); 32]),
+                Err(MatrixError::Singular)
+            ));
+            assert!(!is_geometric(&field, &[field.zero(); 32]));
         }
     }
 
