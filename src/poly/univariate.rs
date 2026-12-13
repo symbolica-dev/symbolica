@@ -647,6 +647,54 @@ pub struct UnivariatePolynomial<F: Ring> {
     pub(crate) ring: F,
 }
 
+/// Result of Cauchy rational reconstruction modulo an arbitrary univariate polynomial.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CauchyApproximant<F: Ring> {
+    /// Reconstructed numerator polynomial `n(x)` with `deg(n) <= deg_n`.
+    pub numerator: UnivariatePolynomial<F>,
+    /// Monic reconstructed denominator polynomial `d(x)` with `deg(d) <= deg_d`
+    /// and `gcd(n, d) = 1`.
+    pub denominator: UnivariatePolynomial<F>,
+    /// Degree surplus beyond the minimal uniqueness bound:
+    /// `modulus.degree() - (deg(n) + deg(d) + 1)`.
+    pub surplus: usize,
+    /// Dimension of the degree-bounded linear solution space
+    /// `{(u, v) : deg(u) <= deg_n, deg(v) <= deg_d, u == f * v (mod modulus)}`.
+    /// Equals `1` if and only if the box `(deg_n, deg_d)` has a one-dimensional kernel.
+    pub kernel_dim: usize,
+}
+
+/// Surplus and ambiguity diagnostics for a Padé approximant reconstructed modulo `x^order`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadeInfo {
+    /// Known orders beyond the sum of the two degrees plus one.
+    pub surplus: usize,
+    /// Surplus of the best competing admissible (`denominator(0) != 0`) Euclidean
+    /// convergent, if any. Equals `Some(surplus)` when another admissible convergent
+    /// ties the winning surplus.
+    pub runner_up_surplus: Option<usize>,
+    /// Records `Some((pole_surplus, valuation))` when an inadmissible Euclidean
+    /// convergent with `denominator(0) == 0` (vanishing to order `valuation >= 1`
+    /// at the expansion point) achieved a surplus at least as large as `surplus`.
+    pub pole_at_origin: Option<(usize, usize)>,
+}
+
+impl PadeInfo {
+    /// Return `true` if another admissible convergent (`denominator(0) != 0`) tied the
+    /// winning surplus.
+    #[inline]
+    pub fn has_tie(&self) -> bool {
+        self.runner_up_surplus == Some(self.surplus)
+    }
+
+    /// Return `true` if an inadmissible convergent with `denominator(0) == 0` achieved
+    /// at least the winning surplus.
+    #[inline]
+    pub fn has_pole_at_origin(&self) -> bool {
+        self.pole_at_origin.is_some()
+    }
+}
+
 /// A reduced Padé approximant and the number of unused reconstruction orders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PadeApproximant<F: Ring> {
@@ -658,6 +706,40 @@ pub struct PadeApproximant<F: Ring> {
     /// this is measured before restoring the Laurent shift. Zero is tight.
     /// Even a large surplus can arise by chance in a finite prefix.
     pub surplus: usize,
+    /// Surplus of the best competing admissible (`denominator(0) != 0`) Euclidean
+    /// convergent, if any. Equals `Some(surplus)` when another admissible convergent
+    /// ties the winning surplus.
+    pub runner_up_surplus: Option<usize>,
+    /// Records `Some((pole_surplus, valuation))` when an inadmissible Euclidean
+    /// convergent with `denominator(0) == 0` (vanishing to order `valuation >= 1`
+    /// at the expansion point) achieved a surplus at least as large as `surplus`.
+    pub pole_at_origin: Option<(usize, usize)>,
+}
+
+impl<F: Ring> PadeApproximant<F> {
+    /// Return the surplus and ambiguity metadata as a [`PadeInfo`].
+    #[inline]
+    pub fn info(&self) -> PadeInfo {
+        PadeInfo {
+            surplus: self.surplus,
+            runner_up_surplus: self.runner_up_surplus,
+            pole_at_origin: self.pole_at_origin,
+        }
+    }
+
+    /// Return `true` if another admissible convergent (`denominator(0) != 0`) tied the
+    /// winning surplus.
+    #[inline]
+    pub fn has_tie(&self) -> bool {
+        self.runner_up_surplus == Some(self.surplus)
+    }
+
+    /// Return `true` if an inadmissible convergent with `denominator(0) == 0` achieved
+    /// at least the winning surplus.
+    #[inline]
+    pub fn has_pole_at_origin(&self) -> bool {
+        self.pole_at_origin.is_some()
+    }
 }
 
 impl<R: Ring> InternalOrdering for UnivariatePolynomial<R> {
@@ -2286,76 +2368,152 @@ impl<F: Field> UnivariatePolynomial<F> {
         self.pade_approximant(order, Some(deg_n))
     }
 
+    /// Reconstruct a rational function `n(x) / d(x)` modulo an arbitrary nonzero
+    /// polynomial `modulus` via the Cauchy extended Euclidean algorithm.
+    ///
+    /// Finds `(n, d)` with `d` monic, `deg(n) <= deg_n`, `deg(d) <= deg_d`,
+    /// `gcd(n, d) = 1`, `gcd(d, modulus) = 1`, and `n(x) ≡ self(x) * d(x) (mod modulus)`.
+    ///
+    /// Returns `None` if `modulus` is zero or constant, if `modulus.degree() <= deg_n + deg_d`
+    /// (insufficient modulus degree to uniquely determine `(n, d)`), if no EEA step satisfies
+    /// the degree bounds, or if `gcd(n, d) != 1` (equivalently `gcd(d, modulus) != 1`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` and `modulus` use different coefficient rings or variables.
+    pub fn rational_reconstruct_mod(
+        &self,
+        modulus: &Self,
+        deg_n: usize,
+        deg_d: usize,
+    ) -> Option<CauchyApproximant<F>> {
+        assert_eq!(self.ring, modulus.ring);
+        assert_eq!(
+            self.variable, modulus.variable,
+            "Cannot reconstruct rational function with different variables"
+        );
+
+        if modulus.is_zero() || modulus.degree() == 0 {
+            return None;
+        }
+
+        let m = modulus.degree();
+        if m <= deg_n.saturating_add(deg_d) {
+            return None;
+        }
+
+        let field = &self.ring;
+        let mut r0 = modulus.coefficients.clone();
+        truncate_slice(field, &mut r0);
+        make_monic_slice(field, &mut r0);
+
+        let mut r1 = self.coefficients.clone();
+        truncate_slice(field, &mut r1);
+        rem_monic_in_place(field, &mut r1, &r0);
+
+        if r1.is_empty() {
+            return Some(CauchyApproximant {
+                numerator: self.zero(),
+                denominator: self.one(),
+                surplus: m - 1,
+                kernel_dim: deg_d + 1,
+            });
+        }
+
+        let mut b0: Vec<F::Element> = Vec::new();
+        let mut b1: Vec<F::Element> = vec![field.one()];
+        scale_monic_pair(field, &mut r1, &mut b1);
+
+        while !r1.is_empty() && r1.len() - 1 > deg_n {
+            let gap = r0.len() - r1.len();
+            if b0.len() < b1.len() + gap {
+                b0.resize(b1.len() + gap, field.zero());
+            }
+            while r0.len() >= r1.len() {
+                let shift = r0.len() - r1.len();
+                let q = r0.pop().unwrap(); // r1 is monic
+                for (a, b) in r0[shift..].iter_mut().zip(&r1) {
+                    field.sub_mul_assign(a, b, &q);
+                }
+                for (a, b) in b0[shift..].iter_mut().zip(&b1) {
+                    field.sub_mul_assign(a, b, &q);
+                }
+                truncate_slice(field, &mut r0);
+            }
+            truncate_slice(field, &mut b0);
+            std::mem::swap(&mut r0, &mut r1);
+            std::mem::swap(&mut b0, &mut b1);
+            if !r1.is_empty() {
+                scale_monic_pair(field, &mut r1, &mut b1);
+            }
+        }
+
+        if b1.is_empty() || b1.len() - 1 > deg_d {
+            return None;
+        }
+
+        // In the EEA sequence on (modulus, self mod modulus), gcd(r_j, b_j) = 1
+        // holds if and only if gcd(b_j, modulus) = 1.
+        if r1.is_empty() {
+            if b1.len() != 1 {
+                return None;
+            }
+        } else if gcd_slice_degree(field, &r1, &b1) > 0 {
+            return None;
+        }
+
+        scale_monic_pair(field, &mut b1, &mut r1);
+
+        let (surplus, kernel_dim) = if r1.is_empty() {
+            (m - 1, deg_d + 1)
+        } else {
+            let rn = r1.len() - 1;
+            let rd = b1.len() - 1;
+            (m - (rn + rd + 1), 1 + (deg_n - rn).min(deg_d - rd))
+        };
+
+        Some(CauchyApproximant {
+            numerator: UnivariatePolynomial::from_coefficients(field, r1, self.variable.clone()),
+            denominator: UnivariatePolynomial::from_coefficients(field, b1, self.variable.clone()),
+            surplus,
+            kernel_dim,
+        })
+    }
+
+    /// Reconstruct a univariate Padé approximant modulo `t^order` directly from a slice of
+    /// ascending-degree coefficients without constructing a [`PolyVariable`].
+    ///
+    /// Uses the same maximal-quotient selection and diagnostics as
+    /// [`Self::rational_reconstruct_mod_pow`]. Returns `None` for `order == 0`.
+    pub fn rational_reconstruct_coefficients(
+        field: &F,
+        coefficients: &[F::Element],
+        order: usize,
+    ) -> Option<(Vec<F::Element>, Vec<F::Element>, PadeInfo)> {
+        pade_coefficients(field, coefficients, order, None)
+    }
+
     fn pade_approximant(
         &self,
         order: usize,
         numerator_bound: Option<usize>,
     ) -> Option<PadeApproximant<F>> {
-        let last = order.checked_sub(1)?;
-        let prefix = &self.coefficients[..order.min(self.coefficients.len())];
-        let mut r1 = Self::from_coefficients(&self.ring, prefix.to_vec(), self.variable.clone());
-        let mut b1 = self.one();
-        let degree = r1.degree();
-        // All subsequent quotient degrees sum to at most degree.
-        if r1.is_zero() || numerator_bound.map_or(order - degree >= degree, |bound| degree <= bound)
-        {
-            return Some(PadeApproximant {
-                numerator: r1,
-                denominator: b1,
-                surplus: last - degree,
-            });
-        }
-
-        let mut r0 = self.monomial(self.ring.one(), order);
-        let mut b0 = self.zero();
-        let mut best = None;
-        let mut best_gap = 0;
-        while !r1.is_zero() {
-            // r_i = b_i * input mod t^order and deg(b1) = order - deg(r0).
-            let gap = r0.degree() - r1.degree();
-            let within_bound = numerator_bound.is_none_or(|bound| r1.degree() <= bound);
-            if within_bound && gap > best_gap && !self.ring.is_zero(&b1.coefficients[0]) {
-                best = Some((r1.clone(), b1.clone()));
-                best_gap = gap;
-            }
-            // At the first remainder within the fixed bound the denominator is
-            // still within its bound. Every subsequent denominator exceeds it.
-            if numerator_bound.is_some() && within_bound
-                || numerator_bound.is_none() && best_gap >= r1.degree()
-            {
-                break;
-            }
-
-            // Scale the row to keep intermediate rational coefficients small.
-            let inv = self.ring.inv(&r1.lcoeff());
-            r1 = r1.mul_coeff(&inv);
-            b1 = b1.mul_coeff(&inv);
-            // Apply each quotient term to both columns in place. This avoids
-            // allocating a shifted polynomial for each term of a division.
-            b0.coefficients
-                .resize(b1.coefficients.len() + gap, self.ring.zero());
-            while r0.coefficients.len() >= r1.coefficients.len() {
-                let shift = r0.coefficients.len() - r1.coefficients.len();
-                let q = r0.coefficients.pop().unwrap(); // r1 is monic
-                for (a, b) in r0.coefficients[shift..].iter_mut().zip(&r1.coefficients) {
-                    self.ring.sub_mul_assign(a, b, &q);
-                }
-                for (a, b) in b0.coefficients[shift..].iter_mut().zip(&b1.coefficients) {
-                    self.ring.sub_mul_assign(a, b, &q);
-                }
-                r0.truncate();
-            }
-            std::mem::swap(&mut r0, &mut r1);
-            std::mem::swap(&mut b0, &mut b1);
-        }
-        // Consecutive rows have determinant ±t^order up to a unit. Any
-        // common factor divides t^order, and b(0) != 0 excludes t.
-        let (num, den) = best?;
-        let inv = self.ring.inv(&den.coefficients[0]);
+        let (num, den, info) =
+            pade_coefficients(&self.ring, &self.coefficients, order, numerator_bound)?;
         Some(PadeApproximant {
-            numerator: num.mul_coeff(&inv),
-            denominator: den.mul_coeff(&inv),
-            surplus: best_gap - 1,
+            numerator: UnivariatePolynomial::from_coefficients(
+                &self.ring,
+                num,
+                self.variable.clone(),
+            ),
+            denominator: UnivariatePolynomial::from_coefficients(
+                &self.ring,
+                den,
+                self.variable.clone(),
+            ),
+            surplus: info.surplus,
+            runner_up_surplus: info.runner_up_surplus,
+            pole_at_origin: info.pole_at_origin,
         })
     }
 
@@ -2528,6 +2686,208 @@ impl<F: Field> UnivariatePolynomial<F> {
 
         (q, r)
     }
+}
+
+#[inline]
+fn truncate_slice<F: Ring>(field: &F, poly: &mut Vec<F::Element>) {
+    while poly.last().is_some_and(|c| field.is_zero(c)) {
+        poly.pop();
+    }
+}
+
+#[inline]
+fn make_monic_slice<F: Field>(field: &F, poly: &mut [F::Element]) {
+    let Some(lc) = poly.last() else {
+        return;
+    };
+    if field.is_one(lc) {
+        return;
+    }
+    let inv = field.inv(lc);
+    for c in poly {
+        field.mul_assign(c, &inv);
+    }
+}
+
+#[inline]
+fn scale_monic_pair<F: Field>(field: &F, primary: &mut [F::Element], companion: &mut [F::Element]) {
+    let Some(lc) = primary.last() else {
+        return;
+    };
+    if field.is_one(lc) {
+        return;
+    }
+    let inv = field.inv(lc);
+    for c in primary {
+        field.mul_assign(c, &inv);
+    }
+    for c in companion {
+        field.mul_assign(c, &inv);
+    }
+}
+
+/// Replace `dividend` with its remainder modulo a monic `divisor`.
+fn rem_monic_in_place<F: Field>(field: &F, dividend: &mut Vec<F::Element>, divisor: &[F::Element]) {
+    debug_assert!(!divisor.is_empty());
+    debug_assert!(field.is_one(divisor.last().unwrap()));
+
+    let d_len = divisor.len();
+    while dividend.len() >= d_len {
+        let shift = dividend.len() - d_len;
+        let lc = dividend.pop().unwrap();
+        if !field.is_zero(&lc) {
+            for (r_c, d_c) in dividend[shift..].iter_mut().zip(&divisor[..d_len - 1]) {
+                field.sub_mul_assign(r_c, d_c, &lc);
+            }
+        }
+        truncate_slice(field, dividend);
+    }
+}
+
+/// Return the degree of `gcd(a, b)` for two nonzero dense polynomials over a field.
+fn gcd_slice_degree<F: Field>(field: &F, a: &[F::Element], b: &[F::Element]) -> usize {
+    let mut left = a.to_vec();
+    let mut right = b.to_vec();
+    truncate_slice(field, &mut left);
+    truncate_slice(field, &mut right);
+    make_monic_slice(field, &mut left);
+    make_monic_slice(field, &mut right);
+
+    while !right.is_empty() {
+        if right.len() == 1 {
+            return 0;
+        }
+        rem_monic_in_place(field, &mut left, &right);
+        std::mem::swap(&mut left, &mut right);
+        make_monic_slice(field, &mut right);
+    }
+    left.len().saturating_sub(1)
+}
+
+/// Dense-slice Padé reconstruction modulo `t^order` with exact runner-up and pole diagnostics.
+fn pade_coefficients<F: Field>(
+    field: &F,
+    coefficients: &[F::Element],
+    order: usize,
+    numerator_bound: Option<usize>,
+) -> Option<(Vec<F::Element>, Vec<F::Element>, PadeInfo)> {
+    let last = order.checked_sub(1)?;
+    let prefix = &coefficients[..order.min(coefficients.len())];
+    let mut r1 = prefix.to_vec();
+    truncate_slice(field, &mut r1);
+    let mut b1 = vec![field.one()];
+    let degree = r1.len().saturating_sub(1);
+
+    // Zero or constant prefixes have no subsequent nonzero remainders; fixed-bound
+    // calls whose input already fits within `bound` need no EEA steps.
+    if r1.is_empty() || degree == 0 || numerator_bound.is_some_and(|bound| degree <= bound) {
+        return Some((
+            r1,
+            b1,
+            PadeInfo {
+                surplus: last - degree,
+                runner_up_surplus: None,
+                pole_at_origin: None,
+            },
+        ));
+    }
+
+    let mut r0 = vec![field.zero(); order + 1];
+    r0[order] = field.one();
+    let mut b0: Vec<F::Element> = Vec::new();
+    let mut best: Option<(Vec<F::Element>, Vec<F::Element>)> = None;
+    let mut best_gap = 0usize;
+    let mut runner_up_gap = 0usize;
+    let mut best_pole: Option<(usize, usize)> = None;
+
+    while !r1.is_empty() {
+        let r0_deg = r0.len() - 1;
+        let r1_deg = r1.len() - 1;
+        // r_i = b_i * input mod t^order and deg(b1) = order - deg(r0).
+        let gap = r0_deg - r1_deg;
+        let within_bound = numerator_bound.is_none_or(|bound| r1_deg <= bound);
+        if within_bound {
+            if !field.is_zero(&b1[0]) {
+                if gap > best_gap {
+                    if best_gap > 0 {
+                        runner_up_gap = runner_up_gap.max(best_gap);
+                    }
+                    best = Some((r1.clone(), b1.clone()));
+                    best_gap = gap;
+                } else {
+                    runner_up_gap = runner_up_gap.max(gap);
+                }
+            } else {
+                let t_order = b1
+                    .iter()
+                    .position(|c| !field.is_zero(c))
+                    .expect("EEA Bezout polynomial must be nonzero");
+                match best_pole {
+                    None => best_pole = Some((gap, t_order)),
+                    Some((pole_gap, _)) if gap > pole_gap => best_pole = Some((gap, t_order)),
+                    _ => {}
+                }
+            }
+        }
+
+        // At the first remainder within the fixed bound, the denominator is still
+        // within its bound and every subsequent denominator exceeds it.
+        // In adaptive mode, every subsequent gap is at most `r1_deg`, so once
+        // `best_gap > r1_deg` and `runner_up_gap >= r1_deg`, no future convergent can
+        // beat or tie `best_gap`, improve `runner_up_gap`, or create a winning pole.
+        if numerator_bound.is_some() && within_bound
+            || numerator_bound.is_none() && best_gap > r1_deg && runner_up_gap >= r1_deg
+        {
+            break;
+        }
+
+        // Scale the row to keep intermediate rational coefficients small.
+        scale_monic_pair(field, &mut r1, &mut b1);
+        // Apply each quotient term to both columns in place.
+        if b0.len() < b1.len() + gap {
+            b0.resize(b1.len() + gap, field.zero());
+        }
+        while r0.len() >= r1.len() {
+            let shift = r0.len() - r1.len();
+            let q = r0.pop().unwrap(); // r1 is monic
+            for (a, b) in r0[shift..].iter_mut().zip(&r1) {
+                field.sub_mul_assign(a, b, &q);
+            }
+            for (a, b) in b0[shift..].iter_mut().zip(&b1) {
+                field.sub_mul_assign(a, b, &q);
+            }
+            truncate_slice(field, &mut r0);
+        }
+        truncate_slice(field, &mut b0);
+        std::mem::swap(&mut r0, &mut r1);
+        std::mem::swap(&mut b0, &mut b1);
+    }
+
+    // Consecutive rows have determinant ±t^order up to a unit. Any
+    // common factor divides t^order, and b(0) != 0 excludes t.
+    let (mut num, mut den) = best?;
+    if !field.is_one(&den[0]) {
+        let inv = field.inv(&den[0]);
+        for c in &mut num {
+            field.mul_assign(c, &inv);
+        }
+        for c in &mut den {
+            field.mul_assign(c, &inv);
+        }
+    }
+    let runner_up_surplus = (runner_up_gap > 0).then(|| runner_up_gap - 1);
+    let pole_at_origin = best_pole
+        .filter(|&(pole_gap, _)| pole_gap >= best_gap)
+        .map(|(pole_gap, t_order)| (pole_gap - 1, t_order));
+    Some((
+        num,
+        den,
+        PadeInfo {
+            surplus: best_gap - 1,
+            runner_up_surplus,
+            pole_at_origin,
+        },
+    ))
 }
 
 impl<F: Field + PolynomialGCD<u16>> UnivariatePolynomial<F> {

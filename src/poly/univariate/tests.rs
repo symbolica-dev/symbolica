@@ -3,17 +3,19 @@
 use crate::{
     atom::AtomCore,
     domains::{
-        Ring, RingOps, SampleableRing,
+        Field, Ring, RingOps, SampleableRing,
         finite_field::{FiniteFieldCore, Zp, Zp64},
         integer::Z,
-        rational::Q,
+        rational::{Q, Rational},
     },
     parse,
     poly::univariate::{
-        DenseFiniteFieldRootContext, UnivariatePolynomialRing, UnivariatePolynomialSamplingPolicy,
+        DenseFiniteFieldRootContext, UnivariatePolynomial, UnivariatePolynomialRing,
+        UnivariatePolynomialSamplingPolicy,
     },
+    tensors::matrix::Matrix,
 };
-use rand::{SeedableRng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 #[test]
 fn positive_root_bound_does_not_underflow_or_overflow() {
@@ -386,4 +388,421 @@ fn pade_thresholds_truncation_and_ties() {
         sparse.zero().rational_approximant_univariate(2, 2),
         Some((sparse.zero(), sparse.one()))
     );
+}
+
+fn poly_zp64(
+    field: &Zp64,
+    var: &std::sync::Arc<crate::poly::PolyVariable>,
+    coeffs: &[u64],
+) -> UnivariatePolynomial<Zp64> {
+    UnivariatePolynomial::from_coefficients(
+        field,
+        coeffs.iter().map(|&c| field.to_element(c)).collect(),
+        var.clone(),
+    )
+}
+
+fn mod_inv_poly<F: Field>(
+    a: &UnivariatePolynomial<F>,
+    modulus: &UnivariatePolynomial<F>,
+) -> Option<UnivariatePolynomial<F>> {
+    let (g, s, _) = a.extended_gcd(modulus);
+    if g.is_one() {
+        Some(s.rem(modulus))
+    } else {
+        None
+    }
+}
+
+/// Compute the exact dimension of `{(u, v) : deg(u) <= deg_n, deg(v) <= deg_d, u == f * v (mod m)}`
+/// using dense Gaussian elimination over `Zp64`.
+fn dense_cauchy_kernel_dim(
+    f: &UnivariatePolynomial<Zp64>,
+    modulus: &UnivariatePolynomial<Zp64>,
+    deg_n: usize,
+    deg_d: usize,
+) -> usize {
+    let field = f.coefficient_ring().clone();
+    let m = modulus.degree();
+    let n_u = deg_n + 1;
+    let n_v = deg_d + 1;
+    let ncols = n_u + n_v;
+    let mut mat = Matrix::new(m as u32, ncols as u32, field.clone());
+
+    for j in 0..n_u {
+        let term = f.monomial(field.one(), j).rem(modulus);
+        for (row, c) in term.coefficients().iter().enumerate() {
+            mat[(row as u32, j as u32)] = *c;
+        }
+    }
+    for j in 0..n_v {
+        let term = (f * &f.monomial(field.one(), j)).rem(modulus);
+        for (row, c) in term.coefficients().iter().enumerate() {
+            mat[(row as u32, (n_u + j) as u32)] = field.neg(c);
+        }
+    }
+
+    let rank = mat.partial_row_reduce(ncols as u32) as usize;
+    ncols - rank
+}
+
+#[test]
+fn cauchy_reconstruct_mod_composite_irreducible_and_non_monic() {
+    let field = Zp64::new(1_000_000_007);
+    let var = parse!("x")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0)
+        .get_vars();
+
+    let n = poly_zp64(&field, &var, &[5, 11, 23]);
+    let d = poly_zp64(&field, &var, &[7, 13, 1]);
+    assert!(n.gcd_euclidean(&d).is_one());
+
+    // 1. Composite (split) monic modulus M(x) = prod_{i=1}^7 (x - i).
+    let mut m_split = d.one();
+    for i in 1..=7u64 {
+        let lin = poly_zp64(&field, &var, &[field.get_prime() - i, 1]);
+        m_split = &m_split * &lin;
+    }
+    let d_inv = mod_inv_poly(&d, &m_split).unwrap();
+    let f = (&n * &d_inv).rem(&m_split);
+
+    let rec = f.rational_reconstruct_mod(&m_split, 2, 2).unwrap();
+    assert_eq!(rec.numerator, n);
+    assert_eq!(rec.denominator, d);
+    assert_eq!(rec.surplus, 7 - (2 + 2 + 1));
+    assert_eq!(rec.kernel_dim, 1);
+
+    // 2. Non-monic scaled modulus 19 * M(x) produces the exact same monic reconstruction.
+    let m_non_monic = m_split.clone().mul_coeff(&field.to_element(19));
+    let rec_nm = f.rational_reconstruct_mod(&m_non_monic, 2, 2).unwrap();
+    assert_eq!(rec_nm, rec);
+
+    // 3. Irreducible modulus over F_101: x^5 + x + 1.
+    let f101 = Zp64::new(101);
+    let m_irred = poly_zp64(&f101, &var, &[1, 1, 0, 0, 0, 1]);
+    let n2 = poly_zp64(&f101, &var, &[4, 9, 2]);
+    let d2 = poly_zp64(&f101, &var, &[3, 17, 1]);
+    let d2_inv = mod_inv_poly(&d2, &m_irred).unwrap();
+    let f2 = (&n2 * &d2_inv).rem(&m_irred);
+    let rec2 = f2.rational_reconstruct_mod(&m_irred, 2, 2).unwrap();
+    assert_eq!(rec2.numerator, n2);
+    assert_eq!(rec2.denominator, d2);
+    assert_eq!(rec2.surplus, 0);
+    assert_eq!(rec2.kernel_dim, 1);
+
+    // 4. Over the rationals Q with a non-monic modulus.
+    let m_q = parse!("3*x^6 + 2*x^4 - 5*x + 7")
+        .to_polynomial::<_, u16>(&Q, None)
+        .to_univariate_from_univariate(0);
+    let n_q = UnivariatePolynomial::from_coefficients(
+        &Q,
+        vec![
+            Rational::from((1, 2)),
+            Rational::from((-3, 5)),
+            Rational::from((4, 1)),
+        ],
+        m_q.get_vars(),
+    );
+    let d_q = UnivariatePolynomial::from_coefficients(
+        &Q,
+        vec![
+            Rational::from((2, 3)),
+            Rational::from((-1, 4)),
+            Rational::from(1),
+        ],
+        m_q.get_vars(),
+    );
+    let d_q_inv = mod_inv_poly(&d_q, &m_q).unwrap();
+    let f_q = (&n_q * &d_q_inv).rem(&m_q);
+    let rec_q = f_q.rational_reconstruct_mod(&m_q, 2, 2).unwrap();
+    assert_eq!(rec_q.numerator, n_q);
+    assert_eq!(rec_q.denominator, d_q);
+    assert_eq!(rec_q.surplus, 1);
+    assert_eq!(rec_q.kernel_dim, 1);
+}
+
+#[test]
+fn cauchy_reconstruct_mod_negative_controls_and_coprimality() {
+    let field = Zp64::new(1_000_000_007);
+    let var = parse!("x")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0)
+        .get_vars();
+
+    let n = poly_zp64(&field, &var, &[2, 5, 9, 4]); // deg 3
+    let d = poly_zp64(&field, &var, &[11, 3, 1]); // deg 2
+    assert!(n.gcd_euclidean(&d).is_one());
+
+    let mut m = d.one();
+    for i in 10..17u64 {
+        let lin = poly_zp64(&field, &var, &[field.get_prime() - i, 1]);
+        m = &m * &lin;
+    }
+    let f = (&n * &mod_inv_poly(&d, &m).unwrap()).rem(&m);
+
+    // Exact box succeeds.
+    assert!(f.rational_reconstruct_mod(&m, 3, 2).is_some());
+
+    // True degree exceeds deg_n or deg_d -> None.
+    assert!(f.rational_reconstruct_mod(&m, 2, 2).is_none());
+    assert!(f.rational_reconstruct_mod(&m, 3, 1).is_none());
+
+    // Insufficient modulus degree (deg(M) <= deg_n + deg_d) -> None.
+    assert!(f.rational_reconstruct_mod(&m, 4, 3).is_none());
+    assert!(f.rational_reconstruct_mod(&m, 5, 3).is_none());
+
+    // Reduced modulus degree below deg(n) + deg(d) + 1 fails loudly.
+    let mut m_short = d.one();
+    for i in 10..15u64 {
+        let lin = poly_zp64(&field, &var, &[field.get_prime() - i, 1]);
+        m_short = &m_short * &lin;
+    }
+    let f_short = (&n * &mod_inv_poly(&d, &m_short).unwrap()).rem(&m_short);
+    assert!(f_short.rational_reconstruct_mod(&m_short, 3, 2).is_none());
+
+    // Perturbing a high-degree coefficient of f breaks the (3, 2) rational relation and fails loudly.
+    let f_perturbed = &f + &f.monomial(field.one(), 4);
+    assert!(f_perturbed.rational_reconstruct_mod(&m, 3, 2).is_none());
+
+    // Zero and constant moduli return None.
+    assert!(f.rational_reconstruct_mod(&f.zero(), 0, 0).is_none());
+    assert!(f.rational_reconstruct_mod(&f.one(), 0, 0).is_none());
+
+    // Common factor between denominator and modulus: M = x*(x - 1), f = x, box (0, 1).
+    let m_cf = poly_zp64(&field, &var, &[0, field.get_prime() - 1, 1]);
+    let f_cf = poly_zp64(&field, &var, &[0, 1]);
+    assert!(f_cf.rational_reconstruct_mod(&m_cf, 0, 1).is_none());
+
+    // Zero polynomial mod M recovers (0, 1) with surplus = deg(M) - 1, kernel_dim = deg_d + 1.
+    let zero_rec = f.zero().rational_reconstruct_mod(&m, 3, 2).unwrap();
+    assert!(zero_rec.numerator.is_zero());
+    assert!(zero_rec.denominator.is_one());
+    assert_eq!(zero_rec.surplus, 6);
+    assert_eq!(zero_rec.kernel_dim, 3);
+}
+
+#[test]
+fn cauchy_reconstruct_mod_300_random_trials_match_dense_kernel() {
+    let field = Zp64::new(1_000_000_007);
+    let var = parse!("x")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0)
+        .get_vars();
+    let mut rng = StdRng::seed_from_u64(0xCA0C_BEEF);
+
+    let random_poly = |deg: usize, monic: bool, rng: &mut StdRng| -> UnivariatePolynomial<Zp64> {
+        let mut coeffs: Vec<_> = (0..=deg)
+            .map(|_| field.to_element(rng.random_range(0..field.get_prime())))
+            .collect();
+        if monic {
+            coeffs[deg] = field.one();
+        } else if field.is_zero(&coeffs[deg]) {
+            coeffs[deg] = field.one();
+        }
+        UnivariatePolynomial::from_coefficients(&field, coeffs, var.clone())
+    };
+
+    for trial in 0..320usize {
+        let deg_m = rng.random_range(4..=12usize);
+        let modulus = random_poly(deg_m, trial % 2 == 0, &mut rng);
+
+        if trial % 4 == 0 {
+            let deg_n = rng.random_range(1..=deg_m / 2 - 1);
+            let deg_d = rng.random_range(1..=deg_m - deg_n - 2);
+            let f = random_poly(deg_m - 1, false, &mut rng);
+            let res = f.rational_reconstruct_mod(&modulus, deg_n, deg_d);
+            let kdim = dense_cauchy_kernel_dim(&f, &modulus, deg_n, deg_d);
+            if let Some(approx) = res {
+                assert_eq!(approx.kernel_dim, kdim);
+                assert!(approx.numerator.gcd_euclidean(&approx.denominator).is_one());
+                assert!(
+                    (&approx.numerator - &(&f * &approx.denominator))
+                        .rem(&modulus)
+                        .is_zero()
+                );
+            } else if kdim > 0 {
+                assert!(deg_n + deg_d < deg_m);
+            }
+            continue;
+        }
+
+        let true_dn = rng.random_range(0..=deg_m / 2 - 1);
+        let max_dd = deg_m - true_dn - 1;
+        let true_dd = rng.random_range(0..=max_dd.min(5));
+
+        let n_raw = if trial % 17 == 0 {
+            modulus.zero()
+        } else {
+            random_poly(true_dn, false, &mut rng)
+        };
+        let d_raw = random_poly(true_dd, true, &mut rng);
+        let g = if n_raw.is_zero() {
+            d_raw.clone()
+        } else {
+            n_raw.gcd_euclidean(&d_raw)
+        };
+        let n_true = if n_raw.is_zero() {
+            n_raw
+        } else {
+            (&n_raw / &g).mul_coeff(&field.inv(&(&d_raw / &g).lcoeff()))
+        };
+        let d_true = (&d_raw / &g).make_monic();
+
+        let Some(d_inv) = mod_inv_poly(&d_true, &modulus) else {
+            continue;
+        };
+        let f = (&n_true * &d_inv).rem(&modulus);
+
+        let slack_total = deg_m - 1 - (n_true.degree() + d_true.degree());
+        let extra_n = if slack_total > 0 {
+            rng.random_range(0..=slack_total)
+        } else {
+            0
+        };
+        let extra_d = if slack_total > extra_n {
+            rng.random_range(0..=(slack_total - extra_n))
+        } else {
+            0
+        };
+        let deg_n = n_true.degree() + extra_n;
+        let deg_d = d_true.degree() + extra_d;
+
+        let approx = f
+            .rational_reconstruct_mod(&modulus, deg_n, deg_d)
+            .expect("exact coprime rational function must reconstruct");
+        assert_eq!(approx.numerator, n_true);
+        assert_eq!(approx.denominator, d_true);
+
+        if trial < 80 {
+            let kdim = dense_cauchy_kernel_dim(&f, &modulus, deg_n, deg_d);
+            assert_eq!(approx.kernel_dim, kdim);
+        }
+    }
+}
+
+#[test]
+fn cauchy_agrees_with_pade_mod_x_pow_n() {
+    let field = Zp64::new(1_000_000_007);
+    let var = parse!("x")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0)
+        .get_vars();
+
+    let n = poly_zp64(&field, &var, &[3, 11, 5, 2]);
+    let d = poly_zp64(&field, &var, &[1, 7, 13]);
+    let order = 12usize;
+    let x_pow = d.monomial(field.one(), order);
+    let d_inv = mod_inv_poly(&d, &x_pow).unwrap();
+    let series = (&n * &d_inv).rem(&x_pow);
+
+    let pade = series.rational_reconstruct_mod_pow(order).unwrap();
+    let cauchy = series.rational_reconstruct_mod(&x_pow, 4, 3).unwrap();
+
+    assert_eq!(pade.numerator, n);
+    assert_eq!(pade.denominator, d);
+    assert!(field.is_one(&pade.denominator.get_constant()));
+    assert!(field.is_one(&cauchy.denominator.lcoeff()));
+    assert_eq!(
+        &cauchy.numerator * &pade.denominator,
+        &pade.numerator * &cauchy.denominator
+    );
+    assert_eq!(cauchy.surplus, pade.surplus);
+    assert_eq!(pade.surplus, order - (3 + 2 + 1));
+    assert!(!pade.has_tie());
+    assert!(!pade.has_pole_at_origin());
+
+    let (num_c, den_c, info) = UnivariatePolynomial::rational_reconstruct_coefficients(
+        &field,
+        series.coefficients(),
+        order,
+    )
+    .unwrap();
+    assert_eq!(num_c, pade.numerator.coefficients());
+    assert_eq!(den_c, pade.denominator.coefficients());
+    assert_eq!(info, pade.info());
+}
+
+#[test]
+fn pade_metadata_detects_ties_margin_and_pole_at_origin() {
+    let field = Zp64::new(1_000_000_007);
+    let var = parse!("x")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0)
+        .get_vars();
+
+    // 1. Exact tie: f(x) = 1 + x^5 mod x^10 matches (1 + x^5)/1 and 1/(1 - x^5), both surplus 4.
+    let f_tie = poly_zp64(&field, &var, &[1, 0, 0, 0, 0, 1]);
+    let tie = f_tie.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(tie.surplus, 4);
+    assert_eq!(tie.runner_up_surplus, Some(4));
+    assert!(tie.has_tie());
+    assert!(!tie.has_pole_at_origin());
+
+    // 2. Exact tie at surplus 0: f(x) = 1 + x mod x^2.
+    let tie0 = poly_zp64(&field, &var, &[1, 1])
+        .rational_reconstruct_mod_pow(2)
+        .unwrap();
+    assert_eq!(tie0.surplus, 0);
+    assert_eq!(tie0.runner_up_surplus, Some(0));
+    assert!(tie0.has_tie());
+    assert!(!tie0.has_pole_at_origin());
+
+    // 3. Unique winners with strictly smaller runner-up surplus.
+    // For 1 + x^4 mod x^10: x^10 mod (1 + x^4) = x^2, so runner-up is 1/(1 - x^4 + x^8) (surplus 1).
+    let f_unique = poly_zp64(&field, &var, &[1, 0, 0, 0, 1]);
+    let unique = f_unique.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(unique.numerator, f_unique);
+    assert!(unique.denominator.is_one());
+    assert_eq!(unique.surplus, 5);
+    assert_eq!(unique.runner_up_surplus, Some(1));
+    assert!(!unique.has_tie());
+    assert!(!unique.has_pole_at_origin());
+
+    // For 1 + x^4 mod x^12: x^12 mod (1 + x^4) = -1, so runner-up is 1/(1 - x^4 + x^8) (surplus 3).
+    let unique12 = f_unique.rational_reconstruct_mod_pow(12).unwrap();
+    assert_eq!(unique12.surplus, 7);
+    assert_eq!(unique12.runner_up_surplus, Some(3));
+    assert!(!unique12.has_tie());
+    assert!(!unique12.has_pole_at_origin());
+
+    // 4. Pole at origin (order 1): perturb x^9 coefficient of (1 + 2x)/(1 - 3x) mod x^10.
+    let n = poly_zp64(&field, &var, &[1, 2]);
+    let d = poly_zp64(&field, &var, &[1, field.get_prime() - 3]);
+    let x10 = d.monomial(field.one(), 10);
+    let clean = (&n * &mod_inv_poly(&d, &x10).unwrap()).rem(&x10);
+    let clean_pade = clean.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(clean_pade.numerator, n);
+    assert_eq!(clean_pade.denominator, d);
+    assert_eq!(clean_pade.surplus, 7);
+    assert_eq!(clean_pade.runner_up_surplus, Some(0));
+    assert!(!clean_pade.has_tie());
+    assert!(!clean_pade.has_pole_at_origin());
+
+    let perturbed_1 = &clean + &clean.monomial(field.to_element(7), 9);
+    let pole_1 = perturbed_1.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(pole_1.pole_at_origin, Some((5, 1)));
+    assert!(pole_1.has_pole_at_origin());
+    assert!(field.is_one(&pole_1.denominator.get_constant()));
+    assert!(
+        (&pole_1.numerator - &(&perturbed_1 * &pole_1.denominator))
+            .rem(&x10)
+            .is_zero()
+    );
+
+    // 5. Pole at origin (order 2): perturb x^8 and x^9 coefficients -> valuation 2.
+    let perturbed_2 =
+        &clean + &clean.monomial(field.to_element(5), 8) + clean.monomial(field.to_element(11), 9);
+    let pole_2 = perturbed_2.rational_reconstruct_mod_pow(10).unwrap();
+    assert_eq!(pole_2.pole_at_origin, Some((3, 2)));
+    assert!(pole_2.has_pole_at_origin());
+
+    // 6. Existing mod-5 nonunit case: inadmissible b(0)==0 step ties winning surplus 1 with valuation 1.
+    let f5 = Zp64::new(5);
+    let nonunit = poly_zp64(&f5, &var, &[1, 4, 2, 1, 3, 3, 3, 1, 2, 1])
+        .rational_reconstruct_mod_pow(10)
+        .unwrap();
+    assert_eq!(nonunit.surplus, 1);
+    assert_eq!(nonunit.pole_at_origin, Some((1, 1)));
+    assert!(nonunit.has_pole_at_origin());
 }

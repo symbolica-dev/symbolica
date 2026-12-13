@@ -18,8 +18,8 @@
 //! assert_eq!(r.into_vec(), [4, 0, -1]);
 //! ```
 
-mod vandermonde;
-pub use vandermonde::VandermondeMatrix;
+pub mod vandermonde;
+pub use vandermonde::{VandermondeCheckError, VandermondeMatrix};
 
 use std::{
     fmt::Display,

@@ -169,8 +169,8 @@ pub mod prelude {
         reconstruction::RationalReconstruction,
         series::{Series, SeriesDepth},
         univariate::{
-            PadeApproximant, UnivariatePolynomial, UnivariatePolynomialRing,
-            UnivariatePolynomialSamplingPolicy,
+            CauchyApproximant, PadeApproximant, PadeInfo, UnivariatePolynomial,
+            UnivariatePolynomialRing, UnivariatePolynomialSamplingPolicy,
         },
     };
 
@@ -191,7 +191,7 @@ pub mod prelude {
 
     pub use crate::tensors::{
         CanonicalTensor,
-        matrix::{Matrix, VandermondeMatrix, Vector},
+        matrix::{Matrix, VandermondeCheckError, VandermondeMatrix, Vector},
     };
 
     pub use crate::transcendental::TranscendentalFunctions;
