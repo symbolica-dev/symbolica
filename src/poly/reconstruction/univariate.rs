@@ -16,7 +16,10 @@ use super::*;
 use crate::{
     arith,
     domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
-    poly::univariate::UnivariatePolynomial,
+    poly::{
+        interpolation::{Thiele, evaluate_dense, newton_step},
+        univariate::UnivariatePolynomial,
+    },
     tensors::matrix::Matrix,
 };
 use std::{collections::HashSet, ops::Range};
@@ -90,18 +93,13 @@ impl Context<'_> {
         let mut line = LineSamples::new(self, map);
         self.stats.univariate_interpolations += 1;
         let f = self.field.clone();
-        let mut nodes = Vec::new();
-        let mut differences = Vec::new();
         let mut seen = HashSet::new();
         let dense = UnivariatePolynomial::new(
             &f,
             None,
             Arc::new(self.template.variables()[variable].clone()),
         );
-        let mut p_prev = dense.one();
-        let mut q_prev = dense.zero();
-        let mut p = dense.zero();
-        let mut q = dense.one();
+        let mut thiele = Thiele::new(&dense);
         let mut checks = 0;
         // The slices of a polynomial output are polynomials: only the rows
         // with a constant denominator can win, and the reciprocal never.
@@ -167,7 +165,7 @@ impl Context<'_> {
                 // after its candidate has agreed `race_checks` times. The
                 // samples it therefore still reads, besides a known one, are
                 // announced.
-                let checks_missing = if nodes.is_empty() {
+                let checks_missing = if thiele.is_empty() {
                     verification_points + 1
                 } else {
                     verification_points - checks
@@ -280,31 +278,13 @@ impl Context<'_> {
             } else {
                 None
             };
-            let dv = q.evaluate(&t);
-            let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
-            // Division-free reciprocal differences (arXiv:2409.08757, Eqs. (6)-(7)).
-            // Keeping b = numerator/denominator replaces one inversion per
-            // previous node with a single final inversion. Check intermediate
-            // zero denominators exactly as in the ordinary Thiele recurrence.
-            // Skip them when the sparse race wins on this sample.
-            let mut difference = None;
-            if !agrees && sparse.is_none() {
-                let mut numerator = y;
-                let mut denominator = f.one();
-                let mut valid = true;
-                for (x, a) in nodes.iter().zip(&differences) {
-                    let den = arith!(f, &numerator - &(a * &denominator));
-                    if f.is_zero(&den) {
-                        valid = false;
-                        break;
-                    }
-                    numerator = arith!(f, &(&t - x) * &denominator);
-                    denominator = den;
-                }
-                if valid {
-                    difference = Some((numerator, inverses.push(denominator)));
-                }
-            }
+            let agrees = thiele.agrees(&t, &y);
+            // Join the final inversion with the races unless the sparse race wins.
+            let difference = if !agrees && sparse.is_none() {
+                thiele.difference(&t, y).map(|(n, d)| (n, inverses.push(d)))
+            } else {
+                None
+            };
             inverses.invert();
             if let (Some(race), Some(i)) = (&mut race, pending[0]) {
                 race.finish(t, RaceValue::Plain(y), inverses.get(i));
@@ -315,6 +295,7 @@ impl Context<'_> {
             if agrees {
                 checks += 1;
                 if checks == self.settings.verification_points {
+                    let (p, q) = thiele.into_parts();
                     return Ok(Fraction::from_num_den(
                         embed(&self.template, variable, p),
                         embed(&self.template, variable, q),
@@ -344,20 +325,8 @@ impl Context<'_> {
                 continue;
             };
             let b = f.mul(&numerator, &inverses.get(i));
-            if nodes.is_empty() {
-                p = dense.constant(b);
-            } else {
-                let factor = &dense.monomial(f.one(), 1) - &dense.constant(*nodes.last().unwrap());
-                let next_p = p.clone().mul_coeff(&b) + &factor * &p_prev;
-                let next_q = q.clone().mul_coeff(&b) + &factor * &q_prev;
-                p_prev = p;
-                q_prev = q;
-                p = next_p;
-                q = next_q;
-            }
-            nodes.push(t);
-            differences.push(b);
-            if p.degree() > self.degree_bound as usize || q.degree() > self.degree_bound as usize {
+            thiele.advance(t, b);
+            if thiele.degree() > self.degree_bound as usize {
                 // A transformed oracle can exceed the bound because a
                 // hypothesized factor is wrong; only the function's own
                 // slices show that the bound is too small.
@@ -1298,39 +1267,6 @@ impl<'a> Inverses<'a> {
 /// The degree of the dense polynomial `p` (0 for zero).
 fn degree(p: &[Element]) -> usize {
     p.len().saturating_sub(1)
-}
-
-/// The dense polynomial `p` at `x`.
-fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
-    // `(move value * x) + c` is two in-place ring calls, which is faster here
-    // than the general sum that `value * x + c` would be.
-    p.iter().rev().fold(f.zero(), |mut value, c| {
-        arith!(f, value *= x, value += c, value)
-    })
-}
-
-/// Add the sample at `node` with Newton coefficient `c` to the dense
-/// `interpolant` and `modulus`: `interpolant += c modulus`, then
-/// `modulus *= x - node`.
-fn newton_step(
-    f: &Zp64,
-    interpolant: &mut Vec<Element>,
-    modulus: &mut Vec<Element>,
-    c: &Element,
-    node: &Element,
-) {
-    if !f.is_zero(c) {
-        // The modulus is monic of a higher degree, so the sum has its degree.
-        interpolant.resize(modulus.len(), f.zero());
-        for (i, m) in interpolant.iter_mut().zip(modulus.iter()) {
-            arith!(f, *i += c * m);
-        }
-    }
-    modulus.push(f.zero());
-    for k in (0..modulus.len()).rev() {
-        let below = if k > 0 { modulus[k - 1] } else { f.zero() };
-        modulus[k] = arith!(f, &below - &(node * &modulus[k]));
-    }
 }
 
 /// The bounded extended Euclidean algorithm on the dense `modulus` and

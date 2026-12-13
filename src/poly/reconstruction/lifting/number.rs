@@ -16,11 +16,11 @@
 //!   is the same for every call; the seed plays no part.
 //! - Each output reads its value at `s_1, s_2, ...` in turn, one prime per
 //!   phase (see `run_phase`), until it has a result. A value checks the
-//!   waiting candidate, if any: the candidate is the result when it agrees.
+//!   waiting candidate, if any, until the required number of checks agrees.
 //!   Otherwise the value is combined with the earlier ones by Chinese
 //!   remaindering, and maximal quotient rational reconstruction gives the
 //!   next candidate. So every value is both a check and an image, and a
-//!   number that needs `k` primes for its reconstruction costs `k + 1`.
+//!   number that needs `k` primes for its reconstruction costs `k + 1` by default.
 //! - `None` (no value at this prime) leaves a waiting candidate undecided;
 //!   after [`MAX_CONSECUTIVE_FAILED_IMAGES`] in a row the output fails with
 //!   `PrimeLimit`. An unusable prime counts as for a function, up to
@@ -92,7 +92,7 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
     // over stop there as well, so that the oracle is called at most
     // `max_probes` times.
     let window_limit = limit.min(settings.max_probes.unwrap_or(usize::MAX));
-    let mut outputs = vec![Number::new(settings.max_probes)];
+    let mut outputs = vec![Number::new(settings)];
     let mut history = outputs[0].clone();
     // The primes at which an output met `UnusablePrime`.
     let mut unusable = 0;
@@ -266,6 +266,11 @@ struct Number {
     modulus: Integer,
     /// The candidate that the next value checks.
     candidate: Option<Rational>,
+    verification_primes: usize,
+    confirmations: usize,
+    /// Retain prime factors only for opt-in recovery.
+    crt_primes: Option<Vec<u64>>,
+    too_many_bad_primes: bool,
     consecutive_unusable: usize,
     consecutive_poles: usize,
     result: Option<Result<Rational>>,
@@ -273,9 +278,13 @@ struct Number {
 }
 
 impl Number {
-    fn new(max_probes: Option<usize>) -> Self {
+    fn new(settings: &Settings) -> Self {
         Self {
-            max_probes,
+            max_probes: settings.max_probes,
+            verification_primes: settings.verification_primes,
+            confirmations: 0,
+            crt_primes: settings.bad_prime_recovery.then(Vec::new),
+            too_many_bad_primes: false,
             residue: Integer::zero(),
             modulus: Integer::one(),
             candidate: None,
@@ -324,7 +333,10 @@ impl Number {
         let value = values.value(index, field, point, &mut Vec::new());
         // As in `Context::probe_raw`: the time limit or a stop leaves the
         // prime unread; any other answer, errors included, reads it.
-        if !matches!(value, Err(Error::TimeLimit | Error::Stopped)) {
+        if !matches!(
+            value,
+            Err(Error::TimeLimit | Error::Cancelled | Error::Stopped)
+        ) {
             let probes = self.stats.probes;
             self.stats.probes += 1;
             self.stats.note_prime(field.get_prime(), probes);
@@ -364,13 +376,41 @@ impl Number {
             if !field.is_zero(&denominator) {
                 let numerator = candidate.numerator_ref().to_finite_field(field);
                 if field.div(&numerator, &denominator) == value {
-                    self.result = Some(Ok(candidate));
+                    self.confirmations += 1;
+                    if self.confirmations < self.verification_primes {
+                        // If a later check refutes this guess, recovery must
+                        // account for all earlier values, even those that agreed.
+                        if self.crt_primes.is_some() {
+                            self.combine(field, value);
+                        }
+                        self.candidate = Some(candidate);
+                    } else if self.too_many_bad_primes {
+                        self.finish(Error::BadPrimeLimit);
+                    } else {
+                        self.result = Some(Ok(candidate));
+                    }
                     return;
                 }
             }
         }
         // Refuted, or no candidate: the value is the next image.
+        self.confirmations = 0;
+        self.too_many_bad_primes = false;
         self.stats.successful_images += 1;
+        self.combine(field, value);
+        self.candidate =
+            Rational::maximal_quotient_reconstruction(&self.residue, &self.modulus, None).ok();
+        if self.candidate.is_none()
+            && let Some(primes) = &self.crt_primes
+            && let Some((mut coefficients, too_many)) =
+                recover(std::slice::from_ref(&self.residue), &self.modulus, primes)
+        {
+            self.candidate = coefficients.pop();
+            self.too_many_bad_primes = too_many;
+        }
+    }
+
+    fn combine(&mut self, field: &Zp64, value: Element) {
         let prime = Integer::from(field.get_prime());
         let residue = Integer::from(field.from_element(&value));
         if self.modulus.is_one() {
@@ -384,8 +424,9 @@ impl Number {
             );
         }
         self.modulus *= &prime;
-        self.candidate =
-            Rational::maximal_quotient_reconstruction(&self.residue, &self.modulus, None).ok();
+        if let Some(primes) = &mut self.crt_primes {
+            primes.push(field.get_prime());
+        }
     }
 }
 

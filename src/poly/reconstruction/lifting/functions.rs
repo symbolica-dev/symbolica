@@ -127,6 +127,8 @@ const FACTOR_SEARCH_MIN_IMAGES: usize = 3;
 
 /// A candidate over Q, waiting for the verification phase of its round.
 struct Candidate {
+    confirmations: usize,
+    too_many_bad_primes: bool,
     numerator: MultivariatePolynomial<RationalField, u16>,
     denominator: MultivariatePolynomial<RationalField, u16>,
 }
@@ -550,27 +552,28 @@ impl Lifting {
             self.stats.factor_reductions += 1;
         }
         self.combine_image(&image);
-        if self.stalled && self.defer_guesses(&image) {
+        if self.stalled && !self.settings.bad_prime_recovery && self.defer_guesses(&image) {
             return Ok(());
         }
         let modulus = &self.modulus;
         let reconstruct =
             |r: &Integer| Rational::maximal_quotient_reconstruction(r, modulus, None).ok();
-        let guesses: Vec<_> = if self.settings.reuse_coefficients {
-            self.residues.iter().map(reconstruct).collect()
-        } else {
-            // Without coefficient reuse, nothing is gained from partial
-            // guesses; wait until every coefficient has one.
-            let Some(cs) = self
-                .residues
-                .iter()
-                .map(reconstruct)
-                .collect::<Option<Vec<_>>>()
-            else {
-                return Ok(());
+        let guesses: Vec<_> =
+            if self.settings.reuse_coefficients || self.settings.bad_prime_recovery {
+                self.residues.iter().map(reconstruct).collect()
+            } else {
+                // Without coefficient reuse, nothing is gained from partial
+                // guesses; wait until every coefficient has one.
+                let Some(cs) = self
+                    .residues
+                    .iter()
+                    .map(reconstruct)
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(());
+                };
+                cs.into_iter().map(Some).collect()
             };
-            cs.into_iter().map(Some).collect()
-        };
         // A size margin lets small coefficients be reused before they repeat.
         // Every image built from them is checked at fresh points, and a refuted
         // reuse falls back to ordinary reconstruction.
@@ -602,7 +605,18 @@ impl Lifting {
             && guesses.iter().any(Option::is_none)
             && self.previous_guesses == guesses;
         self.previous_guesses = guesses.clone();
-        let Some(coefficients) = guesses.into_iter().collect::<Option<Vec<_>>>() else {
+        let candidate = guesses
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .map(|cs| (cs, false))
+            .or_else(|| {
+                if self.settings.bad_prime_recovery {
+                    recover(&self.residues, &self.modulus, &self.crt_primes)
+                } else {
+                    None
+                }
+            });
+        let Some((coefficients, too_many_bad_primes)) = candidate else {
             if self.settings.reuse_coefficients
                 && self.settings.reuse_rational_factors
                 && !self.factor_search_done
@@ -627,6 +641,8 @@ impl Lifting {
             factors.restore(&mut numerator, &mut denominator);
         }
         self.candidate = Some(Candidate {
+            confirmations: 0,
+            too_many_bad_primes,
             numerator,
             denominator,
         });
@@ -705,17 +721,27 @@ impl Lifting {
         verdict
     }
 
-    /// Commit the outcome of a verification phase: an agreeing candidate is
-    /// the result, a refuted one is dropped and the lifting continues, and an
+    /// Keep an agreeing candidate until it has enough confirmations.
+    /// A refuted one is dropped and the lifting continues, and an
     /// undecided one counts towards the limit of undecided checks.
     pub(super) fn commit_check(&mut self, CheckOutcome(verdict): CheckOutcome) {
         self.consecutive_unusable = 0;
-        let candidate = self
+        let mut candidate = self
             .candidate
             .take()
             .expect("a check is committed for a candidate");
         match verdict {
             Ok(Verdict::Agrees) => {
+                self.undecided_checks = 0;
+                candidate.confirmations += 1;
+                if candidate.confirmations < self.settings.verification_primes {
+                    self.candidate = Some(candidate);
+                    return;
+                }
+                if candidate.too_many_bad_primes {
+                    self.finish(Error::BadPrimeLimit);
+                    return;
+                }
                 self.result = Some(Ok(RationalPolynomial::from_num_den(
                     candidate.numerator,
                     candidate.denominator,

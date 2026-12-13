@@ -49,7 +49,9 @@
 //! 2. If an output has a candidate after the commit, the verification phase
 //!    at `q_k`, the `k`-th verification prime: every output with a candidate
 //!    checks it there ([`Lifting::verification_phase`], then
-//!    [`Lifting::commit_check`]). The check points are keyed by the prime, so
+//!    [`Lifting::commit_check`]). With several required confirmations, an
+//!    agreeing candidate waits for the next round without a new image.
+//!    The check points are keyed by the prime, so
 //!    the outputs share them. A round without a candidate leaves `q_k`
 //!    unused. Tying `q_k` to the round rather than drawing it when needed
 //!    makes the primes and points of every output a function of the round and
@@ -126,7 +128,10 @@ use super::hints::OutputHints;
 use super::progress::{self, Report};
 use super::session::{Outcome, OutputValues, Values};
 use super::*;
-use crate::domains::{finite_field::PrimeIteratorU64, integer::IntegerRing};
+use crate::domains::{
+    finite_field::PrimeIteratorU64,
+    integer::{Integer, IntegerRing},
+};
 use functions::{History, Lifting};
 use std::collections::HashSet;
 
@@ -140,6 +145,50 @@ mod support_reuse;
 const IMAGE_PRIME_START: u64 = 1 << 61;
 /// Candidates are verified modulo primes above this bound.
 const VERIFICATION_PRIME_START: u64 = 1 << 62;
+
+/// Try a common omission for all coefficients. Reducing the CRT residues
+/// modulo M/p is equivalent to rebuilding the CRT without p. Never remove
+/// the suspected prime from the running CRT: if a check refutes this guess,
+/// the next image must be combined with the original evidence.
+///
+/// If no single omission works, a clean suffix may still give a candidate.
+/// Use it to diagnose multiple inconsistent images, but only after the same
+/// fresh checks as for any other candidate.
+fn recover(
+    residues: &[Integer],
+    modulus: &Integer,
+    primes: &[u64],
+) -> Option<(Vec<Rational>, bool)> {
+    if primes.len() < 3 {
+        return None;
+    }
+    let reconstruct = |m: &Integer| {
+        residues
+            .iter()
+            .map(|r| Rational::maximal_quotient_reconstruction(&r.quot_rem(m).1, m, None).ok())
+            .collect::<Option<Vec<_>>>()
+    };
+    for &prime in primes {
+        let reduced = modulus.quot_rem(&Integer::from(prime)).0;
+        if let Some(coefficients) = reconstruct(&reduced) {
+            return Some((coefficients, false));
+        }
+    }
+    let suffix = primes[primes.len() / 2..]
+        .iter()
+        .fold(Integer::one(), |m, &p| m * Integer::from(p));
+    let coefficients = reconstruct(&suffix)?;
+    // The gcd contains exactly the primes at which every coefficient fits.
+    let consistent = residues
+        .iter()
+        .zip(&coefficients)
+        .fold(modulus.clone(), |m, (r, c)| {
+            m.gcd(&(r * c.denominator_ref() - c.numerator_ref()))
+        });
+    let excluded = modulus.quot_rem(&consistent).0;
+    let too_many = !excluded.is_one() && !primes.iter().any(|&p| excluded == Integer::from(p));
+    Some((coefficients, too_many))
+}
 
 /// Lift the images of the outputs of the oracle `values` to functions over Q.
 /// The settings have been validated; they choose the primes, every output has
@@ -358,7 +407,7 @@ impl<'s> Rounds<'s> {
                     collect_phase(outputs, values, &create, Phase::Image, |output, raw| {
                         output.image_phase(&field, raw)
                     })?;
-                self.commit(outputs, images, Lifting::commit_image);
+                self.commit(outputs, images, Lifting::commit_image)?;
                 self.settings.leave_prime(prime);
                 match report(Some(prime), outputs, values, self.unusable) {
                     Err(Error::Interrupted) => {
@@ -397,7 +446,7 @@ impl<'s> Rounds<'s> {
                 Phase::Verification,
                 |output, raw| output.verification_phase(&field, raw),
             )?;
-            self.commit(outputs, checks, Lifting::commit_check);
+            self.commit(outputs, checks, Lifting::commit_check)?;
             self.settings.leave_prime(prime);
             match report(Some(prime), outputs, values, self.unusable) {
                 Err(Error::Interrupted) => {
@@ -423,11 +472,14 @@ impl<'s> Rounds<'s> {
         outputs: &mut [Lifting],
         steps: Vec<Option<Step<T>>>,
         commit: impl Fn(&mut Lifting, T),
-    ) {
+    ) -> Result<()> {
         let mut unusable = false;
         for (output, step) in outputs.iter_mut().zip(steps) {
             match step {
-                Some(Step::Done(outcome)) => commit(output, outcome),
+                Some(Step::Done(outcome)) => {
+                    self.settings.deadline.check()?;
+                    commit(output, outcome);
+                }
                 Some(Step::Unusable) => {
                     unusable = true;
                     output.note_unusable_prime();
@@ -436,6 +488,7 @@ impl<'s> Rounds<'s> {
             }
         }
         self.unusable += usize::from(unusable);
+        Ok(())
     }
 }
 
@@ -506,5 +559,193 @@ fn finish(
     add_announced_outputs(outputs, values, new_output);
     for output in outputs {
         output.finish(error.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domains::{finite_field::ToFiniteField, integer::Z},
+        prelude::*,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    type Function = RationalPolynomial<IntegerRing, u16>;
+
+    #[test]
+    fn confirmation_requires_distinct_primes_and_respects_the_limit() {
+        for count in [1, 2, 3] {
+            let mut r = Function::reconstructor(&Z, [symbol!("x")])
+                .verification_primes(count)
+                .max_primes(count + 1);
+            r.reconstruct(|_, x| Some(x[0])).unwrap();
+            assert_eq!(r.stats().successful_images, 1);
+            assert_eq!(
+                r.stats()
+                    .used_primes
+                    .iter()
+                    .copied()
+                    .collect::<HashSet<_>>()
+                    .len(),
+                count + 1
+            );
+            let mut number = Rational::reconstructor().verification_primes(count);
+            assert_eq!(
+                number.reconstruct(|f, _| Some(f.one())),
+                Ok(Rational::one())
+            );
+            assert_eq!(number.stats().primes, count + 1);
+        }
+        let mut r = Rational::reconstructor().verification_primes(0);
+        assert!(matches!(
+            r.reconstruct(|f, _| Some(f.one())),
+            Err(ReconstructionError::InvalidSettings(_))
+        ));
+        assert_eq!(r.stats().probes, 0);
+        let mut r = Function::reconstructor(&Z, [symbol!("x")])
+            .verification_primes(3)
+            .max_primes(3);
+        assert_eq!(
+            r.reconstruct(|_, x| Some(x[0])),
+            Err(ReconstructionError::PrimeLimit)
+        );
+    }
+
+    #[test]
+    fn a_second_check_refutes_a_coincidence_at_the_first_check_prime() {
+        let p = PrimeIteratorU64::new(IMAGE_PRIME_START).next().unwrap();
+        let q = PrimeIteratorU64::new(VERIFICATION_PRIME_START)
+            .next()
+            .unwrap();
+        let coefficient = Integer::from(p) * Integer::from(q) + Integer::from(7);
+        let vars = [symbol!("x")];
+        let oracle = |f: &Zp64, x: &[Element]| Some(f.add(&x[0], &coefficient.to_finite_field(f)));
+        let mut r = Function::reconstructor(&Z, vars).max_primes(12);
+        let wrong = r.reconstruct(oracle).unwrap();
+        assert_eq!(r.stats().used_primes, [p, q]);
+        assert_eq!(wrong, parse!("x+7").to_rational_polynomial(&Q, &Z, vars));
+        let mut r = r.verification_primes(2);
+        let correct = r.reconstruct(oracle).unwrap();
+        assert_eq!(
+            correct.numerator.replace_all(&[Integer::zero()]),
+            coefficient
+        );
+        assert!(correct.denominator.is_one());
+        assert!(r.stats().primes >= r.stats().successful_images + 4);
+    }
+
+    #[test]
+    fn one_bad_image_is_recoverable_but_two_are_reported() {
+        let primes = PrimeIteratorU64::new(IMAGE_PRIME_START)
+            .take(2)
+            .collect::<Vec<_>>();
+        let vars = [symbol!("x")];
+        for bad in [1, 2] {
+            let value = |f: &Zp64| {
+                let a = if primes[..bad].contains(&f.get_prime()) {
+                    11
+                } else {
+                    7
+                };
+                f.to_element(a)
+            };
+            let oracle = |f: &Zp64, x: &[Element]| {
+                let d = f.add(&x[0], &f.to_element(3));
+                f.try_inv(&d).map(|i| f.mul(&i, &f.add(&x[0], &value(f))))
+            };
+            let mut r = Function::reconstructor(&Z, vars)
+                .max_primes(16)
+                .verification_primes(2);
+            assert_eq!(r.reconstruct(oracle), Err(ReconstructionError::PrimeLimit));
+            let result = r.bad_prime_recovery(true).reconstruct(oracle);
+            let number = Rational::reconstructor()
+                .max_primes(16)
+                .bad_prime_recovery(true)
+                .verification_primes(2)
+                .reconstruct(|f, _| Some(value(f)));
+            if bad == 1 {
+                assert_eq!(
+                    result,
+                    Ok(parse!("(x+7)/(x+3)").to_rational_polynomial(&Q, &Z, vars))
+                );
+                assert_eq!(number, Ok(Rational::from(7)));
+            } else {
+                assert_eq!(result, Err(ReconstructionError::BadPrimeLimit));
+                assert_eq!(number, Err(ReconstructionError::BadPrimeLimit));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bad_middle_image_can_be_omitted_without_reusing_a_check_prime() {
+        let first = PrimeIteratorU64::new(IMAGE_PRIME_START)
+            .take(3)
+            .collect::<Vec<_>>();
+        let large = Integer::from(3).pow(120);
+        let mut r = Rational::reconstructor()
+            .max_primes(16)
+            .bad_prime_recovery(true)
+            .verification_primes(3);
+        let result = r.reconstruct(|f, _| {
+            let value = large.to_finite_field(f);
+            Some(if f.get_prime() == first[1] {
+                f.add(&value, &f.one())
+            } else {
+                value
+            })
+        });
+        assert_eq!(result, Ok(Rational::from(&large)));
+        assert!(r.stats().primes >= 7);
+    }
+
+    #[test]
+    fn interrupt_stops_all_lanes_and_a_fresh_call_can_run() {
+        for cores in [1, 2] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut r = Function::reconstructor(&Z, [symbol!("x")])
+                .cores(cores)
+                .interrupt_check({
+                    let calls = calls.clone();
+                    move || calls.load(Relaxed) >= 2
+                });
+            let result = r.reconstruct_multiple(|f, x| {
+                calls.fetch_add(1, Relaxed);
+                Some(vec![Some(x[0]), Some(f.one())])
+            });
+            assert_eq!(result, Err(ReconstructionError::Interrupted));
+            let result = r.interrupt_check(|| false).reconstruct(|_, x| Some(x[0]));
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn interrupted_probes_can_all_be_replayed() {
+        let vars = symbol!("x", "y");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let samples = Mutex::new(Vec::new());
+        let mut r = Function::reconstructor(&Z, vars).interrupt_check({
+            let calls = calls.clone();
+            move || calls.load(Relaxed) >= 5
+        });
+        let value = |f: &Zp64, x: &[Element]| f.add(&x[0], &x[1]);
+        let result = r.reconstruct(|f, x| {
+            let y = value(f, x);
+            samples.lock().unwrap().push(ReplaySample::value(
+                f.get_prime(),
+                x.iter().map(|v| f.from_element(v)).collect::<Vec<_>>(),
+                Some(f.from_element(&y)),
+            ));
+            calls.fetch_add(1, Relaxed);
+            Some(y)
+        });
+        assert_eq!(result, Err(ReconstructionError::Interrupted));
+        assert_eq!(calls.load(Relaxed), 5);
+        assert_eq!(r.stats().probes, 5);
+        let mut resumed = Function::reconstructor(&Z, vars).replay(samples.into_inner().unwrap());
+        let result = resumed.reconstruct(|f, x| Some(value(f, x))).unwrap();
+        assert_eq!(result, parse!("x+y").to_rational_polynomial(&Q, &Z, vars));
+        assert_eq!(resumed.stats().replayed_probes, 5);
+        assert_eq!(resumed.stats().unused_replay_samples, 0);
     }
 }

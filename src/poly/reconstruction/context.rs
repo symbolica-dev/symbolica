@@ -701,7 +701,7 @@ impl Context<'_> {
         // lower output on another lane stops this output before the oracle
         // is called for it, so the point was not consumed; any other answer,
         // errors included, consumed it.
-        let consumed = !matches!(v, Err(Error::TimeLimit | Error::Stopped));
+        let consumed = !matches!(v, Err(Error::TimeLimit | Error::Cancelled | Error::Stopped));
         if consumed {
             self.stats.probes = self.stats.probes.saturating_add(1);
         }
