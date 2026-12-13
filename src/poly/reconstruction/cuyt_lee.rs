@@ -764,7 +764,7 @@ fn zippel(
         } else {
             Vec::new()
         };
-        let mut active_nodes = Vec::new();
+        let mut active_nodes: Vec<Element>;
         let mut system = None;
         for j in 0..=max_width {
             if announcing && j > 0 {
@@ -812,9 +812,7 @@ fn zippel(
             let cs = if j == 0 {
                 p.coefficients.clone()
             } else {
-                // Active indices only disappear. Until one does, every
-                // step uses the same Vandermonde system.
-                if active_nodes.len() != active.len() {
+                if system.is_none() {
                     active_nodes = active.iter().map(|i| nodes[*i]).collect();
                     system =
                         Some(VandermondeMatrix::new(f, &active_nodes).map_err(|_| Error::Unlucky)?);
@@ -854,6 +852,7 @@ fn zippel(
             };
             let inverse_differences: Vec<_> =
                 xs[..j].iter().map(|t| f.inv(&f.sub(&x, t))).collect();
+            let mut finished = 0;
             for (index, c) in active.iter().copied().zip(cs) {
                 let c = if lower[index] == 0 {
                     c
@@ -916,11 +915,27 @@ fn zippel(
                         }
                     }
                 }
+                finished += usize::from(solved[index].is_some());
             }
-            active.retain(|i| solved[*i].is_none());
-            if active.is_empty() {
+            if finished == 0 {
+                continue;
+            }
+            if finished == active.len() {
                 break;
             }
+            // A geometric system can itself be rebuilt in linear time.
+            // Limit incremental updates to a few deletions per step.
+            if finished > 4 {
+                system = None;
+            } else if let Some(system) = &mut system {
+                // Delete backwards so earlier positions remain valid.
+                for (position, &index) in active.iter().enumerate().rev() {
+                    if solved[index].is_some() {
+                        system.remove(position).unwrap();
+                    }
+                }
+            }
+            active.retain(|i| solved[*i].is_none());
         }
         // Prefixes and the powers within each prefix are in lexicographic order.
         p = template.zero();
@@ -937,6 +952,35 @@ fn zippel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zippel_removes_finished_coefficients_in_node_order() {
+        let f = Zp64::new(101);
+        let vars = crate::symbol!("x", "y", "z")
+            .into_var_map()
+            .unwrap()
+            .unwrap();
+        let mut p = Polynomial::new(&f, None, vars);
+        // In the last variable the degree bounds make the two ends of
+        // the active set finish together, before the middle coefficients.
+        for i in 0..=8 {
+            p.append_monomial_back(f.to_element(u64::from(i) + 1), &[0, i, (8 - i).min(5)]);
+        }
+        let anchors = [1, 2, 3].map(|x| f.to_element(x));
+        let result = zippel(
+            &p,
+            &anchors,
+            8,
+            &[4, 8, 5],
+            0,
+            false,
+            None,
+            &mut 0,
+            |point, _| Ok(p.replace_all(point)),
+        )
+        .unwrap();
+        assert_eq!(result, p);
+    }
 
     #[test]
     fn incremental_projections_match_direct_substitution() {
