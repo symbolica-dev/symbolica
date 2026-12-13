@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 
 use super::{Matrix, MatrixError};
-use crate::{arith, domains::Field, kernels::DensePolynomialMulRequest};
+use crate::{
+    arith, domains::Field, interpolation::multiply_linear, kernels::DensePolynomialMulRequest,
+};
 
 /// A Vandermonde matrix `V[i,j] = nodes[i]^j` with zero-based indices.
 ///
@@ -664,18 +666,6 @@ impl<'a, F: Field> VandermondeMatrix<'a, F> {
         }
         Some(transform)
     }
-}
-
-// Multiply a monic polynomial by T - x, in place.
-fn multiply_linear<F: Field>(f: &F, master: &mut Vec<F::Element>, x: &F::Element) {
-    let neg = f.neg(x);
-    for j in (1..master.len()).rev() {
-        let (lower, upper) = master.split_at_mut(j);
-        f.mul_assign(&mut upper[0], &neg);
-        f.add_assign(&mut upper[0], &lower[j - 1]);
-    }
-    f.mul_assign(&mut master[0], &neg);
-    master.push(f.one());
 }
 
 /// Compute M(T) = product_i (T - x_i) and M'(x_i), optionally scaled by x_i.
