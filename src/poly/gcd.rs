@@ -3378,11 +3378,27 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
         let gamma = a
             .lcoeff_last_varorder(vars)
             .univariate_gcd(&b.lcoeff_last_varorder(vars));
-        let expected_evaluations = (tight_bounds[lastvar].to_u32() as usize)
-            .saturating_add(gamma.ldegree_max().to_u32() as usize)
-            .saturating_add(1);
+        // Write A = G U, B = G V, with leading coefficients taken over
+        // F[x_last]. The images reconstruct G * gamma / lc(G). The extra
+        // factor divides both lc(U) and lc(V), so its degree in x_last
+        // cannot exceed either cofactor's degree. Thus the scaled GCD
+        // still has degree at most min(deg A, deg B) in this variable.
+        let gamma_degree = gamma.ldegree_max().to_u32() as usize;
+        let limit = if gamma_degree == 0 {
+            // No scaling degree to add, so skip the two input scans.
+            usize::MAX
+        } else {
+            min(a.degree(lastvar), b.degree(lastvar)).to_u32() as usize
+        };
+        let sample_count = |bound: E| {
+            (bound.to_u32() as usize)
+                .saturating_add(gamma_degree)
+                .min(limit)
+                .saturating_add(1)
+        };
+        let mut samples = sample_count(tight_bounds[lastvar]);
         let mut evaluation_context =
-            RepeatedLastVariableEvaluationContext::new(a, b, lastvar, expected_evaluations);
+            RepeatedLastVariableEvaluationContext::new(a, b, lastvar, samples);
 
         let mut rng = rand::rng();
 
@@ -3397,10 +3413,8 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
                     lastvar, tight_bounds[lastvar], bounds[lastvar]
                 );
                 tight_bounds[lastvar] = bounds[lastvar];
-                let relaxed_evaluations = (tight_bounds[lastvar].to_u32() as usize)
-                    .saturating_add(gamma.ldegree_max().to_u32() as usize)
-                    .saturating_add(1);
-                if relaxed_evaluations > 1 {
+                samples = sample_count(tight_bounds[lastvar]);
+                if samples > 1 {
                     evaluation_context.enable_reuse();
                 }
             }
@@ -3494,22 +3508,11 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
 
             let mut lc = gv.lcoeff_varorder(vars);
 
-            let mut gseq = vec![gv.clone().mul_coeff(gamma.ring().div(&gamma_value, &lc))];
+            let mut gseq = vec![gv.mul_coeff(gamma.ring().div(&gamma_value, &lc))];
             let mut vseq = vec![v];
 
-            // sparse reconstruction
-            debug!(
-                "Sparse reconstruction to bound {} + {}",
-                tight_bounds[lastvar],
-                gamma.ldegree_max()
-            );
-            'newnum: loop {
-                if gseq.len()
-                    == (tight_bounds[lastvar].to_u32() + gamma.ldegree_max().to_u32() + 1) as usize
-                {
-                    break;
-                }
-
+            debug!("Sparse reconstruction from {samples} samples");
+            'newnum: while gseq.len() < samples {
                 let (v, gamma_value) = loop {
                     let v = a.ring().sample_uniform_nonzero(&mut rng);
                     let gamma_value = gamma.evaluate_univariate_horner(lastvar, &v);
@@ -3588,7 +3591,7 @@ impl<F: Field + PolynomialGCD<E> + UniformlySampleableRing, E: PositiveExponent>
 
                 lc = gv.lcoeff_varorder(vars);
 
-                gseq.push(gv.clone().mul_coeff(gamma.ring().div(&gamma_value, &lc)));
+                gseq.push(gv.mul_coeff(gamma.ring().div(&gamma_value, &lc)));
                 vseq.push(v);
             }
 
@@ -9862,6 +9865,51 @@ mod tests {
     use crate::domains::finite_field::{Z2, Zp};
     use crate::parse;
     use crate::poly::PolyVariable;
+
+    #[test]
+    fn modular_gcd_handles_shared_and_extraneous_leading_coefficients() {
+        let f = Zp::new(2_147_483_659);
+        let vars = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let common = parse!("(y^16+1)*x^2 + (y+1)*x + 1").to_polynomial::<_, u32>(&f, vars.clone());
+        let linear = parse!("x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let extraneous = parse!("(y^16+1)*x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let monic = parse!("x^2+(y^16+1)*x+1").to_polynomial::<_, u32>(&f, vars);
+        for (g, left) in [(common, linear), (monic, extraneous)] {
+            let a = &g * &left;
+            let b = &g * &left.add_constant(f.one());
+            let got = MultivariatePolynomial::gcd_shape_modular(
+                &a,
+                &b,
+                &[0, 1],
+                &mut [2, 16],
+                &mut [2, 16],
+            )
+            .unwrap();
+            assert_eq!(got.make_monic(), g.make_monic());
+        }
+    }
+
+    #[test]
+    fn scaled_gcd_fits_in_a_field_too_small_for_the_sum_of_degrees() {
+        // The leading coefficient y^16 belongs to the GCD. Adding its
+        // degree again would require 33 distinct nonzero points in F_31.
+        let f = Zp::new(31);
+        let vars = std::sync::Arc::new(vec![
+            PolyVariable::Symbol(crate::symbol!("x")),
+            PolyVariable::Symbol(crate::symbol!("y")),
+        ]);
+        let g = parse!("x^2*y^16+x+1").to_polynomial::<_, u32>(&f, vars.clone());
+        let x = parse!("x").to_polynomial::<_, u32>(&f, vars);
+        let a = &g * &x;
+        let b = &g * &x.add_constant(f.one());
+        let got =
+            MultivariatePolynomial::gcd_shape_modular(&a, &b, &[0, 1], &mut [2, 16], &mut [2, 16])
+                .unwrap();
+        assert_eq!(got.make_monic(), g.make_monic());
+    }
 
     #[test]
     fn univariate_content_with_scalar_leading_coefficient() {
