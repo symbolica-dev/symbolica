@@ -847,7 +847,8 @@ fn zippel(
                 system
                     .as_ref()
                     .unwrap()
-                    .solve_shifted_transposed(&rhs)
+                    .transpose()
+                    .solve_shifted(&rhs)
                     .unwrap()
             };
             let inverse_differences: Vec<_> =

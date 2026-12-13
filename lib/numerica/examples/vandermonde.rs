@@ -82,32 +82,30 @@ fn main() {
             .unwrap()
             .into_transposed();
         println!("{n} nodes, {width} columns, geometric={geometric}");
-        if !geometric {
-            compare(
-                "ordinary",
-                || columns.iter().map(|c| v.solve(c).unwrap()).collect(),
-                || v.solve_many(&rhs).unwrap(),
-            );
-            compare(
-                "transposed",
-                || {
-                    columns
-                        .iter()
-                        .map(|c| v.solve_transposed(c).unwrap())
-                        .collect()
-                },
-                || v.solve_transposed_many(&rhs).unwrap(),
-            );
-        }
+        compare(
+            "ordinary",
+            || columns.iter().map(|c| v.solve(c).unwrap()).collect(),
+            || v.solve_many(&rhs).unwrap(),
+        );
+        compare(
+            "transposed",
+            || {
+                columns
+                    .iter()
+                    .map(|c| v.transpose().solve(c).unwrap())
+                    .collect()
+            },
+            || v.transpose().solve_many(&rhs).unwrap(),
+        );
         compare(
             "shifted",
             || {
                 columns
                     .iter()
-                    .map(|c| v.solve_shifted_transposed(c).unwrap())
+                    .map(|c| v.transpose().solve_shifted(c).unwrap())
                     .collect()
             },
-            || v.solve_shifted_transposed_many(&rhs).unwrap(),
+            || v.transpose().solve_shifted_many(&rhs).unwrap(),
         );
     }
 }

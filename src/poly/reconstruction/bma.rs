@@ -442,7 +442,7 @@ fn recover(
         return Recovery::Refuted;
     }
     let Ok(coefficients) =
-        VandermondeMatrix::new(f, &roots).and_then(|v| v.solve_transposed(&samples[..terms]))
+        VandermondeMatrix::new(f, &roots).and_then(|v| v.transpose().solve(&samples[..terms]))
     else {
         return Recovery::Refuted;
     };

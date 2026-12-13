@@ -1437,11 +1437,16 @@ impl PolynomialKernels<FiniteFieldElement<u64>> for Zp64 {
         if columns == 1 {
             return nodes >= 384;
         }
-        // Against a batch, wait until the longer of the two convolutions
-        // (lengths n and 2n-1) can use packed multiplication.
+        // Two columns benefit as soon as the longer product can use GMP.
+        // Wider batches amortize the direct divisions better, so wait
+        // until both products (n by n and n by 2n-1) can use it.
+        let other_len = if columns == 2 {
+            nodes.saturating_mul(2).saturating_sub(1)
+        } else {
+            nodes
+        };
         cfg!(feature = "integer-gmp")
-            && nodes.saturating_mul(nodes.saturating_mul(2).saturating_sub(1))
-                >= ZP64_PACKED_PRODUCT_THRESHOLD
+            && nodes.saturating_mul(other_len) >= ZP64_PACKED_PRODUCT_THRESHOLD
     }
 
     #[inline]

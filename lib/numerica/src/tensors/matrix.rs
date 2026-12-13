@@ -19,7 +19,7 @@
 //! ```
 
 mod vandermonde;
-pub use vandermonde::{VandermondeCheckError, VandermondeMatrix};
+pub use vandermonde::{TransposedVandermondeMatrix, VandermondeCheckError, VandermondeMatrix};
 
 use std::{
     fmt::Display,

@@ -558,7 +558,7 @@ fn lift_rows(
             rhs[(i as u32, columns[&m.exponents[variable]])] = *m.coefficient;
         }
     }
-    let coefficients = system.solve_shifted_transposed_many(&rhs).unwrap();
+    let coefficients = system.transpose().solve_shifted_many(&rhs).unwrap();
     // All previous variables precede this one in lexicographic order.
     // Visiting their terms first lets us append the new powers in order.
     for (m, row) in old.into_iter().zip(coefficients.row_iter()) {

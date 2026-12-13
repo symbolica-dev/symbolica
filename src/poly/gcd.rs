@@ -2310,7 +2310,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         for (((shape_part, ex), sample_powers), rhs) in
             shape.iter().zip(&row_sample_values).zip(&samples)
         {
-            let coeffs = self.solve_shifted_transposed_vandermonde(sample_powers, rhs);
+            let coeffs = self.solve_shifted_power_sums(sample_powers, rhs);
 
             for (coeff, term) in coeffs.into_iter().zip(shape_part) {
                 let start = exponents.len();
@@ -7655,7 +7655,8 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 .collect::<Vec<_>>();
             let mut sol = VandermondeMatrix::new(p, &sample_generators)
                 .ok()?
-                .solve_transposed(&row[..t])
+                .transpose()
+                .solve(&row[..t])
                 .ok()?;
             for (coeff, e) in sol.iter_mut().zip(&monomials) {
                 let initial_power = p.pow(&sample_points[0], *e);
@@ -7779,7 +7780,8 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E> {
                 .collect::<Vec<_>>();
             let mut sol = VandermondeMatrix::new(p, &sample_generators)
                 .ok()?
-                .solve_transposed(&row[..t])
+                .transpose()
+                .solve(&row[..t])
                 .ok()?;
             for (coeff, e) in sol.iter_mut().zip(&monomials) {
                 let initial_power = p.pow(&sample_points[0], *e);

@@ -5,7 +5,7 @@ use crate::{arith, domains::Field, tensors::matrix::VandermondeMatrix};
 impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
     /// Solve `rhs[k] = sum_i c_i * x[i]^(k+1)` for distinct nonzero nodes.
     /// For several right-hand sides, reuse a [`VandermondeMatrix`] instead.
-    pub(super) fn solve_shifted_transposed_vandermonde(
+    pub(super) fn solve_shifted_power_sums(
         &self,
         x: &[F::Element],
         rhs: &[F::Element],
@@ -15,7 +15,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
             0 => Vec::new(),
             1 => vec![self.ring().div(&rhs[0], &x[0])],
             _ => VandermondeMatrix::new(self.ring(), x)
-                .and_then(|v| v.solve_shifted_transposed(rhs))
+                .and_then(|v| v.transpose().solve_shifted(rhs))
                 .expect("distinct nonzero interpolation nodes"),
         }
     }

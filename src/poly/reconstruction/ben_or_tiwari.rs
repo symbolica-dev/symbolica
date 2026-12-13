@@ -417,7 +417,7 @@ pub(super) fn recover(
     let found = exponents(f, &lambda, &ratio.ratio, bound)?;
     let roots: Vec<_> = found.iter().map(|(_, r)| *r).collect();
     // `s_j = sum_i w_i r_i^(j+1)` with `w_i = c_e x0^e / r_i`.
-    let weights = template.solve_shifted_transposed_vandermonde(&roots, &bm.samples[..terms]);
+    let weights = template.solve_shifted_power_sums(&roots, &bm.samples[..terms]);
     let mut current: Vec<_> = weights
         .iter()
         .zip(&roots)

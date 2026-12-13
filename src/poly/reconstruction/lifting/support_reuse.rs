@@ -209,9 +209,7 @@ fn reconstruct_components(
                 &correction.replace_all(&direction),
             ));
         }
-        let coefficients = ctx
-            .template
-            .solve_shifted_transposed_vandermonde(&nodes, &values);
+        let coefficients = ctx.template.solve_shifted_power_sums(&nodes, &values);
         for (ex, c) in exponents.iter().zip(coefficients) {
             projections.add_term(*side, *degree, ex, c);
             known[*side].append_monomial(c, ex);

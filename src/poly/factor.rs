@@ -7680,10 +7680,8 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
 
             let mut sparse_delta = skeleton.zero();
             for ((_, exponents, sample_generators), rhs) in groups.iter().zip(&rhs) {
-                let coefficients = error.solve_shifted_transposed_vandermonde(
-                    sample_generators,
-                    &rhs[..exponents.len()],
-                );
+                let coefficients =
+                    error.solve_shifted_power_sums(sample_generators, &rhs[..exponents.len()]);
                 for (coefficient, exponent) in coefficients.into_iter().zip(exponents) {
                     if !error.ring().is_zero(&coefficient) {
                         sparse_delta.append_monomial(coefficient, exponent);
@@ -7847,7 +7845,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
                 for (group_index, (_, exponents, sample_generators)) in
                     factor_groups.iter().enumerate()
                 {
-                    let coefficients = error.solve_shifted_transposed_vandermonde(
+                    let coefficients = error.solve_shifted_power_sums(
                         sample_generators,
                         &rhs[factor_index][group_index][..exponents.len()],
                     );
@@ -8367,7 +8365,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
                 for (group_index, (degree, exponents, generators)) in
                     groups[factor_index].iter().enumerate()
                 {
-                    let coefficients = self.solve_shifted_transposed_vandermonde(
+                    let coefficients = self.solve_shifted_power_sums(
                         generators,
                         &rhs[factor_index][group_index][..exponents.len()],
                     );
