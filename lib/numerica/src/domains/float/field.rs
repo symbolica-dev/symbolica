@@ -10,7 +10,9 @@ use crate::{
     printer::{self, PrintMode},
 };
 
-use super::{Complex, DoubleFloat, ErrorPropagatingFloat, F64, Float, Numeric, RealBall, Scalar};
+use super::{
+    Complex, DoubleFloat, ErrorPropagatingFloat, F64, Float, Float256, Numeric, RealBall, Scalar,
+};
 use crate::domains::{
     EuclideanDomain, Field, InternalOrdering, Ring, RingPrinter, SampleableRing, SelfRing,
 };
@@ -71,7 +73,19 @@ impl Default for FloatField<DoubleFloat> {
     }
 }
 
+impl Default for FloatField<Float256> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for FloatField<Complex<F64>> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Default for FloatField<Complex<Float256>> {
     fn default() -> Self {
         Self::new()
     }
@@ -91,10 +105,26 @@ impl FloatField<DoubleFloat> {
     }
 }
 
+impl FloatField<Float256> {
+    pub const fn new() -> Self {
+        FloatField {
+            rep: Float256::ZERO,
+        }
+    }
+}
+
 impl FloatField<Complex<F64>> {
     pub const fn new() -> Self {
         FloatField {
             rep: Complex::new(F64(0.), F64(0.)),
+        }
+    }
+}
+
+impl FloatField<Complex<Float256>> {
+    pub const fn new() -> Self {
+        FloatField {
+            rep: Complex::new(Float256::ZERO, Float256::ZERO),
         }
     }
 }
@@ -361,7 +391,7 @@ macro_rules! impl_real_embedding_for_float {
     };
 }
 
-impl_real_embedding_for_float!(F64, DoubleFloat, Float);
+impl_real_embedding_for_float!(F64, DoubleFloat, Float256, Float);
 
 macro_rules! impl_real_embedding_for_complex_float {
     ($($t:ty),* $(,)?) => {
@@ -401,7 +431,7 @@ macro_rules! impl_real_embedding_for_complex_float {
     };
 }
 
-impl_real_embedding_for_complex_float!(F64, DoubleFloat, Float);
+impl_real_embedding_for_complex_float!(F64, DoubleFloat, Float256, Float);
 
 fn try_cmp_real_balls(
     a: &RealBall,
@@ -549,6 +579,28 @@ impl SelfRing for DoubleFloat {
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
         Float::from(*self).format(opts, state, f)
+    }
+}
+
+impl SelfRing for Float256 {
+    #[inline(always)]
+    fn is_zero(&self) -> bool {
+        Scalar::is_zero(self)
+    }
+
+    #[inline(always)]
+    fn is_one(&self) -> bool {
+        Scalar::is_one(self)
+    }
+
+    #[inline(always)]
+    fn format<W: std::fmt::Write>(
+        &self,
+        opts: &printer::PrintOptions,
+        state: printer::PrintState,
+        f: &mut W,
+    ) -> Result<bool, fmt::Error> {
+        self.to_float().format(opts, state, f)
     }
 }
 
