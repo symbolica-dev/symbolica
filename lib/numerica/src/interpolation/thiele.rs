@@ -1,6 +1,6 @@
 //! Streaming rational interpolation by Thiele's continued fraction.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use super::evaluate;
 use crate::domains::Field;
@@ -51,12 +51,14 @@ pub enum ThieleStatus {
 #[derive(Clone, Debug)]
 pub struct ThieleInterpolator<F: Field> {
     field: F,
-    samples: HashMap<F::Element, F::Element>,
+    // None for nodes where the recurrence already guarantees P(x) = y Q(x).
+    samples: HashMap<F::Element, Option<F::Element>>,
     last: Option<F::Element>,
     previous: Convergent<F::Element>,
     current: Convergent<F::Element>,
     required: usize,
     checks: usize,
+    finite: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +93,7 @@ impl<F: Field> ThieleInterpolator<F> {
             },
             required: points,
             checks: 0,
+            finite: field.size().is_some(),
         }
     }
 
@@ -155,6 +158,14 @@ impl<F: Field> ThieleInterpolator<F> {
         self.checks = 0;
     }
 
+    // Interleaving independent Horner evaluations helps for machine-word
+    // finite fields. Avoid speculative arithmetic on large or heap-backed values.
+    fn can_interleave(&self) -> bool {
+        self.finite
+            && size_of::<F::Element>() <= size_of::<u64>()
+            && !std::mem::needs_drop::<F::Element>()
+    }
+
     /// Incorporate a sample or check it against the current candidate.
     ///
     /// A repeated node returns [`ThieleStatus::Unlucky`] without changing state.
@@ -165,16 +176,27 @@ impl<F: Field> ThieleInterpolator<F> {
     ///
     /// Further samples after `Done` can still invalidate the result.
     pub fn push(&mut self, x: F::Element, y: F::Element) -> ThieleStatus {
-        if self.samples.contains_key(&x) {
+        let interleave = self.can_interleave();
+        let Entry::Vacant(slot) = self.samples.entry(x) else {
             return ThieleStatus::Unlucky;
-        }
+        };
+        let x = slot.key();
         let f = &self.field;
         if let Some(last) = &self.last {
-            let q = evaluate(f, &self.current.q, &x);
-            let mut a = evaluate(f, &self.current.p, &x);
+            let Convergent { p, q } = &self.current;
+            // During verification the previous convergent is unlikely to be
+            // needed. Short polynomials also cost less to evaluate separately.
+            let (mut a, q, previous) =
+                if interleave && self.checks == 0 && p.len().min(q.len()) >= 7 {
+                    let [p, q, r, s] =
+                        horner(f, [p, q, &self.previous.p, &self.previous.q], [x; 4]);
+                    (p, q, Some((r, s)))
+                } else {
+                    (evaluate(f, p, x), evaluate(f, q, x), None)
+                };
             f.sub_mul_assign(&mut a, &y, &q);
             if f.is_zero(&a) && !f.is_zero(&q) {
-                self.samples.insert(x, y);
+                slot.insert(Some(y));
                 if self.checks == self.required {
                     return ThieleStatus::Done;
                 }
@@ -191,13 +213,19 @@ impl<F: Field> ThieleInterpolator<F> {
             // at x using A=P(x)-y Q(x), B=(x-last)(y S(x)-R(x)).
             // This is Thiele's next partial quotient B/A. Keep both
             // factors over finite fields to avoid any inversion.
-            let mut b = f.mul(&y, &evaluate(f, &self.previous.q, &x));
-            f.sub_assign(&mut b, &evaluate(f, &self.previous.p, &x));
-            f.mul_assign(&mut b, &f.sub(&x, last));
+            let (r, s) = previous.unwrap_or_else(|| {
+                (
+                    evaluate(f, &self.previous.p, x),
+                    evaluate(f, &self.previous.q, x),
+                )
+            });
+            let mut b = f.mul(&y, &s);
+            f.sub_assign(&mut b, &r);
+            f.mul_assign(&mut b, &f.sub(x, last));
             if f.is_zero(&a) || f.is_zero(&b) {
                 return ThieleStatus::Unlucky;
             }
-            if f.size().is_none() {
+            if !self.finite {
                 // Avoid accumulating large common factors over the rationals.
                 let Some(inv) = f.try_inv(&a) else {
                     return ThieleStatus::Unlucky;
@@ -212,22 +240,43 @@ impl<F: Field> ThieleInterpolator<F> {
             self.current.p.push(y.clone());
         }
         self.last = Some(x.clone());
-        self.samples.insert(x, y);
+        // At this node the next update multiplies D by X - last, and
+        // thereafter both convergents satisfy P(x) = y Q(x). Only Q(x) = 0
+        // can invalidate the sample in exact arithmetic. Retain y for all
+        // infinite fields, which include floating-point implementations.
+        slot.insert((!self.finite).then_some(y));
         ThieleStatus::NeedMore
     }
 
-    fn verify(&mut self) -> ThieleStatus {
+    fn matches_samples(&self) -> bool {
         let f = &self.field;
-        let Convergent { p, q } = &mut self.current;
-        // An update can introduce 0/0 at an older node, or invalidate a
-        // sample which only verified an earlier candidate. Check both.
-        for (x, y) in &self.samples {
-            let d = evaluate(f, q, x);
-            if f.is_zero(&d) || f.mul(y, &d) != evaluate(f, p, x) {
-                self.checks = 0;
-                return ThieleStatus::Unlucky;
+        let Convergent { p, q } = &self.current;
+        let valid = |x: &F::Element, y: &Option<F::Element>, d: &F::Element| {
+            !f.is_zero(d) && y.as_ref().is_none_or(|y| f.mul(y, d) == evaluate(f, p, x))
+        };
+        let mut samples = self.samples.iter();
+        if self.can_interleave() {
+            const WIDTH: usize = 8;
+            while samples.len() >= WIDTH {
+                let group = std::array::from_fn(|_| samples.next().unwrap());
+                let denominators = horner(f, [q.as_slice(); WIDTH], group.map(|(x, _)| x));
+                for ((x, y), d) in group.into_iter().zip(&denominators) {
+                    if !valid(x, y, d) {
+                        return false;
+                    }
+                }
             }
         }
+        samples.all(|(x, y)| valid(x, y, &evaluate(f, q, x)))
+    }
+
+    fn verify(&mut self) -> ThieleStatus {
+        if !self.matches_samples() {
+            self.checks = 0;
+            return ThieleStatus::Unlucky;
+        }
+        let f = &self.field;
+        let Convergent { p, q } = &mut self.current;
         // The determinant of adjacent convergents only gains factors
         // X - last (and nonzero scalars). Any common factor of p and q
         // would therefore vanish at a checked node. No gcd is needed.
@@ -237,6 +286,30 @@ impl<F: Field> ThieleInterpolator<F> {
         }
         ThieleStatus::Done
     }
+}
+
+// Interleave N independent Horner chains. Evaluate any unequal high-degree
+// tails separately so the main loop needs no padding or degree tests.
+#[inline]
+fn horner<F: Field, const N: usize>(
+    f: &F,
+    polys: [&[F::Element]; N],
+    xs: [&F::Element; N],
+) -> [F::Element; N] {
+    let common = polys
+        .iter()
+        .map(|p| p.len())
+        .min()
+        .unwrap()
+        .saturating_sub(1);
+    let mut values = std::array::from_fn(|i| evaluate(f, &polys[i][common..], xs[i]));
+    for j in (0..common).rev() {
+        for i in 0..N {
+            f.mul_assign(&mut values[i], xs[i]);
+            f.add_assign(&mut values[i], &polys[i][j]);
+        }
+    }
+    values
 }
 
 // Replace previous by a (X - last) previous + b current, in place.
@@ -366,6 +439,39 @@ mod tests {
         }
         assert_eq!(t.push(4.into(), 4.into()), Unlucky);
         assert!(t.into_result().is_none());
+    }
+
+    #[test]
+    fn batched_verification_checks_poles_and_earlier_agreements() {
+        let f = Zp64::new(101);
+        // Exactly eight samples, so both failures must be caught inside
+        // a full batch, regardless of the hash table's iteration order.
+        for ys in [
+            [0, 1, 1, 1, 1, 1, 1, 1], // x/x is undefined at the first node
+            [0, 0, 2, 3, 4, 5, 6, 7], // x violates the check at the second
+        ] {
+            let mut t = ThieleInterpolator::with_verification_points(&f, 5);
+            for (i, y) in ys.into_iter().enumerate() {
+                let status = t.push(f.to_element(i as u64), f.to_element(y));
+                assert_eq!(status, if i == 7 { Unlucky } else { NeedMore });
+            }
+            assert_eq!(t.samples_needed(), 5);
+            assert!(t.result().is_none());
+        }
+    }
+
+    #[test]
+    fn interleaved_horner_matches_scalar_at_unequal_degrees() {
+        let f = Zp64::new(101);
+        let coeffs: Vec<_> = (1..=23).map(|i| f.to_element(i)).collect();
+        let xs = [0, 1, 2, 100].map(|x| f.to_element(x));
+        for lengths in [[0, 1, 5, 12], [9, 8, 7, 8], [17, 23, 21, 21]] {
+            let polys = lengths.map(|n| &coeffs[..n]);
+            let actual = super::horner(&f, polys, xs.each_ref());
+            for i in 0..4 {
+                assert_eq!(actual[i], super::evaluate(&f, polys[i], &xs[i]));
+            }
+        }
     }
 
     #[test]
