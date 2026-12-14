@@ -118,14 +118,34 @@ fn script_columns(columns: Option<Vec<ScriptColumn>>) -> PyResult<Vec<ScriptPair
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(frozen, from_py_object, name = "Print", module = "symbolica.core")]
 #[derive(Clone)]
-pub struct PythonPrint(pub(super) Arc<PrintFragment>);
+pub struct PythonPrint(Arc<PrintFragment>);
+
+impl From<PythonPrint> for PrintOutput {
+    fn from(value: PythonPrint) -> Self {
+        Self::Shared(value.into_shared())
+    }
+}
 
 impl PythonPrint {
     fn new(fragment: PrintFragment) -> Self {
         Self(Arc::new(fragment))
     }
 
-    pub(super) fn into_fragment(self) -> PrintFragment {
+    /// Borrow the Rust layout of a Python `Print` object.
+    pub fn fragment(&self) -> &PrintFragment {
+        &self.0
+    }
+
+    /// Keep the layout without copying its tree or retaining a Python object.
+    /// A [`SymbolBuilder::with_print_output`] callback can also return a
+    /// cloned `PythonPrint` directly.
+    pub fn into_shared(self) -> Arc<PrintFragment> {
+        self.0
+    }
+
+    /// Take the layout for [`SymbolBuilder::with_display`], cloning the tree
+    /// only if another owner still holds it.
+    pub fn into_fragment(self) -> PrintFragment {
         Arc::unwrap_or_clone(self.0)
     }
 

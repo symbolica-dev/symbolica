@@ -1103,7 +1103,8 @@ impl SymbolBuilder {
 
     /// Return a template whose arguments are rendered by the enclosing printer.
     /// Return `None` for native notation. For a fixed template that can also be
-    /// installed after parsing, use [`Symbol::register_display`].
+    /// installed after parsing, use [`Symbol::register_display`]. For cached
+    /// templates, use [`Self::with_print_output`].
     pub fn with_structured_print_function(
         self,
         callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintFragment>
@@ -1111,17 +1112,29 @@ impl SymbolBuilder {
         + Sync
         + 'static,
     ) -> Self {
-        self.with_print_output(move |a, o, s| callback(a, o, s).map(Into::into))
+        self.with_print_output(callback)
     }
 
-    pub(crate) fn with_print_output(
+    /// Choose a layout at print time, or return `None` for native notation.
+    /// Return a [`PrintFragment`], `&'static PrintFragment`, or `Arc<PrintFragment>`
+    /// directly. Use [`PrintOutput`] to mix these in a single callback.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use symbolica::{atom::SymbolBuilder, printer::PrintFragment, wrap_symbol};
+    ///
+    /// let layout = Arc::new(PrintFragment::fenced("[", PrintFragment::arg(0), "]"));
+    /// let f = SymbolBuilder::new(wrap_symbol!("example::bracket"))
+    ///     .with_print_output(move |_, _, _| Some(Arc::clone(&layout)))
+    ///     .build().unwrap();
+    /// ```
+    pub fn with_print_output<R: Into<PrintOutput>>(
         mut self,
-        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput>
-        + Send
-        + Sync
-        + 'static,
+        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<R> + Send + Sync + 'static,
     ) -> Self {
-        self.print_function = Some(CustomPrint::structured(callback));
+        self.print_function = Some(CustomPrint::structured(move |a, o, s| {
+            callback(a, o, s).map(Into::into)
+        }));
         self.custom_function_keys.print = None;
         self
     }

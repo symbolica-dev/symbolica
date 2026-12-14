@@ -1104,8 +1104,7 @@ where
     R: Into<PrintOutput>,
 {
     fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
-        builder
-            .with_print_output(move |atom, opts, state| (self.0)(atom, opts, state).map(Into::into))
+        builder.with_print_output(self.0)
     }
 }
 

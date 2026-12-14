@@ -201,7 +201,7 @@ pub mod prelude {
     pub use crate::printer::{
         Accent, ArgumentSeparator, Associativity, AtomPrinter, CanonicalOrderingSettings,
         IndexPosition, InfixOperator, MathStyle, Precedence, PrintFragment, PrintMode,
-        PrintOptions, PrintState, ScriptPair, TensorIndex,
+        PrintOptions, PrintOutput, PrintState, ScriptPair, TensorIndex,
     };
 
     pub use crate::solve::{

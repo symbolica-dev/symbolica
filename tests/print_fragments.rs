@@ -1,11 +1,13 @@
 //! Regression tests for composing symbol notation with native MathML paging.
 use std::sync::{Arc, LazyLock, Mutex};
 use symbolica::{
+    atom::SymbolBuilder,
     prelude::*,
     printer::{
         PrintFragment as P,
         mathml::{MathMlCursorCache, MathMlLayout, MathMlPageOptions},
     },
+    wrap_symbol,
 };
 
 #[test]
@@ -78,6 +80,64 @@ fn callbacks_compose_with_static_notation() {
         flat(e.as_view(), &PrintOptions::mathml(), &PrintState::new()).unwrap(),
         html
     );
+}
+
+#[test]
+fn builder_accepts_cached_and_mixed_print_outputs() {
+    static FIRST: LazyLock<P> = LazyLock::new(|| P::arg(0));
+    let first = SymbolBuilder::new(wrap_symbol!("display_tests::first"))
+        .with_print_output(|_, _, _| Some(&*FIRST))
+        .build()
+        .unwrap();
+    let layout = Arc::new(P::arg(1));
+    let second = SymbolBuilder::new(wrap_symbol!("display_tests::second"))
+        .with_print_output(move |_, _, _| Some(Arc::clone(&layout)))
+        .build()
+        .unwrap();
+    assert_eq!(function!(first, 2, 6).to_string(), "2");
+    assert_eq!(function!(second, 2, 6).to_string(), "6");
+    let mixed = SymbolBuilder::new(wrap_symbol!("display_tests::mixed"))
+        .with_print_output(|_, opts, _| {
+            Some(if opts.mode.is_latex() {
+                PrintOutput::Owned(P::arg(1))
+            } else {
+                PrintOutput::Borrowed(&FIRST)
+            })
+        })
+        .build()
+        .unwrap();
+    let expr = function!(mixed, 2, 6);
+    assert_eq!(expr.to_string(), "2");
+    assert_eq!(expr.printer(PrintOptions::latex()).to_string(), "6");
+}
+
+#[cfg(all(feature = "python_export", not(feature = "python_api")))]
+#[test]
+fn python_print_shares_its_layout_with_rust_callbacks() {
+    use pyo3::prelude::{PyAnyMethods, Python};
+    use symbolica::api::python::PythonPrint;
+
+    Python::initialize();
+    let layout = Python::attach(|py| {
+        let class = py.get_type::<PythonPrint>();
+        let obj = class.call_method1("arg", (1,)).unwrap();
+        let layout = obj.extract::<PythonPrint>().unwrap();
+        assert_eq!(layout.fragment(), &P::arg(1));
+        let shared = obj.extract::<PythonPrint>().unwrap().into_shared();
+        assert!(std::ptr::eq(layout.fragment(), shared.as_ref()));
+        assert_eq!(layout.clone().into_fragment(), P::arg(1));
+        layout
+    });
+    let f = SymbolBuilder::new(wrap_symbol!("display_tests::python_layout"))
+        .with_print_output(move |_, _, _| Some(layout.clone()))
+        .build()
+        .unwrap();
+    assert_eq!(function!(f, 2, 6).to_string(), "6");
+    let expr = function!(f, 2, parse!("(a+b+c+d)^30").expand());
+    let page = expr
+        .as_view()
+        .render_mathml_page(&PrintOptions::mathml(), &MathMlPageOptions::new().limit(5));
+    assert_eq!(page.markers[0].path, [1]);
 }
 
 #[test]

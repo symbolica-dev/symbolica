@@ -1702,7 +1702,7 @@ fn call_print_function(
         Some(&kwargs),
     )?;
     if let Ok(fragment) = result.extract::<PythonPrint>(py) {
-        Ok(Some(fragment.0.into()))
+        Ok(Some(fragment.into()))
     } else {
         Ok(result
             .extract::<Option<String>>(py)?
@@ -1719,7 +1719,7 @@ enum PythonPrintDefinition {
 impl PythonPrintDefinition {
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(template) = value.extract::<PythonPrint>() {
-            Ok(Self::Template(template.0))
+            Ok(Self::Template(template.into_shared()))
         } else if let Ok(dict) = value.cast::<PyDict>() {
             let mut formats = Vec::with_capacity(dict.len());
             for (key, value) in dict.iter() {
