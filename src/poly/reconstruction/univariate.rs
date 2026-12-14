@@ -17,7 +17,7 @@ use crate::{
     arith,
     domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
     interpolation::NewtonInterpolator,
-    poly::univariate::UnivariatePolynomial,
+    poly::univariate::{UnivariatePolynomial, visit_convergents},
     tensors::matrix::Matrix,
 };
 use std::{collections::HashSet, ops::Range};
@@ -455,11 +455,6 @@ impl Context<'_> {
             return Ok(row);
         }
         let f = self.field.clone();
-        let dense = UnivariatePolynomial::new(
-            &f,
-            None,
-            Arc::new(self.template.variables()[variable].clone()),
-        );
         let mut newton = NewtonInterpolator::with_capacity(&f, plan.dense_samples);
         // A monomial factor seen in the first generic row predicts zero low
         // coefficients in later rows. Remove it from the interpolation problem;
@@ -469,11 +464,14 @@ impl Context<'_> {
             let cs = (min_degrees.1..=p.degree(variable))
                 .map(|d| univariate_coefficient(p, variable, d))
                 .collect();
-            UnivariatePolynomial::from_coefficients(&f, cs, dense.variable.clone())
+            UnivariatePolynomial::from_coefficients(
+                &f,
+                cs,
+                Arc::new(self.template.variables()[variable].clone()),
+            )
         });
         let count = plan.dense_samples;
         let mut line = LineSamples::new(self, along(point, variable));
-        let mut samples = Vec::with_capacity(count);
         let mut seen = HashSet::new();
         let draws = count * DRAWS_PER_SAMPLE + DRAWS_PER_SAMPLE;
         // The samples of the line that the row will read: the first sample is
@@ -482,7 +480,7 @@ impl Context<'_> {
         let reads = (draws - 1) as u64;
         let mut announced = 0;
         for _ in 0..draws {
-            let (t, y) = if samples.is_empty() {
+            let (t, y) = if newton.is_empty() {
                 seen.insert(point[variable]);
                 if reciprocal && f.is_zero(&known) {
                     return Err(Error::Unlucky);
@@ -527,46 +525,33 @@ impl Context<'_> {
                 .as_ref()
                 .map_or(y, |d| f.mul(&y, &d.evaluate(&t)));
             newton.push(t, polynomial_value).ok_or(Error::Unlucky)?;
-            samples.push((t, y));
-            if samples.len() == count {
+            if newton.len() == count {
                 break;
             }
         }
-        if samples.len() != count {
+        if newton.len() != count {
             return Err(Error::Unlucky);
         }
         let (coefficients, master) = newton.into_parts();
-        let interpolant =
-            UnivariatePolynomial::from_coefficients(&f, coefficients, dense.variable.clone());
         if let Some(denominator) = denominator {
             return Ok(Fraction {
-                numerator: embed_times_power(&self.template, variable, interpolant, min_degrees.0),
+                numerator: embed_times_power(&self.template, variable, coefficients, min_degrees.0),
                 denominator: denominator.clone(),
             });
         }
-        let modulus = UnivariatePolynomial::from_coefficients(&f, master, dense.variable.clone());
-        let (mut r0, mut r1) = (modulus, interpolant);
-        let (mut q0, mut q1) = (dense.zero(), dense.one());
-        while !r1.is_zero() && r1.degree() > degrees.0 as usize {
-            let (quotient, remainder) = r0.quot_rem(&r1);
-            (r0, r1) = (r1, remainder);
-            let next = q0 - &quotient * &q1;
-            (q0, q1) = (q1, next);
-        }
-        if q1.is_zero() || q1.degree() > degrees.1 as usize {
-            return Err(Error::Unlucky);
-        }
-        // Check the row against its own samples; the caller verifies the
-        // whole function at fresh points.
-        if samples.iter().any(|(t, y)| {
-            let d = q1.evaluate(t);
-            f.is_zero(&d) || r1.evaluate(t) != f.mul(y, &d)
-        }) {
-            return Err(Error::Unlucky);
-        }
+        // Congruence modulo the master polynomial enforces every sample.
+        // Coprimality excludes a denominator vanishing at any sampled node.
+        let row = UnivariatePolynomial::reconstruct_residue(
+            &f,
+            coefficients,
+            master.into(),
+            degrees.0.into(),
+            degrees.1.into(),
+        )
+        .ok_or(Error::Unlucky)?;
         Ok(Fraction::from_num_den(
-            embed_times_power(&self.template, variable, r1, min_degrees.0),
-            embed_times_power(&self.template, variable, q1, min_degrees.1),
+            embed_times_power(&self.template, variable, row.numerator, min_degrees.0),
+            embed_times_power(&self.template, variable, row.denominator, min_degrees.1),
             &f,
             true,
         ))
@@ -1058,7 +1043,7 @@ impl DegreeRace {
         let mut candidates = Vec::with_capacity(survivors.len());
         // The rows end at the last survivor.
         if let Some(&last) = survivors.iter().max() {
-            euclid(&polynomial, last, |r, t| {
+            visit_convergents(&polynomial, last, |r, t| {
                 // `add_exact` checks them at the sample again and counts it.
                 if survivors.contains(&degree(t)) {
                     candidates.push(Candidate::new(r, t));
@@ -1095,7 +1080,7 @@ impl DegreeRace {
                 polynomial.push_newton_coefficient(self.nodes[done], &self.newton[done]);
                 done += 1;
             }
-            euclid(&polynomial, self.bound, |r, t| {
+            visit_convergents(&polynomial, self.bound, |r, t| {
                 let degrees = (degree(r), degree(t));
                 if degrees.0 > degrees.1 + 1
                     && degrees.0 + degrees.1 < o.samples
@@ -1191,7 +1176,7 @@ impl DegreeRace {
             let below = |i: usize| if k >= i { t[k - i] } else { f.zero() };
             [t[k], below(1), below(2)]
         };
-        let last = euclid(polynomial, self.bound, |r, t| {
+        let last = visit_convergents(polynomial, self.bound, |r, t| {
             if degree(r) > degree(t) + 1
                 && degree(r) + degree(t) < m
                 && !candidates.iter().any(|c| {
@@ -1290,63 +1275,6 @@ fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
     })
 }
 
-/// The bounded extended Euclidean algorithm on the dense `modulus` and
-/// `interpolant`, of a lower degree: calls `visit(r, t)` for every row
-/// `r = t interpolant mod modulus` with `r != 0` and `deg t <= bound`, in
-/// order, and returns the `t` of the row that ends it.
-fn euclid(
-    polynomial: &NewtonInterpolator<Zp64>,
-    bound: usize,
-    mut visit: impl FnMut(&[Element], &[Element]),
-) -> Vec<Element> {
-    let f = polynomial.field();
-    let trim = |p: &mut Vec<Element>| {
-        while p.last().is_some_and(|c| f.is_zero(c)) {
-            p.pop();
-        }
-    };
-    let mut r0 = polynomial.master_polynomial().to_vec();
-    let mut r1 = polynomial.coefficients().to_vec();
-    let (mut t0, mut t1) = (vec![], vec![f.one()]);
-    let mut quotient = vec![];
-    let mut t = vec![];
-    while !r1.is_empty() && degree(&t1) <= bound {
-        visit(&r1, &t1);
-        // r0 = quotient r1 + remainder, the remainder in place of r0.
-        let d = degree(&r1);
-        let inverse = f.inv(&r1[d]);
-        quotient.clear();
-        quotient.resize(r0.len() - d, f.zero());
-        for i in (d..r0.len()).rev() {
-            let q = f.mul(&r0[i], &inverse);
-            if !f.is_zero(&q) {
-                for (j, c) in r1[..d].iter().enumerate() {
-                    arith!(f, r0[i - d + j] -= &q * c);
-                }
-            }
-            quotient[i - d] = q;
-        }
-        r0.truncate(d);
-        trim(&mut r0);
-        std::mem::swap(&mut r0, &mut r1);
-        // t = t0 - quotient t1
-        t.clear();
-        t.resize(quotient.len() + t1.len() - 1, f.zero());
-        t[..t0.len()].copy_from_slice(&t0);
-        for (i, q) in quotient.iter().enumerate() {
-            if !f.is_zero(q) {
-                for (j, c) in t1.iter().enumerate() {
-                    arith!(f, t[i + j] -= q * c);
-                }
-            }
-        }
-        trim(&mut t);
-        std::mem::swap(&mut t0, &mut t1);
-        std::mem::swap(&mut t1, &mut t);
-    }
-    t1
-}
-
 /// The recurrence `p_{k+1} = (x - alpha_k) p_k - beta_k p_{k-1}` of the
 /// monic `p_k` of degree `k`, from the coefficients of `x^k`, `x^(k-1)` and
 /// `x^(k-2)` (zero where absent) of a multiple of each, `denominators[k]`.
@@ -1398,19 +1326,19 @@ pub(super) fn along(point: &[Element], variable: usize) -> impl Fn(Element) -> V
 
 /// `dense` as a polynomial in `variable` of the template.
 fn embed(template: &Polynomial, variable: usize, dense: UnivariatePolynomial<Zp64>) -> Polynomial {
-    embed_times_power(template, variable, dense, 0)
+    embed_times_power(template, variable, dense.coefficients, 0)
 }
 
 /// `dense * variable^power` as a polynomial of the template.
 fn embed_times_power(
     template: &Polynomial,
     variable: usize,
-    dense: UnivariatePolynomial<Zp64>,
+    dense: Vec<Element>,
     power: u16,
 ) -> Polynomial {
     let mut p = template.zero();
     let mut ex = vec![0; p.nvars()];
-    for (d, c) in dense.coefficients.into_iter().enumerate() {
+    for (d, c) in dense.into_iter().enumerate() {
         ex[variable] = d as u16 + power;
         p.append_monomial(c, &ex);
     }

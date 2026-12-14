@@ -171,7 +171,7 @@ pub mod prelude {
         reconstruction::RationalReconstruction,
         series::{Series, SeriesDepth, SeriesOperationError},
         univariate::{
-            PadeApproximant, UnivariatePolynomial, UnivariatePolynomialRing,
+            CauchyApproximant, PadeApproximant, UnivariatePolynomial, UnivariatePolynomialRing,
             UnivariatePolynomialSamplingPolicy,
         },
     };
