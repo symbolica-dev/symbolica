@@ -19,19 +19,27 @@ use crate::poly::factor::Factorize;
 const FACTOR_SEARCH_MIN_TERMS: usize = 32;
 /// A content is a candidate factor only when every coefficient reconstructs
 /// from one prime with `|num| * den` below this bound (tuned empirically).
-const SMALL_FACTOR_COEFFICIENT: u64 = 1 << 32;
+pub(super) const SMALL_FACTOR_COEFFICIENT: u64 = 1 << 32;
 /// Factors are removed only when the quotient keeps at most this percentage of
 /// the terms (tuned empirically).
 const MAX_FACTORED_TERMS_PERCENT: usize = 75;
 
-type IntegerPolynomial = MultivariatePolynomial<IntegerRing, u16>;
+pub(super) type IntegerPolynomial = MultivariatePolynomial<IntegerRing, u16>;
 
 /// Primitive integer factors `[numerator, denominator]` divided out of the
 /// function.
 pub(super) struct Factors([IntegerPolynomial; 2]);
 
 impl Factors {
-    /// Candidate factors from one prime image: for each side and variable, the
+    pub(super) fn denominator(den: IntegerPolynomial) -> Self {
+        Self([den.one(), den])
+    }
+
+    pub(super) fn extend_denominator(&mut self, other: Self) {
+        self.0[1] = &self.0[1] * &other.0[1];
+    }
+
+    /// Candidate factors from one prime image: for each side and variable,
     /// lift the univariate content or its individual factors when their
     /// coefficients are small. Requires at least two variables.
     pub(super) fn discover(image: &Fraction) -> Option<Self> {
@@ -80,6 +88,14 @@ impl Factors {
             .then_some(candidate)
     }
 
+    pub(super) fn denominator_degree(&self) -> u16 {
+        self.0[1].degree(0)
+    }
+
+    pub(super) fn modular_denominator(&self, field: &Zp64) -> Polynomial {
+        self.0[1].map_coeff(|c| c.to_finite_field(field), field.clone())
+    }
+
     /// The factors modulo the prime of `field`.
     pub(super) fn modular(&self, field: &Zp64) -> [Polynomial; 2] {
         self.0
@@ -91,12 +107,16 @@ impl Factors {
     pub(super) fn reduce(&self, image: &Fraction) -> Option<Fraction> {
         let field = image.numerator.ring();
         let [numerator, denominator] = self.modular(field);
-        if numerator.is_zero() || denominator.is_zero() {
+        if numerator.is_zero()
+            || denominator.is_zero()
+            || (denominator.nvars() == 1 && denominator.degree(0) != self.0[1].degree(0))
+        {
             return None;
         }
         let numerator = image.numerator.try_div(&numerator)?;
         let denominator = image.denominator.try_div(&denominator)?;
-        Some(Fraction::from_num_den(numerator, denominator, field, true))
+        // Dividing the two coprime sides cannot introduce a common factor.
+        Some(Fraction::from_num_den(numerator, denominator, field, false))
     }
 
     /// Multiply a candidate over Q by the factors.
@@ -111,7 +131,10 @@ impl Factors {
 }
 
 /// Lift a modular factor up to a scalar and make it primitive over Z.
-fn lift_small_factor(factor: &Polynomial, modulus: &Integer) -> Option<IntegerPolynomial> {
+pub(super) fn lift_small_factor(
+    factor: &Polynomial,
+    modulus: &Integer,
+) -> Option<IntegerPolynomial> {
     let field = factor.ring();
     let mut lifted = MultivariatePolynomial::new(&Q, None, factor.variables().clone());
     for term in factor {

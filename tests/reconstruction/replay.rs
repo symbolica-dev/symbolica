@@ -1149,3 +1149,39 @@ fn over_a_prime_field_unused_samples_count_when_the_call_returns() {
     assert!(seen.iter().all(|&(_, unused)| unused == 0), "{seen:?}");
     assert!(replayed.stats().unused_replay_samples > 0);
 }
+
+#[test]
+fn learned_univariate_denominators_replay_in_batches() {
+    let vars = vars(&["x"]);
+    let functions = [
+        q_fraction(&vars, "(10^92+1)*x^2+(10^95+2)*x+10^96+3", "(3*x+7)^20"),
+        q_fraction(&vars, "(10^85+7)*x+1", "(2*x+3)^8*((10^17+3)*x^2+7*x+11)^3"),
+        q_fraction(
+            &vars,
+            "3/(2*x+3)^12+(3*x+7)/((10^95+7)*x^2+(10^70+9)*x+13)",
+            "1",
+        ),
+    ];
+    let values = q_values(&functions);
+    let make = || {
+        settings()
+            .cores(2)
+            .verification_primes(2)
+            .reconstructor::<QFraction>(&Z, vars.clone())
+    };
+    check_replays(
+        make,
+        || make().seed(17),
+        |r, record| {
+            let results = run_multiple(r, Form::Batched, record, &values).unwrap();
+            assert!(r.stats().factor_reductions >= 3);
+            assert_eq!(
+                results.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                functions
+            );
+        },
+        Record::default,
+        true,
+        "univariate denominator reuse",
+    );
+}

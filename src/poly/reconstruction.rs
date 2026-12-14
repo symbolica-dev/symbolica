@@ -470,13 +470,14 @@
 //!
 //! There is nothing to interpolate, so the values are lifted directly. The
 //! oracle is called once per prime, at the consecutive primes above 2^61,
-//! without those that divide a denominator of the sample point. Each value
-//! checks the candidate of the earlier primes, which is the result when it
-//! agrees; otherwise the value joins the Chinese remaindering of the earlier
-//! ones, and maximal quotient rational reconstruction \[6\] gives the next
-//! candidate. So every call is both a check and an image: a number whose
-//! numerator and denominator need `k` primes costs `k + 1` calls, two for
-//! zero and for small numbers, and about one more per 61 bits of
+//! without those that divide a denominator of the sample point. A candidate
+//! is accepted after [`verification_primes`](Reconstructor::verification_primes)
+//! agreements. If there is no candidate or the value refutes it, the value
+//! joins the earlier images by Chinese remaindering, and maximal quotient
+//! rational reconstruction \[6\] gives the next candidate. A number that
+//! needs `k` images normally costs `k + verification_primes` calls. With
+//! the default settings this is two for zero and small numbers, and about
+//! one more per 61 bits of
 //! `|numerator| · denominator`. With several numbers, each value vector
 //! serves all of them, so the call makes the calls of its costliest number,
 //! and each number has the result and the
@@ -487,7 +488,7 @@
 //! their ranges), and so are [`seed`](Reconstructor::seed), since the primes
 //! are fixed and nothing is random, and
 //! [`verification_points`](Reconstructor::verification_points), since the
-//! agreement at one more prime is the check (see
+//! check uses one value per verification prime (see
 //! [Results and guarantees](#results-and-guarantees)). Variables and
 //! denominator hints give [`InvalidSettings`](ReconstructionError::InvalidSettings).
 //! A number ends with its result, with [`PrimeLimit`](ReconstructionError::PrimeLimit)
@@ -853,8 +854,9 @@
 //! Reconstruction is probabilistic. A candidate is accepted only after it agrees
 //! with the oracle at
 //! [`verification_points`](Reconstructor::verification_points) (default 3)
-//! fresh random points; over Q these checks are made modulo a prime above 2^62
-//! that was not used to build the candidate. Over `Z_p`, a wrong candidate
+//! fresh random points. Over Q this check must pass at each of
+//! [`verification_primes`](Reconstructor::verification_primes) distinct primes
+//! above 2^62 (default 1) outside the image sequence. Over `Z_p`, a wrong candidate
 //! `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
 //! the larger total degree of `N·D'` and `N'·D`. Over Q the same bound holds at
 //! the verification prime, provided the candidate differs from `f` modulo that
@@ -863,8 +865,8 @@
 //! `verification_points`.
 //!
 //! A [`Rational`] number `c` is accepted when the candidate of the earlier
-//! primes agrees with the value at one more prime. A wrong candidate `c'`
-//! agrees only when that prime divides the numerator of `c' - c`. Against
+//! primes agrees at `verification_primes` further primes. A wrong candidate `c'`
+//! agrees only when every such prime divides the numerator of `c' - c`. Against
 //! that case the check of a function over Q protects no better, since every
 //! verification point agrees when a lifted coefficient is wrong in this way;
 //! the points guard against a wrong function modulo the prime, which a
@@ -944,9 +946,8 @@
 //! again. So over Q, set `max_primes` or a time limit for a call that must
 //! terminate: each image prime adds about 18 decimal digits to the
 //! numerators and denominators of the coefficients that can be recovered,
-//! and each round also takes a verification prime, so twice the number of
-//! image primes that the largest expected coefficient needs, plus a few,
-//! leaves room.
+//! and each candidate requires up to `verification_primes` successful
+//! checks. Allow extra primes for refuted candidates and unusable primes.
 //!
 //! The reconstruction itself uses `u16` exponents. For a narrower exponent type
 //! `E` the degree bound is capped at the largest exponent of `E`, as by
@@ -1571,7 +1572,10 @@
 //!   output between primes, its Chinese remaindering and rational
 //!   reconstruction \[6\]; `lifting/support_reuse.rs` reconstructs later
 //!   images from the learned support, and `lifting/content_factors.rs` removes
-//!   small univariate factors; `lifting/number.rs` lifts rational numbers,
+//!   small univariate factors. For one variable `lifting/denominator.rs`
+//!   learns factors from the first image, lifts the remaining square-free
+//!   parts across primes and tries partial fractions as each factor becomes
+//!   available. `lifting/number.rs` lifts rational numbers,
 //!   with one sequence of primes that are images and checks at once.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
@@ -3433,12 +3437,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   while a polynomial output keeps `Automatic`. With a single function,
     ///   the call does the same work as `reconstruct` with this method.
     /// - Over Q, the functions share the primes: round `k` reconstructs every
-    ///   unfinished function modulo the `k`-th image prime, then checks every
-    ///   candidate modulo the `k`-th verification prime. The oracle is still
+    ///   unfinished function without a candidate modulo the `k`-th image
+    ///   prime, then checks every candidate modulo the `k`-th verification
+    ///   prime. The oracle is still
     ///   called for one prime at a time, and never again for a prime once the
     ///   next one has started. The call uses the primes of all functions, so a
     ///   function that is checked in a round in which no other function has a
-    ///   candidate adds that verification prime. A zero or constant function,
+    ///   candidate adds that verification prime. Further checks use subsequent
+    ///   rounds without taking new images. By default a zero or constant function,
     ///   for example, is checked after the first image prime: unless another
     ///   function is checked in the first round too, it costs the first
     ///   verification prime and `verification_points` oracle calls there.
@@ -3808,13 +3814,27 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// 65536.
     ///
     /// The same number of agreeing samples ends each univariate interpolation,
-    /// and over Q the candidate is also checked at this many points modulo an
-    /// independent prime. More points make a wrong result less likely, at the
-    /// cost of more oracle calls. Ignored for a [`Rational`] number, which is
-    /// checked at one more prime (see
+    /// and over Q the candidate is checked at this many points per verification
+    /// prime. More points make a wrong result less likely at the cost of more
+    /// oracle calls. Ignored for a [`Rational`] number, which is
+    /// checked once per verification prime (see
     /// [Results and guarantees](crate::poly::reconstruction#results-and-guarantees)).
     pub fn verification_points(mut self, points: usize) -> Self {
         self.settings.verification_points = points;
+        self
+    }
+
+    /// Over Q, require a candidate to agree at this many distinct fresh
+    /// primes before accepting it (default 1). Must be positive. Ignored
+    /// over a prime field.
+    ///
+    /// Each prime checks [`verification_points`](Self::verification_points)
+    /// fresh points for a function, or one value for a rational number.
+    /// Additional primes guard against a wrong candidate that happens to be
+    /// identical modulo one prime. Every prime used counts towards
+    /// [`max_primes`](Self::max_primes).
+    pub fn verification_primes(mut self, primes: usize) -> Self {
+        self.settings.verification_primes = primes;
         self
     }
 
@@ -3951,10 +3971,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// to the whole call: every function that has not finished when it is
     /// reached fails with `PrimeLimit`. Ignored when the ring is a prime field.
     ///
-    /// For a [`Rational`] number every prime is an image and a check at once,
-    /// so a number that needs `k` primes for its reconstruction needs a limit
-    /// of `k + 1`; on several [`cores`](Self::cores), the primes evaluated
-    /// ahead stop at the limit too (see
+    /// A [`Rational`] number needing `k` images requires at least
+    /// `k + verification_primes` primes. On several [`cores`](Self::cores),
+    /// primes evaluated ahead stop at the limit too (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
     pub fn max_primes(mut self, primes: usize) -> Self {
         self.settings.max_primes = Some(primes);
@@ -4456,8 +4475,13 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
-    /// Over Q, remove confirmed small univariate factors when lifting stalls
-    /// (default: true). Requires `reuse_coefficients`.
+    /// Over Q, reuse univariate factors (default: true). Requires
+    /// `reuse_coefficients`. For one variable, try small denominator factors
+    /// from the first image and lift the remaining square-free parts by
+    /// multiplicity. For proper fractions, lift residues as their factors
+    /// become known and interpolate only the remaining fraction when this
+    /// saves probes. With several variables, search for small content factors
+    /// when lifting stalls. Every reused image is checked at fresh points.
     #[doc(hidden)]
     pub fn reuse_rational_factors(mut self, reuse: bool) -> Self {
         self.settings.reuse_rational_factors = reuse;
@@ -4706,6 +4730,7 @@ struct Settings {
     method: ReconstructionMethod,
     seed: u64,
     verification_points: usize,
+    verification_primes: usize,
     initial_degree_bound: u16,
     max_degree: Option<u16>,
     bma_degree_bounds: Option<Vec<u16>>,
@@ -4777,6 +4802,7 @@ impl Default for Settings {
             method: ReconstructionMethod::Automatic,
             seed: DEFAULT_SEED,
             verification_points: 3,
+            verification_primes: 1,
             initial_degree_bound: 128,
             max_degree: None,
             bma_degree_bounds: None,
@@ -5149,12 +5175,19 @@ pub struct ReconstructionStats {
     /// Over Q, rejected support reuses, followed by ordinary reconstruction of
     /// the image.
     pub support_fallbacks: usize,
-    /// Over Q, confirmed univariate factors removed from the oracle to shrink
-    /// the lifted coefficients.
+    /// Over Q, groups of univariate factors confirmed at a later image
+    /// and removed to shrink the lifted coefficients.
     pub factor_reductions: usize,
-    /// Over Q, univariate factor hypotheses submitted for confirmation at
-    /// another prime.
+    /// Over Q, groups of univariate factors proposed for reuse. A final
+    /// candidate may pass verification before a further image is needed.
     pub factor_hypotheses: usize,
+    /// Over Q, times a later image could not be divided by the learned
+    /// univariate denominator factors without a degree drop. The lift
+    /// restores the original images and continues without these factors.
+    pub denominator_fallbacks: usize,
+    /// Over Q, rational function candidates rejected by a mismatch at a
+    /// verification prime. An inconclusive check is not a refutation.
+    pub candidate_refutations: usize,
     /// Points that a [`BlackBox::batched`] oracle, or the threads of several
     /// [cores](Reconstructor::cores), evaluated before a function asked for
     /// them and that no function then used, because the attempt that

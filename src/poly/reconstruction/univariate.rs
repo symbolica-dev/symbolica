@@ -1330,7 +1330,7 @@ fn embed(template: &Polynomial, variable: usize, dense: UnivariatePolynomial<Zp6
 }
 
 /// `dense * variable^power` as a polynomial of the template.
-fn embed_times_power(
+pub(super) fn embed_times_power(
     template: &Polynomial,
     variable: usize,
     dense: Vec<Element>,

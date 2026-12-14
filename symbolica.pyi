@@ -2973,6 +2973,7 @@ class Expression:
         _cls,
         black_box: Callable[[int], int | None],
         *,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
@@ -2999,10 +3000,10 @@ class Expression:
 
         The black box is called once per prime, at the consecutive primes above 2^61,
         and the reconstruction reads the values in increasing order of the primes.
-        Each value checks the candidate of the earlier primes, which is the result
-        when it agrees; otherwise the value joins the Chinese remaindering of the
-        earlier values, and rational number reconstruction gives the next candidate.
-        So a number costs two calls when it is small, and about one more per 61 bits
+        Each value checks the current candidate. Acceptance requires agreement at
+        `verification_primes` distinct primes. A mismatch joins the earlier values
+        in the Chinese remainder calculation to give a new candidate. By default
+        a small number costs two calls, with about one more per 61 bits
         of `|numerator| * denominator`. The values at all primes must be the
         reductions of the same rationals: otherwise no candidate ever agrees, so set
         `max_primes` or `max_time` for a call that must end.
@@ -3058,6 +3059,10 @@ class Expression:
         ----------
         black_box: Callable[[int], int | None]
             Computes the number modulo a prime, see above.
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3182,6 +3187,7 @@ class Expression:
         _cls,
         black_box: Callable[[int], int | None],
         *,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
@@ -3208,10 +3214,10 @@ class Expression:
 
         The black box is called once per prime, at the consecutive primes above 2^61,
         and the reconstruction reads the values in increasing order of the primes.
-        Each value checks the candidate of the earlier primes, which is the result
-        when it agrees; otherwise the value joins the Chinese remaindering of the
-        earlier values, and rational number reconstruction gives the next candidate.
-        So a number costs two calls when it is small, and about one more per 61 bits
+        Each value checks the current candidate. Acceptance requires agreement at
+        `verification_primes` distinct primes. A mismatch joins the earlier values
+        in the Chinese remainder calculation to give a new candidate. By default
+        a small number costs two calls, with about one more per 61 bits
         of `|numerator| * denominator`. The values at all primes must be the
         reductions of the same rationals: otherwise no candidate ever agrees, so set
         `max_primes` or `max_time` for a call that must end.
@@ -3267,6 +3273,10 @@ class Expression:
         ----------
         black_box: Callable[[int], int | None]
             Computes the number modulo a prime, see above.
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3391,6 +3401,7 @@ class Expression:
         _cls,
         black_box: Callable[[int], Sequence[int | None] | None],
         *,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
@@ -3419,10 +3430,10 @@ class Expression:
 
         The black box is called once per prime, at the consecutive primes above 2^61,
         and the reconstruction reads the values in increasing order of the primes.
-        Each value checks the candidate of the earlier primes, which is the result
-        when it agrees; otherwise the value joins the Chinese remaindering of the
-        earlier values, and rational number reconstruction gives the next candidate.
-        So a number costs two calls when it is small, and about one more per 61 bits
+        Each value checks the current candidate. Acceptance requires agreement at
+        `verification_primes` distinct primes. A mismatch joins the earlier values
+        in the Chinese remainder calculation to give a new candidate. By default
+        a small number costs two calls, with about one more per 61 bits
         of `|numerator| * denominator`. The values at all primes must be the
         reductions of the same rationals: otherwise no candidate ever agrees, so set
         `max_primes` or `max_time` for a call that must end.
@@ -3478,6 +3489,10 @@ class Expression:
         ----------
         black_box: Callable[[int], Sequence[int | None] | None]
             Computes every number modulo a prime, see above.
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3603,6 +3618,7 @@ class Expression:
         _cls,
         black_box: Callable[[int], Sequence[int | None] | None],
         *,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
@@ -3631,10 +3647,10 @@ class Expression:
 
         The black box is called once per prime, at the consecutive primes above 2^61,
         and the reconstruction reads the values in increasing order of the primes.
-        Each value checks the candidate of the earlier primes, which is the result
-        when it agrees; otherwise the value joins the Chinese remaindering of the
-        earlier values, and rational number reconstruction gives the next candidate.
-        So a number costs two calls when it is small, and about one more per 61 bits
+        Each value checks the current candidate. Acceptance requires agreement at
+        `verification_primes` distinct primes. A mismatch joins the earlier values
+        in the Chinese remainder calculation to give a new candidate. By default
+        a small number costs two calls, with about one more per 61 bits
         of `|numerator| * denominator`. The values at all primes must be the
         reductions of the same rationals: otherwise no candidate ever agrees, so set
         `max_primes` or `max_time` for a call that must end.
@@ -3690,6 +3706,10 @@ class Expression:
         ----------
         black_box: Callable[[int], Sequence[int | None] | None]
             Computes every number modulo a prime, see above.
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -9972,6 +9992,7 @@ class Polynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10041,8 +10062,8 @@ class Polynomial:
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
-        at `verification_points` fresh random points, modulo a prime that was not used to
-        build it. With primes of 61 bits or more a wrong result is very unlikely.
+        at `verification_points` fresh random points for each of `verification_primes`
+        distinct primes outside the set used to build the candidate.
 
         With `batch=True`, the black box is called as `black_box(prime, points)` with
         a list of points modulo one prime. It returns a list with an entry per point,
@@ -10124,6 +10145,10 @@ class Polynomial:
             limit).
         max_attempts: int | None
             The largest number of attempts per prime image (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -10297,6 +10322,7 @@ class Polynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10366,8 +10392,8 @@ class Polynomial:
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
-        at `verification_points` fresh random points, modulo a prime that was not used to
-        build it. With primes of 61 bits or more a wrong result is very unlikely.
+        at `verification_points` fresh random points for each of `verification_primes`
+        distinct primes outside the set used to build the candidate.
 
         With `batch=True`, the black box is called as `black_box(prime, points)` with
         a list of points modulo one prime. It returns a list with an entry per point,
@@ -10449,6 +10475,10 @@ class Polynomial:
             limit).
         max_attempts: int | None
             The largest number of attempts per prime image (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -10622,6 +10652,7 @@ class Polynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10747,6 +10778,10 @@ class Polynomial:
         max_attempts: int | None
             The largest number of attempts of each polynomial per prime image
             (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -10916,6 +10951,7 @@ class Polynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -11041,6 +11077,10 @@ class Polynomial:
         max_attempts: int | None
             The largest number of attempts of each polynomial per prime image
             (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -14382,6 +14422,7 @@ class RationalPolynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -14452,8 +14493,8 @@ class RationalPolynomial:
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
-        at `verification_points` fresh random points, modulo a prime that was not used to
-        build it. With primes of 61 bits or more a wrong result is very unlikely.
+        at `verification_points` fresh random points for each of `verification_primes`
+        distinct primes outside the set used to build the candidate.
 
         With `batch=True`, the black box is called as `black_box(prime, points)` with
         a list of points modulo one prime. It returns a list with an entry per point,
@@ -14535,6 +14576,10 @@ class RationalPolynomial:
             limit).
         max_attempts: int | None
             The largest number of attempts per prime image (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -14725,6 +14770,7 @@ class RationalPolynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -14795,8 +14841,8 @@ class RationalPolynomial:
         With the same settings and black box, the black box is called at the same
         points and gives the same result, for a given Symbolica version. The result is
         probabilistic: a candidate is accepted only after it agrees with the black box
-        at `verification_points` fresh random points, modulo a prime that was not used to
-        build it. With primes of 61 bits or more a wrong result is very unlikely.
+        at `verification_points` fresh random points for each of `verification_primes`
+        distinct primes outside the set used to build the candidate.
 
         With `batch=True`, the black box is called as `black_box(prime, points)` with
         a list of points modulo one prime. It returns a list with an entry per point,
@@ -14878,6 +14924,10 @@ class RationalPolynomial:
             limit).
         max_attempts: int | None
             The largest number of attempts per prime image (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -15068,6 +15118,7 @@ class RationalPolynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -15196,6 +15247,10 @@ class RationalPolynomial:
         max_attempts: int | None
             The largest number of attempts of each function per prime image
             (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -15418,6 +15473,7 @@ class RationalPolynomial:
         bma_degree_bounds: Sequence[int] | None = None,
         max_probes: int | None = None,
         max_attempts: int | None = None,
+        verification_primes: int = 1,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -15546,6 +15602,10 @@ class RationalPolynomial:
         max_attempts: int | None
             The largest number of attempts of each function per prime image
             (default: no limit).
+        verification_primes: int
+            The number of distinct fresh primes at which the same candidate must
+            agree before acceptance (default 1). Must be positive. Each prime counts
+            towards `max_primes`.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
