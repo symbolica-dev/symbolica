@@ -83,11 +83,11 @@
 //!    `reuse_coefficients` and `reuse_rational_factors`), and wait for the
 //!    next prime. See [`content_factors::Factors::discover`] for the search.
 //! 8. Otherwise the candidate over Q (with active factors multiplied back)
-//!    waits for the verification phase of the round.
+//!    waits for a fresh verification prime, possibly a later image prime.
 //!
 //! # The verification phase at a prime `q`
 //!
-//! The candidate is checked at at most `DRAWS_PER_SAMPLE * verification_points`
+//! The candidate is checked at up to `DRAWS_PER_SAMPLE * verification_points`
 //! verification points of `q` (keyed by the seed and `q`, as the final check
 //! of an image, so that all outputs check at the same points); each distinct
 //! point is one probe of the oracle scaled by the hints, without the factors,
@@ -104,13 +104,10 @@
 //!
 //! When the oracle declares the prime of a phase unusable while this output
 //! asks for a value, nothing of the phase is committed for it
-//! ([`Lifting::note_unusable_prime`]). After an image phase it needs another
-//! image; after a verification phase its candidate stays undecided and waits
-//! for the next verification phase, skipping the image phase before it. After
-//! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] such primes in a row, without a
-//! committed phase in between, the lifting fails with `PrimeLimit`. The
-//! counter belongs to the output, so that whether it reaches the cap does not
-//! depend on the primes that other outputs meet.
+//! ([`Lifting::note_unusable_prime`]). A pending candidate waits for the
+//! next suitable check prime. An output taking an image needs another one.
+//! After [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] such primes in a row without
+//! a committed phase in between, that output fails with `PrimeLimit`.
 use super::super::{
     context::{Context, Handover, Verdict},
     driver::{PhaseOutput, reconstruct_in_field},
@@ -879,9 +876,18 @@ impl Lifting {
         &mut self,
         field: &Zp64,
         black_box: &mut dyn OutputOracle,
+        shared: bool,
     ) -> Result<CheckOutcome> {
         let probes = self.stats.probes;
-        let verdict = self.check(field, black_box);
+        // Use the same fresh random points as the images' independent
+        // checks. The session shares the evaluations regardless of which
+        // output asks first. Missing values may require further points.
+        let role = if shared && self.settings.reuse_coefficients {
+            Role::ReuseCheck
+        } else {
+            Role::Verification
+        };
+        let verdict = self.check(field, black_box, role);
         self.stats.note_prime(field.get_prime(), probes);
         match verdict {
             Err(error) if error.ends_session() => Err(error),
@@ -889,7 +895,12 @@ impl Lifting {
         }
     }
 
-    fn check(&mut self, field: &Zp64, black_box: &mut dyn OutputOracle) -> Result<Verdict> {
+    fn check(
+        &mut self,
+        field: &Zp64,
+        black_box: &mut dyn OutputOracle,
+        role: Role,
+    ) -> Result<Verdict> {
         let candidate = self
             .candidate
             .as_ref()
@@ -914,7 +925,7 @@ impl Lifting {
         };
         // The check runs in a context of its own at this prime, with the rest
         // of the probe budget: it probes the raw oracle (without the factors)
-        // at the verification points of the prime, which no image used, and
+        // at points of a prime unused in this candidate, and
         // its probes and poles are added to the counters like those of an
         // image. A check has no degree bound; the context needs one anyway.
         let mut settings = self.settings.clone();
@@ -932,7 +943,7 @@ impl Lifting {
         );
         let mut handover = Handover::new(self.unused);
         ctx.resume(&mut handover);
-        let verdict = ctx.check_at(&modular, ctx.verification_key());
+        let verdict = ctx.check_at(&modular, ctx.epoch_key(role));
         if matches!(verdict, Ok(Verdict::Agrees)) {
             ctx.note_success();
         }

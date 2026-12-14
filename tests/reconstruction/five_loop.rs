@@ -23,12 +23,31 @@ fn numerator(n: i32, c: i32, output: i32) -> String {
         .join("+")
 }
 
-fn check_row(outputs: Vec<QFraction>, budget: usize) {
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Mode {
+    DedicatedChecks,
+    Group,
+    Reuse,
+    Default,
+}
+
+fn check_row(outputs: &[QFraction], budget: usize, mode: Mode) -> usize {
     let mut rec = QFraction::reconstructor(&Z, outputs[0].numerator.variables())
         .seed(3)
         .cores(1)
         .initial_degree_bound(512)
-        .max_primes(50);
+        .max_primes(50)
+        .reuse_output_factors(mode == Mode::Reuse);
+    if mode == Mode::DedicatedChecks {
+        rec = rec.verify_on_image_primes(false);
+    }
+    if mode == Mode::Group {
+        // The heavy outputs have three distinct denominator patterns.
+        // Supply only their indices, without the factors or degrees.
+        for i in 0..3 {
+            rec = rec.shared_denominator_group((88 + i..138).step_by(3));
+        }
+    }
     let mut oracles = outputs.iter().map(q_oracle).collect::<Vec<_>>();
     let mut calls = BTreeMap::new();
     let results = rec
@@ -46,12 +65,13 @@ fn check_row(outputs: Vec<QFraction>, budget: usize) {
     );
     let total: usize = calls.values().sum();
     println!(
-        "{} outputs, {total} shared probes, per prime {:?}",
+        "{mode:?}, {} outputs, {total} shared probes, per prime {:?}",
         outputs.len(),
         calls.values()
     );
     assert_eq!(rec.stats().probes, total);
     assert!(total <= budget, "{total} > {budget}");
+    total
 }
 
 #[test]
@@ -86,7 +106,10 @@ fn synthetic_five_loop_rows() {
         let den = format!("(x-4)^14*(2*x-7)^14*(3*x-10)^14*(5*x-17)^15*{rest}");
         outputs.push(q_fraction(&v, &numerator(86, 4, i), &den));
     }
-    check_row(outputs, 560);
+    let baseline = check_row(&outputs, 560, Mode::DedicatedChecks);
+    assert!(check_row(&outputs, 560, Mode::Default) < baseline);
+    check_row(&outputs, 490, Mode::Group);
+    check_row(&outputs, 560, Mode::Reuse);
 
     // Smaller rows isolate the effect of degree and scalar denominators
     // on the outputs that determine the shared cost of each prime.
@@ -108,6 +131,36 @@ fn synthetic_five_loop_rows() {
             );
             outputs.push(q_fraction(&v, &numerator(n, c, i), &den));
         }
-        check_row(outputs, budget);
+        check_row(&outputs, budget, Mode::DedicatedChecks);
+        check_row(&outputs, budget, Mode::Default);
+        check_row(&outputs, budget, Mode::Reuse);
     }
+}
+
+/// Earlier low-degree numerators reveal common factors. The two expensive
+/// outputs also have private factors and different pole orders.
+#[test]
+fn reuse_across_five_loop_outputs() {
+    let v = vars(&["x"]);
+    let common = "(x-4)^14*(2*x-7)^14*(3*x-10)^14*(5*x-17)^15";
+    let mut outputs = [
+        q_fraction(&v, "x+2", &format!("{common}*(x-11)")),
+        q_fraction(&v, "(x+1)^3", &format!("{common}*(x-13)^2")),
+        q_fraction(
+            &v,
+            &numerator(86, 4, 0),
+            &format!("{common}*(x-4)^3*(x^3+x+2)^8"),
+        ),
+        q_fraction(
+            &v,
+            &numerator(86, 4, 1),
+            &format!("{common}*(2*x-7)^2*(x^3+5*x+7)^9"),
+        ),
+    ];
+    let baseline = check_row(&outputs, 800, Mode::Default);
+    let reused = check_row(&outputs, 800, Mode::Reuse);
+    assert!(reused < baseline);
+    outputs.reverse();
+    let discovered = check_row(&outputs, 800, Mode::Reuse);
+    assert!(discovered < baseline);
 }

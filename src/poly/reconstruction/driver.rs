@@ -169,6 +169,24 @@ impl Settings {
         let mut settings = Settings {
             polynomial,
             hinted,
+            // Share the interpolation only within this call. A second
+            // call can use the same seed and a different black box.
+            denominator_groups: self
+                .denominator_groups
+                .iter()
+                .map(|g| Arc::new(g.restart()))
+                .collect(),
+            output_factors: (self.output_factors.is_some()
+                && self.multiple
+                && self.cores == 1
+                && variables == 1
+                && !polynomial
+                && !hinted
+                && matches!(
+                    self.method,
+                    Automatic | BalancedZippel | BalancedZippelSeparated
+                ))
+            .then(Default::default),
             ..self.clone()
         };
         if settings.multiple && !polynomial && settings.method == Automatic {
@@ -388,6 +406,10 @@ pub(super) fn reconstruct_in_field(
     let mut ctx = Context::new(field.clone(), template, black_box, settings, degree_bound);
     ctx.resume(handover);
     let result = ctx.search(ceiling);
+    if let (Some(history), Ok(image)) = (&settings.output_factors, &result) {
+        let prefix = ctx.cache.len().saturating_sub(settings.verification_points);
+        history.lock().unwrap().record(&image.denominator, prefix);
+    }
     ctx.handover(handover);
     stats.add_image(&ctx.stats);
     if result.is_ok() {
@@ -758,6 +780,10 @@ struct Watch<'a, O: PhaseOutput, T> {
 }
 
 impl<O: PhaseOutput, T> Values for Watch<'_, O, T> {
+    fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        self.values.cached_output(point, output)
+    }
+
     fn outputs(&self) -> Option<usize> {
         self.values.outputs()
     }

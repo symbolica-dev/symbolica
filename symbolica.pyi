@@ -10679,6 +10679,7 @@ class Polynomial:
         max_time: float | None = None,
         degree_race: bool = True,
         degree_race_limit: int | None = None,
+        verify_on_image_primes: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10697,12 +10698,10 @@ class Polynomial:
         box cannot evaluate the polynomials modulo `prime` at all, it raises
         `UnusablePrime`, and the reconstruction moves on to another prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call intervenes.
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         A function that is not a polynomial fails this way. Over the rationals, the
         functions also share the primes: the black box is called for one prime at a
         time, and never again for a prime once the next one has started.
@@ -10805,6 +10804,11 @@ class Polynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        verify_on_image_primes: bool
+            By default (True), check waiting candidates at the next image prime
+            needed by another function if it exceeds 2^61. Each check still uses
+            a fresh prime for that candidate. Set to False to use only dedicated
+            verification primes.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -10925,7 +10929,7 @@ class Polynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -10979,6 +10983,7 @@ class Polynomial:
         max_time: float | None = None,
         degree_race: bool = True,
         degree_race_limit: int | None = None,
+        verify_on_image_primes: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10997,12 +11002,10 @@ class Polynomial:
         box cannot evaluate the polynomials modulo `prime` at all, it raises
         `UnusablePrime`, and the reconstruction moves on to another prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call intervenes.
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         A function that is not a polynomial fails this way. Over the rationals, the
         functions also share the primes: the black box is called for one prime at a
         time, and never again for a prime once the next one has started.
@@ -11105,6 +11108,11 @@ class Polynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        verify_on_image_primes: bool
+            By default (True), check waiting candidates at the next image prime
+            needed by another function if it exceeds 2^61. Each check still uses
+            a fresh prime for that candidate. Set to False to use only dedicated
+            verification primes.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -11225,7 +11233,7 @@ class Polynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -13554,12 +13562,10 @@ class FiniteFieldPolynomial:
         `UnusablePrime`, which over a finite field raises ReconstructionError, since
         there is no other prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call intervenes.
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         A function that is not a polynomial fails this way.
 
         The black box must be deterministic: a point must always give the same value.
@@ -13774,7 +13780,7 @@ class FiniteFieldPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -13849,12 +13855,10 @@ class FiniteFieldPolynomial:
         `UnusablePrime`, which over a finite field raises ReconstructionError, since
         there is no other prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call intervenes.
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         A function that is not a polynomial fails this way.
 
         The black box must be deterministic: a point must always give the same value.
@@ -14069,7 +14073,7 @@ class FiniteFieldPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -15187,6 +15191,8 @@ class RationalPolynomial:
         degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
+        shared_denominator_groups: Sequence[Sequence[int]] | None = None,
+        verify_on_image_primes: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -15205,13 +15211,10 @@ class RationalPolynomial:
         evaluate the functions modulo `prime` at all, it raises `UnusablePrime`, and
         the reconstruction moves on to another prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call or the denominator hints of another function
-        intervene (see `output_denominator_hints`).
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         Over the rationals, the functions also share the primes: the black box is
         called for one prime at a time, and never again for a prime once the next one
         has started.
@@ -15314,6 +15317,11 @@ class RationalPolynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        verify_on_image_primes: bool
+            By default (True), check waiting candidates at the next image prime
+            needed by another function if it exceeds 2^61. Each check still uses
+            a fresh prime for that candidate. Set to False to use only dedicated
+            verification primes.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -15331,6 +15339,14 @@ class RationalPolynomial:
             bounds, which decide the points, are raised for all functions by the
             hints of the function that raises them most, so that functions with and
             without hints share their points.
+        shared_denominator_groups: Sequence[Sequence[int]] | None
+            Try a common denominator for each group of zero-based output indices,
+            for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+            This can save samples for univariate outputs of similar degrees when
+            many denominator factors coincide. It runs alongside balanced Zippel
+            without denominator hints. The default is no groups. The last group
+            containing an index takes precedence. An absent index prevents joint
+            interpolation for that group.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -15445,7 +15461,7 @@ class RationalPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -15543,6 +15559,8 @@ class RationalPolynomial:
         degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
+        shared_denominator_groups: Sequence[Sequence[int]] | None = None,
+        verify_on_image_primes: bool = True,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -15561,13 +15579,10 @@ class RationalPolynomial:
         evaluate the functions modulo `prime` at all, it raises `UnusablePrime`, and
         the reconstruction moves on to another prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call or the denominator hints of another function
-        intervene (see `output_denominator_hints`).
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
         Over the rationals, the functions also share the primes: the black box is
         called for one prime at a time, and never again for a prime once the next one
         has started.
@@ -15670,6 +15685,11 @@ class RationalPolynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        verify_on_image_primes: bool
+            By default (True), check waiting candidates at the next image prime
+            needed by another function if it exceeds 2^61. Each check still uses
+            a fresh prime for that candidate. Set to False to use only dedicated
+            verification primes.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -15687,6 +15707,14 @@ class RationalPolynomial:
             bounds, which decide the points, are raised for all functions by the
             hints of the function that raises them most, so that functions with and
             without hints share their points.
+        shared_denominator_groups: Sequence[Sequence[int]] | None
+            Try a common denominator for each group of zero-based output indices,
+            for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+            This can save samples for univariate outputs of similar degrees when
+            many denominator factors coincide. It runs alongside balanced Zippel
+            without denominator hints. The default is no groups. The last group
+            containing an index takes precedence. An absent index prevents joint
+            interpolation for that group.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -15801,7 +15829,7 @@ class RationalPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -16965,6 +16993,7 @@ class FiniteFieldRationalPolynomial:
         degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
+        shared_denominator_groups: Sequence[Sequence[int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -16985,13 +17014,10 @@ class FiniteFieldRationalPolynomial:
         `UnusablePrime`, which over a finite field raises ReconstructionError, since
         there is no other prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call or the denominator hints of another function
-        intervene (see `output_denominator_hints`).
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
@@ -17102,6 +17128,14 @@ class FiniteFieldRationalPolynomial:
             bounds, which decide the points, are raised for all functions by the
             hints of the function that raises them most, so that functions with and
             without hints share their points.
+        shared_denominator_groups: Sequence[Sequence[int]] | None
+            Try a common denominator for each group of zero-based output indices,
+            for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+            This can save samples for univariate outputs of similar degrees when
+            many denominator factors coincide. It runs alongside balanced Zippel
+            without denominator hints. The default is no groups. The last group
+            containing an index takes precedence. An absent index prevents joint
+            interpolation for that group.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -17216,7 +17250,7 @@ class FiniteFieldRationalPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises
@@ -17277,6 +17311,7 @@ class FiniteFieldRationalPolynomial:
         degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
+        shared_denominator_groups: Sequence[Sequence[int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -17297,13 +17332,10 @@ class FiniteFieldRationalPolynomial:
         `UnusablePrime`, which over a finite field raises ReconstructionError, since
         there is no other prime.
 
-        The functions share the calls of the black box: a point that several of them
-        use is evaluated once. Each function uses the points, and gets the result,
-        that `reconstruct` with the same settings would give it alone, unless
-        a limit of the whole call or the denominator hints of another function
-        intervene (see `output_denominator_hints`).
-        A function that fails does not stop the others: its entry of the result is
-        the ReconstructionError of its failure, which is not raised.
+        The black box is evaluated once at each point shared by several functions.
+        Changing the set or order of functions can change the points used and the
+        cost per function. If a function fails, its entry in the result is a
+        ReconstructionError and the other functions continue.
 
         The black box must be deterministic: a point must always give the same value.
         Most coordinates are nonzero, but some methods also evaluate at points with
@@ -17414,6 +17446,14 @@ class FiniteFieldRationalPolynomial:
             bounds, which decide the points, are raised for all functions by the
             hints of the function that raises them most, so that functions with and
             without hints share their points.
+        shared_denominator_groups: Sequence[Sequence[int]] | None
+            Try a common denominator for each group of zero-based output indices,
+            for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+            This can save samples for univariate outputs of similar degrees when
+            many denominator factors coincide. It runs alongside balanced Zippel
+            without denominator hints. The default is no groups. The last group
+            containing an index takes precedence. An absent index prevents joint
+            interpolation for that group.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -17528,7 +17568,7 @@ class FiniteFieldRationalPolynomial:
             of the call, keyed as for `reconstruct`, in which `probes` counts the
             points at which the black box was evaluated, and with the key
             `output_stats`: a list with a dict per function, of the same form,
-            with the work of that function alone. Its `probes` are the points that
+            with its work in this call. Its `probes` are the points that
             the function used, whichever function asked for them first.
 
         Raises

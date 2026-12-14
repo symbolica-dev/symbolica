@@ -27,38 +27,28 @@
 //! the largest of them holds the box of the starting degree bound (see
 //! `bma::automatic_image_primes`). The other methods use the consecutive
 //! primes above [`IMAGE_PRIME_START`] (and below [`VERIFICATION_PRIME_START`],
-//! which they never reach in practice). Candidates are verified at the primes
-//! above [`VERIFICATION_PRIME_START`] that the session can never draw as an
-//! image prime, so that the checks never consume smooth primes. Every prime at
-//! which the oracle is called, verification primes included, counts towards
-//! `max_primes`.
+//! which they never reach in practice). Dedicated verification primes exceed
+//! [`VERIFICATION_PRIME_START`] and are outside the image sequence. Every
+//! prime at which the oracle is called counts once towards `max_primes`.
 //!
 //! # Rounds
 //!
-//! The lifting runs in rounds, and the oracle is called for one prime at a
-//! time: once the lifting moves on to the next prime, it never comes back to
-//! an earlier one, which users with per-prime setup rely on. Round `k`
-//! (counting from 1) has two phases:
+//! The oracle is called for one prime at a time. Once lifting moves to
+//! the next prime, it never returns to an earlier one. Round `k` has up
+//! to two phases, each with a shared store of oracle values.
 //!
-//! 1. The image phase at `p_k`, the `k`-th prime of the session's prime
-//!    source: every unfinished output without a candidate reconstructs its
-//!    image modulo `p_k` ([`Lifting::image_phase`]), one after another, with
-//!    the oracle values of the session's store (see [`super::session`]). The
-//!    outcomes are committed to the lifting states after the phase
-//!    ([`Lifting::commit_image`]).
-//! 2. If an output has a candidate after the commit, the verification phase
-//!    at `q_k`, the `k`-th verification prime: every output with a candidate
-//!    checks it there ([`Lifting::verification_phase`], then
-//!    [`Lifting::commit_check`]). The check points are keyed by the prime, so
-//!    the outputs share them. Additional checks keep the candidate across
-//!    rounds without taking new images. A round without a candidate leaves `q_k`
-//!    unused. Tying `q_k` to the round rather than drawing it when needed
-//!    makes the primes and points of every output a function of the round and
-//!    of its own values only, not of the rounds in which other outputs had
-//!    candidates. The price is that an output can need a verification prime
-//!    that no other output uses: a zero or constant function has its
-//!    candidate after `p_1`, and is checked at `q_1` even when every other
-//!    output still needs `p_2`.
+//! 1. At image prime `p_k`, outputs without a candidate reconstruct an
+//!    image. By default, if `p_k` exceeds 2^61, outputs entering the phase
+//!    with a candidate check it at the same prime. All outcomes are
+//!    committed after the phase, so an image cannot check its own candidate.
+//! 2. If a candidate still needs checking, defer the check to the next
+//!    image phase when another output needs an image, the next image prime
+//!    exceeds 2^61 and `verify_on_image_primes` is enabled. Otherwise, check
+//!    all waiting candidates at the dedicated verification prime `q_k`.
+//!    The index follows the round even when earlier checks were deferred.
+//!
+//! Additional checks keep the candidate across rounds without taking new
+//! images for that output. A refuted candidate resumes lifting.
 //!
 //! The store is emptied after each phase. The first output starts before the
 //! number of outputs is known; the others are created as soon as the oracle
@@ -88,11 +78,9 @@
 //! give the same outcome. The phase goes on, and each output that asked for a
 //! value there commits nothing of it: after an image phase it needs another
 //! image, and after a verification phase its candidate stays undecided and is
-//! checked at the verification prime of the next round, without a new image.
-//! An output that asked for no value there, such as a candidate whose
-//! coefficients cannot be reduced modulo the prime, commits its outcome as it
-//! would alone. So each output meets the same primes and points as it would
-//! alone, whatever the other outputs meet. After
+//! checked at the next suitable prime without taking a new image. An output
+//! that asked for no value there, such as a candidate whose coefficients
+//! cannot be reduced modulo the prime, commits its own outcome. After
 //! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] unusable primes in a row an output
 //! fails with `PrimeLimit`; the count belongs to the output (see [`functions`]).
 //!
@@ -124,6 +112,7 @@
 //! image, even after several agreeing ones.
 use super::driver::{add_announced_outputs, run_phase};
 use super::hints::OutputHints;
+use super::keys::Role;
 use super::progress::{self, Report};
 use super::session::{Outcome, OutputValues, Values};
 use super::*;
@@ -183,7 +172,7 @@ pub(super) fn reconstruct(
 /// the verification prime `q_k` (see the module documentation).
 struct PrimeSchedule {
     /// The image primes, in order.
-    images: Box<dyn Iterator<Item = u64>>,
+    images: std::iter::Peekable<Box<dyn Iterator<Item = u64>>>,
     /// The verification primes, in order: the primes above
     /// [`VERIFICATION_PRIME_START`] that `images` never yields.
     verification: Box<dyn Iterator<Item = u64>>,
@@ -228,16 +217,14 @@ impl PrimeSchedule {
             Some(primes) => Box::new(primes.into_iter()),
             None => Box::new(consecutive),
         };
-        // Checks use large primes that are never image primes, so that they
-        // never consume the smooth primes of the BMA methods, and so that the
-        // `k`-th verification prime is the same in every session with the
-        // same prime source.
+        // Dedicated checks exclude all image primes, including the large
+        // smooth primes used by BMA methods.
         let verification = Box::new(
             PrimeIteratorU64::new(VERIFICATION_PRIME_START)
                 .filter(move |prime| !smooth.contains(prime)),
         );
         Ok(Self {
-            images,
+            images: images.peekable(),
             verification,
             verification_taken: 0,
             round: 0,
@@ -251,8 +238,8 @@ impl PrimeSchedule {
         self.images.next()
     }
 
-    /// The verification prime of the current round, skipping those of the
-    /// earlier rounds that had no candidate. Called at most once per round.
+    /// The dedicated verification prime of this round, skipping any
+    /// unused in earlier rounds. Called at most once per round.
     fn verification_prime(&mut self) -> Option<u64> {
         debug_assert!(self.verification_taken < self.round);
         let skipped = self.round - 1 - self.verification_taken;
@@ -272,29 +259,31 @@ struct Rounds<'s> {
     unusable: usize,
 }
 
-/// The two phases of a round.
+/// The work to perform at one prime.
 #[derive(Clone, Copy)]
 enum Phase {
     Image,
+    ImageWithChecks,
     Verification,
 }
 
 impl Phase {
     /// Whether `output` takes part in this phase. An output whose candidate
     /// is still undecided after an unusable verification prime needs no new
-    /// image: it waits for the next verification phase.
+    /// image. It waits for the next suitable prime.
     fn includes(self, output: &Lifting) -> bool {
         match self {
             Self::Image => output.is_running() && !output.has_candidate(),
+            Self::ImageWithChecks => output.is_running(),
             Self::Verification => output.has_candidate(),
         }
     }
 }
 
 /// The part of one output in a phase (see [`collect_phase`]).
-enum Step<T> {
-    /// The outcome of the phase, to commit.
-    Done(T),
+enum Step {
+    Image(functions::ImageOutcome),
+    Check(functions::CheckOutcome),
     /// The oracle declared the prime unusable when the output asked for a
     /// value: nothing it learned there is kept.
     Unusable,
@@ -361,11 +350,13 @@ impl<'s> Rounds<'s> {
             if let Some(prime) = image.filter(|_| outputs.iter().any(|o| Phase::Image.includes(o)))
             {
                 let field = Zp64::new(prime);
-                let images =
-                    collect_phase(outputs, values, &create, Phase::Image, |output, raw| {
-                        output.image_phase(&field, raw)
-                    })?;
-                self.commit(outputs, images, Lifting::commit_image);
+                let phase = if self.settings.verify_on_image_primes && prime > IMAGE_PRIME_START {
+                    Phase::ImageWithChecks
+                } else {
+                    Phase::Image
+                };
+                let steps = collect_phase(outputs, values, &create, phase, &field)?;
+                self.commit(outputs, steps);
                 self.settings.leave_prime(prime);
                 match report(Some(prime), outputs, values, self.unusable) {
                     Err(Error::Interrupted) => {
@@ -387,6 +378,18 @@ impl<'s> Rounds<'s> {
             if !outputs.iter().any(Lifting::has_candidate) {
                 continue;
             }
+            // Only defer a check when the next prime is needed anyway.
+            // The tail of the smooth prime list can be too small for a check.
+            if self.settings.verify_on_image_primes
+                && outputs.iter().any(|o| Phase::Image.includes(o))
+                && self
+                    .schedule
+                    .images
+                    .peek()
+                    .is_some_and(|&p| p > IMAGE_PRIME_START)
+            {
+                continue;
+            }
             let prime = if self.out_of_primes(values) {
                 None
             } else {
@@ -397,14 +400,8 @@ impl<'s> Rounds<'s> {
                 break;
             };
             let field = Zp64::new(prime);
-            let checks = collect_phase(
-                outputs,
-                values,
-                &create,
-                Phase::Verification,
-                |output, raw| output.verification_phase(&field, raw),
-            )?;
-            self.commit(outputs, checks, Lifting::commit_check);
+            let checks = collect_phase(outputs, values, &create, Phase::Verification, &field)?;
+            self.commit(outputs, checks);
             self.settings.leave_prime(prime);
             match report(Some(prime), outputs, values, self.unusable) {
                 Err(Error::Interrupted) => {
@@ -422,19 +419,14 @@ impl<'s> Rounds<'s> {
         }
     }
 
-    /// Commit the outcome of each output that took part in a phase with
-    /// `commit`. An output that met an unusable prime there commits nothing
-    /// (see [`Lifting::note_unusable_prime`]).
-    fn commit<T>(
-        &mut self,
-        outputs: &mut [Lifting],
-        steps: Vec<Option<Step<T>>>,
-        commit: impl Fn(&mut Lifting, T),
-    ) {
+    /// Commit each output's work. An output that met an unusable prime
+    /// commits nothing (see [`Lifting::note_unusable_prime`]).
+    fn commit(&mut self, outputs: &mut [Lifting], steps: Vec<Option<Step>>) {
         let mut unusable = false;
         for (output, step) in outputs.iter_mut().zip(steps) {
             match step {
-                Some(Step::Done(outcome)) => commit(output, outcome),
+                Some(Step::Image(image)) => output.commit_image(image),
+                Some(Step::Check(check)) => output.commit_check(check),
                 Some(Step::Unusable) => {
                     unusable = true;
                     output.note_unusable_prime();
@@ -446,7 +438,7 @@ impl<'s> Rounds<'s> {
     }
 }
 
-/// The part in `phase` of every output that takes part in it, from `step`:
+/// The work of every output taking part in `phase`:
 /// its outcome, or [`Step::Unusable`] when the oracle declared the prime
 /// unusable. Each output reads its raw values from `values`. Outputs
 /// announced during the phase are created and take part in it. Fails with
@@ -461,13 +453,13 @@ impl<'s> Rounds<'s> {
 /// output that asks for a value there meets the answer itself. For one that
 /// declares only some points of a prime unusable, it keeps the outcome
 /// independent of the order in which the outputs of the phase ran.
-fn collect_phase<T: Send>(
+fn collect_phase(
     outputs: &mut Vec<Lifting>,
     values: &mut dyn Values,
     new_output: &(dyn Fn(usize) -> Lifting + Sync),
     phase: Phase,
-    step: impl Fn(&mut Lifting, &mut dyn OutputOracle) -> Result<T> + Sync,
-) -> Result<Vec<Option<Step<T>>>> {
+    field: &Zp64,
+) -> Result<Vec<Option<Step>>> {
     let at_points = values.unusable_at_points();
     // The part of each output, and whether it used a point.
     let steps = run_phase(
@@ -479,8 +471,16 @@ fn collect_phase<T: Send>(
                 return Ok(None);
             }
             let probes = output.probes();
-            match step(output, &mut OutputValues::new(values, index)) {
-                Ok(outcome) => Ok(Some((Step::Done(outcome), output.probes() > probes))),
+            let mut raw = OutputValues::new(values, index);
+            let step = if output.has_candidate() {
+                output
+                    .verification_phase(field, &mut raw, matches!(phase, Phase::ImageWithChecks))
+                    .map(Step::Check)
+            } else {
+                output.image_phase(field, &mut raw).map(Step::Image)
+            };
+            match step {
+                Ok(outcome) => Ok(Some((outcome, output.probes() > probes))),
                 Err(Error::UnusablePrime) => Ok(Some((Step::Unusable, true))),
                 Err(error) => Err(error),
             }
@@ -494,9 +494,12 @@ fn collect_phase<T: Send>(
     Ok(steps
         .into_iter()
         .map(|step| {
-            step.map(|(step, used)| match step {
-                Step::Done(_) if unusable && used => Step::Unusable,
-                step => step,
+            step.map(|(step, used)| {
+                if unusable && used {
+                    Step::Unusable
+                } else {
+                    step
+                }
             })
         })
         .collect())

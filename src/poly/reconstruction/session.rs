@@ -4,7 +4,7 @@
 //! [`Reconstructor::reconstruct_multiple`] (any number of outputs, the length
 //! of the first value vector of the oracle). Every output asks for its own
 //! value at a point, through its own cache (see `Context::probe_raw`), so its
-//! probe count and its limits never depend on the other outputs. Behind those
+//! probe count and limits are tracked separately for each output. Behind those
 //! caches, [`Values`] answers each request:
 //!
 //! - [`SingleOracle`] passes every request of the only output on to the oracle.
@@ -61,6 +61,12 @@ use std::collections::HashMap;
 /// The oracle of a session, as the outputs see it (see the module
 /// documentation).
 pub(super) trait Values {
+    /// A sibling value at a point already read by this output. Never
+    /// schedule work or change which points count as used.
+    fn cached_output(&self, _point: &[Element], _output: usize) -> Option<Element> {
+        None
+    }
+
     /// The number of outputs, once the oracle has returned a value vector.
     /// One for the oracle of a single output.
     fn outputs(&self) -> Option<usize>;
@@ -191,6 +197,10 @@ impl<'a> OutputValues<'a> {
 }
 
 impl OutputOracle for OutputValues<'_> {
+    fn row_source(&self) -> Option<(usize, &dyn Values)> {
+        Some((self.output, self.values))
+    }
+
     fn value(
         &mut self,
         field: &Zp64,
@@ -461,6 +471,11 @@ where
 {
     fn outputs(&self) -> Option<usize> {
         self.outputs
+    }
+
+    fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        let row = self.values.get(*self.rows.get(point)?)?;
+        decode_value(*row.get(output)?)
     }
 
     fn value(

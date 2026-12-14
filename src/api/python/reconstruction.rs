@@ -207,6 +207,7 @@ pub struct Settings {
     pub max_probes: Option<i64>,
     pub max_attempts: Option<i64>,
     pub verification_primes: i64,
+    pub verify_on_image_primes: bool,
     pub max_primes: Option<i64>,
     pub max_time: Option<f64>,
     pub degree_race: bool,
@@ -215,6 +216,7 @@ pub struct Settings {
     /// The hints of single functions, keyed by their index
     /// (`reconstruct_multiple` only).
     pub output_denominator_hints: Option<BTreeMap<i64, Vec<DenominatorHint>>>,
+    pub shared_denominator_groups: Option<Vec<Vec<i64>>>,
     /// Call the black box with batches of points instead of single points.
     pub batch: bool,
     pub n_cores: i64,
@@ -258,6 +260,8 @@ impl Settings {
             degree_race_limit: None,
             denominator_hints: None,
             output_denominator_hints: None,
+            shared_denominator_groups: None,
+            verify_on_image_primes: false,
             batch: false,
             n_cores,
             lookahead: lookahead.to_owned(),
@@ -366,6 +370,7 @@ impl Settings {
                 self.verification_primes,
                 usize_max,
             )?)
+            .verify_on_image_primes(self.verify_on_image_primes)
             .degree_race(self.degree_race)
             .degree_race_limit(
                 self.degree_race_limit
@@ -410,6 +415,19 @@ impl Settings {
         for hint in self.denominator_hints.unwrap_or_default() {
             let (factor, power) = hint.into_factor()?;
             r = r.denominator_hint(factor, power);
+        }
+        for group in self.shared_denominator_groups.unwrap_or_default() {
+            let indices = group
+                .into_iter()
+                .map(|index| {
+                    bounded(
+                        "an output index of shared_denominator_groups",
+                        index,
+                        usize_max,
+                    )
+                })
+                .collect::<PyResult<Vec<usize>>>()?;
+            r = r.shared_denominator_group(indices);
         }
         for (output, hints) in self.output_denominator_hints.unwrap_or_default() {
             let output = bounded(
@@ -1663,18 +1681,12 @@ pub(crate) use stats_doc;
 // `$unless` names what besides the limits of the whole call can change the
 // points of a function.
 macro_rules! multiple_doc {
-    ($unless:literal) => {
-        concat!(
-            r#"The functions share the calls of the black box: a point that several of them
-use is evaluated once. Each function uses the points, and gets the result,
-that `reconstruct` with the same settings would give it alone, unless
-"#,
-            $unless,
-            r#".
-A function that fails does not stop the others: its entry of the result is
-the ReconstructionError of its failure, which is not raised.
+    () => {
+        r#"The black box is evaluated once at each point shared by several functions.
+Changing the set or order of functions can change the points used and the
+cost per function. If a function fails, its entry in the result is a
+ReconstructionError and the other functions continue.
 "#
-        )
     };
 }
 pub(crate) use multiple_doc;
@@ -1696,7 +1708,7 @@ list["#,
     of the call, keyed as for `reconstruct`, in which `probes` counts the
     points at which the black box was evaluated, and with the key
     `output_stats`: a list with a dict per function, of the same form,
-    with the work of that function alone. Its `probes` are the points that
+    with its work in this call. Its `probes` are the points that
     the function used, whichever function asked for them first.
 "#
         )
@@ -2320,10 +2332,7 @@ evaluate the functions modulo `prime` at all, it raises `UnusablePrime`, and
 the reconstruction moves on to another prime.
 
 "#,
-            $crate::api::python::reconstruction::multiple_doc!(
-                "a limit of the whole call or the denominator hints of another function
-intervene (see `output_denominator_hints`)"
-            ),
+            $crate::api::python::reconstruction::multiple_doc!(),
             r#"Over the rationals, the functions also share the primes: the black box is
 called for one prime at a time, and never again for a prime once the next one
 has started.
@@ -2360,6 +2369,11 @@ verification_primes: int
     The number of distinct fresh primes at which the same candidate must
     agree before acceptance (default 1). Must be positive. Each prime counts
     towards `max_primes`.
+verify_on_image_primes: bool
+    By default (True), check waiting candidates at the next image prime
+    needed by another function if it exceeds 2^61. Each check still uses
+    a fresh prime for that candidate. Set to False to use only dedicated
+    verification primes.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2377,6 +2391,14 @@ output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Exp
     bounds, which decide the points, are raised for all functions by the
     hints of the function that raises them most, so that functions with and
     without hints share their points.
+shared_denominator_groups: Sequence[Sequence[int]] | None
+    Try a common denominator for each group of zero-based output indices,
+    for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+    This can save samples for univariate outputs of similar degrees when
+    many denominator factors coincide. It runs alongside balanced Zippel
+    without denominator hints. The default is no groups. The last group
+    containing an index takes precedence. An absent index prevents joint
+    interpolation for that group.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(multiple),
             r#"return_stats: bool
@@ -2478,10 +2500,7 @@ black box that cannot evaluate the functions modulo `prime` at all raises
 there is no other prime.
 
 "#,
-            $crate::api::python::reconstruction::multiple_doc!(
-                "a limit of the whole call or the denominator hints of another function
-intervene (see `output_denominator_hints`)"
-            ),
+            $crate::api::python::reconstruction::multiple_doc!(),
             "\n",
             $crate::api::python::reconstruction::calls_doc!(),
             r#"
@@ -2525,6 +2544,14 @@ output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Exp
     bounds, which decide the points, are raised for all functions by the
     hints of the function that raises them most, so that functions with and
     without hints share their points.
+shared_denominator_groups: Sequence[Sequence[int]] | None
+    Try a common denominator for each group of zero-based output indices,
+    for example `[[0, 2, 5], [1, 3]]`. No degrees or factors are required.
+    This can save samples for univariate outputs of similar degrees when
+    many denominator factors coincide. It runs alongside balanced Zippel
+    without denominator hints. The default is no groups. The last group
+    containing an index takes precedence. An absent index prevents joint
+    interpolation for that group.
 "#,
             $crate::api::python::reconstruction::keywords_doc!(multiple),
             r#"return_stats: bool
@@ -2590,9 +2617,7 @@ box cannot evaluate the polynomials modulo `prime` at all, it raises
 `UnusablePrime`, and the reconstruction moves on to another prime.
 
 "#,
-            $crate::api::python::reconstruction::multiple_doc!(
-                "a limit of the whole call intervenes"
-            ),
+            $crate::api::python::reconstruction::multiple_doc!(),
             r#"A function that is not a polynomial fails this way. Over the rationals, the
 functions also share the primes: the black box is called for one prime at a
 time, and never again for a prime once the next one has started.
@@ -2629,6 +2654,11 @@ verification_primes: int
     The number of distinct fresh primes at which the same candidate must
     agree before acceptance (default 1). Must be positive. Each prime counts
     towards `max_primes`.
+verify_on_image_primes: bool
+    By default (True), check waiting candidates at the next image prime
+    needed by another function if it exceeds 2^61. Each check still uses
+    a fresh prime for that candidate. Set to False to use only dedicated
+    verification primes.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2694,9 +2724,7 @@ black box that cannot evaluate the polynomials modulo `prime` at all raises
 there is no other prime.
 
 "#,
-            $crate::api::python::reconstruction::multiple_doc!(
-                "a limit of the whole call intervenes"
-            ),
+            $crate::api::python::reconstruction::multiple_doc!(),
             r#"A function that is not a polynomial fails this way.
 
 "#,
@@ -3256,11 +3284,18 @@ reconstruct_stubs!(
                 "None"
         ),
     ],
-    [stub_param!(
-        "output_denominator_hints",
-        "dict[int, typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None" =
-            "None"
-    ),],
+    [
+        stub_param!(
+            "shared_denominator_groups",
+            "typing.Sequence[typing.Sequence[int]] | None" = "None"
+        ),
+        stub_param!(
+            "output_denominator_hints",
+            "dict[int, typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None" =
+                "None"
+        ),
+        stub_param!("verify_on_image_primes", "bool" = "True"),
+    ],
 );
 
 #[cfg(feature = "python_stubgen")]
@@ -3292,11 +3327,17 @@ reconstruct_stubs!(
                 "None"
         ),
     ],
-    [stub_param!(
-        "output_denominator_hints",
-        "dict[int, typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None" =
-            "None"
-    ),],
+    [
+        stub_param!(
+            "shared_denominator_groups",
+            "typing.Sequence[typing.Sequence[int]] | None" = "None"
+        ),
+        stub_param!(
+            "output_denominator_hints",
+            "dict[int, typing.Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None" =
+                "None"
+        ),
+    ],
 );
 
 #[cfg(feature = "python_stubgen")]
@@ -3325,7 +3366,7 @@ reconstruct_stubs!(
         stub_param!("degree_race", "bool" = "True"),
         stub_param!("degree_race_limit", "int | None" = "None"),
     ],
-    [],
+    [stub_param!("verify_on_image_primes", "bool" = "True"),],
 );
 
 #[cfg(feature = "python_stubgen")]

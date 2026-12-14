@@ -100,7 +100,7 @@ assert_type(
     FiniteFieldPolynomial,
 )
 assert_type(
-    RationalPolynomial.reconstruct_multiple(values, [x, y]),
+    RationalPolynomial.reconstruct_multiple(values, [x, y], verify_on_image_primes=False),
     list[RationalPolynomial | ReconstructionError],
 )
 assert_type(
@@ -114,7 +114,9 @@ assert_type(
     tuple[list[RationalPolynomial | ReconstructionError], MultipleStats],
 )
 assert_type(
-    FiniteFieldRationalPolynomial.reconstruct_multiple(values, [x, y], prime, max_probes=100),
+    FiniteFieldRationalPolynomial.reconstruct_multiple(
+        values, [x, y], prime, max_probes=100, shared_denominator_groups=[[0, 1]]
+    ),
     list[FiniteFieldRationalPolynomial | ReconstructionError],
 )
 assert_type(
@@ -122,6 +124,7 @@ assert_type(
         lambda p, points, required: [values(p, point) for point in points[:required]],
         [x, y],
         batch=True,
+        verify_on_image_primes=False,
         lookahead="speculative",
         return_stats=True,
     ),
