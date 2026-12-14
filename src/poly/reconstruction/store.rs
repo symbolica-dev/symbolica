@@ -450,6 +450,13 @@ impl Store {
         std::mem::take(&mut entry.awaited)
     }
 
+    pub(super) fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        let Slot::Done(Answer::Row(row)) = &self.entries.get(point)?.slot else {
+            return None;
+        };
+        decode_value(*row.get(output)?)
+    }
+
     /// Use the answer at `point`, which has one, for `output`.
     pub(super) fn take(&mut self, output: usize, point: &[Element]) -> Result<Option<Element>> {
         let entry = self
@@ -746,6 +753,10 @@ where
         self.store.outputs()
     }
 
+    fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        self.store.cached_output(point, output)
+    }
+
     fn value(
         &mut self,
         output: usize,
@@ -959,6 +970,10 @@ struct BatchLane<'a> {
 impl Values for BatchLane<'_> {
     fn outputs(&self) -> Option<usize> {
         self.lanes.lock().store.outputs()
+    }
+
+    fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        self.lanes.lock().store.cached_output(point, output)
     }
 
     fn value(

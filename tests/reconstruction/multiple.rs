@@ -1,8 +1,6 @@
-//! Several functions reconstructed at once from one oracle
-//! (`Reconstructor::reconstruct_multiple`): shared oracle calls, results and
-//! work equal to those of separate reconstructions, in any order and with any
-//! other functions, failures of one function, primes shared over Q, unusable
-//! primes, hints of one function and the errors of the whole call.
+//! Several functions reconstructed at once from one oracle. Compare results
+//! and costs with separate calls, exercise shared and dedicated verification,
+//! and test how individual failures, unusable primes and hints affect a call.
 use crate::common::*;
 use symbolica::poly::reconstruction::{MAX_CONSECUTIVE_UNUSABLE_PRIMES, OracleValue};
 
@@ -14,8 +12,7 @@ type Oracle<'a> = Box<dyn FnMut(&Zp64, &[Element]) -> Option<Element> + Send + '
 const MULTIPLE_AUTOMATIC: ReconstructionMethod = BalancedZippel;
 
 /// `settings` with the method that `method` resolves to in a call of
-/// `reconstruct_multiple` with rational outputs: with these, a function
-/// reconstructed alone does the work it does in such a call.
+/// `reconstruct_multiple` with rational outputs.
 fn alone(settings: &Settings, method: ReconstructionMethod) -> Settings {
     let resolved = if method == Automatic {
         MULTIPLE_AUTOMATIC
@@ -131,6 +128,19 @@ fn joint<T: ReconstructionOutput>(
     results
 }
 
+// For these examples only the final check can use a different prime.
+// Keep comparing every counter and all the primes used for lifting.
+#[track_caller]
+fn assert_same_work(joint: &ReconstructionStats, single: &ReconstructionStats) {
+    let mut expected = single.clone();
+    if let (Some(check), Some(&actual)) =
+        (expected.used_primes.last_mut(), joint.used_primes.last())
+    {
+        *check = actual;
+    }
+    assert_eq!(joint, &expected);
+}
+
 /// Reconstruct each function of `oracles` alone with `settings`: the result
 /// and the work of each.
 fn one_by_one<T: ReconstructionOutput>(
@@ -160,8 +170,8 @@ fn without_methods(stats: &ReconstructionStats) -> ReconstructionStats {
 /// and all of them together with `settings`, whose method for several
 /// functions is that of `alone`, and check that
 ///
-/// - each function has the result and does exactly the work of its
-///   reconstruction alone: the same points, primes and counters;
+/// - each function gives the same result with the same work in these
+///   examples, allowing the final check to share an image prime;
 /// - the joint call makes no fewer oracle calls than the costliest function
 ///   alone, at most half again as many, and fewer than all functions alone
 ///   together;
@@ -190,7 +200,9 @@ where
         .map(Result::unwrap)
         .collect();
     assert_eq!(results, singles);
-    assert_eq!(forward.output_stats(), single_stats);
+    for (joint, single) in forward.output_stats().iter().zip(&single_stats) {
+        assert_same_work(joint, single);
+    }
 
     let calls = forward.stats().probes;
     let largest = single_stats.iter().map(|s| s.probes).max().unwrap();
@@ -225,9 +237,13 @@ where
         .zip(&kept)
     {
         assert_eq!(result.as_ref(), Ok(&results[i]));
-        assert_eq!(stats, &single_stats[i]);
+        assert_same_work(stats, &single_stats[i]);
     }
-    (results, forward.stats().clone(), single_stats)
+    (
+        results,
+        forward.stats().clone(),
+        forward.output_stats().to_vec(),
+    )
 }
 
 /// Reconstruct the functions of `oracles` together and alone with
@@ -248,8 +264,10 @@ fn assert_isolated<T: ReconstructionOutput + PartialEq + std::fmt::Debug>(
     let order: Vec<_> = (0..oracles.len()).collect();
     let results = joint(&mut reconstructor, oracles, &order);
     assert_eq!(results, singles);
-    assert_eq!(reconstructor.output_stats(), single_stats);
-    (results, single_stats)
+    for (joint, single) in reconstructor.output_stats().iter().zip(&single_stats) {
+        assert_same_work(joint, single);
+    }
+    (results, reconstructor.output_stats().to_vec())
 }
 
 #[test]
@@ -355,8 +373,7 @@ fn functions_over_q_share_primes_and_probes() {
         let (results, stats, outputs) =
             assert_shares::<QFraction>(&Z, &xy, &mut oracles, &settings, &settings);
         assert_eq!(results, functions);
-        // The call uses the primes of all functions, each of which uses the
-        // primes it uses alone.
+        // The call uses the union of the primes reported by its outputs.
         let mut primes: Vec<u64> = outputs
             .iter()
             .flat_map(|s| s.used_primes.iter().copied())
@@ -546,7 +563,7 @@ fn a_failing_function_leaves_the_others_alone() {
 }
 
 #[test]
-fn zero_and_constant_functions_cost_at_most_one_check() {
+fn zero_and_constant_functions_share_the_next_image() {
     let field = field();
     let xyz = vars(&["x", "y", "z"]);
     let f = |num: &str, den: &str| fraction(&poly(&field, &xyz, num), &poly(&field, &xyz, den));
@@ -567,10 +584,8 @@ fn zero_and_constant_functions_cost_at_most_one_check() {
         assert_eq!(with.stats().probes, without.stats().probes, "{method:?}");
     }
 
-    // Over Q, they also finish in the first round: at the first image prime
-    // and the first verification prime. That costs nothing when another
-    // function is checked there as well, here the one with small
-    // coefficients.
+    // Over Q the zero and constant finish at the second image prime,
+    // which the large coefficient needs anyway.
     let xy = vars(&["x", "y"]);
     let functions = [
         q_fraction(&xy, "0", "1"),
@@ -591,18 +606,21 @@ fn zero_and_constant_functions_cost_at_most_one_check() {
         assert_eq!(with.output_stats()[0].used_primes, first_round);
         assert_eq!(with.output_stats()[2].used_primes, first_round);
 
-        // Without such a function, the first verification prime serves the
-        // zero and the constant alone: they cost that prime and the
-        // `verification_points` (3) calls of their shared check there, as
-        // documented at `reconstruct_multiple`.
+        // Even without the other small function, both checks share the
+        // probes needed by the large function.
         let mut with = settings.reconstructor::<QFraction>(&Z, xy.clone());
         joint(&mut with, &mut oracles, &[0, 2, 3]);
         let mut without = settings.reconstructor::<QFraction>(&Z, xy.clone());
         joint(&mut without, &mut oracles, &[3]);
-        let (with, without) = (with.stats(), without.stats());
-        assert_eq!(with.probes, without.probes + 3, "{method:?}");
-        assert_eq!(with.primes, without.primes + 1, "{method:?}");
-        assert!(!without.used_primes.contains(&with.used_primes[1]));
+        assert_eq!(with.stats().probes, without.stats().probes, "{method:?}");
+        assert_eq!(with.stats().used_primes, without.stats().used_primes);
+
+        let mut dedicated = settings
+            .reconstructor::<QFraction>(&Z, xy.clone())
+            .verify_on_image_primes(false);
+        joint(&mut dedicated, &mut oracles, &[0, 2, 3]);
+        assert_eq!(dedicated.stats().probes, without.stats().probes + 3);
+        assert_eq!(dedicated.stats().primes, without.stats().primes + 1);
     }
 }
 
@@ -730,10 +748,8 @@ fn unusable_primes_are_skipped_for_every_function() {
         MAX_CONSECUTIVE_UNUSABLE_PRIMES
     );
 
-    // A candidate that waits for its check after an unusable verification
-    // prime is checked at the verification prime of the next round, as it
-    // would be alone, also when another function meets an unusable image
-    // prime in that round.
+    // With dedicated checks, retry at the next verification prime even
+    // when another function finds the next image prime unusable.
     let functions = [
         q_fraction(&xy, "3*x^2+y/7", "x-2*y+5"),
         q_fraction(&xy, "123456789012345678901234567/7*x^3+y", "x+y+3"),
@@ -747,18 +763,19 @@ fn unusable_primes_are_skipped_for_every_function() {
             OracleValue::Value(q_values_of(functions, field, x))
         }
     };
-    let mut usable = settings().reconstructor::<QFraction>(&Z, xy.clone());
+    let dedicated = settings().verify_on_image_primes(false);
+    let mut usable = dedicated.reconstructor::<QFraction>(&Z, xy.clone());
     usable.reconstruct_multiple(rejecting(vec![])).unwrap();
     // The first function has a candidate after the first image prime, the
     // second needs two.
     let [first, second] = [0, 1].map(|i| usable.output_stats()[i].used_primes.clone());
     let rejected = vec![first[1], second[1]];
-    let mut together = settings().reconstructor::<QFraction>(&Z, xy.clone());
+    let mut together = dedicated.reconstructor::<QFraction>(&Z, xy.clone());
     let results = together
         .reconstruct_multiple(rejecting(rejected.clone()))
         .unwrap();
     assert_eq!(results, functions.clone().map(Ok));
-    let mut single = alone(&settings(), Automatic).reconstructor::<QFraction>(&Z, xy.clone());
+    let mut single = alone(&dedicated, Automatic).reconstructor::<QFraction>(&Z, xy.clone());
     let result = single.reconstruct(|field, x| {
         if rejected.contains(&field.get_prime()) {
             return OracleValue::UnusablePrime;
@@ -770,7 +787,7 @@ fn unusable_primes_are_skipped_for_every_function() {
 
     // Each function meets the unusable primes that it meets alone.
     let xyz = vars(&["x", "y", "z"]);
-    let balanced = settings().method(BalancedZippel);
+    let balanced = dedicated.method(BalancedZippel);
     // The image and verification primes of `BalancedZippel`, in order.
     let images: Vec<u64> = PrimeIteratorU64::new(1 << 61).take(8).collect();
     let checks: Vec<u64> = PrimeIteratorU64::new(1 << 62).take(8).collect();
@@ -1132,4 +1149,257 @@ fn oracle_errors_end_the_whole_call() {
     assert_eq!(calls_after_error, 1);
     assert_eq!(reconstructor.stats().used_primes, primes);
     assert_eq!(reconstructor.output_stats().len(), 2);
+}
+
+#[test]
+fn simultaneous_interpolation_shares_the_denominator_across_lanes() {
+    let field = Zp64::new((1 << 61) - 1);
+    let v = vars(&["x"]);
+    // Ten degree-60 functions. With one monic denominator, each sample
+    // supplies ten equations for the 10*61+60 unknowns.
+    let mut rec = Fraction::reconstructor(&field, &v)
+        .shared_denominator_group(0..10)
+        .max_probes(73)
+        .cores(3);
+    for offset in [5, 9] {
+        let den = poly(&field, &v, &format!("(x-{offset})^60"));
+        let functions = (0..10)
+            .map(|i| {
+                fraction(
+                    &poly(&field, &v, &format!("(x+{})^60+{}", i + 3, i + 17)),
+                    &den,
+                )
+            })
+            .collect::<Vec<_>>();
+        let got = rec
+            .reconstruct_multiple(|f, p| values_of(&functions, f, p))
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            functions
+        );
+        assert_eq!(rec.stats().probes, 67 + 6);
+    }
+}
+
+#[test]
+fn joint_interpolation_skips_missing_values_and_keeps_scalar_fallback() {
+    let field = Zp64::new((1 << 61) - 1);
+    let v = vars(&["x"]);
+    let make = |n: &str, d: &str| fraction(&poly(&field, &v, n), &poly(&field, &v, d));
+    let functions = [
+        make("(x+3)^44+5", "(x-4)^41"),
+        make("(x+5)^44+7", "(x-4)^41"),
+        make("1", "(x-7)^42"),
+        make("0", "1"),
+    ];
+    for group in [vec![0, 1, 1], vec![0, 1, 2, 3], vec![0, 1, 9]] {
+        let mut rec = Fraction::reconstructor(&field, &v).shared_denominator_group(group.clone());
+        let mut calls = 0;
+        let got = rec
+            .reconstruct_multiple(shared(|f, p| {
+                let mut values = values_of(&functions, f, p);
+                calls += 1;
+                if calls == 7 {
+                    values[1] = None;
+                }
+                values
+            }))
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            functions
+        );
+        assert_eq!(rec.stats().probes, calls);
+        if group == [0, 1, 1] {
+            assert!(calls < 80);
+        } else {
+            assert!(calls <= 94);
+        }
+    }
+}
+
+#[test]
+fn reuse_denominator_factors_recovers_residual_powers_and_cancels_excess() {
+    let f = Zp64::new((1 << 61) - 1);
+    let v = vars(&["x"]);
+    let make = |n: &str, d: &str| fraction(&poly(&f, &v, n), &poly(&f, &v, d));
+    let mut rec = Fraction::reconstructor(&f, &v)
+        .reuse_output_factors(true)
+        .seed(3);
+    for (mut functions, limit) in [
+        (vec![make("1", "(x+7)^50"), make("1", "(x+7)^100")], 65),
+        (
+            vec![
+                make("x+1", "(x-4)^40*(x-7)^20*(x+9)^10"),
+                make("x+2", "(x-4)^40*(x-7)^20*(x+8)^10"),
+                make("(x+1)^80+2", "(x-4)^42*(x-7)^17*(x+6)^12"),
+            ],
+            115,
+        ),
+    ] {
+        let got = rec
+            .reconstruct_multiple(|field, p| values_of(&functions, field, p))
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            functions
+        );
+        assert!(rec.stats().probes <= limit, "{} probes", rec.stats().probes);
+        functions.reverse();
+        let got = rec
+            .reconstruct_multiple(|field, p| values_of(&functions, field, p))
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            functions
+        );
+        assert!(
+            rec.stats().probes <= limit + 10,
+            "{} probes",
+            rec.stats().probes
+        );
+    }
+}
+
+#[test]
+fn unrelated_denominator_prediction_keeps_scalar_probe_count() {
+    let f = Zp64::new((1 << 61) - 1);
+    let v = vars(&["x"]);
+    // The first output finishes early so the second really tries a wrong factor.
+    let fs = (0..4)
+        .map(|i| {
+            fraction(
+                &poly(&f, &v, if i == 0 { "x+1" } else { "(x+2)^60+3" }),
+                &poly(&f, &v, &format!("(x+{})^50", i + 4)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let probes = [false, true].map(|enabled| {
+        let mut rec = Fraction::reconstructor(&f, &v).reuse_output_factors(enabled);
+        let got = rec
+            .reconstruct_multiple(|field, p| values_of(&fs, field, p))
+            .unwrap();
+        assert_eq!(got.into_iter().map(Result::unwrap).collect::<Vec<_>>(), fs);
+        rec.stats().probes
+    });
+    assert_eq!(probes[0], probes[1]);
+}
+
+#[test]
+fn verify_on_image_primes_shares_points_and_counts_distinct_primes() {
+    let v = vars(&["x"]);
+    let functions = [
+        q_fraction(&v, "x+1", "x+2"),
+        q_fraction(&v, "(10^95+33)*x^2+5", "x+3"),
+    ];
+    let mut oracles: Vec<_> = functions.iter().map(over_q).collect();
+    for reuse in [true, false] {
+        for checks in [1, 2] {
+            let make = || {
+                QFraction::reconstructor(&Z, &v)
+                    .verification_primes(checks)
+                    .verification_points(4)
+                    .reuse_coefficients(reuse)
+            };
+            let mut alone = make();
+            assert_eq!(
+                joint(&mut alone, &mut oracles, &[1]),
+                [Ok(functions[1].clone())]
+            );
+            let mut separate = make().verify_on_image_primes(false);
+            assert_eq!(
+                joint(&mut separate, &mut oracles, &[0, 1]),
+                functions.clone().map(Ok)
+            );
+            assert_eq!(separate.stats().primes, alone.stats().primes + checks);
+            for order in [[0, 1], [1, 0]] {
+                let mut together = make().max_primes(alone.stats().primes);
+                assert_eq!(
+                    joint(&mut together, &mut oracles, &order),
+                    order.map(|i| Ok(functions[i].clone()))
+                );
+                let stats = together.stats();
+                assert_eq!(stats.used_primes, alone.stats().used_primes);
+                assert_eq!(stats.probes, alone.stats().probes);
+                let easy = &together.output_stats()[order[0]];
+                assert_eq!(easy.used_primes, stats.used_primes[..=checks]);
+                assert_eq!(easy.successful_images, 1);
+                assert!(easy.used_primes.iter().all(|p| *p < 1 << 62));
+                assert!(
+                    stats
+                        .used_primes
+                        .iter()
+                        .rev()
+                        .take(checks)
+                        .all(|p| *p > 1 << 62)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn verify_on_image_primes_refutes_and_resumes_lifting() {
+    // A hidden coefficient vanishes in the first two images. The candidate
+    // passes at the second prime and is refuted at the third.
+    let mut primes = PrimeIteratorU64::new(1 << 61);
+    let (p1, p2, p3) = (
+        primes.next().unwrap(),
+        primes.next().unwrap(),
+        primes.next().unwrap(),
+    );
+    let v = vars(&["x"]);
+    let functions = [
+        q_fraction(&v, &format!("x+{p1}*{p2}*x^2"), "x+1"),
+        q_fraction(&v, "(10^130+123)*x+1", "x^2+5"),
+    ];
+    let mut oracles: Vec<_> = functions.iter().map(over_q).collect();
+    let mut rec = QFraction::reconstructor(&Z, &v).verification_primes(2);
+    assert_eq!(
+        joint(&mut rec, &mut oracles, &[0, 1]),
+        functions.clone().map(Ok)
+    );
+    let stats = &rec.output_stats()[0];
+    assert_eq!(stats.used_primes[..3], [p1, p2, p3]);
+    assert!(stats.candidate_refutations >= 1);
+    assert!(stats.successful_images > 1);
+}
+
+#[test]
+fn verify_on_image_primes_skips_unusable_and_missing_checks() {
+    let primes: Vec<_> = PrimeIteratorU64::new(1 << 61).take(6).collect();
+    let v = vars(&["x"]);
+    let functions = [
+        q_fraction(&v, "x+1", "x+2"),
+        q_fraction(&v, "(10^130+33)*x^2+5", "x+3"),
+    ];
+    for cores in [1, 2] {
+        let mut rec = QFraction::reconstructor(&Z, &v)
+            .cores(cores)
+            .verification_primes(2);
+        let got = rec
+            .reconstruct_multiple(|f, x| {
+                if f.get_prime() == primes[1] {
+                    return OracleValue::UnusablePrime;
+                }
+                let mut values = q_values_of(&functions, f, x);
+                // The first agreement is preserved over an inconclusive check.
+                if f.get_prime() == primes[3] {
+                    values[0] = None;
+                }
+                OracleValue::Value(values)
+            })
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            functions
+        );
+        assert_eq!(rec.stats().unusable_primes, 1);
+        let easy = &rec.output_stats()[0];
+        assert_eq!(easy.used_primes, primes[..5]);
+        assert_eq!(easy.successful_images, 1);
+        assert_eq!(easy.unusable_primes, 1);
+        assert_eq!(easy.candidate_refutations, 0);
+    }
 }

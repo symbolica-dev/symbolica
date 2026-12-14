@@ -1195,3 +1195,101 @@ fn learned_univariate_denominators_replay_in_batches() {
         "univariate denominator reuse",
     );
 }
+
+#[test]
+fn simultaneous_denominators_replay_in_batches_over_q() {
+    let vars = vars(&["x"]);
+    let functions = (0..4)
+        .map(|i| q_fraction(&vars, &format!("(x+{})^32+{}", i + 3, i + 17), "(x-4)^32"))
+        .collect::<Vec<_>>();
+    let values = q_values(&functions);
+    for form in [Form::Batched, Form::Points] {
+        let make = || {
+            settings()
+                .cores(2)
+                .verification_primes(2)
+                .reconstructor::<QFraction>(&Z, vars.clone())
+                .shared_denominator_group(0..4)
+        };
+        check_replays(
+            make,
+            || make().seed(17),
+            |r, record| {
+                let results = run_multiple(r, form, record, &values).unwrap();
+                assert_eq!(
+                    results.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                    functions
+                );
+                assert!(r.stats().probes < 70);
+            },
+            Record::default,
+            true,
+            "simultaneous denominators",
+        );
+    }
+}
+
+#[test]
+fn later_outputs_supply_denominator_factors_during_replay() {
+    let vars = vars(&["x"]);
+    let functions = [
+        q_fraction(&vars, "(x+2)^54+3", "(x-4)^43*(x-9)^9"),
+        q_fraction(&vars, "x+2", "(x-4)^43*(x+7)"),
+        q_fraction(&vars, "x+3", "(x-4)^43*(x+8)"),
+    ];
+    let values = q_values(&functions);
+    for form in [Form::Batched, Form::Points] {
+        let make = || {
+            settings()
+                .cores(1)
+                .reconstructor::<QFraction>(&Z, vars.clone())
+                .reuse_output_factors(true)
+        };
+        check_replays(
+            make,
+            || make().seed(17),
+            |r, record| {
+                let results = run_multiple(r, form, record, &values).unwrap();
+                assert_eq!(
+                    results.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                    functions
+                );
+            },
+            Record::default,
+            true,
+            "factor discovery on cached values",
+        );
+    }
+}
+
+#[test]
+fn verify_on_image_primes_replays_mixed_rounds() {
+    let vars = vars(&["x"]);
+    let functions = [
+        q_fraction(&vars, "x+1", "x+2"),
+        q_fraction(&vars, "(10^95+33)*x^2+5", "x+3"),
+    ];
+    let values = q_values(&functions);
+    for form in FORMS {
+        let make = || {
+            QFraction::reconstructor(&Z, &vars)
+                .cores(2)
+                .verification_primes(2)
+        };
+        check_replays(
+            make,
+            || make().seed(17),
+            |r, record| {
+                let results = run_multiple(r, form, record, &values).unwrap();
+                assert_eq!(
+                    results.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+                    functions
+                );
+                assert_eq!(r.output_stats()[0].used_primes, r.stats().used_primes[..3]);
+            },
+            Record::default,
+            true,
+            "verification alongside another image",
+        );
+    }
+}

@@ -912,6 +912,10 @@ where
         self.pool.lock().store.outputs()
     }
 
+    fn cached_output(&self, point: &[Element], output: usize) -> Option<Element> {
+        self.pool.lock().store.cached_output(point, output)
+    }
+
     fn value(
         &mut self,
         output: usize,

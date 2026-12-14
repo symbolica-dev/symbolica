@@ -226,6 +226,7 @@ settings! {
     seed: u64,
     verification_points: usize,
     verification_primes: usize,
+    verify_on_image_primes: bool,
     initial_degree_bound: u16,
     max_degree: u16,
     bma_degree_bounds: Vec<u16>,

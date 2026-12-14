@@ -1844,3 +1844,56 @@ def test_verification_skips_missing_and_unusable_primes():
     assert len(checks) == 4
     assert stats["successful_images"] == 1
     assert stats["unusable_primes"] == 1
+
+
+@pytest.mark.parametrize("field", [False, True])
+def test_shared_denominator_groups(field):
+    def values(prime, point):
+        t = point[0]
+        den = pow(t - 5, 60, prime)
+        if not den:
+            return None
+        inv = pow(den, -1, prime)
+        return [((pow(t + i + 3, 60, prime) + i + 17) * inv) % prime for i in range(6)]
+
+    def run(**options):
+        if field:
+            return FiniteFieldRationalPolynomial.reconstruct_multiple(
+                values, [x], P61, seed=3, return_stats=True, **options
+            )
+        return RationalPolynomial.reconstruct_multiple(
+            values, [x], seed=3, return_stats=True, **options
+        )
+
+    expected, plain = run()
+    results, grouped = run(shared_denominator_groups=[range(6)])
+    assert results == expected
+    assert grouped["probes"] + 50 == plain["probes"]
+    with pytest.raises(ValueError, match="shared_denominator_groups"):
+        run(shared_denominator_groups=[[0, -1]])
+
+
+@pytest.mark.parametrize("cls", [RationalPolynomial, Polynomial])
+def test_verify_on_image_primes(cls):
+    def oracle(p, point):
+        t = point[0]
+        return [(t + 1) % p, ((10**95 + 33) * t**2 + 5) % p]
+
+    def run(**options):
+        return cls.reconstruct_multiple(
+            oracle,
+            [x],
+            method="balanced_zippel",
+            verification_primes=2,
+            **options,
+            return_stats=True,
+        )
+
+    expected, separate = run(verify_on_image_primes=False)
+    results, shared = run()
+    assert all(isinstance(result, cls) for result in results)
+    assert results == expected
+    assert shared["primes"] == separate["primes"] - 2
+    assert shared["probes"] == separate["probes"] - 6
+    assert shared["output_stats"][0]["used_primes"] == shared["used_primes"][:3]
+    assert len(set(shared["used_primes"])) == shared["primes"]

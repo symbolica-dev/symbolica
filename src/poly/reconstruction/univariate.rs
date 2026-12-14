@@ -113,6 +113,8 @@ impl Context<'_> {
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
         let mut reciprocal_race = (self.settings.degree_race && !polynomial)
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
+        let mut joint = shared_denominator::Joint::new(self);
+        let mut reuse = shared_denominator::Reuse::new(self);
         let verification_points = self.settings.verification_points;
         // On geometric samples (see `LineSamples`), Ben-Or–Tiwari for the
         // function and its reciprocal.
@@ -137,12 +139,18 @@ impl Context<'_> {
         for _ in 0..samples {
             // The checks of a race candidate at the next sample. On a field
             // too small for the races to be trusted, they stop.
-            let race_checks = if race.is_some() || reciprocal_race.is_some() {
+            let race_checks = if race.is_some()
+                || reciprocal_race.is_some()
+                || joint.is_some()
+                || reuse.is_some()
+            {
                 let race_candidates = [&race, &reciprocal_race]
                     .into_iter()
                     .flatten()
                     .map(DegreeRace::candidate_bound)
-                    .sum();
+                    .sum::<usize>()
+                    + usize::from(joint.is_some())
+                    + reuse.as_ref().map_or(0, |_| max_degree + 1);
                 let checks = race_checks(
                     prime,
                     max_degree,
@@ -153,6 +161,8 @@ impl Context<'_> {
                 if checks.is_none() {
                     race = None;
                     reciprocal_race = None;
+                    joint = None;
+                    reuse = None;
                 }
                 checks.unwrap_or(verification_points)
             } else {
@@ -169,6 +179,8 @@ impl Context<'_> {
                     .into_iter()
                     .flatten()
                     .map(|race| race.needed(race_checks))
+                    .chain(joint.as_ref().map(|j| j.needed(race_checks)))
+                    .chain(reuse.as_ref().map(|r| r.needed(race_checks)))
                     .min();
                 let needed = race_needed.map_or(checks_missing, |race| race.min(checks_missing));
                 // The known sample is not on the sequence of the race.
@@ -295,6 +307,16 @@ impl Context<'_> {
                 let one = self.template.one();
                 let (numerator, denominator) = if reciprocal { (one, h) } else { (h, one) };
                 return Ok(Fraction::from_num_den(numerator, denominator, &f, true));
+            }
+            if let Some(joint) = &mut joint
+                && let Some(result) = joint.add(self, t, y, race_checks)
+            {
+                return Ok(result);
+            }
+            if let Some(reuse) = &mut reuse
+                && let Some(result) = reuse.add(self, t, y, race_checks)
+            {
+                return Ok(result);
             }
             let [plain, reciprocal] = invert_products(&f, pending);
             if let (Some(race), Some(inv)) = (&mut race, plain) {
@@ -1181,7 +1203,7 @@ fn degree(p: &[Element]) -> usize {
 }
 
 /// The dense polynomial `p` at `x`.
-fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
+pub(super) fn evaluate_dense(f: &Zp64, p: &[Element], x: &Element) -> Element {
     // `(move value * x) + c` is two in-place ring calls, which is faster here
     // than the general sum that `value * x + c` would be.
     p.iter().rev().fold(f.zero(), |mut value, c| {

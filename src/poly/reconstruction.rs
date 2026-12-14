@@ -143,8 +143,9 @@
 //!   go on with the primes above 2^61 once the smooth ones are used; with
 //!   [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), rational
 //!   outputs use `BalancedZippel` and so take no smooth primes). The
-//!   checks of every method use primes above 2^62 that are never image
-//!   primes.
+//!   dedicated verification primes exceed 2^62 and are outside the image
+//!   sequence. In multiple reconstruction, another output's image prime
+//!   above 2^61 can also serve as a verification prime.
 //! - The oracle is called at most once per point and prime. Most coordinates
 //!   are nonzero: powers of random field elements, or geometric sequences for
 //!   the BMA methods. The Cuyt–Lee methods (and
@@ -382,8 +383,9 @@
 //! becomes [`BalancedZippel`](ReconstructionMethod::BalancedZippel) for
 //! rational functions, which needed fewer oracle calls than `CuytLee` on every
 //! family measured, while polynomial outputs keep `Automatic`. Over Q the
-//! functions share the primes, in rounds of one image prime and one
-//! verification prime.
+//! functions share primes in rounds. By default, a candidate can be
+//! [checked at the next image prime](Reconstructor::verify_on_image_primes)
+//! needed by another function, saving a prime setup and often the probes too.
 //!
 //! The call returns one result per function, in order. A function that fails
 //! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`,
@@ -393,12 +395,12 @@
 //! error of the whole call ends it for all functions, such as an oracle `Err` at a point that a function uses, a
 //! vector of another length, `UnusablePrime` over `Z_p` or the time limit.
 //!
-//! The points that a function uses and its result depend only on the settings,
-//! the primes and its own values, not on the other functions or their order
-//! (except through the limits of the whole call, and the degree bounds that the
-//! hints of other functions raise). [`output_stats`](Reconstructor::output_stats)
-//! therefore reports, for each function, the work of a call of that function
-//! alone, while [`stats`](Reconstructor::stats) reports the whole call.
+//! Opt in to [`shared_denominator_group`](Reconstructor::shared_denominator_group)
+//! to use other functions at the same points for univariate interpolation.
+//! Changing the set or order of functions can change the primes, points and
+//! cost per function. [`output_stats`](Reconstructor::output_stats) reports
+//! the work each function did in this call. [`stats`](Reconstructor::stats)
+//! counts shared evaluations once.
 //! [`max_probes`](Reconstructor::max_probes) and
 //! [`max_attempts`](Reconstructor::max_attempts) limit each function by itself,
 //! and [`output_denominator_hint`](Reconstructor::output_denominator_hint)
@@ -433,10 +435,9 @@
 //! // The second function fails alone.
 //! assert!(results[0].is_ok());
 //! assert!(matches!(results[1], Err(ReconstructionError::DegreeLimit)));
-//! // Each function reports the work of its reconstruction alone; the call
-//! // evaluated the points that they share once.
-//! let alone: usize = reconstructor.output_stats().iter().map(|s| s.probes).sum();
-//! assert!(reconstructor.stats().probes < alone);
+//! // A shared point counts once for the call and once for each user of it.
+//! let total: usize = reconstructor.output_stats().iter().map(|s| s.probes).sum();
+//! assert!(reconstructor.stats().probes < total);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -872,8 +873,11 @@
 //! [`verification_points`](Reconstructor::verification_points) (default 3)
 //! fresh random points. Over Q this check must pass at each of
 //! [`verification_primes`](Reconstructor::verification_primes) distinct primes
-//! above 2^62 (default 1) outside the image sequence. Over `Z_p`, a wrong candidate
-//! `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
+//! (default 1). Each prime is fresh for that candidate. A
+//! [shared check](Reconstructor::verify_on_image_primes) uses another
+//! function's image prime above 2^61. Dedicated checks use primes above
+//! 2^62 outside the image sequence. Over `Z_p`,
+//! a wrong candidate `N'/D'` passes one check with probability at most `d / (p - 1)`, where `d` is
 //! the larger total degree of `N·D'` and `N'·D`. Over Q the same bound holds at
 //! the verification prime, provided the candidate differs from `f` modulo that
 //! prime; the verification primes are fixed, not random. With primes of 61 bits
@@ -1167,10 +1171,9 @@
 //! [replay](#replaying-recorded-values), `replayed_probes` counts the points
 //! that the samples answered (also included in `probes`), and
 //! `unused_replay_samples` the samples that answered none.
-//! [`Reconstructor::output_stats`] reports the work of each function: the
-//! points that it used, whichever call evaluated them, and so the work of a
-//! reconstruction of that function alone on one core. It differs from `stats`
-//! only for [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) and
+//! [`Reconstructor::output_stats`] reports the points each function used in
+//! this call, whichever function requested them first. It differs from
+//! `stats` only for [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) and
 //! when points are evaluated ahead. The other counters describe internal
 //! strategies and may change between versions.
 //!
@@ -1637,6 +1640,7 @@ mod prime_window;
 mod progress;
 mod replay;
 mod session;
+mod shared_denominator;
 mod store;
 mod univariate;
 
@@ -2848,8 +2852,8 @@ const MULTIPLE_OUTPUT_METHOD: ReconstructionMethod = ReconstructionMethod::Balan
 /// rejects every prime. With
 /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple) the count
 /// belongs to each function: it counts the unusable primes at which that
-/// function asked for a value since its last usable one, so that a function
-/// fails here exactly when it would fail alone.
+/// function asked for a value since its last usable one. Other functions
+/// can affect which primes it visits by sharing verification primes.
 pub const MAX_CONSECUTIVE_UNUSABLE_PRIMES: usize = 8;
 
 /// What an oracle reports at one point: a value, no value at this point, or
@@ -3454,18 +3458,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   oracle calls than `CuytLee` on every family of functions measured,
     ///   while a polynomial output keeps `Automatic`. With a single function,
     ///   the call does the same work as `reconstruct` with this method.
-    /// - Over Q, the functions share the primes: round `k` reconstructs every
-    ///   unfinished function without a candidate modulo the `k`-th image
-    ///   prime, then checks every candidate modulo the `k`-th verification
-    ///   prime. The oracle is still
-    ///   called for one prime at a time, and never again for a prime once the
-    ///   next one has started. The call uses the primes of all functions, so a
-    ///   function that is checked in a round in which no other function has a
-    ///   candidate adds that verification prime. Further checks use subsequent
-    ///   rounds without taking new images. By default a zero or constant function,
-    ///   for example, is checked after the first image prime: unless another
-    ///   function is checked in the first round too, it costs the first
-    ///   verification prime and `verification_points` oracle calls there.
+    /// - Over Q, the oracle is called for one prime at a time and never
+    ///   returns to a prime once the next one has started. By default, a
+    ///   candidate is checked at the next image prime needed by another
+    ///   function if it exceeds 2^61. For example, a constant can be checked
+    ///   at the second prime used to lift a large coefficient. Each check
+    ///   uses a fresh prime for that candidate. When no suitable image is
+    ///   needed, checks use dedicated primes. To always use dedicated primes,
+    ///   set [`verify_on_image_primes(false)`](Self::verify_on_image_primes).
     /// - [`OracleValue::UnusablePrime`] skips the prime for every function
     ///   that asks for a value there, after one oracle call at it on one core,
     ///   and
@@ -3497,20 +3497,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// evaluation](crate::poly::reconstruction#multi-core-evaluation)). The
     /// results, the points of each function and the errors are those of one core.
     ///
-    /// The points that a function uses and its result depend only on the
-    /// settings, the primes and its own values, so they do not change when
-    /// the functions are reordered or some are dropped, and
-    /// [`output_stats`](Self::output_stats) reports the work of a call of
-    /// that function alone, provided that every
-    /// [`UnusablePrime`](OracleValue::UnusablePrime) answer holds for its
-    /// whole prime, as it must. The exceptions are the limits of the whole
-    /// call, and the settings that the hints of other functions change for
-    /// the whole call (see
-    /// [`output_denominator_hint`](Self::output_denominator_hint)): the
-    /// degree bounds, so that dropping or adding the function whose hints
-    /// raise a bound most can change the points of the others (not their
-    /// results), and with `PolynomialBma` whether a function without hints
-    /// can be reconstructed at all.
+    /// Changing the set or order of outputs can change the primes, points
+    /// and work of an output. For reproducible sampling or replay, keep the
+    /// same outputs in the same order with the same settings. Besides shared
+    /// verification, [denominator hints](Self::output_denominator_hint) can
+    /// raise the degree bounds for all outputs, and a
+    /// [denominator group](Self::shared_denominator_group) can reduce the
+    /// points its members need. The experimental reuse of factors from
+    /// earlier outputs applies only on one core.
     ///
     /// The functions of a polynomial output widen their degree bounds each by
     /// itself: a function whose degree exceeds the starting degree bound
@@ -3793,7 +3787,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// function for [`reconstruct_multiple`](Self::reconstruct_multiple).
     /// Empty before the first call.
     ///
-    /// The counters are those of a reconstruction of this function alone:
+    /// The counters measure this function's work in the call. Sharing checks
+    /// or denominator information can change that work.
     /// `probes` counts the points it used, whether the oracle was called for
     /// it or another function had requested the point first, and `max_probes`
     /// applies to it. `primes` and `used_primes` count the primes at which it
@@ -3853,6 +3848,21 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`max_primes`](Self::max_primes).
     pub fn verification_primes(mut self, primes: usize) -> Self {
         self.settings.verification_primes = primes;
+        self
+    }
+
+    /// In [multiple reconstruction](Self::reconstruct_multiple) of functions
+    /// over Q, check a waiting candidate at the next prime already needed
+    /// for another output's image when that prime exceeds 2^61 (default true).
+    ///
+    /// Each check still uses a prime fresh for the candidate and the requested
+    /// number of random points. Outputs share these evaluations when possible.
+    /// A refuted candidate resumes lifting at a later prime. Once no output
+    /// needs another image, dedicated verification primes finish the checks.
+    /// Set this to false to use only dedicated verification primes, for
+    /// example when replaying samples recorded with that schedule.
+    pub fn verify_on_image_primes(mut self, enabled: bool) -> Self {
+        self.settings.verify_on_image_primes = enabled;
         self
     }
 
@@ -4343,6 +4353,43 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Try factors shared by univariate rational outputs. Before the first
+    /// denominator is known, screen the same samples of later outputs for
+    /// small numerators. Then try common factors of the two most recent
+    /// nonconstant denominators, or the single known denominator.
+    /// This experiment runs alongside scalar interpolation on one core
+    /// with balanced Zippel, without explicit hints. Off by default.
+    #[doc(hidden)]
+    pub fn reuse_output_factors(mut self, enabled: bool) -> Self {
+        self.settings.output_factors = enabled.then(Default::default);
+        self
+    }
+
+    /// Try a common denominator for these zero-based output indices in
+    /// [`reconstruct_multiple`](Self::reconstruct_multiple). For example,
+    /// `.shared_denominator_group([0, 2, 5])` uses the values of those three
+    /// functions at the same points. No denominator or degrees are needed.
+    ///
+    /// This adds a simultaneous interpolation alongside balanced Zippel
+    /// for univariate rational outputs without denominator hints. Group
+    /// functions of similar degrees with many common denominator factors.
+    /// The common denominator must include every private factor, at its
+    /// highest multiplicity. If each function adds private factors, several
+    /// pairs can use fewer points than one large group.
+    /// Each node costs arithmetic quadratic in the group size or linear
+    /// in the group size times the number of nodes, whichever is larger.
+    /// Missing values skip a joint step. Ordinary interpolation continues
+    /// on the same points when the denominators differ.
+    ///
+    /// The groups are optional. Grouped outputs can finish earlier depending
+    /// on the values of their peers. For an output listed several times the
+    /// last group wins. An absent index makes its group unusable.
+    pub fn shared_denominator_group(mut self, outputs: impl IntoIterator<Item = usize>) -> Self {
+        let group = shared_denominator::Group::new(outputs);
+        self.settings.denominator_groups.push(Arc::new(group));
+        self
+    }
+
     /// Race Ben-Or–Tiwari sparse interpolation against Newton interpolation
     /// in every univariate step of the Zippel interpolation of Cuyt–Lee
     /// (default: false). Experimental.
@@ -4456,11 +4503,9 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// is therefore reconstructed with higher degree bounds than in a call of
     /// its own. For the rational methods that changes its points only when
     /// its degree comes close to the bounds; for the BMA methods, the larger
-    /// box moves the points of their sequences. The
-    /// promise of `reconstruct_multiple` that the points of a function do not
-    /// depend on the other functions holds among calls in which these choices
-    /// agree: adding or dropping the function whose hints raise a bound most
-    /// can change the points of the others and their cost, not their results.
+    /// box moves the points of their sequences. Adding or dropping the
+    /// function whose hints raise a bound most can therefore change the
+    /// sampling cost for other functions.
     ///
     /// The call fails with [`ReconstructionError::InvalidSettings`] when
     /// `output` is not below the number of functions: for `reconstruct`, when
@@ -4770,6 +4815,7 @@ struct Settings {
     seed: u64,
     verification_points: usize,
     verification_primes: usize,
+    verify_on_image_primes: bool,
     initial_degree_bound: u16,
     max_degree: Option<u16>,
     bma_degree_bounds: Option<Vec<u16>>,
@@ -4784,6 +4830,8 @@ struct Settings {
     deadline: Deadline,
     degree_race: bool,
     degree_race_limit: Option<u16>,
+    denominator_groups: Vec<Arc<shared_denominator::Group>>,
+    output_factors: Option<Arc<Mutex<shared_denominator::History>>>,
     /// See [`Reconstructor::ben_or_tiwari_race`].
     ben_or_tiwari_race: bool,
     /// See [`Reconstructor::ben_or_tiwari_lines`].
@@ -4843,6 +4891,7 @@ impl Default for Settings {
             seed: DEFAULT_SEED,
             verification_points: 3,
             verification_primes: 1,
+            verify_on_image_primes: true,
             initial_degree_bound: 128,
             max_degree: None,
             bma_degree_bounds: None,
@@ -4853,6 +4902,8 @@ impl Default for Settings {
             deadline: Deadline::default(),
             degree_race: true,
             degree_race_limit: None,
+            denominator_groups: Vec::new(),
+            output_factors: None,
             ben_or_tiwari_race: false,
             ben_or_tiwari_lines: false,
             adaptive_lifting: false,
@@ -5480,6 +5531,11 @@ type Fraction = RationalPolynomial<Zp64, u16>;
 /// the denominator hints, are [`Mapped`] black boxes, which transform
 /// values and pass the points and the announcements on unchanged.
 trait OutputOracle {
+    /// Read-only access to the original vector at points already probed.
+    fn row_source(&self) -> Option<(usize, &dyn session::Values)> {
+        None
+    }
+
     /// The value at `point` modulo the prime of `field`, `None` where the
     /// function has none. `ahead` holds the points that the function has
     /// announced since its previous request (see [`Announced`]); the
@@ -5497,6 +5553,10 @@ trait OutputOracle {
 }
 
 impl<B: OutputOracle + ?Sized> OutputOracle for &mut B {
+    fn row_source(&self) -> Option<(usize, &dyn session::Values)> {
+        (**self).row_source()
+    }
+
     fn value(
         &mut self,
         field: &Zp64,
@@ -5533,6 +5593,10 @@ where
     B: OutputOracle,
     M: FnMut(&Zp64, &[Element], Option<Element>) -> Option<Element>,
 {
+    fn row_source(&self) -> Option<(usize, &dyn session::Values)> {
+        self.inner.row_source()
+    }
+
     fn value(
         &mut self,
         field: &Zp64,

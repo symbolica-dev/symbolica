@@ -141,7 +141,7 @@ impl OnlineBm {
 
     /// The characteristic polynomial `z^L + c_1 z^(L-1) + ... + c_L`, in
     /// ascending order: its roots are the ratios of the geometric terms.
-    fn characteristic(&self, f: &Zp64) -> Vec<Element> {
+    pub(super) fn characteristic(&self, f: &Zp64) -> Vec<Element> {
         let mut lambda: Vec<_> = (1..=self.terms).rev().map(|i| self.c[i]).collect();
         lambda.push(f.one());
         lambda
