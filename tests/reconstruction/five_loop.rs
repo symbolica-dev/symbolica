@@ -86,14 +86,14 @@ fn synthetic_five_loop_rows() {
         let den = format!("(x-4)^14*(2*x-7)^14*(3*x-10)^14*(5*x-17)^15*{rest}");
         outputs.push(q_fraction(&v, &numerator(86, 4, i), &den));
     }
-    check_row(outputs, 650);
+    check_row(outputs, 560);
 
     // Smaller rows isolate the effect of degree and scalar denominators
     // on the outputs that determine the shared cost of each prime.
     for (n, c, linear, cubics, bits, budget) in [
-        (103, 3, 65, 11, 0, 800),
-        (265, 4, 138, 40, 0, 4400),
-        (86, 4, 55, 8, 80, 660),
+        (103, 3, 65, 11, 0, 720),
+        (265, 4, 138, 40, 0, 3700),
+        (86, 4, 55, 8, 80, 580),
     ] {
         let mut outputs = vec![q_fraction(&v, "(x+5)^11", "(3*x-11)^10")];
         for i in 0..2 {

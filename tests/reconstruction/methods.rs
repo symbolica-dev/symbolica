@@ -237,3 +237,28 @@ fn degree_race_saves_probes_on_unbalanced_slices() {
         }
     }
 }
+
+#[test]
+fn degree_race_limit_caps_only_the_smaller_degree_in_both_directions() {
+    let field = Zp64::new((1 << 61) - 1);
+    let x = vars(&["x"]);
+    let base = settings().method(BalancedZippel).initial_degree_bound(512);
+    let large = "x^220+2*x+7";
+    let small = "x^129+3*x+11";
+    for (n, d) in [(large, small), (small, large)] {
+        let probes = |s: Settings| assert_reconstructs_ratio(&field, &x, n, d, &s).probes;
+        let default = probes(base.clone());
+        let capped = base.clone().degree_race_limit(Some(128));
+        assert!(default <= 220 + 129 + 7);
+        assert_eq!(probes(capped.clone().degree_race_limit(None)), default);
+        assert_eq!(probes(base.clone().degree_race_limit(Some(129))), default);
+        assert!(probes(capped) > default);
+        assert!(probes(base.clone().degree_race(false).degree_race_limit(None)) > default);
+    }
+    for (n, d) in [(large, "1"), ("1", large)] {
+        let zero = base.clone().degree_race_limit(Some(0));
+        let enabled = assert_reconstructs_ratio(&field, &x, n, d, &zero);
+        let disabled = assert_reconstructs_ratio(&field, &x, n, d, &zero.degree_race(false));
+        assert!(enabled.probes < disabled.probes);
+    }
+}

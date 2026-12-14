@@ -31,10 +31,6 @@ use std::{collections::HashSet, ops::Range};
 const THIELE_DRAWS_PER_SAMPLE: usize = 8;
 /// See [`THIELE_DRAWS_PER_SAMPLE`].
 const THIELE_EXTRA_SAMPLES: usize = 8;
-/// The largest denominator (or, for the reciprocal, numerator) degree of the
-/// candidates of a degree race. Balanced degrees are found by Thiele anyway
-/// (tuned empirically).
-const RACE_MAX_DENOMINATOR_DEGREE: usize = 32;
 
 /// How a row at known degrees is sampled (see [`Context::row_plan`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,10 +99,13 @@ impl Context<'_> {
         // with a constant denominator can win, and the reciprocal never.
         let polynomial = self.settings.polynomial;
         let max_degree = self.degree_bound as usize;
+        let prime = f.get_prime();
         let race_bound = if polynomial {
             0
         } else {
-            RACE_MAX_DENOMINATOR_DEGREE.min(max_degree)
+            self.settings
+                .degree_race_limit
+                .map_or(max_degree, |limit| max_degree.min(limit as usize))
         };
         let mut race = self
             .settings
@@ -114,9 +113,6 @@ impl Context<'_> {
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
         let mut reciprocal_race = (self.settings.degree_race && !polynomial)
             .then(|| DegreeRace::new(&dense, max_degree, race_bound));
-        // The candidates that the races hold at a sample (see `race_checks`).
-        let race_candidates = (race_bound + 1) * (1 + usize::from(reciprocal_race.is_some()));
-        let prime = f.get_prime();
         let verification_points = self.settings.verification_points;
         // On geometric samples (see `LineSamples`), Ben-Or–Tiwari for the
         // function and its reciprocal.
@@ -142,6 +138,11 @@ impl Context<'_> {
             // The checks of a race candidate at the next sample. On a field
             // too small for the races to be trusted, they stop.
             let race_checks = if race.is_some() || reciprocal_race.is_some() {
+                let race_candidates = [&race, &reciprocal_race]
+                    .into_iter()
+                    .flatten()
+                    .map(DegreeRace::candidate_bound)
+                    .sum();
                 let checks = race_checks(
                     prime,
                     max_degree,
@@ -519,10 +520,8 @@ impl Context<'_> {
 /// about `candidates q^k` against `q^checks`. The races take the fewest
 /// extra checks `e` with `candidates q^e <= 1`, which at most matches that
 /// of Thiele interpolation, unless `candidates q^checks` is below 2^-32
-/// already, as at every prime above about 2^28 with three verification
-/// points, or 2^54 with one, whatever the degree bound (at most 32767). A
-/// single candidate needs no extra check. The powers of two above `degree`
-/// and `candidates`, and below `p - samples`, make the bound conservative
+/// already. The powers of two above `degree` and `candidates`, and below
+/// `p - samples`, make the bound conservative
 /// and its arithmetic exact (and so the same on every platform).
 fn race_checks(
     prime: u64,
@@ -555,9 +554,10 @@ fn race_checks(
 /// After `m` samples, with `M = (x - x_1)...(x - x_m)` and `I` the
 /// interpolating polynomial of the samples, the candidates are rows `(r, t)`
 /// of the extended Euclidean algorithm on `M` and `I` (so `r = t I mod M`)
-/// with `deg t` at most `bound` (`min(RACE_MAX_DENOMINATOR_DEGREE,
-/// max_degree)`, or 0 for a polynomial output) and `deg r > deg t + 1`. A candidate is checked at every
-/// later sample and ends the race once it has agreed with `checks` of them:
+/// with `deg t` at most `bound` (the current degree bound capped by
+/// `degree_race_limit`, or 0 for a polynomial output) and `deg r > deg t + 1`.
+/// A candidate is checked at every later sample and ends the race once
+/// it has agreed with `checks` of them:
 /// it wins when `deg r` is at most `max_degree`, and otherwise shows that
 /// the degree bound is too small ([`RaceOutcome::Overflow`]), with the same
 /// confidence, long before Thiele interpolation exceeds the bound.
@@ -808,6 +808,16 @@ impl DegreeRace {
     /// tight: row `k` has degrees `(m - 1 - k, k)`, and `deg r > deg t + 1`.
     fn fresh_rows(m: usize, levels: usize) -> Range<usize> {
         0..levels.min(m.saturating_sub(1) / 2)
+    }
+
+    /// At m usable nodes each candidate satisfies deg r + deg t < m and
+    /// deg r > deg t + 1, even when a row is not tight. For each deg t
+    /// there is at most one distinct fraction fitting the nodes. Count
+    /// these possible degrees separately for each direction, since a
+    /// zero value skips the reciprocal. The bound never decreases, as
+    /// required by the deferred searches in `add_exact`.
+    fn candidate_bound(&self) -> usize {
+        Self::fresh_rows(self.nodes.len(), self.bound + 1).len()
     }
 
     /// The first half of [`Self::begin`] in the tight state. Returns the
@@ -1541,12 +1551,11 @@ mod tests {
         samples: usize,
         value: impl Fn(Element) -> Option<Element>,
     ) -> Option<(usize, bool)> {
-        let bound = RACE_MAX_DENOMINATOR_DEGREE.min(max_degree);
         compare_bounded(
             f,
             states,
             stream,
-            (max_degree, bound),
+            (max_degree, max_degree),
             checks,
             samples,
             value,
@@ -1606,6 +1615,9 @@ mod tests {
             if let Some(win) = got {
                 return Some((added, win.is_some()));
             }
+            // Verification must cover every candidate in the explicit
+            // search, including when the recurrence skips row searches.
+            assert!(reference.candidates.len() <= race.candidate_bound());
             for c in 0..=checks + 1 {
                 assert_eq!(
                     race.needed(c),
@@ -1828,7 +1840,7 @@ mod tests {
                     stream.poly(&template, numerator),
                     stream.poly(&template, denominator),
                 );
-                let bound = RACE_MAX_DENOMINATOR_DEGREE.min(max_degree);
+                let bound = max_degree;
                 let mut plain = DegreeRace::new(&template, max_degree, bound);
                 let mut joined = DegreeRace::new(&template, max_degree, bound);
                 let mut seen = HashSet::new();

@@ -42,7 +42,7 @@ pub(super) struct Prediction<'a> {
     pub frozen: &'a [Option<Rational>],
     pub denominator_factor: Option<Polynomial>,
     pub partial: Option<&'a denominator::PartialFractions>,
-    pub taylor: Option<&'a numerator::Taylor>,
+    pub expansion: Option<&'a numerator::Expansion>,
 }
 
 /// Reconstruct the predicted image in the field and variables of `template`.
@@ -65,7 +65,7 @@ pub(super) fn reconstruct(
         frozen,
         denominator_factor,
         partial,
-        taylor,
+        expansion,
     } = prediction;
     let field = template.ring().clone();
     let mut known = [template.zero(), template.zero()];
@@ -114,14 +114,14 @@ pub(super) fn reconstruct(
     // A rejected coefficient hypothesis is unlikely to improve with another
     // direction. Fall back immediately; ordinary reconstruction owns retries.
     ctx.stats.attempts = 1;
-    let image = if let Some(taylor) = taylor
-        && let Some(transform) = taylor.modular(&ctx.field)
+    let image = if let Some(expansion) = expansion
+        && let Some(transform) = expansion.modular(&ctx.field)
     {
         let fixed = [ctx.template.zero(), ctx.template.one()];
         univariate(
             &mut ctx,
             &fixed,
-            &[(0..taylor.unknowns).collect(), Vec::new()],
+            &[(0..expansion.unknowns).collect(), Vec::new()],
             Some(&transform),
         )
     } else if let Some(partial) = partial

@@ -91,6 +91,21 @@ fn complete_hints_save_probes() {
 }
 
 #[test]
+fn partial_hints_can_leave_a_large_residual_denominator() {
+    let field = Zp64::new((1 << 61) - 1);
+    let x = vars(&["x"]);
+    let settings = settings().method(BalancedZippel).initial_degree_bound(512);
+    for (n, d) in [(103, 33), (265, 120)] {
+        let num = format!("x^{n}+2*x+7");
+        let den = format!("(x-4)^{}*(x^{d}+3*x+11)", n - d);
+        let with = hinted(settings.clone(), &x, &[("x-4", n - d)]);
+        let stats = assert_reconstructs_ratio(&field, &x, &num, &den, &with);
+        // One sample per free coefficient, plus interpolation and final checks.
+        assert!(stats.probes <= n + d + 7, "{n}/{d}: {stats:?}");
+    }
+}
+
+#[test]
 fn automatic_probes_for_a_polynomial_with_hints() {
     let field = field();
     let xy = vars(&["x", "y"]);

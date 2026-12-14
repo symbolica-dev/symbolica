@@ -53,6 +53,7 @@ assert_type(
         max_primes=10,
         max_time=1.5,
         degree_race=True,
+        degree_race_limit=32,
         denominator_hints=[E("x+1"), (E("x+y").to_polynomial(), 2)],
         return_stats=False,
     ),

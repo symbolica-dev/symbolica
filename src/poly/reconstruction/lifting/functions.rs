@@ -19,7 +19,7 @@
 //!   `denominator_lift` tracks the remaining square-free parts by multiplicity;
 //! - `partial`: the lifted sum and the residues still being combined for
 //!   known univariate denominator factors;
-//! - `taylor`: a prediction in powers of `x-c` when it needs fewer samples
+//! - `expansion`: a Taylor or Newton expansion when it needs fewer samples
 //!   than either ordinary reuse or partial fractions;
 //! - the counters of consecutive failed images, undecided checks and unusable
 //!   primes, and the work of this output.
@@ -77,7 +77,7 @@
 //!    corresponding partial fraction. A complete lift gives a candidate.
 //!    A partial lift predicts the next image only, keeping the CRT of the
 //!    reduced fraction intact. For a polynomial remainder, compare this
-//!    cost with recovering a middle interval of Taylor coefficients.
+//!    cost with recovering a middle interval of Taylor or Newton coefficients.
 //!    For several variables, try a content search
 //!    (once, after [`FACTOR_SEARCH_MIN_IMAGES`] successful images, with
 //!    `reuse_coefficients` and `reuse_rational_factors`), and wait for the
@@ -188,7 +188,7 @@ pub(super) struct Lifting {
     pending_factors: Option<Factors>,
     denominator_lift: Option<Box<DenominatorLift>>,
     partial: Option<Box<denominator::PartialFractions>>,
-    taylor: Option<Box<numerator::Taylor>>,
+    expansion: Option<Box<numerator::Expansion>>,
     confirm_denominator: bool,
     /// Prime factors of the current CRT modulus, used to recover its images.
     crt_primes: Vec<u64>,
@@ -242,7 +242,7 @@ impl Lifting {
             pending_factors: None,
             denominator_lift: None,
             partial: None,
-            taylor: None,
+            expansion: None,
             confirm_denominator: false,
             crt_primes: Vec::new(),
             factor_search_done: false,
@@ -406,7 +406,7 @@ impl Lifting {
                         support: &self.support,
                         frozen: &self.frozen,
                         partial: self.partial.as_deref(),
-                        taylor: self.taylor.as_deref(),
+                        expansion: self.expansion.as_deref(),
                         denominator_factor: self
                             .factors
                             .as_ref()
@@ -696,8 +696,8 @@ impl Lifting {
             && (self.factors.is_some() || !self.hints.is_empty())
     }
 
-    /// Compare ordinary support reuse, partial fractions, and a Taylor
-    /// expansion of the reduced numerator, in that order for equal costs.
+    /// Compare ordinary support reuse, partial fractions, and expansions
+    /// of the reduced numerator, in that order for equal costs.
     fn predict_univariate(
         &mut self,
         image: &Fraction,
@@ -715,7 +715,7 @@ impl Lifting {
         {
             budget = budget.min((factors.denominator_degree() - partial.degree()) as usize);
         }
-        if let Some(prediction) = numerator::Taylor::predict(
+        if let Some(prediction) = numerator::Expansion::predict(
             &image.numerator,
             &self.residues[..image.numerator.nterms()],
             &self.frozen[..image.numerator.nterms()],
@@ -727,7 +727,7 @@ impl Lifting {
                 let denominator = numerator.one();
                 self.set_candidate(numerator, denominator);
             } else {
-                self.taylor = Some(Box::new(prediction));
+                self.expansion = Some(Box::new(prediction));
             }
         }
     }
@@ -736,7 +736,7 @@ impl Lifting {
     /// when every coefficient has a guess.
     fn lift(&mut self, mut image: Fraction) -> Result<()> {
         self.stats.successful_images += 1;
-        self.taylor = None;
+        self.expansion = None;
         if self.stats.support_fallbacks != 0 {
             self.partial = None;
         }

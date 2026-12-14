@@ -1163,6 +1163,11 @@ fn learned_univariate_denominators_replay_in_batches() {
         ),
         q_fraction(
             &vars,
+            "17+(x-3)^40*(x-5)^40+(10^90+7)*(x-3)^30*(x-5)^30",
+            "(x-4)^20*(2*x-7)^12",
+        ),
+        q_fraction(
+            &vars,
             "3/(2*x+3)^12+(3*x+7)/((10^95+7)*x^2+(10^70+9)*x+13)",
             "1",
         ),
