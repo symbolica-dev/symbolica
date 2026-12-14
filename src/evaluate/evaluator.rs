@@ -606,6 +606,7 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
                 Symbol::COS_ID => stack[*r] = stack[*arg].cos(),
                 Symbol::SQRT_ID => stack[*r] = stack[*arg].sqrt(),
                 Symbol::ABS_ID => stack[*r] = stack[*arg].norm(),
+                #[allow(deprecated, reason = "keep the ElementaryFunctions bound")]
                 Symbol::CONJ_ID => stack[*r] = stack[*arg].conj(),
                 _ => unreachable!(),
             },
@@ -1023,6 +1024,44 @@ impl<T: Default> ExpressionEvaluator<T> {
     /// external function, such as a callback.
     pub fn calls_external_implementations(&self) -> bool {
         self.external_fns.iter().any(|f| f.imp.is_some())
+    }
+
+    // A retry after a Float256 arithmetic error must never repeat a user
+    // callback. Inspect the symbols, since a decimal-only implementation
+    // need not have an implementation in the original complex f64 evaluator.
+    #[cfg(any(feature = "python_export", feature = "python_api"))]
+    pub(crate) fn can_retry_with_float(&self) -> bool {
+        cfg!(panic = "unwind")
+            && self
+                .external_fns
+                .iter()
+                .all(|f| f.body.is_some() || f.symbol.is_fixed_builtin())
+    }
+
+    // Complex arithmetic can produce a negative imaginary zero even from
+    // positive-zero inputs, e.g. inv(-1 + 0i). FixedFloat would discard the
+    // sign before a subsequent square root, logarithm or general power.
+    #[cfg(any(feature = "python_export", feature = "python_api"))]
+    pub(crate) fn has_complex_branch_cut_on_intermediate(&self) -> bool {
+        fn sensitive(program: &[(Instr, ComplexPhase)], first_temporary: usize) -> bool {
+            program.iter().any(|(instr, _)| match instr {
+                Instr::Powf(_, base, _) => *base >= first_temporary,
+                Instr::BuiltinFun(_, symbol, arg) => {
+                    *arg >= first_temporary
+                        && matches!(symbol.get_id(), Symbol::SQRT_ID | Symbol::LOG_ID)
+                }
+                _ => false,
+            })
+        }
+
+        // Root inputs are checked separately and rational constants have
+        // no signed zero. A retained function can receive computed arguments.
+        sensitive(&self.instructions, self.reserved_indices)
+            || self.external_fns.iter().any(|f| {
+                f.body
+                    .as_ref()
+                    .is_some_and(|body| sensitive(&body.instructions, 0))
+            })
     }
 
     /// Borrow the numerical constants stored by the evaluator.

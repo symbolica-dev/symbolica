@@ -1,4 +1,5 @@
 use super::*;
+use crate::domains::float::FixedFloat;
 
 /// A numeric domain supported by the expression evaluator.
 ///
@@ -267,6 +268,68 @@ impl EvaluationDomain for Complex<DoubleFloat> {
     }
 }
 
+impl<const N: usize> EvaluationDomain for FixedFloat<N> {
+    const FIXED_PRECISION: Option<u32> = Some(Self::BITS);
+
+    fn try_from_complex_float(f: Complex<Float>) -> Result<Self, String> {
+        if !f.is_real() {
+            return Err(format!(
+                "Cannot convert non-real value {f} to FixedFloat<{N}>"
+            ));
+        }
+        Self::try_from_float(&f.re).map_err(|err| err.to_string())
+    }
+
+    fn resolve_function(
+        tags: &[AtomView],
+        info: &EvaluationInfo,
+    ) -> Option<Box<dyn ExternalFunction<Self>>> {
+        if let Some(f) = info.get_evaluator::<Self>(tags) {
+            return Some(f);
+        }
+        let f = Float::resolve_function(tags, info)?;
+        Some(Box::new(move |args: &[Self]| {
+            let values = args
+                .iter()
+                .map(Float::from)
+                .collect::<smallvec::SmallVec<[Float; 4]>>();
+            Self::from_float(&f(&values))
+        }))
+    }
+}
+
+impl<const N: usize> EvaluationDomain for Complex<FixedFloat<N>> {
+    const FIXED_PRECISION: Option<u32> = FixedFloat::<N>::FIXED_PRECISION;
+
+    fn try_from_complex_float(f: Complex<Float>) -> Result<Self, String> {
+        Ok(Self::new(
+            FixedFloat::<N>::try_from_float(&f.re).map_err(|err| err.to_string())?,
+            FixedFloat::<N>::try_from_float(&f.im).map_err(|err| err.to_string())?,
+        ))
+    }
+
+    fn resolve_function(
+        tags: &[AtomView],
+        info: &EvaluationInfo,
+    ) -> Option<Box<dyn ExternalFunction<Self>>> {
+        if let Some(f) = info.get_evaluator::<Self>(tags) {
+            return Some(f);
+        }
+        let f = Complex::<Float>::resolve_function(tags, info)?;
+        Some(Box::new(move |args: &[Self]| {
+            let values = args
+                .iter()
+                .map(|x| Complex::new(x.re.to_float(), x.im.to_float()))
+                .collect::<smallvec::SmallVec<[Complex<Float>; 4]>>();
+            let result = f(&values);
+            Self::new(
+                FixedFloat::<N>::from_float(&result.re),
+                FixedFloat::<N>::from_float(&result.im),
+            )
+        }))
+    }
+}
+
 impl EvaluationDomain for Float {
     const FIXED_PRECISION: Option<u32> = None;
 
@@ -350,6 +413,98 @@ impl EvaluationDomain for Complex<ErrorPropagatingFloat<Float>> {
         // Plain complex zeros identify exact axes. Preserve them when attaching
         // native-precision errors to the nonzero components.
         Ok(f.into())
+    }
+}
+
+#[cfg(test)]
+mod fixed_float_tests {
+    use super::*;
+    use crate::domains::float::{Float128, Float192, Float256};
+    use std::collections::HashMap;
+
+    #[test]
+    fn fixed_float_evaluator_widths() {
+        fn check<const N: usize>() {
+            let ev = Atom::var(Symbol::PI)
+                .evaluator::<Atom>(&[])
+                .build()
+                .unwrap();
+            let mut real = ev.clone().map_coeff(&|c| FixedFloat::<N>::from(&c.re));
+            let mut complex = ev.map_coeff(&|c| {
+                Complex::new(FixedFloat::<N>::from(&c.re), FixedFloat::<N>::from(&c.im))
+            });
+            let pi = FixedFloat::<N>::ONE.pi();
+            assert_eq!(real.evaluate_single(&[]), pi);
+            assert_eq!(
+                complex.evaluate_single(&[]),
+                Complex::new(pi, FixedFloat::ZERO)
+            );
+        }
+        assert_eq!(Float128::FIXED_PRECISION, Some(128));
+        assert_eq!(Complex::<Float192>::FIXED_PRECISION, Some(192));
+        check::<2>();
+        check::<3>();
+    }
+
+    #[test]
+    fn float256_direct_and_optimized_evaluation() {
+        let x = crate::parse!("x");
+        let expr = crate::parse!("x^y");
+        let delta = Float256::try_from_limbs_scaled(&[1], false, 255).unwrap();
+        let base = Float256::ONE + delta;
+        let exponent = delta.inv();
+        let y = crate::parse!("y");
+        let expected = base.powf(&exponent);
+        let inputs = HashMap::from([(x.clone(), base), (y.clone(), exponent)]);
+        assert_eq!(expr.evaluate(&inputs).unwrap(), expected);
+        let mut evaluator = expr
+            .evaluator(&[x, y])
+            .build()
+            .unwrap()
+            .map_coeff(&|c| Float256::from(&c.re));
+        assert_eq!(evaluator.evaluate_single(&[base, exponent]), expected);
+
+        let pi = Atom::var(Symbol::PI);
+        let mut real = pi
+            .evaluator::<Atom>(&[])
+            .build()
+            .unwrap()
+            .map_coeff(&|c| Float256::from(&c.re));
+        assert_eq!(real.evaluate_single(&[]), Float256::PI);
+        let mut complex = pi
+            .evaluator::<Atom>(&[])
+            .build()
+            .unwrap()
+            .map_coeff(&|c| Complex::new(Float256::from(&c.re), Float256::from(&c.im)));
+        assert_eq!(
+            complex.evaluate_single(&[]),
+            Complex::new(Float256::PI, Float256::ZERO)
+        );
+    }
+
+    #[test]
+    fn float256_constants_and_callbacks() {
+        let nonreal = Complex::new(Float256::PI.to_float(), Float256::E.to_float());
+        assert!(Float256::try_from_complex_float(nonreal.clone()).is_err());
+        let z = Complex::<Float256>::try_from_complex_float(nonreal).unwrap();
+        let inf = Float::with_val(256, f64::INFINITY);
+        assert!(
+            Complex::<Float256>::try_from_complex_float(Complex::new(Float::new(256), inf))
+                .is_err()
+        );
+
+        let info = EvaluationInfo::new()
+            .register(|args: &[Float]| args[0].clone())
+            .register(|args: &[Complex<Float>]| args[0].clone());
+        let real = Float256::resolve_function(&[], &info).unwrap();
+        let complex = Complex::<Float256>::resolve_function(&[], &info).unwrap();
+        assert_eq!(real(&[Float256::PI]), Float256::PI);
+        assert_eq!(complex(&[z]), z);
+        let info = info.register(|_: &[Float256]| Float256::ONE);
+        assert_eq!(
+            Float256::resolve_function(&[], &info).unwrap()(&[Float256::PI]),
+            Float256::ONE
+        );
     }
 }
 

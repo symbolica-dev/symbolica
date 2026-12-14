@@ -159,9 +159,9 @@ def test_shared_evaluator_with_prec_from_threads():
             expected = a * a + b / 3
             expected_re = a * a - b * b + b / 3
             expected_im = 2 * a * b
-        # 32 digits use double-float evaluators; the others use multiple-precision
-        # evaluators, of which the four most recently used precisions are kept.
-        for digits in (20, 32, 50, 32 + index % 3, 80):
+        # The fixed 32- and 77-digit evaluators have separate pools from
+        # the four most recently used arbitrary precisions.
+        for digits in (20, 32, 50, 32 + index % 3, 77, 80):
             tolerance = Decimal(10) ** (3 - digits)
             for _ in range(5):
                 (result,) = ev.evaluate_with_prec([a, b], digits)
@@ -172,10 +172,8 @@ def test_shared_evaluator_with_prec_from_threads():
                 assert abs(im - expected_im) <= tolerance
 
     run_threads(target)
-    # A real and a complex double-float evaluator and at most four real and four
-    # complex multiple-precision evaluators, each with its own pool. A pool never
-    # keeps more buffers than threads used it at the same time.
-    max_pools = 2 + 2 * 4
+    # Each fixed or cached precision has a real and a complex pool.
+    max_pools = 2 * (2 + 4)
     assert 1 <= ev._pooled_scratch_count() <= max_pools * min(N_THREADS, max_pooled())
 
 
@@ -202,6 +200,8 @@ def test_shared_evaluator_can_be_changed_between_uses():
 
     run_threads(lambda index: np.testing.assert_allclose(ev.evaluate(inputs), inputs + 1))
     assert ev.evaluate_with_prec([Decimal(2)], 32)[0] == 3
+    assert ev.evaluate_with_prec([Decimal(2)], 77)[0] == 3
+    assert ev.evaluate_complex_with_prec([(2, 1)], 77)[0] == 3 + 1j
 
     ev.merge((2 * x).evaluator([x], jit_compile=False))
     expected = np.concatenate([inputs + 1, 2 * inputs], axis=1)
@@ -209,7 +209,12 @@ def test_shared_evaluator_can_be_changed_between_uses():
     assert [float(r) for r in ev.evaluate_with_prec([Decimal(2)], 32)] == [3.0, 4.0]
     assert [float(r) for r in ev.evaluate_with_prec([Decimal(2)], 50)] == [3.0, 4.0]
 
+    assert ev.evaluate_with_prec([Decimal(2)], 77) == [3, 4]
+    assert ev.evaluate_complex_with_prec([(2, 1)], 77) == [3 + 1j, 4 + 2j]
+
     copied = copy.copy(ev)
+    assert copied.evaluate_with_prec([Decimal(3)], 77) == [4, 6]
+    assert copied.evaluate_complex_with_prec([(3, 1)], 77) == [4 + 1j, 6 + 2j]
     np.testing.assert_allclose(copied.evaluate(inputs), expected)
 
 
