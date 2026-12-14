@@ -441,19 +441,16 @@ fn recover(
     if encoded.iter().any(|&e| e >= geometry.map.range()) {
         return Recovery::Refuted;
     }
-    let Ok(coefficients) =
-        VandermondeMatrix::new(f, &roots).and_then(|v| v.solve_transposed(&samples[..terms]))
-    else {
+    let Ok(system) = VandermondeMatrix::new(f, &roots) else {
         return Recovery::Refuted;
     };
-    let mut current = coefficients.clone();
-    for expected in samples {
-        if current.iter().fold(f.zero(), |s, c| f.add(&s, c)) != *expected {
-            return Recovery::Refuted;
-        }
-        for (c, root) in current.iter_mut().zip(&roots) {
-            f.mul_assign(c, root);
-        }
+    let transposed = system.transpose();
+    let (rhs, extra) = samples.split_at(terms);
+    let Ok(coefficients) = transposed.solve(rhs) else {
+        return Recovery::Refuted;
+    };
+    if !matches!(transposed.check(&coefficients, extra), Ok(true)) {
+        return Recovery::Refuted;
     }
     let mut result = template.zero();
     for (mut coefficient, exponent) in coefficients.into_iter().zip(encoded) {

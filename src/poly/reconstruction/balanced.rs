@@ -4,7 +4,7 @@
 //! the first variable through a random anchor gives the start; for each further
 //! variable `x_k`, rows along `x_k` at points whose earlier coordinates are
 //! powers of the anchor's are scaled to the previous result and lifted by
-//! transposed Vandermonde solves, one per coefficient of `x_k`. The degrees and
+//! a batched transposed Vandermonde solve for the powers of `x_k`. The degrees and
 //! exponents of the first row of a stage predict the later rows (`degree_row`).
 //!
 //! Using the anchor as the base of the powers makes the first row of every
@@ -19,11 +19,11 @@
 use super::*;
 use super::{
     automatic::DegreeProfile,
-    context::{Context, Hook, LineSamples, evaluate, univariate_coefficient},
+    context::{Context, Hook, LineSamples, evaluate},
     keys::Role,
     univariate::along,
 };
-use crate::tensors::matrix::VandermondeMatrix;
+use crate::tensors::matrix::{Matrix, VandermondeMatrix};
 use crate::{
     arith,
     domains::{Field, Ring},
@@ -524,33 +524,48 @@ fn lift_rows(
     variable: usize,
     side: usize,
 ) -> Polynomial {
-    let parts: Vec<_> = rows
-        .iter()
-        .take(old.nterms())
-        .map(|r| {
-            if side == 0 {
-                &r.numerator
-            } else {
-                &r.denominator
-            }
-        })
-        .collect();
-    let degree = parts.iter().map(|p| p.degree(variable)).max().unwrap_or(0);
     let mut p = template.zero();
     if old.is_zero() {
         return p;
     }
     let system = VandermondeMatrix::new(template.ring(), nodes).expect("distinct nonzero nodes");
-    for d in 0..=degree {
-        let rhs: Vec<_> = parts
-            .iter()
-            .map(|r| univariate_coefficient(r, variable, d))
-            .collect();
-        let cs = system.solve_shifted_transposed(&rhs).unwrap();
-        for (c, m) in cs.into_iter().zip(old) {
-            let mut ex = m.exponents.to_vec();
-            ex[variable] = d;
-            p.append_monomial(c, &ex);
+    // A power can cancel in some rows. Collect the union of their supports
+    // so gaps in the degrees cost no solves or storage.
+    let parts = rows[..nodes.len()].iter().map(|r| {
+        if side == 0 {
+            &r.numerator
+        } else {
+            &r.denominator
+        }
+    });
+    let mut columns = BTreeMap::new();
+    for part in parts.clone() {
+        for m in part {
+            columns.insert(m.exponents[variable], 0);
+        }
+    }
+    for (i, column) in columns.values_mut().enumerate() {
+        *column = i as u32;
+    }
+    let powers: Vec<_> = columns.keys().copied().collect();
+    let mut rhs = Matrix::new(
+        nodes.len().try_into().unwrap(),
+        powers.len() as u32,
+        template.ring().clone(),
+    );
+    for (i, part) in parts.enumerate() {
+        for m in part {
+            rhs[(i as u32, columns[&m.exponents[variable]])] = *m.coefficient;
+        }
+    }
+    let coefficients = system.transpose().shifted().solve_many(&rhs).unwrap();
+    // All previous variables precede this one in lexicographic order.
+    // Visiting their terms first lets us append the new powers in order.
+    for (m, row) in old.into_iter().zip(coefficients.row_iter()) {
+        let mut exponents = m.exponents.to_vec();
+        for (&d, &c) in powers.iter().zip(row) {
+            exponents[variable] = d;
+            p.append_monomial_back(c, &exponents);
         }
     }
     p
@@ -576,4 +591,41 @@ pub(super) fn distinct_nonzero(f: &Zp64, x: &[Element]) -> Result<()> {
         return Err(Error::Unlucky);
     }
     Ok(())
+}
+
+#[test]
+fn lift_sparse_rows_with_cancellation() {
+    use crate::domains::RingOps;
+    let f = Zp64::new(101);
+    let vars = vec![PolyVariable::Temporary(0), PolyVariable::Temporary(1)];
+    let template = Polynomial::new(&f, None, vars.into());
+    let nodes = [1, 2, 3, 4].map(|x| f.to_element(x));
+    let mut old = template.zero();
+    for i in 0..4 {
+        old.append_monomial_back(f.one(), &[i, 0]);
+    }
+    // The constant term 2 - 2^k vanishes at k = 1. The other two
+    // coefficients, 3^k and 4^k, are separated by a gap in the support.
+    let rows: Vec<_> = (1..=4)
+        .map(|k| {
+            let mut numerator = template.zero();
+            numerator.append_monomial_back(f.sub(&nodes[1], &f.pow(&nodes[1], k)), &[0, 0]);
+            numerator.append_monomial_back(f.pow(&nodes[2], k), &[0, 7]);
+            numerator.append_monomial_back(f.pow(&nodes[3], k), &[0, 1000]);
+            Fraction {
+                numerator,
+                denominator: template.one(),
+            }
+        })
+        .collect();
+    let mut expected = template.zero();
+    expected.append_monomial_back(nodes[1], &[0, 0]);
+    expected.append_monomial_back(f.neg(&f.one()), &[1, 0]);
+    expected.append_monomial_back(f.one(), &[2, 7]);
+    expected.append_monomial_back(f.one(), &[3, 1000]);
+    assert_eq!(lift_rows(&template, &old, &rows, &nodes, 1, 0), expected);
+    assert_eq!(
+        lift_rows(&template, &old, &rows, &nodes, 1, 1),
+        template.one()
+    );
 }

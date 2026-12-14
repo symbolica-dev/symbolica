@@ -19,6 +19,7 @@ use crate::kernels::{DensePolynomialMulRequest, PolynomialKernels};
 #[cfg(feature = "integer-gmp")]
 use rug::integer::Order as RugIntegerOrder;
 
+const ZP64_PACKED_PRODUCT_THRESHOLD: usize = 1_000_000;
 const MAX_DENSE_MODULAR_MUL_BUFFER_SIZE: usize = 1 << 20;
 const MAX_SPARSE_INTEGER_MONTGOMERY_OUTPUT_LEN: usize = 1 << 12;
 
@@ -1299,7 +1300,7 @@ impl<'a> DenseZp64Mul<'a> {
         }
 
         #[cfg(feature = "integer-gmp")]
-        if self.product_count >= 1_000_000
+        if self.product_count >= ZP64_PACKED_PRODUCT_THRESHOLD
             && self.product_count >= self.output_len().saturating_mul(128)
         {
             let (left_indices, right_indices) = self.indices();
@@ -1393,6 +1394,16 @@ impl<'a> DenseZp64Mul<'a> {
 }
 
 impl PolynomialKernels<FiniteFieldElement<u32>> for Zp {
+    fn prefer_geometric_vandermonde(&self, nodes: usize, columns: usize) -> bool {
+        // With GMP, packing becomes competitive later against a batch
+        // than against one independent Horner solve.
+        if cfg!(feature = "integer-gmp") {
+            nodes >= if columns == 1 { 96 } else { 256 }
+        } else {
+            columns == 1 && nodes >= 512
+        }
+    }
+
     fn try_dense_univariate_remainder(
         &self,
         dividend: &mut Vec<FiniteFieldElement<u32>>,
@@ -1422,6 +1433,22 @@ impl PolynomialKernels<FiniteFieldElement<u32>> for Zp {
 }
 
 impl PolynomialKernels<FiniteFieldElement<u64>> for Zp64 {
+    fn prefer_geometric_vandermonde(&self, nodes: usize, columns: usize) -> bool {
+        if columns == 1 {
+            return nodes >= 384;
+        }
+        // Two columns benefit as soon as the longer product can use GMP.
+        // Wider batches amortize the direct divisions better, so wait
+        // until both products (n by n and n by 2n-1) can use it.
+        let other_len = if columns == 2 {
+            nodes.saturating_mul(2).saturating_sub(1)
+        } else {
+            nodes
+        };
+        cfg!(feature = "integer-gmp")
+            && nodes.saturating_mul(other_len) >= ZP64_PACKED_PRODUCT_THRESHOLD
+    }
+
     #[inline]
     fn try_dense_mul(
         &self,

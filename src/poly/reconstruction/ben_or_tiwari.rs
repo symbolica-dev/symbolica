@@ -32,6 +32,7 @@ use crate::{
     domains::{Field, Ring, RingOps},
     kernels::{DensePolynomialMulRequest, GeometricSequenceStepRequest},
     poly::univariate::DenseFiniteFieldRootContext,
+    tensors::matrix::VandermondeMatrix,
 };
 use ahash::HashMap;
 
@@ -417,19 +418,12 @@ pub(super) fn recover(
     let found = exponents(f, &lambda, &ratio.ratio, bound)?;
     let roots: Vec<_> = found.iter().map(|(_, r)| *r).collect();
     // `s_j = sum_i w_i r_i^(j+1)` with `w_i = c_e x0^e / r_i`.
-    let weights = template.solve_shifted_transposed_vandermonde(&roots, &bm.samples[..terms]);
-    let mut current: Vec<_> = weights
-        .iter()
-        .zip(&roots)
-        .map(|(w, r)| f.mul(w, r))
-        .collect();
-    for expected in &bm.samples {
-        if current.iter().fold(f.zero(), |s, c| f.add(&s, c)) != *expected {
-            return None;
-        }
-        for (c, r) in current.iter_mut().zip(&roots) {
-            f.mul_assign(c, r);
-        }
+    let system = VandermondeMatrix::new(f, &roots).ok()?;
+    let shifted = system.transpose().shifted();
+    let (rhs, extra) = bm.samples.split_at_checked(system.len())?;
+    let weights = shifted.solve(rhs).ok()?;
+    if !shifted.check(&weights, extra).ok()? {
+        return None;
     }
     // `c_e = w_i (ratio / x0)^e`.
     let scale = f.div(&ratio.ratio, x0);

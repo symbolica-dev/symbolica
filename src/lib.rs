@@ -147,6 +147,8 @@ pub mod prelude {
         WildcardRestriction,
     };
 
+    pub use crate::interpolation::NewtonInterpolator;
+
     pub use crate::numerical_integration::{
         ContinuousGrid, DiscreteGrid, Grid, MonteCarloRng, Sample,
     };
@@ -191,7 +193,7 @@ pub mod prelude {
 
     pub use crate::tensors::{
         CanonicalTensor,
-        matrix::{Matrix, VandermondeMatrix, Vector},
+        matrix::{Matrix, TransposedVandermondeMatrix, VandermondeMatrix, Vector},
     };
 
     pub use crate::transcendental::TranscendentalFunctions;
