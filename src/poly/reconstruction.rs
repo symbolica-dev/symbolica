@@ -1575,7 +1575,8 @@
 //!   small univariate factors. For one variable `lifting/denominator.rs`
 //!   learns factors from the first image, lifts the remaining square-free
 //!   parts across primes and tries partial fractions as each factor becomes
-//!   available. `lifting/number.rs` lifts rational numbers,
+//!   available. `lifting/numerator.rs` tries a common scalar denominator
+//!   and Taylor expansions of the reduced numerator. `lifting/number.rs` lifts rational numbers,
 //!   with one sequence of primes that are images and checks at once.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
@@ -4468,7 +4469,10 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     // versions.
 
     /// Over Q, reconstruct later images from the support and the stable
-    /// coefficients of earlier ones (default: true).
+    /// coefficients of earlier ones (default: true). With learned or
+    /// supplied denominator factors in one variable, reuse a common scalar
+    /// denominator of the stable coefficients. For a dense polynomial
+    /// remainder, try a Taylor expansion when it needs fewer probes.
     #[doc(hidden)]
     pub fn reuse_coefficients(mut self, reuse: bool) -> Self {
         self.settings.reuse_coefficients = reuse;

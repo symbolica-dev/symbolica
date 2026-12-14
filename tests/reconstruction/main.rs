@@ -3,6 +3,7 @@
 mod ben_or_tiwari;
 mod bma;
 mod common;
+mod five_loop;
 mod hints;
 mod lifting;
 mod limits;
