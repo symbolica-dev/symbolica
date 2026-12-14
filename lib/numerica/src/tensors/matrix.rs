@@ -1257,33 +1257,40 @@ impl<F: Ring> Matrix<F> {
         )
     }
 
+    fn augmented_width(&self, matrix: &Matrix<F>) -> Result<u32, MatrixError<F>> {
+        if self.nrows != matrix.nrows {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        if self.field != matrix.field {
+            return Err(MatrixError::FieldMismatch);
+        }
+        self.ncols
+            .checked_add(matrix.ncols)
+            .ok_or(MatrixError::ShapeMismatch)
+    }
+
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.
     ///
     /// Returns an error for different row counts or scalar domains, or if the
     /// combined column count overflows.
     pub fn augment(&self, matrix: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
-        if self.nrows != matrix.nrows {
-            return Err(MatrixError::ShapeMismatch);
-        }
-
-        if self.field != matrix.field {
-            return Err(MatrixError::FieldMismatch);
-        }
-        let ncols = self
-            .ncols
-            .checked_add(matrix.ncols)
+        let ncols = self.augmented_width(matrix)?;
+        let len = self
+            .data
+            .len()
+            .checked_add(matrix.data.len())
             .ok_or(MatrixError::ShapeMismatch)?;
-        let mut m = Matrix::new(self.nrows, ncols, self.field.clone());
-
-        for (r, (r1, r2)) in self.row_iter().zip(matrix.row_iter()).enumerate() {
-            m.data[r * m.ncols as usize..r * m.ncols as usize + self.ncols as usize]
-                .clone_from_slice(r1);
-            m.data[r * m.ncols as usize + self.ncols as usize
-                ..r * m.ncols as usize + m.ncols as usize]
-                .clone_from_slice(r2);
+        let mut data = Vec::with_capacity(len);
+        for (left, right) in self.row_iter().zip(matrix.row_iter()) {
+            data.extend_from_slice(left);
+            data.extend_from_slice(right);
         }
-
-        Ok(m)
+        Ok(Matrix {
+            data,
+            nrows: self.nrows,
+            ncols,
+            field: self.field.clone(),
+        })
     }
 
     /// Split the matrix into two matrices at the `index`-th column.
@@ -1872,11 +1879,10 @@ impl<F: Field> Matrix<F> {
             m[(r, self.nrows + r)] = self.field.one();
         }
 
-        let rank = m.row_reduce(self.ncols);
-
-        if rank < self.nrows as usize {
+        if m.partial_row_reduce(self.ncols) < self.nrows {
             return Err(MatrixError::Singular);
         }
+        m.back_substitute_rhs(self.ncols);
 
         for r in 0..self.nrows {
             for c in 0..self.ncols {
@@ -2008,7 +2014,35 @@ impl<F: Field> Matrix<F> {
         }
     }
 
-    /// Solve `A * x = b` for `x`, where `A` is `self`.
+    // The leading block is upper triangular with nonzero diagonal. Only
+    // update the right-hand sides, leaving the coefficient block untouched.
+    fn back_substitute_rhs(&mut self, nvars: u32) {
+        let n = nvars as usize;
+        let stride = self.ncols();
+        let f = &self.field;
+        for i in (0..n).rev() {
+            let (above, rest) = self.data.split_at_mut(i * stride);
+            let (coeffs, solution) = rest[..stride].split_at_mut(n);
+            if !f.is_one(&coeffs[i]) {
+                let inv = f.inv(&coeffs[i]);
+                for value in &mut *solution {
+                    f.mul_assign(value, &inv);
+                }
+            }
+            for row in above.chunks_exact_mut(stride) {
+                let (coeffs, rhs) = row.split_at_mut(n);
+                let scale = &coeffs[i];
+                if !f.is_zero(scale) {
+                    for (value, x) in rhs.iter_mut().zip(solution.iter()) {
+                        f.sub_mul_assign(value, x, scale);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Solve `A * x = b` for one column vector `b`, where `A` is `self`.
+    /// Use [`Self::solve_many`] for several right-hand sides.
     pub fn solve(&self, b: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
         if self.nrows != b.nrows {
             return Err(MatrixError::ShapeMismatch);
@@ -2017,35 +2051,63 @@ impl<F: Field> Matrix<F> {
             return Err(MatrixError::RightHandSideIsNotVector);
         }
 
-        let (neqs, nvars) = (self.nrows, self.ncols);
+        self.solve_many(b)
+    }
 
-        let mut m = self.augment(b)?;
-
-        let rank = m.partial_row_reduce(nvars);
-
-        for k in rank..neqs {
-            if !self.field.is_zero(&m[(k, nvars)]) {
-                return Err(MatrixError::Inconsistent);
-            }
+    /// Solve `A * X = rhs` with one Gaussian elimination for all columns.
+    /// For an `m × n` matrix `A` and an `m × k` right-hand side, the result
+    /// is `n × k`. An empty batch (`k = 0`) returns an `n × 0` matrix.
+    ///
+    /// If any column is inconsistent, return [`MatrixError::Inconsistent`].
+    /// Otherwise, if solutions are nonunique, [`MatrixError::Underdetermined`]
+    /// includes the rank of `A` and the reduced augmented matrix with all
+    /// right-hand sides. The row counts and scalar domains must match.
+    ///
+    /// ```
+    /// use numerica::{domains::rational::Q, tensors::matrix::Matrix};
+    /// let a = Matrix::from_linear(vec![0.into(), 2.into(), 1.into(), 3.into()], 2, 2, Q).unwrap();
+    /// let b = Matrix::from_linear(vec![4.into(), 2.into(), 7.into(), 6.into()], 2, 2, Q).unwrap();
+    /// let x = a.solve_many(&b).unwrap();
+    /// assert_eq!(&a * &x, b);
+    /// assert_eq!(x.into_vec(), [1, 3, 2, 1]);
+    /// ```
+    pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
+        let nvars = self.ncols;
+        if rhs.ncols == 0 {
+            self.augmented_width(rhs)?;
+            return Ok(Matrix::new(nvars, 0, self.field.clone()));
         }
-
-        m.back_substitution(nvars);
-
+        let mut m = self.augment(rhs)?;
+        let rank = m.partial_row_reduce(nvars);
+        // Below the pivots the entire coefficient block is zero.
+        if m.row_iter()
+            .skip(rank as usize)
+            .any(|row| row[self.ncols()..].iter().any(|c| !self.field.is_zero(c)))
+        {
+            return Err(MatrixError::Inconsistent);
+        }
         if rank < nvars {
+            m.back_substitution(nvars);
             return Err(MatrixError::Underdetermined {
                 rank,
                 row_reduced_augmented_matrix: m,
             });
         }
 
-        let result = Matrix {
+        m.back_substitute_rhs(nvars);
+        // Move the solution out without cloning entries or retaining the
+        // much larger augmented allocation for a narrow batch.
+        let mut data = Vec::with_capacity(self.ncols() * rhs.ncols());
+        let mut entries = m.data.into_iter();
+        for _ in 0..nvars {
+            data.extend(entries.by_ref().skip(self.ncols()).take(rhs.ncols()));
+        }
+        Ok(Matrix {
             nrows: nvars,
-            ncols: 1,
-            data: (0..nvars).map(|i| m[(i, nvars)].clone()).collect(),
+            ncols: rhs.ncols,
+            data,
             field: m.field,
-        };
-
-        Ok(result)
+        })
     }
 
     /// Solve `A * x = b` for `x`, where `A` is `self` and return any solution if the
