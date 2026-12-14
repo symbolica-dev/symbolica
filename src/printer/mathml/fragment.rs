@@ -23,6 +23,8 @@ struct MathMl<'a, 'b, 'p, 'r> {
     path: &'b mut Vec<usize>,
     direct: Option<(&'b mut Renderer<'p, 'r>, usize)>,
     markup: String,
+    // Viewer path attributes count against the page, not the template itself.
+    path_bytes: usize,
     // Staged at() and named-index children bypass render_factor.
     // Account for these visits before dispatching the deferred slots.
     export: Option<&'b mut ExportBudget>,
@@ -30,11 +32,11 @@ struct MathMl<'a, 'b, 'p, 'r> {
     slots: Vec<Pending>,
 }
 
-// Store only the relative scope during staging. Template indices are below
-// 128, so typical nested paths fit inline without allocating per operand.
+// Store only the relative scope during staging. Typical nested paths
+// fit inline without allocating per operand.
 struct Pending {
     offset: usize,
-    scope: smallvec::SmallVec<[u8; 4]>,
+    scope: smallvec::SmallVec<[u16; 4]>,
     target: Target,
     parent: Parent,
 }
@@ -46,7 +48,10 @@ enum Target {
 
 impl MathMl<'_, '_, '_, '_> {
     fn markup_limit(&self) -> usize {
-        self.export.as_ref().map_or(MAX_LEAF_BYTES, |b| b.bytes)
+        self.export.as_ref().map_or(
+            (MAX_LEAF_BYTES + self.path_bytes).min(MAX_TEXT_BYTES),
+            |b| b.bytes,
+        )
     }
 
     fn visit_inline_child(&mut self) -> fmt::Result {
@@ -67,7 +72,7 @@ impl MathMl<'_, '_, '_, '_> {
             offset: self.markup.len(),
             scope: self.path[self.base_depth..]
                 .iter()
-                .map(|&i| i as u8)
+                .map(|&i| i as u16)
                 .collect(),
             target,
             parent,
@@ -157,7 +162,10 @@ impl Backend for MathMl<'_, '_, '_, '_> {
             let tag = if self.export.is_some() {
                 token
             } else {
-                Renderer::tagged(token, self.path)
+                let len = token.len();
+                let tagged = Renderer::tagged(token, self.path);
+                self.path_bytes += tagged.len() - len;
+                tagged
             };
             self.path.pop();
             self.write(&tag)?;
@@ -184,7 +192,9 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         let open = if self.export.is_some() {
             self.write("<mrow>")
         } else {
-            self.write(&Renderer::open_tagged(self.path, 0))
+            let open = Renderer::open_tagged(self.path, 0);
+            self.path_bytes += open.len() - "<mrow>".len();
+            self.write(&open)
         };
         let result = open
             .and_then(|()| self.fragment(layout, parent))
@@ -251,6 +261,7 @@ impl Renderer<'_, '_> {
             direct: Some((self, depth)),
             markup: String::new(),
             base_depth: depth,
+            path_bytes: 0,
             slots: Vec::new(),
         };
         output
@@ -331,6 +342,7 @@ impl Renderer<'_, '_> {
             export: self.export.as_mut(),
             direct: None,
             base_depth: depth,
+            path_bytes: 0,
             slots: Vec::new(),
         };
         template.markup.push_str("<mrow>");
@@ -346,6 +358,7 @@ impl Renderer<'_, '_> {
         if depth != 0 && template.export.is_none() {
             template.markup.push_str("</mrow>");
         }
+        let markup_limit = template.markup_limit();
         let MathMl { markup, slots, .. } = template;
         let bytes = markup.len();
         let nodes = markup.bytes().filter(|&b| b == b'<').count();
@@ -355,7 +368,7 @@ impl Renderer<'_, '_> {
                 return Some(Custom::single(String::new()));
             };
             b.bytes = remaining;
-        } else if bytes > MAX_LEAF_BYTES || nodes > MAX_NODES {
+        } else if bytes > markup_limit || nodes > MAX_NODES {
             self.reject(path, "custom MathML exceeds the fixed markup budget");
             return None;
         }

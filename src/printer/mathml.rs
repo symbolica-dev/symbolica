@@ -1233,6 +1233,9 @@ impl Renderer<'_, '_> {
                 }
                 self.real_number(&text, parts)
             }
+            AtomView::Var(v) if matches!(parent, Parent::DerivativeHead) => {
+                self.head(v.get_symbol())
+            }
             AtomView::Var(v) => self.name(v.get_symbol()),
             AtomView::Pow(p) => {
                 let (base, exp) = p.get_base_exp();
@@ -1410,14 +1413,20 @@ impl Renderer<'_, '_> {
         if matches!(atom, AtomView::Mul(_)) {
             return self.product(atom, path, depth, start, limit, parent);
         }
-        if !bare_arguments && let Some((count, symbol)) = atom.mathml_derivative_head() {
-            if self.export.is_none() && symbol.get_name().len() > MAX_LEAF_BYTES {
-                return (self.hole(atom, path), count);
-            }
+        if !bare_arguments && let Some((count, head)) = atom.mathml_derivative_head() {
             let AtomView::Fun(f) = atom else {
                 unreachable!()
             };
-            let head = self.head(symbol);
+            path.push(count);
+            let head = self.render_factor(
+                head,
+                path,
+                depth + 1,
+                &mut None,
+                self.state_at(depth + 1),
+                Parent::DerivativeHead,
+            );
+            path.pop();
             let mut orders = String::new();
             let mut arguments = String::new();
             let mut end = start;
@@ -1522,6 +1531,9 @@ impl Renderer<'_, '_> {
         let mut previous_numeric = false;
         let mut end = start;
         let mut tail = vec![].into_iter();
+        let mut child_state = self.state_at(depth + 1);
+        child_state.in_sum = matches!(atom, AtomView::Add(_));
+        child_state.in_product = ordered;
         for (i, child) in MathMlChildren::new(atom, start, self.cursors)
             .take((total - start).min(limit + if probe_tail { 4 } else { 0 }))
         {
@@ -1530,7 +1542,7 @@ impl Renderer<'_, '_> {
             }
             if i == start + limit {
                 tail = self
-                    .compact_tail(atom, path, depth, i, self.state_at(depth + 1))
+                    .compact_tail(atom, path, depth, i, child_state)
                     .into_iter();
             }
             let preview = if i >= start + limit {
@@ -1576,12 +1588,10 @@ impl Renderer<'_, '_> {
                 } else {
                     Parent::Free
                 };
-                let mut state = self.state_at(depth + 1);
-                state.in_product = ordered;
                 // Reserve one share for the remaining suffix, never one per operand.
                 let more = (ordered || infix) && i + 1 < total.min(start + limit);
                 let html = self.with_sibling_budget(usize::from(more), false, |renderer| {
-                    renderer.render_factor(child, path, depth + 1, &mut None, state, parent)
+                    renderer.render_factor(child, path, depth + 1, &mut None, child_state, parent)
                 });
                 if bare_arguments && parent.groups_native(child, PrintMode::MathML) {
                     Self::fence(html)
@@ -2138,14 +2148,9 @@ impl<'a> AtomView<'a> {
 
     // der(d1,...,dn,f,x1,...,xn) is displayed as f^(d1,...,dn)(x1,...,xn).
     // Page derivative orders and their corresponding arguments together.
-    fn mathml_derivative_head(self) -> Option<(usize, Symbol)> {
+    fn mathml_derivative_head(self) -> Option<(usize, AtomView<'a>)> {
         let AtomView::Fun(f) = self else { return None };
-        let count = f.get_nargs();
-        if f.get_symbol() == Symbol::DERIVATIVE && count >= 3 && count % 2 == 1 {
-            f.get(count / 2).get_symbol().map(|s| (count / 2, s))
-        } else {
-            None
-        }
+        f.derivative_head()
     }
 
     fn mathml_item_count(self) -> usize {

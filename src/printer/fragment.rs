@@ -9,7 +9,8 @@ use std::{
 mod output;
 pub use output::PrintOutput;
 
-const MAX_TEMPLATE_NODES: usize = 128;
+const MAX_TEMPLATE_NODES: usize = 1024;
+const MAX_FIXED_ARGUMENTS: usize = 1024;
 
 /// A display template for a variable or function. Child indices are zero-based.
 /// Select the arguments to show, at most once each. Unselected arguments are
@@ -17,7 +18,8 @@ const MAX_TEMPLATE_NODES: usize = 128;
 /// printing. [`Self::args`] and [`Self::factors`] select a range, while
 /// [`Self::at`] applies a layout inside a child. A template without
 /// arguments replaces the entire expression. Templates support up to 32
-/// levels and 128 nodes. Use [`Self::arguments`] for arbitrarily long lists.
+/// levels and 1024 nodes. Fixed references select arguments 0 through 1023
+/// in each scope. Use [`Self::arguments`] for arbitrarily long lists.
 /// Interactive MathML limits fixed markup separately from pageable children.
 /// Complete MathML export uses the caller's export limits instead.
 ///
@@ -434,7 +436,7 @@ impl PrintFragment {
         let mut columns = Vec::with_capacity(positions.size_hint().0.min(MAX_TEMPLATE_NODES - 2));
         for (i, position) in positions.enumerate() {
             if i >= MAX_TEMPLATE_NODES - 2 {
-                return Err("display template exceeds 128 nodes");
+                return Err("display template exceeds 1024 nodes");
             }
             columns.push(match position {
                 IndexPosition::Upper => Self::arg(i).upper(),
@@ -535,7 +537,7 @@ impl PrintFragment {
         positions: &str,
     ) -> Result<impl ExactSizeIterator<Item = IndexPosition> + '_, &'static str> {
         if positions.len() > MAX_TEMPLATE_NODES - 2 {
-            return Err("display template exceeds 128 nodes");
+            return Err("display template exceeds 1024 nodes");
         }
         if positions.is_empty() || !positions.bytes().all(|c| matches!(c, b'^' | b'_')) {
             return Err("tensor positions must be a nonempty string of ^ and _");
@@ -606,29 +608,27 @@ impl PrintFragment {
             use PrintFragment::*;
             *nodes += 1;
             if depth > 32 || *nodes > MAX_TEMPLATE_NODES {
-                return Err("display template exceeds 32 levels or 128 nodes");
+                return Err("display template exceeds 32 levels or 1024 nodes");
             }
             match part {
                 Text(_) | Raw(_) => (),
                 Styled(_, style) => style.check()?,
                 Argument(i) | Index(i) | At(i, _) => {
-                    if *i >= 128 {
+                    if *i >= MAX_FIXED_ARGUMENTS {
                         return Err("use arguments() for large argument lists");
                     }
-                    let bit = 1u128 << i;
                     if slots.all.is_some() {
                         return Err(
                             "a full list (arguments or infix) must be the only argument reference",
                         );
                     }
-                    if slots.indices & bit != 0
+                    if !slots.insert(*i)
                         || slots.range.is_some_and(|(start, end)| {
                             *i >= start && end.is_none_or(|stop| *i < stop)
                         })
                     {
                         return Err("duplicate argument reference");
                     }
-                    slots.indices |= bit;
                     if let At(_, layout) = part {
                         slots.scoped = true;
                         let child = match atom {
@@ -654,16 +654,13 @@ impl PrintFragment {
                     if end.is_some_and(|stop| stop < *start) {
                         return Err("argument range ends before its start");
                     }
-                    // Only fixed slots are limited to 128. The range can be arbitrarily long.
-                    let from_index =
-                        |n: usize| u128::MAX.checked_shl(n.min(128) as u32).unwrap_or(0);
-                    if slots.indices & from_index(*start) & !end.map_or(0, from_index) != 0 {
+                    if slots.overlaps(*start, *end) {
                         return Err("duplicate argument reference");
                     }
                     slots.range = Some((*start, *end));
                 }
                 Arguments | InfixArguments(_) => {
-                    if slots.all.is_some() || slots.indices != 0 || slots.range.is_some() {
+                    if slots.all.is_some() || !slots.indices.is_empty() || slots.range.is_some() {
                         return Err(
                             "a full list (arguments or infix) must be the only argument reference",
                         );
@@ -1041,21 +1038,48 @@ pub(crate) struct Slots {
     scoped: bool,
     // Minimum arity for a template that consumes the whole argument list.
     all: Option<usize>,
-    indices: u128,
+    // Keep the first 128 slots inline. Only explicit high indices grow this
+    // bitset. An open-ended argument range never causes an allocation.
+    indices: smallvec::SmallVec<[u64; 2]>,
     range: Option<(usize, Option<usize>)>,
 }
 
 impl Slots {
+    fn insert(&mut self, index: usize) -> bool {
+        let word = index / 64;
+        if self.indices.len() <= word {
+            self.indices.resize(word + 1, 0);
+        }
+        let bit = 1 << (index % 64);
+        let fresh = self.indices[word] & bit == 0;
+        self.indices[word] |= bit;
+        fresh
+    }
+
+    fn overlaps(&self, start: usize, end: Option<usize>) -> bool {
+        self.indices.iter().enumerate().any(|(i, word)| {
+            // Intersection of this word with the half-open range [start, end).
+            let from = |n: usize| {
+                u64::MAX
+                    .checked_shl(n.saturating_sub(i * 64).min(64) as u32)
+                    .unwrap_or(0)
+            };
+            word & from(start) & !end.map_or(0, from) != 0
+        })
+    }
+
     // The same minimum applies at the root and inside each at() scope.
     // An empty argument list still requires a call, unlike a literal label.
     fn arity(&self) -> Arity {
         if let Some(minimum) = self.all {
             return Arity::AtLeast(minimum);
         }
-        if self.indices == 0 && self.range.is_none() {
+        if self.indices.is_empty() && self.range.is_none() {
             return Arity::Label;
         }
-        let fixed = (u128::BITS - self.indices.leading_zeros()) as usize;
+        let fixed = self.indices.last().map_or(0, |word| {
+            self.indices.len() * 64 - word.leading_zeros() as usize
+        });
         let minimum = self
             .range
             .map_or(fixed, |(start, end)| fixed.max(end.unwrap_or(start)));

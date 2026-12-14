@@ -93,6 +93,7 @@ pub(crate) enum Parent {
     Product,
     Power,
     Script,
+    DerivativeHead,
     Operand(Precedence, bool),
 }
 
@@ -115,7 +116,7 @@ impl Parent {
             Self::Free => false,
             Self::Sum => precedence < Sum,
             Self::Product => precedence <= Product,
-            Self::Power | Self::Script => precedence <= Power,
+            Self::Power | Self::Script | Self::DerivativeHead => precedence <= Power,
             Self::Operand(parent, allow_equal) => {
                 precedence < parent || precedence == parent && !allow_equal && precedence != Atom
             }
@@ -125,7 +126,10 @@ impl Parent {
     // Legacy callbacks return verbatim source in native arithmetic. Inside
     // an explicit template we cannot infer how tightly that source binds.
     pub(crate) fn groups_raw(self) -> bool {
-        matches!(self, Self::Operand(..) | Self::Script)
+        matches!(
+            self,
+            Self::Operand(..) | Self::Script | Self::DerivativeHead
+        )
     }
 
     pub(super) fn groups_native(self, atom: AtomView<'_>, mode: PrintMode) -> bool {

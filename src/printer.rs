@@ -1878,7 +1878,29 @@ impl FormattedPrintMul for MulView<'_> {
     }
 }
 
-impl FunView<'_> {
+impl<'a> FunView<'a> {
+    // Only abbreviate der(d1,...,dn,f,x1,...,xn) for integer orders and
+    // a bare name. In particular, taking the symbol of H(x) would lose x.
+    fn derivative_head(&self) -> Option<(usize, AtomView<'a>)> {
+        let n = self.get_nargs();
+        if self.get_symbol() != Symbol::DERIVATIVE || n < 3 || n % 2 == 0 {
+            return None;
+        }
+        let mut args = self.iter();
+        let count = n / 2;
+        if !args
+            .by_ref()
+            .take(count)
+            .all(|d| alphabet::nonnegative_integer(d).is_some())
+        {
+            return None;
+        }
+        let head @ AtomView::Var(_) = args.next()? else {
+            return None;
+        };
+        Some((count, head))
+    }
+
     /// Format the function, potentially with a custom head.
     pub fn format<W: std::fmt::Write>(
         &self,
@@ -1930,30 +1952,23 @@ impl FunView<'_> {
             return Ok(false);
         }
 
-        let n_args = self.get_nargs();
-        if id == Symbol::DERIVATIVE
-            && opts.mode.is_symbolica()
+        if opts.mode.is_symbolica()
             && opts.num_exp_as_superscript
-            && n_args >= 3
-            && n_args % 2 == 1
-            && let Some(function_symbol) = self.get(n_args / 2).get_symbol()
+            && let Some((count, head)) = self.derivative_head()
         {
-            function_symbol.format(opts, print_state, f)?;
-
+            let child = print_state.step(false, false, false, false);
+            head.format_operand(f, opts, child, Parent::DerivativeHead, scope)?;
             let mut arg_iter = self.iter();
-
             f.write_char('⁽')?;
-
-            let mut superscript_state = print_state;
-            superscript_state.in_sum = false;
-            superscript_state.superscript = true;
-            for (i, depth) in arg_iter.by_ref().take(n_args / 2).enumerate() {
+            let superscript_state = PrintState {
+                superscript: true,
+                ..child
+            };
+            for (i, order) in arg_iter.by_ref().take(count).enumerate() {
                 if i > 0 {
                     f.write_char('˒')?;
                 }
-
-                let d = depth.to_string();
-                AtomPrinter::format_digits(d, opts, &superscript_state, f)?;
+                order.format_scoped(f, opts, superscript_state, scope)?;
             }
             f.write_char('⁾')?;
 

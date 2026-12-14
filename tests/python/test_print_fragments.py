@@ -665,7 +665,20 @@ def test_at_checks_each_scope_before_rendering():
     with pytest.raises(ValueError, match="only argument"):
         Print.sequence([Print.at(0, Print.arg(1)), Print.arguments()])
     with pytest.raises(ValueError, match="large argument"):
-        Print.at(128, Print.arg(0))
+        Print.at(1024, Print.arg(0))
+
+
+def test_high_rank_tensor_keeps_nested_index_paths():
+    slot = S(name())
+    layout = Print.tensor("T", "_" * 100, indices=[Print.at(i, Print.arg(1)) for i in range(100)])
+    tensor = S(name(), print=layout)
+    expr = tensor(*(slot(4, i) for i in range(100)))
+    assert expr.format(strict=True, max_line_length=None) == "T_(" + ",".join(map(str, range(100))) + ")"
+    assert expr.to_mathml(strict=True).count("<mn>") == 100
+    page = expr.format(mode=PrintMode.MathML, strict=True)
+    assert "<mmultiscripts>" in page
+    assert 'data-symbolica-path="99"' in page
+    assert "<mn>99</mn>" in page
 
 
 def test_at_oversized_layout_restores_path_before_native_fallback():
@@ -936,6 +949,9 @@ def test_validation_and_strict_printing():
         assert render(print=invalid) == render()
         with pytest.raises(ValueError, match=r"\[1\].*missing"):
             render(print=invalid, strict=True)
+    # A rejected first child stops the traversal with a suffix still pending.
+    with pytest.raises(ValueError, match=r"\[0\].*missing"):
+        E("f(g(y),x)").to_mathml(print=invalid, strict=True)
     output = expr.formatted(print=invalid, strict=True)
     with pytest.raises(ValueError, match="missing"):
         output._repr_html_()

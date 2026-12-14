@@ -10,6 +10,7 @@ pub struct MathMlLimits {
     max_bytes: usize,
     max_depth: usize,
     strict: bool,
+    initial_state: PrintState,
 }
 
 impl Default for MathMlLimits {
@@ -26,6 +27,7 @@ impl MathMlLimits {
             max_bytes: 16 * 1024 * 1024,
             max_depth: 64,
             strict: false,
+            initial_state: PrintState::new(),
         }
     }
 
@@ -39,6 +41,12 @@ impl MathMlLimits {
     }
     pub const fn max_depth(mut self, n: usize) -> Self {
         self.max_depth = n;
+        self
+    }
+    /// Set the root print context when embedding this expression in a larger layout.
+    /// Descendants inherit the level offset and get their own arithmetic context.
+    pub const fn initial_state(mut self, state: PrintState) -> Self {
+        self.initial_state = state;
         self
     }
     /// Fail on a rejected layout. Explicit delegation is always allowed.
@@ -135,7 +143,7 @@ impl AtomView<'_> {
         let opts = mathml_options(options);
         let mut renderer = Renderer::new(
             &opts,
-            PrintState::new(),
+            limits.initial_state,
             MathMlLayout::DETAILED,
             1,
             &[],
@@ -158,17 +166,17 @@ impl AtomView<'_> {
             error: None,
         });
         let body = renderer.render(self, &mut Vec::new(), 0);
+        if limits.strict
+            && let Some(rejection) = renderer.rejection
+        {
+            return Err(PrintError::Rejected(rejection));
+        }
         if let Some(error) = renderer.export.unwrap().error {
             return Err(match error {
                 Limit::Nodes => PrintError::NodeLimit,
                 Limit::Bytes => PrintError::ByteLimit,
                 Limit::Depth => PrintError::DepthLimit,
             });
-        }
-        if limits.strict
-            && let Some(rejection) = renderer.rejection
-        {
-            return Err(PrintError::Rejected(rejection));
         }
         if renderer.failed || !renderer.markers.is_empty() {
             return Err(PrintError::ByteLimit);

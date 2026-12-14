@@ -292,7 +292,7 @@ fn large_nested_children_keep_their_original_paths() {
 #[test]
 fn invalid_or_oversized_templates_never_hide_arguments() {
     let s = symbol!("display_tests::invalid");
-    assert!(s.register_display(P::arg(128)).is_err());
+    assert!(s.register_display(P::arg(1024)).is_err());
     assert!(
         s.register_display(P::sequence([P::arg(0), P::arg(0)]))
             .is_err()
@@ -906,7 +906,7 @@ fn multiscripts_keep_both_sides_and_each_aligned_column() {
     );
     assert!(
         P::text("T")
-            .multiscripts([], std::iter::repeat_n(ScriptPair::both("i", "j"), 64))
+            .multiscripts([], std::iter::repeat_n(ScriptPair::both("i", "j"), 512))
             .is_err()
     );
 }
@@ -951,7 +951,7 @@ fn tensor_positions_can_follow_each_call() {
             .positions([Lower])
             .is_err()
     );
-    assert!(P::text("T").positions([Lower; 126]).is_ok());
+    assert!(P::text("T").positions([Lower; 1022]).is_ok());
     assert!(P::text("T").positions(std::iter::repeat(Upper)).is_err());
 }
 
@@ -986,7 +986,7 @@ fn tensor_indices_preserve_original_slots_and_validate_composition() {
     );
     assert!(P::tensor("T", "").is_err());
     assert!(P::tensor("T", "^x").is_err());
-    assert!(P::tensor("T", &"_".repeat(127)).is_err());
+    assert!(P::tensor("T", &"_".repeat(1023)).is_err());
     assert!(P::tensor_with_indices("T", "__", [P::arg(0)]).is_err());
     assert!(P::tensor_with_indices("T", "_", [P::arg(0), P::arg(1)]).is_err());
     assert!(P::tensor_with_indices("T", "_^", [P::arg(0), P::index(0)]).is_err());
@@ -1128,7 +1128,7 @@ fn at_preflights_nested_shapes_even_for_cached_callbacks() {
         P::sequence([P::at(0, P::arg(1)), P::arg(0)]),
         P::at(0, P::sequence([P::index(1), P::arg(1)])),
         P::at(0, P::sequence([P::arguments(), P::arg(0)])),
-        P::at(0, P::arg(128)),
+        P::at(0, P::arg(1024)),
         (0..32).fold(P::arg(0), |p, _| P::at(0, p)),
     ] {
         assert!(invalid.register_display(layout).is_err());
@@ -1608,4 +1608,140 @@ fn complete_mathml_charges_inline_slots_and_preserves_arithmetic() {
             .unwrap(),
         html
     );
+}
+
+#[test]
+fn derivative_notation_preserves_children_and_scoped_heads() {
+    use symbolica::printer::mathml::MathMlLimits;
+    let opts = PrintOptions::new().num_exp_as_superscript(true);
+    let limits = MathMlLimits::new().strict(true);
+    let h = symbol!("H");
+    for (src, expected) in [
+        ("der(T(i),H(T(i)),T(i))", "der(T(i),[T(i)],T(i))"),
+        ("der(1,H(T(i)),x)", "der(1,[T(i)],x)"),
+        ("der(T(i),f,x)", "der(T(i),f,x)"),
+        ("der(-1,f,x)", "der(-1,f,x)"),
+        ("der(1/2,f,x)", "der(1/2,f,x)"),
+    ] {
+        let expr = parse!(src);
+        let layout =
+            |a: AtomView<'_>| (a.get_symbol() == Some(h)).then(|| P::fenced("[", P::arg(0), "]"));
+        let view = expr.as_view();
+        assert_eq!(
+            view.format_with_printer(&opts, |a, _, _| layout(a)),
+            expected
+        );
+        let html = view
+            .render_mathml_with_printer(&opts, &limits, |a, _, _| Ok::<_, ()>(layout(a)))
+            .unwrap();
+        assert!(html.contains("<mi>der</mi>"), "{html}");
+        assert_eq!(
+            html.matches("<mi>T</mi>").count(),
+            expected.matches("T(").count()
+        );
+        assert_eq!(html.contains("<mo>[</mo>"), expected.contains('['));
+        assert_eq!(
+            view.render_mathml_page(&opts, &MathMlPageOptions::new())
+                .total,
+            3
+        );
+    }
+
+    let expr = parse!("der(1,H,x)");
+    let view = expr.as_view();
+    let alias = |a: AtomView<'_>| (a.get_symbol() == Some(h)).then(|| P::text("K"));
+    assert_eq!(
+        view.format_with_printer(&opts, |a, _, _| alias(a)),
+        "K⁽¹⁾(x)"
+    );
+    let html = view
+        .render_mathml_with_printer(&opts, &limits, |a, _, _| Ok::<_, ()>(alias(a)))
+        .unwrap();
+    assert!(
+        html.contains("<msup>") && html.contains("<mi>K</mi>"),
+        "{html}"
+    );
+    let err = view
+        .render_mathml_with_printer(&opts, &limits, |a, _, _| {
+            Ok::<_, ()>((a.get_symbol() == Some(h)).then(|| P::arg(2)))
+        })
+        .unwrap_err();
+    assert!(matches!(err, PrintError::Rejected(r) if r.path == [1]));
+}
+
+#[test]
+fn mathml_sum_children_inherit_their_immediate_context() {
+    use symbolica::printer::mathml::MathMlLimits;
+    let expr = parse!("g(f(x)+y)");
+    let view = expr.as_view();
+    let opts = PrintOptions::mathml();
+    let state = PrintState {
+        level: 7,
+        in_product: true,
+        ..PrintState::new()
+    };
+    let mut seen = Vec::new();
+    view.render_mathml_with_printer(
+        &opts,
+        &MathMlLimits::new().initial_state(state),
+        |_, _, s| {
+            seen.push((s.level, s.in_product, s.in_sum));
+            Ok::<_, ()>(None::<P>)
+        },
+    )
+    .unwrap();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            (7, true, false),
+            (9, false, true),
+            (9, false, true),
+            (10, false, false)
+        ]
+    );
+    seen.clear();
+    view.render_mathml_page_with_printer(
+        &opts,
+        &MathMlPageOptions::new(),
+        &MathMlCursorCache::new(view),
+        &mut |_, _, s| {
+            seen.push((s.level, s.in_product, s.in_sum));
+            Ok(None::<P>)
+        },
+    )
+    .unwrap();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            (0, false, false),
+            (2, false, true),
+            (2, false, true),
+            (3, false, false)
+        ]
+    );
+}
+
+#[test]
+fn high_argument_slots_preserve_scope_and_range_checks() {
+    for i in [63, 64, 127, 128, 256, 1023] {
+        P::sequence([P::arg(i), P::args(..i)]).validate().unwrap();
+        P::sequence([P::arg(i), P::args(i + 1..)])
+            .validate()
+            .unwrap();
+        assert!(P::sequence([P::arg(i), P::args(i..)]).validate().is_err());
+        assert!(P::sequence([P::args(..=i), P::arg(i)]).validate().is_err());
+        assert!(P::sequence([P::arg(i), P::index(i)]).validate().is_err());
+    }
+    let slot = symbol!("high_slots::slot");
+    let tensor = symbol!("high_slots::tensor", print = P::at(256, P::arg(1)));
+    let expr = tensor.call_args((0..=256).map(|i| function!(slot, 4, i)));
+    assert_eq!(expr.to_string(), "256");
+    let page = expr
+        .as_view()
+        .render_mathml_page(&PrintOptions::mathml(), &MathMlPageOptions::new());
+    page.check_prints().unwrap();
+    assert!(page.body().contains("<mn>256</mn>"), "{}", page.body());
+    assert!(P::arg(257).validate_for(expr.as_view()).is_err());
 }
