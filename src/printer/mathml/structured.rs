@@ -11,6 +11,14 @@ use crate::{
 
 fn variable(v: &PolyVariable, opts: &PrintOptions) -> String {
     match v {
+        PolyVariable::Symbol(s) if s.get_display().is_some() => {
+            let mut html = String::new();
+            InlineVar::new(*s)
+                .as_view()
+                .format_mathml(&mut html, opts, PrintState::new())
+                .unwrap();
+            html
+        }
         PolyVariable::Symbol(s) => symbol_html(*s, opts),
         PolyVariable::Temporary(i) => format!("<msub><mi>T</mi><mn>{i}</mn></msub>"),
         PolyVariable::Function(_, a) | PolyVariable::Power(a) => {

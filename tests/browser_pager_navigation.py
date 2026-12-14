@@ -36,6 +36,9 @@ class PagerNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.page.on('pageerror', lambda error: self.errors.append(str(error)))
         await self.page.route('https://cdn.jsdelivr.net/**', lambda route: route.abort())
         await self.page.set_content('<input id="editor"><div id="host" style="width:800px"></div>')
+        await self.mount_viewer()
+
+    async def mount_viewer(self):
         await self.page.evaluate('''async ({source, fixture}) => {
           const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
           const {mount} = await import(url);
@@ -103,6 +106,65 @@ class PagerNavigationTests(unittest.IsolatedAsyncioTestCase):
     async def zoom(self):
         return await self.page.locator('.math-content').evaluate(
             "node => Number(node.style.getPropertyValue('--expression-zoom'))")
+
+    async def test_vscode_wrapper_background_and_spacing_only_change_for_live_viewers(self):
+        await self.page.evaluate('''() => {
+          viewer.close();
+          document.body.dataset.vscodeThemeKind = 'vscode-dark';
+          document.body.style.background = '#191919';
+          document.body.style.setProperty('--vscode-editor-background', '#121212');
+          document.body.innerHTML = `
+            <style>.cell-output-ipywidget-background { background:#fff!important; padding:8px }</style>
+            <div class="cell-output-ipywidget-background">
+              <div class="cell-output-ipywidget-background">
+                <div class="cell-output"><div id="host"></div></div>
+              </div>
+            </div>
+            <div class="cell-output-ipywidget-background">Other widget</div>`;
+        }''')
+        await self.mount_viewer()
+        wrappers = self.page.locator('.cell-output-ipywidget-background')
+        colors = 'nodes => nodes.map(node => getComputedStyle(node).backgroundColor)'
+        transparent, white = 'rgba(0, 0, 0, 0)', 'rgb(255, 255, 255)'
+        self.assertEqual(await wrappers.evaluate_all(colors), [transparent, transparent, white])
+        padding = '''nodes => nodes.map(node => {
+          const css = getComputedStyle(node);
+          return [css.paddingTop, css.paddingBottom, css.paddingLeft];
+        })'''
+        original = ['8px'] * 3
+        compact = ['0px', '0px', '8px']
+        self.assertEqual(await wrappers.evaluate_all(padding), [compact, compact, original])
+        self.assertLess((await self.page.locator('#host').bounding_box())['height'], 44)
+        self.assertEqual(await self.page.locator('#host').evaluate(
+            'node => getComputedStyle(node).backgroundColor'), transparent)
+        await self.page.evaluate('() => viewer.close()')
+        self.assertEqual(await wrappers.evaluate_all(colors), [white] * 3)
+        self.assertEqual(await wrappers.evaluate_all(padding), [original] * 3)
+
+    async def test_vscode_preview_reserves_space_in_the_output(self):
+        await self.page.evaluate('''() => {
+          viewer.close();
+          document.body.style.setProperty('--vscode-editor-background', '#191919');
+          document.body.style.setProperty('--vscode-editor-foreground', '#ddd');
+          host.style.width = '320px';
+          host.insertAdjacentHTML('afterend', '<div id="next">Next cell</div>');
+        }''')
+        await self.mount_viewer()
+        next_cell = self.page.locator('#next')
+        before = (await next_cell.bounding_box())['y']
+        await self.page.locator('.math-content button.omission').hover()
+        await self.settle()
+        self.assertFalse(await self.page.locator('.preview').is_visible())
+        await self.open_popup()
+        preview = self.page.locator('.preview')
+        self.assertEqual(await preview.evaluate('el => getComputedStyle(el).color'), 'rgb(221, 221, 221)')
+        self.assertFalse(await preview.evaluate('el => el.matches(":popover-open")'))
+        box = await preview.bounding_box()
+        self.assertGreaterEqual((await next_cell.bounding_box())['y'], box['y'] + box['height'])
+        await self.page.locator('.preview-next').click()
+        self.assertIn('terms 11–13', await self.page.locator('.preview-heading').text_content())
+        await self.page.keyboard.press('Escape')
+        self.assertEqual((await next_cell.bounding_box())['y'], before)
 
     async def test_main_view_keyboard_zoom_and_editor_isolation(self):
         # Clicking actual MathML must focus the pager, including complete outputs.

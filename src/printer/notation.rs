@@ -13,6 +13,18 @@ pub(crate) struct Head {
     pub typst: &'static str,
 }
 
+impl Head {
+    pub(super) fn name(&self, mode: super::PrintMode) -> &'static str {
+        if mode.is_mathml() {
+            self.mathml
+        } else if mode.is_latex() {
+            self.latex
+        } else {
+            self.typst
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Notation {
     /// A conventional function name, such as `Γ` for `gamma`.
@@ -29,7 +41,7 @@ pub(crate) enum Notation {
 
 impl Notation {
     /// The function name used when an argument count has no special form.
-    pub(crate) fn head(self) -> Option<Head> {
+    pub(crate) fn head(&self) -> Option<&Head> {
         match self {
             Self::Head(head) | Self::DerivativeOrder(head) | Self::Indexed(head) => Some(head),
             Self::Abs | Self::Conjugate => None,
@@ -125,6 +137,6 @@ fn build_notation() -> HashMap<Symbol, Notation> {
 }
 
 /// The conventional notation of a built-in function symbol, if any.
-pub(crate) fn notation(symbol: Symbol) -> Option<Notation> {
-    NOTATION.get_or_init(build_notation).get(&symbol).copied()
+pub(crate) fn notation(symbol: Symbol) -> Option<&'static Notation> {
+    NOTATION.get_or_init(build_notation).get(&symbol)
 }

@@ -19,9 +19,25 @@ use crate::{
 
 pub use numerica::printer::*;
 
+mod alphabet;
+pub use alphabet::MathStyle;
+mod precedence;
+pub(crate) use precedence::Parent;
+pub use precedence::{Associativity, InfixOperator, Precedence};
+mod fragment;
+#[doc(hidden)]
+pub use fragment::{ApplyPrint, PrintSpec};
+pub use fragment::{
+    ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, ScriptPair, TensorIndex,
+};
+pub(crate) use fragment::{CustomPrint, RegisteredDisplay};
+mod layout;
+pub use layout::Accent;
 pub mod mathml;
 mod notation;
-use notation::Notation;
+mod view;
+use layout::{Delimiters, Script};
+use view::{Backend, PrintFragmentView};
 
 /// Track if Symbolica should colorize output, based on the `SYMBOLICA_COLOR` environment variable or if stdout is a terminal.
 static SHOULD_COLORIZE: LazyLock<bool> = LazyLock::new(|| {
@@ -620,6 +636,36 @@ impl AtomView<'_> {
         }
     }
 
+    // A symbol may have a structured display of its own. Carry the parent
+    // through dispatch so we never probe a callback to ask how it binds.
+    fn format_operand<W: fmt::Write>(
+        self,
+        out: &mut W,
+        opts: &PrintOptions,
+        state: PrintState,
+        parent: Parent,
+    ) -> fmt::Result {
+        match self {
+            AtomView::Fun(f) => {
+                f.format_in(None, out, opts, state, parent)?;
+            }
+            AtomView::Var(v) => {
+                v.format_in(out, opts, state, parent)?;
+            }
+            _ => {
+                let wrap = parent.groups_native(self, opts.mode);
+                if wrap {
+                    out.write_char('(')?;
+                }
+                self.format(out, opts, state)?;
+                if wrap {
+                    out.write_char(')')?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Construct a printer for the atom with special options.
     pub(crate) fn printer(&self, opts: PrintOptions) -> AtomPrinter<'_> {
         AtomPrinter::new_with_options(*self, opts)
@@ -1066,6 +1112,22 @@ impl FormattedPrintVar for VarView<'_> {
         opts: &PrintOptions,
         print_state: PrintState,
     ) -> Result<bool, Error> {
+        self.format_in(f, opts, print_state, Parent::native(print_state))
+    }
+
+    fn fmt_debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_fmt(format_args!("{:?}", self))
+    }
+}
+
+impl VarView<'_> {
+    fn format_in<W: fmt::Write>(
+        &self,
+        f: &mut W,
+        opts: &PrintOptions,
+        print_state: PrintState,
+        parent: Parent,
+    ) -> Result<bool, Error> {
         if print_state.in_sum {
             if print_state.top_level_add_child
                 && opts.mode.is_symbolica()
@@ -1081,12 +1143,10 @@ impl FormattedPrintVar for VarView<'_> {
         }
 
         let id = self.get_symbol();
-        id.format(opts, print_state, f)?;
+        if !id.write_display(self.as_view(), opts, print_state, parent, f)? {
+            id.format_with_custom(opts, print_state, false, f)?;
+        }
         Ok(false)
-    }
-
-    fn fmt_debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_fmt(format_args!("{:?}", self))
     }
 }
 
@@ -1440,7 +1500,8 @@ impl FormattedPrintMul for MulView<'_> {
         let mut num_count = 0;
         let mut den_count = 0;
 
-        let add_num_paren = if opts.mode.is_latex() || opts.mode.is_typst() {
+        let fraction = Delimiters::fraction(opts.mode);
+        let stacked_fraction = if opts.mode.is_latex() || opts.mode.is_typst() {
             let den_count = self
                 .iter()
                 .filter(|x| {
@@ -1468,19 +1529,13 @@ impl FormattedPrintMul for MulView<'_> {
             false
         };
 
-        if add_num_paren {
+        if stacked_fraction {
             if print_state.in_sum {
                 print_state.in_sum = false;
                 f.write_char('+')?;
             }
 
-            if opts.mode.is_latex() {
-                f.write_fmt(format_args!("\\frac{{"))?;
-            } else if opts.mode.is_typst() {
-                f.write_fmt(format_args!("frac("))?;
-            } else {
-                f.write_char('(')?;
-            }
+            f.write_str(fraction.open)?;
         }
 
         // write the coefficient first
@@ -1615,21 +1670,10 @@ impl FormattedPrintMul for MulView<'_> {
 
             print_state.in_product = true;
 
-            if add_num_paren {
-                if opts.mode.is_latex() {
-                    f.write_str("}{")?;
-
-                    if den_count == 1 {
-                        print_state.in_product = false;
-                    }
-                } else if opts.mode.is_typst() {
-                    f.write_char(',')?;
-
-                    if den_count == 1 {
-                        print_state.in_product = false;
-                    }
-                } else {
-                    f.write_char(')')?;
+            if stacked_fraction {
+                f.write_str(fraction.between)?;
+                if den_count == 1 {
+                    print_state.in_product = false;
                 }
             }
 
@@ -1781,10 +1825,8 @@ impl FormattedPrintMul for MulView<'_> {
                 AtomPrinter::format_bracket(')', f, opts, print_state)?;
             }
 
-            if opts.mode.is_latex() {
-                f.write_str("}")?;
-            } else if opts.mode.is_typst() {
-                f.write_str(")")?;
+            if stacked_fraction {
+                f.write_str(fraction.close)?;
             }
         }
 
@@ -1811,7 +1853,24 @@ impl FunView<'_> {
         custom_head: Option<&str>,
         f: &mut W,
         opts: &PrintOptions,
+        print_state: PrintState,
+    ) -> Result<bool, Error> {
+        self.format_in(
+            custom_head,
+            f,
+            opts,
+            print_state,
+            Parent::native(print_state),
+        )
+    }
+
+    fn format_in<W: fmt::Write>(
+        &self,
+        custom_head: Option<&str>,
+        f: &mut W,
+        opts: &PrintOptions,
         mut print_state: PrintState,
+        parent: Parent,
     ) -> Result<bool, Error> {
         if print_state.in_sum {
             if print_state.top_level_add_child
@@ -1832,10 +1891,8 @@ impl FunView<'_> {
         let id = self.get_symbol();
 
         if custom_head.is_none()
-            && let Some(custom_print) = &id.get_global_data().custom_print
-            && let Some(s) = custom_print(self.as_view(), opts, &print_state)
+            && id.write_display(self.as_view(), opts, print_state, parent, f)?
         {
-            f.write_str(&s)?;
             return Ok(false);
         }
 
@@ -1898,21 +1955,29 @@ impl FunView<'_> {
             return Ok(false);
         }
 
+        let mut custom_head = custom_head;
         if custom_head.is_none()
             && (opts.mode.is_latex() || opts.mode.is_typst())
             && let Some(notation) = notation::notation(id)
         {
-            return self.format_notation(notation, f, opts, print_state);
+            let mut state = print_state;
+            state.bracket_level = state.bracket_level.max(1);
+            let mut output = fragment::Flat::new(self.as_view(), opts, state, f);
+            if let Some(result) = output.builtin(notation, *self, parent) {
+                result?;
+                return Ok(false);
+            }
+            custom_head = notation.head().map(|h| h.name(opts.mode));
         }
 
         if let Some(custom_head) = custom_head {
             f.write_str(custom_head)?;
         } else if opts.mode.is_typst() {
             f.write_str("op(")?;
-            id.format(opts, print_state, f)?;
+            id.format_with_custom(opts, print_state, false, f)?;
             f.write_str(")")?;
         } else {
-            id.format(opts, print_state, f)?;
+            id.format_with_custom(opts, print_state, false, f)?;
         }
 
         if print_state.bracket_level == 0 {
@@ -1955,8 +2020,14 @@ impl FunView<'_> {
 
         let old_ident_level = print_state.indentation_level;
 
-        let mut char_count = print_state.indentation_level as usize * opts.indentation
-            + InlineVar::new(id).as_view().estimate_char_length(opts);
+        // Only the line-filling algorithm needs the estimated head width.
+        let fill_width = opts.max_line_length.filter(|_| opts.fill_indented_lines);
+        let mut char_count = if fill_width.is_some() {
+            print_state.indentation_level as usize * opts.indentation
+                + InlineVar::new(id).as_view().estimate_char_length(opts)
+        } else {
+            0
+        };
 
         if global_split {
             print_state.indentation_level += 1;
@@ -2012,9 +2083,7 @@ impl FunView<'_> {
                 f.write_char(',')?;
             }
 
-            let (local_split, arg_char_len, arg_split) = if opts.fill_indented_lines
-                && let Some(max) = opts.max_line_length
-            {
+            let (local_split, arg_char_len, arg_split) = if let Some(max) = fill_width {
                 let arg_char_len = x.estimate_char_length(opts);
                 (
                     char_count + arg_char_len > max,
@@ -2074,92 +2143,6 @@ impl FunView<'_> {
             AtomPrinter::format_bracket(brackets.1, f, opts, print_state)?;
         }
 
-        Ok(false)
-    }
-
-    /// Write a built-in function in conventional LaTeX or Typst notation, such
-    /// as `\psi^{(n)}\!\left(z\right)` or `J_(n)(z)`. Argument counts without a
-    /// special form use the ordinary layout with the conventional name.
-    fn format_notation<W: std::fmt::Write>(
-        &self,
-        notation: Notation,
-        f: &mut W,
-        opts: &PrintOptions,
-        print_state: PrintState,
-    ) -> Result<bool, Error> {
-        let latex = opts.mode.is_latex();
-        let name = |head: notation::Head| if latex { head.latex } else { head.typst };
-        // Arguments, scripts and delimited bodies start a new expression.
-        let mut inner = print_state;
-        inner.bracket_level = inner.bracket_level.max(1) + 1;
-        inner.top_level_add_child = false;
-        inner.level += 1;
-        inner.in_sum = false;
-        inner.in_product = false;
-        inner.in_exp = false;
-        inner.in_exp_base = false;
-        inner.suppress_one = false;
-        let call = |f: &mut W, argument: AtomView<'_>| -> Result<(), Error> {
-            f.write_str(if latex { "\\!\\left(" } else { "(" })?;
-            argument.format(f, opts, inner)?;
-            f.write_str(if latex { "\\right)" } else { ")" })
-        };
-
-        match (notation, self.get_nargs()) {
-            (Notation::Abs, 1) => {
-                f.write_str(if latex { "\\left|" } else { "abs(" })?;
-                self.get(0).format(f, opts, inner)?;
-                f.write_str(if latex { "\\right|" } else { ")" })?;
-            }
-            (Notation::Conjugate, 1) => {
-                // A script cannot carry another script: (z*)² needs parentheses.
-                if print_state.in_exp_base {
-                    f.write_str(if latex { "\\left(" } else { "(" })?;
-                }
-                let mut base = inner;
-                base.in_exp_base = true;
-                if latex {
-                    f.write_char('{')?;
-                    self.get(0).format(f, opts, base)?;
-                    f.write_str("}^{*}")?;
-                } else {
-                    self.get(0).format(f, opts, base)?;
-                    f.write_str("^*")?;
-                }
-                if print_state.in_exp_base {
-                    f.write_str(if latex { "\\right)" } else { ")" })?;
-                }
-            }
-            (Notation::DerivativeOrder(head), 2) => {
-                f.write_str(name(head))?;
-                if !self.get(0).is_zero() {
-                    f.write_str(if latex { "^{(" } else { "^((" })?;
-                    self.get(0).format(f, opts, inner)?;
-                    f.write_str(if latex { ")}" } else { "))" })?;
-                }
-                call(f, self.get(1))?;
-            }
-            (Notation::Indexed(head), 2) => {
-                f.write_str(name(head))?;
-                f.write_str(if latex { "_{" } else { "_(" })?;
-                self.get(0).format(f, opts, inner)?;
-                f.write_str(if latex { "}" } else { ")" })?;
-                call(f, self.get(1))?;
-            }
-            _ => {
-                return match notation.head() {
-                    Some(head) => self.format(Some(name(head)), f, opts, print_state),
-                    None => {
-                        let mut plain = String::new();
-                        self.get_symbol().format(opts, print_state, &mut plain)?;
-                        if opts.mode.is_typst() {
-                            plain = format!("op({plain})");
-                        }
-                        self.format(Some(&plain), f, opts, print_state)
-                    }
-                };
-            }
-        }
         Ok(false)
     }
 }
@@ -2227,6 +2210,7 @@ impl FormattedPrintPow for PowView<'_> {
 
         print_state.in_exp_base = true;
 
+        let fraction = Delimiters::fraction(opts.mode);
         // handle n-th roots
         if (opts.mode.is_latex() || opts.mode.is_typst())
             && let Ok(r) = Rational::try_from(e)
@@ -2242,37 +2226,21 @@ impl FormattedPrintPow for PowView<'_> {
                     print_state.bracket_level += 1;
                 }
 
-                if opts.mode.is_latex() {
-                    f.write_str("\\frac{1}{")?;
-                } else {
-                    f.write_str("frac(1,")?;
-                }
+                f.write_str(fraction.open)?;
+                f.write_char('1')?;
+                f.write_str(fraction.between)?;
             }
 
             print_state.in_exp_base = false;
-            if opts.mode.is_latex() {
-                f.write_str("\\sqrt")?;
-
-                if *r.denominator_ref() != 2 {
-                    f.write_char('[')?;
-                    r.denominator_ref().format(opts, print_state, f)?;
-                    f.write_char(']')?;
-                }
-
-                f.write_char('{')?;
-                b.format(f, opts, print_state)?;
-                f.write_char('}')?;
-            } else if *r.denominator_ref() != 2 {
-                f.write_str("root(")?;
+            let indexed = *r.denominator_ref() != 2;
+            let root = Delimiters::root(opts.mode, indexed);
+            f.write_str(root.open)?;
+            if indexed {
                 r.denominator_ref().format(opts, print_state, f)?;
-                f.write_char(',')?;
-                b.format(f, opts, print_state)?;
-                f.write_char(')')?;
-            } else {
-                f.write_str("sqrt(")?;
-                b.format(f, opts, print_state)?;
-                f.write_char(')')?;
+                f.write_str(root.between)?;
             }
+            b.format(f, opts, print_state)?;
+            f.write_str(root.close)?;
 
             if has_pow {
                 if opts.mode.is_latex() {
@@ -2287,11 +2255,7 @@ impl FormattedPrintPow for PowView<'_> {
             }
 
             if r < 0 {
-                if opts.mode.is_latex() {
-                    f.write_str("}")?;
-                } else {
-                    f.write_str(")")?;
-                }
+                f.write_str(fraction.close)?;
             }
         } else {
             // detect denominator
@@ -2308,15 +2272,12 @@ impl FormattedPrintPow for PowView<'_> {
 
                 let exp = Rational::new(num, den).neg();
 
-                if opts.mode.is_latex() {
+                if !fraction.open.is_empty() {
                     print_state.in_exp_base = !exp.is_one();
-                    f.write_str("\\frac{1}{")?;
-                } else if opts.mode.is_typst() {
-                    print_state.in_exp_base = !exp.is_one();
-                    f.write_str("frac(1,")?;
-                } else {
-                    f.write_str("1/")?;
+                    f.write_str(fraction.open)?;
                 }
+                f.write_char('1')?;
+                f.write_str(fraction.between)?;
 
                 b.format(f, opts, print_state)?;
 
@@ -2356,10 +2317,8 @@ impl FormattedPrintPow for PowView<'_> {
                     }
                 }
 
-                if opts.mode.is_latex() {
-                    f.write_str("}")?;
-                } else if opts.mode.is_typst() {
-                    f.write_str(")")?;
+                if !fraction.close.is_empty() {
+                    f.write_str(fraction.close)?;
                 }
             } else {
                 b.format(f, opts, print_state)?;
@@ -2513,7 +2472,11 @@ impl FormattedPrintAdd for AddView<'_> {
                 }
             }
 
-            x.format(f, opts, print_state)?;
+            if matches!(x, AtomView::Fun(_) | AtomView::Var(_)) {
+                x.format_operand(f, opts, print_state, Parent::Sum)?;
+            } else {
+                x.format(f, opts, print_state)?;
+            }
 
             last_arg_splits_with_brackets = arg_splits_with_brackets;
             if last_arg_splits_with_brackets {

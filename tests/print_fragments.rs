@@ -1,0 +1,1328 @@
+//! Regression tests for composing symbol notation with native MathML paging.
+use std::sync::{Arc, LazyLock, Mutex};
+use symbolica::{
+    prelude::*,
+    printer::{
+        PrintFragment as P,
+        mathml::{MathMlCursorCache, MathMlLayout, MathMlPageOptions},
+    },
+};
+
+#[test]
+fn registration_after_parsing_is_display_only() {
+    let expr = parse!("display_tests::coef(x+y)");
+    let symbol = expr.get_symbol().unwrap();
+    let bytes = || {
+        let mut out = vec![];
+        symbol.export(&mut out).unwrap();
+        out
+    };
+    let before = bytes();
+    let file = expr.printer(PrintOptions::file()).to_string();
+    let display = P::fenced("[", P::arg(0), "]");
+    symbol.register_display(display.clone()).unwrap();
+    assert_eq!(symbol, symbol!("display_tests::coef", print = display));
+    assert!(symbol.register_display(P::text("bad")).is_err());
+    assert!(symbol.is_exportable());
+    assert!(!symbol.has_semantic_callbacks());
+    assert_eq!(before, bytes());
+    assert_eq!(expr.printer(PrintOptions::file()).to_string(), file);
+    assert_eq!(expr.to_string(), "[x+y]");
+    assert_eq!(expr, parse!("display_tests::coef(x+y)"));
+    assert!(!parse!("display_tests::coef(x,y)").to_string().contains('['));
+    assert!(Symbol::SIN.register_display(P::text("bad")).is_err());
+}
+
+#[test]
+fn callbacks_compose_with_static_notation() {
+    let f = symbol!(
+        "display_tests::tensor",
+        print = |_, opts, _| {
+            if opts.mode.is_sympy() {
+                return None;
+            }
+            Some(P::sequence([
+                P::text("T").subscript(P::arg(0)),
+                P::fenced("(", P::arg(1), ")"),
+            ]))
+        }
+    );
+    assert!(!f.is_exportable());
+    assert!(!f.has_semantic_callbacks());
+    assert!(f.register_display(P::text("bad")).is_err());
+    assert!(Symbol::PI.has_semantic_callbacks());
+    let old = symbol!(
+        "display_tests::old",
+        print = |_, _, _| Some("legacy".into())
+    );
+    assert!(!old.is_exportable());
+    assert!(!old.has_semantic_callbacks());
+    let _ = symbol!(
+        "display_tests::wrap",
+        print = P::fenced("[", P::arg(0), "]")
+    );
+    let e = parse!("display_tests::tensor(i,display_tests::wrap(x))");
+    assert_eq!(e.printer(PrintOptions::latex()).to_string(), "T_{i}([x])");
+    assert_eq!(e.printer(PrintOptions::typst()).to_string(), "T_(i)([x])");
+    assert!(
+        e.printer(PrintOptions::sympy())
+            .to_string()
+            .contains("tensor")
+    );
+    let html = e.printer(PrintOptions::mathml()).to_string();
+    assert!(html.contains("<msub><mi>T</mi><mi>i</mi></msub>"), "{html}");
+    assert!(html.contains("<mo>[</mo><mi>x</mi><mo>]</mo>"));
+    let flat = f.get_print_function().unwrap();
+    assert_eq!(
+        flat(e.as_view(), &PrintOptions::mathml(), &PrintState::new()).unwrap(),
+        html
+    );
+}
+
+#[test]
+fn borrowed_callbacks_choose_a_layout_for_each_render() {
+    static BRACKET: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
+    static FRAC: LazyLock<P> = LazyLock::new(|| P::fraction(P::arg(0), P::arg(1)));
+    let f = symbol!(
+        "display_tests::borrowed",
+        print = |_, opts, _| {
+            Some(if opts.mode.is_latex() {
+                &*FRAC
+            } else {
+                &*BRACKET
+            })
+        }
+    );
+    let one = function!(f, 1);
+    let two = function!(f, 2, 3);
+    assert_eq!(one.to_string(), "[1]");
+    assert_eq!(function!(f, &one).to_string(), "[[1]]");
+    assert!(two.to_string().contains("borrowed"));
+    assert_eq!(
+        two.printer(PrintOptions::latex()).to_string(),
+        r"\frac{2}{3}"
+    );
+    assert!(
+        one.printer(PrintOptions::latex())
+            .to_string()
+            .contains("borrowed")
+    );
+    let flat = f.get_print_function().unwrap();
+    assert_eq!(
+        flat(one.as_view(), &PrintOptions::new(), &PrintState::new()).as_deref(),
+        Some("[1]")
+    );
+    assert!(flat(two.as_view(), &PrintOptions::new(), &PrintState::new()).is_none());
+}
+
+#[test]
+fn shared_templates_can_be_replaced_without_stale_validation() {
+    let current = Arc::new(Mutex::new(Arc::new(P::fenced("[", P::arg(0), "]"))));
+    let cache = current.clone();
+    let f = symbol!(
+        "display_tests::shared",
+        print = move |_, _, _| { Some(Arc::clone(&cache.lock().unwrap())) }
+    );
+    let one = function!(f, 1);
+    let two = function!(f, 2, 3);
+    assert_eq!(one.to_string(), "[1]");
+    assert_eq!(function!(f, 2).to_string(), "[2]");
+    assert!(two.to_string().contains("shared"));
+    {
+        let mut entry = current.lock().unwrap();
+        assert_eq!(Arc::strong_count(&entry), 1);
+        *Arc::make_mut(&mut entry) = P::fenced("[", P::arguments(), "]");
+    }
+    assert_eq!(two.to_string(), "[2,3]");
+    *current.lock().unwrap() = Arc::new(P::arg(1));
+    assert!(two.to_string().contains("shared"));
+    assert!(
+        two.printer(PrintOptions::mathml())
+            .to_string()
+            .contains("shared")
+    );
+}
+
+#[test]
+fn user_defined_fragment_conversions_still_work() {
+    struct Bracket;
+    impl From<Bracket> for P {
+        fn from(_: Bracket) -> P {
+            P::fenced("[", P::arg(0), "]")
+        }
+    }
+    let f = symbol!("display_tests::convert", print = |_, _, _| Some(Bracket));
+    assert_eq!(function!(f, 2).to_string(), "[2]");
+}
+
+#[test]
+fn argument_lists_resume_without_losing_the_wrapper() {
+    let _ = symbol!(
+        "display_tests::args",
+        print = P::sequence([P::text("A&B"), P::fenced("<", P::arguments(), ">")])
+    );
+    let e = parse!("display_tests::args(a,b,c,d,e)");
+    let opts = PrintOptions::mathml();
+    let cache = MathMlCursorCache::new(e.as_view());
+    for (start, end) in [(0, 2), (2, 4), (4, 5)] {
+        let page = e
+            .as_view()
+            .render_mathml_page_cached(
+                &opts,
+                &MathMlPageOptions::new().start(start).limit(2),
+                &cache,
+                None,
+            )
+            .unwrap();
+        assert_eq!((page.start, page.end, page.total), (start, end, 5));
+        assert!(!page.opaque);
+        assert!(page.html().contains("<mi>A&amp;B</mi>"));
+        assert!(page.html().contains("<mo>&lt;</mo>"));
+        assert!(page.html().contains("<mo>&gt;</mo>"));
+        assert_eq!(
+            page.markers.first().map(|m| m.start),
+            (end < 5).then_some(end)
+        );
+    }
+}
+
+#[test]
+fn large_nested_children_keep_their_original_paths() {
+    static OUTER: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
+    let outer = symbol!("display_tests::outer", print = |_, _, _| Some(&*OUTER));
+    let layout = Arc::new(P::text("T").subscript(P::arg(1)).superscript(P::arg(0)));
+    let inner = symbol!(
+        "display_tests::inner",
+        print = move |_, _, _| Some(Arc::clone(&layout))
+    );
+    let sum = parse!("(x+y+z+w)^45").expand();
+    let expr = function!(outer, function!(inner, 7, &sum));
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let opts = PrintOptions::mathml();
+    let page = expr
+        .as_view()
+        .render_mathml_page_cached(&opts, &MathMlPageOptions::new(), &cache, None)
+        .unwrap();
+    assert!(page.html().contains("<mo>[</mo>"));
+    assert!(page.html().contains("<msub>"));
+    assert!(page.html().contains("<msup>"));
+    let marker = page.markers.iter().find(|m| m.path == [0, 1]).unwrap();
+    let child = cache.locate(&marker.path).unwrap();
+    assert_eq!(child, sum.as_view());
+    let resumed = child.render_mathml_page(
+        &opts,
+        &MathMlPageOptions::new().start(marker.start).limit(5),
+    );
+    assert_eq!(resumed.total, 17296);
+    assert_eq!(resumed.start, marker.start);
+    assert!(resumed.end > resumed.start);
+    for layout in MathMlLayout::all() {
+        let page = expr
+            .as_view()
+            .render_mathml_page(&opts, &MathMlPageOptions::new().layout(layout));
+        assert!(page.markers.iter().all(|m| cache.locate(&m.path).is_some()));
+    }
+}
+
+#[test]
+fn invalid_or_oversized_templates_never_hide_arguments() {
+    let s = symbol!("display_tests::invalid");
+    assert!(s.register_display(P::arg(1)).is_err());
+    assert!(
+        s.register_display(P::sequence([P::arg(0), P::arg(0)]))
+            .is_err()
+    );
+    assert!(
+        s.register_display(P::sequence([P::arg(0), P::arguments()]))
+            .is_err()
+    );
+    s.register_display(P::fenced("x".repeat(4096), P::arguments(), "]"))
+        .unwrap();
+    let e = parse!("display_tests::invalid(a,b,c)");
+    let page = e
+        .as_view()
+        .render_mathml_page(&PrintOptions::mathml(), &MathMlPageOptions::new().limit(2));
+    assert_eq!((page.end, page.total), (2, 3));
+    assert!(page.html().contains("<mi>a</mi>"));
+}
+
+#[test]
+fn scoped_printers_can_override_children_without_replacing_the_template() {
+    let _ = symbol!(
+        "display_tests::scope",
+        print = P::fenced("[", P::arg(0), "]")
+    );
+    let expr = parse!("display_tests::scope(x)");
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let mut calls = vec![];
+    let mut semantic = |atom: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+        calls.push(atom.get_symbol().unwrap().get_stripped_name().to_owned());
+        Ok(matches!(atom, AtomView::Var(_)).then(|| "<mi>χ</mi>".to_owned()))
+    };
+    let page = expr
+        .as_view()
+        .render_mathml_page_cached(
+            &PrintOptions::mathml(),
+            &MathMlPageOptions::new(),
+            &cache,
+            Some(&mut semantic),
+        )
+        .unwrap();
+    assert_eq!(calls, ["scope", "x"]);
+    assert!(page.html().contains("<mo>[</mo>"));
+    assert!(page.html().contains("data-symbolica-path=\"0\"><mi>χ</mi>"));
+}
+
+#[test]
+fn bare_argument_preserves_grouping_in_arithmetic() {
+    let _ = symbol!("display_tests::bare", print = P::arg(0));
+    for (input, expected) in [
+        ("display_tests::bare(x+y)^2", "(x+y)^{2}"),
+        ("2*display_tests::bare(x+y)", "2 (x+y)"),
+    ] {
+        let expr = parse!(input);
+        assert_eq!(expr.printer(PrintOptions::latex()).to_string(), expected);
+        let html = expr.printer(PrintOptions::mathml()).to_string();
+        assert!(
+            html.contains(">(</mo>") && html.contains(">)</mo>"),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn print_accepts_strings_templates_and_legacy_callbacks() {
+    use symbolica::try_symbol;
+    fn legacy(_: AtomView<'_>, _: &PrintOptions, _: &PrintState) -> Option<String> {
+        Some("old".to_owned())
+    }
+    fn template(_: AtomView<'_>, _: &PrintOptions, _: &PrintState) -> Option<P> {
+        Some(P::fenced("[", P::arguments(), "]"))
+    }
+
+    let label = symbol!("display_tests::label", print = "R&D");
+    assert!(label.is_exportable());
+    assert_eq!(label.get_display(), Some(&P::text("R&D")));
+    assert!(
+        label
+            .to_atom()
+            .printer(PrintOptions::mathml())
+            .to_string()
+            .contains("<mi>R&amp;D</mi>")
+    );
+    let owned = "R&D".to_owned();
+    assert_eq!(
+        try_symbol!("display_tests::label", print = owned).unwrap(),
+        label
+    );
+
+    let old = symbol!("display_tests::named", print = legacy);
+    assert_eq!(old.to_atom().to_string(), "old");
+    let unchanged = symbol!("display_tests::unchanged", print = |_, _, _| None);
+    assert!(unchanged.to_atom().to_string().ends_with("unchanged"));
+    let inferred = symbol!(
+        "display_tests::inferred",
+        print = |_, opts, _| { opts.mode.is_mathml().then(|| "<mi>Z</mi>".into()) }
+    );
+    assert!(
+        inferred
+            .to_atom()
+            .printer(PrintOptions::mathml())
+            .to_string()
+            .contains("<mi>Z</mi>")
+    );
+    let symbol = try_symbol!("display_tests::template"; Symmetric; print = template).unwrap();
+    assert_eq!(function!(symbol, 2, 1).to_string(), "[1,2]");
+    let left = "[".to_string();
+    let f = symbol!(
+        "display_tests::moved",
+        tags = ["display_tests::tag"],
+        print = move |a, opt, _| {
+            (a.get_symbol().is_some() && opt.mode.is_symbolica())
+                .then(|| P::fenced(left.clone(), P::arg(0), "]"))
+        },
+        aliases = ["display_tests::alias"]
+    );
+    assert_eq!(function!(f, 1).to_string(), "[1]");
+    let label: P = "q".into();
+    assert_eq!(label, P::text("q"));
+}
+
+#[test]
+fn forwarded_print_closures_keep_their_argument_types() {
+    macro_rules! forwarded {
+        ($printer:expr) => {
+            symbol!("display_tests::forwarded", print = $printer)
+        };
+    }
+    let f = forwarded!(|_, options, _| options.mode.is_latex().then(|| "L".into()));
+    assert_eq!(f.to_atom().printer(PrintOptions::latex()).to_string(), "L");
+}
+
+#[test]
+fn vakint_scalar_products_after_parsing() {
+    // From Vakint's tensor reduction tests. Keep the original numeric momenta.
+    let expr = parse!("2*vakint::dot(vakint::k(1),vakint::k(2))");
+    let file = expr.printer(PrintOptions::file()).to_string();
+    let k = symbol!(
+        "vakint::k",
+        print = P::styled("k", MathStyle::Bold).subscript(P::arg(0))
+    );
+    let dot = symbol!("vakint::dot", print = P::infix("·"));
+    assert!(k.is_exportable() && dot.is_exportable());
+    assert_eq!(expr.printer(PrintOptions::file()).to_string(), file);
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"2 (\mathbf{k}_{1}\cdot \mathbf{k}_{2})"
+    );
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(html.contains("<mo>·</mo>") && html.contains("𝐤"), "{html}");
+    assert_eq!(html.matches("<msub>").count(), 2);
+}
+
+#[test]
+fn infix_precedence_and_arity() {
+    let _ = symbol!("display_tests::dot", print = P::infix("·"));
+    let _ = symbol!("display_tests::minus", print = P::infix("-"));
+    for (expr, expected) in [
+        ("display_tests::dot(x+y,z)", r"(x+y)\cdot z"),
+        ("display_tests::dot(x,y*z)", r"x\cdot (y z)"),
+        ("display_tests::dot(x,y)^2", r"(x\cdot y)^{2}"),
+        (
+            "display_tests::dot(x,display_tests::dot(y,z))",
+            r"x\cdot (y\cdot z)",
+        ),
+        ("display_tests::minus(x*y,z)", "x y-z"),
+        (
+            "display_tests::minus(x,display_tests::dot(y,z))",
+            r"x-y\cdot z",
+        ),
+        ("display_tests::minus(x,y+z)", "x-(y+z)"),
+        ("display_tests::dot(x,-1)", r"x\cdot (-1)"),
+    ] {
+        let e = parse!(expr);
+        assert_eq!(
+            e.printer(PrintOptions::latex()).to_string(),
+            expected,
+            "{expr}"
+        );
+        let html = e.printer(PrintOptions::mathml()).to_string();
+        assert_eq!(
+            html.matches(">(</mo>").count(),
+            expected.matches('(').count(),
+            "{html}"
+        );
+    }
+    assert_eq!(parse!("display_tests::dot(x,y,z)").to_string(), "x·y·z");
+    assert_eq!(
+        parse!("display_tests::dot(x,y)")
+            .printer(PrintOptions::typst())
+            .to_string(),
+        "x dot y"
+    );
+}
+
+#[test]
+fn infix_joins_all_operands_and_preserves_explicit_layouts() {
+    let concat = symbol!("infix_tests::concat", print = P::infix("++"));
+    assert_eq!(function!(concat, 1).to_string(), "concat(1)");
+    assert_eq!(function!(concat, 1, 2, 3).to_string(), "1++2++3");
+    let swap = symbol!(
+        "infix_tests::swap",
+        print = P::infix_between(P::arg(1), "++", P::arg(0))
+    );
+    assert_eq!(function!(swap, 1, 2).to_string(), "2++1");
+    assert_eq!(function!(swap, 1, 2, 3).to_string(), "swap(1,2,3)");
+
+    let plus = symbol!(
+        "infix_tests::oplus",
+        print = P::infix("⊕").with_precedence(Precedence::Sum)
+    );
+    let e = function!(plus, 1, parse!("a*b"), 3);
+    assert_eq!(
+        e.printer(PrintOptions::latex()).to_string(),
+        r"1\oplus a b\oplus 3"
+    );
+    assert_eq!(e.printer(PrintOptions::typst()).to_string(), "1⊕a b⊕3");
+}
+
+#[test]
+fn variadic_infix_pages_escape_repeated_separators() {
+    let head = symbol!("infix_tests::rel", print = P::infix("<&"));
+    let expr = function!(head, 1, 2, 3, 4, 5);
+    for (start, end) in [(0, 2), (2, 4), (4, 5)] {
+        let page = expr.as_view().render_mathml_page(
+            &PrintOptions::mathml(),
+            &MathMlPageOptions::new().start(start).limit(2),
+        );
+        assert_eq!((page.start, page.end, page.total), (start, end, 5));
+        assert_eq!(
+            page.markers.first().map(|m| m.start),
+            (end < 5).then_some(end)
+        );
+        assert_eq!(
+            page.html().matches("<mo>&lt;&amp;</mo>").count(),
+            end - start - 1 + usize::from(end < 5)
+        );
+    }
+}
+
+#[test]
+fn styled_identifiers_with_named_indices() {
+    let _ = symbol!(
+        "display_tests::index",
+        print = P::styled("T", MathStyle::Calligraphic)
+            .subscript(P::index(0))
+            .superscript(P::index(1))
+    );
+    let e = parse!("display_tests::index(0,1)");
+    assert_eq!(
+        e.printer(PrintOptions::latex()).to_string(),
+        r"(\mathcal{T}_{i})^{j}"
+    );
+    let html = e.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains("𝒯")
+            && html.contains("data-symbolica-path=\"0\"><mi>i</mi>")
+            && html.contains("data-symbolica-path=\"1\"><mi>j</mi>"),
+        "{html}"
+    );
+    assert_eq!(
+        parse!("display_tests::index(25,26)").to_string(),
+        "(𝒯_(h))^(ii)"
+    );
+    assert_eq!(
+        parse!("display_tests::index(x,-1)").to_string(),
+        "(𝒯_(x))^(-1)"
+    );
+}
+
+#[test]
+fn precedence_flows_through_aliases_and_callbacks_once() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let dynamic = symbol!(
+        "binding::dynamic",
+        print = move |_, _, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(P::infix("⊕").with_precedence(Precedence::Sum))
+        }
+    );
+    let alias = symbol!("binding::alias", print = P::sequence([P::arg(0)]));
+    let dot = symbol!("binding::dot", print = P::infix("·"));
+    let child = function!(alias, function!(alias, function!(dynamic, 1, 2)));
+    let expr = function!(dot, &child, 3);
+    for (opts, expected) in [
+        (PrintOptions::new(), "(1⊕2)·3"),
+        (PrintOptions::latex(), r"(1\oplus 2)\cdot 3"),
+        (PrintOptions::typst(), "(1⊕2) dot 3"),
+    ] {
+        assert_eq!(expr.printer(opts).to_string(), expected);
+        assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    }
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert_eq!(html.matches(">(</mo>").count(), 1, "{html}");
+    assert!(html.contains("<mo>⊕</mo>"));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn associative_operators_group_the_correct_side() {
+    for (i, (assoc, expected)) in [
+        (Associativity::NonAssociative, "(1⊕2)⊕(3⊕4)"),
+        (Associativity::Left, "1⊕2⊕(3⊕4)"),
+        (Associativity::Right, "(1⊕2)⊕3⊕4"),
+        (Associativity::Both, "1⊕2⊕3⊕4"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = InfixOperator::new("⊕", Precedence::Sum, assoc);
+        let head = symbol!(format!("binding::assoc{i}"), print = P::infix(op));
+        let expr = function!(head, function!(head, 1, 2), function!(head, 3, 4));
+        assert_eq!(expr.to_string(), expected);
+        let html = expr.printer(PrintOptions::mathml()).to_string();
+        assert_eq!(
+            html.matches(">(</mo>").count(),
+            expected.matches('(').count(),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn fraction_is_a_single_structural_form_across_modes() {
+    let quotient = symbol!(
+        "binding::quotient",
+        print = P::fraction(P::arg(0), P::arg(1))
+    );
+    let expr = function!(quotient, parse!("x+y"), parse!("a+b"));
+    assert_eq!(expr.to_string(), "(x+y)/(a+b)");
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"\frac{x+y}{a+b}"
+    );
+    assert_eq!(
+        expr.printer(PrintOptions::typst()).to_string(),
+        "frac(x+y,a+b)"
+    );
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains("<mfrac>") && !html.contains(">(</mo>"),
+        "{html}"
+    );
+    let nested = function!(quotient, 2, function!(quotient, 3, 4));
+    assert_eq!(nested.to_string(), "2/(3/4)");
+    assert_eq!(
+        nested.printer(PrintOptions::latex()).to_string(),
+        r"\frac{2}{\frac{3}{4}}"
+    );
+    assert!(quotient.is_exportable());
+}
+
+#[test]
+fn writer_failure_stops_before_rendering_children() {
+    use std::fmt::{self, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static VISITS: AtomicUsize = AtomicUsize::new(0);
+    struct Stop;
+    impl Write for Stop {
+        fn write_str(&mut self, _: &str) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+    let child = symbol!(
+        "streaming::leaf",
+        print = |_, _, _| {
+            VISITS.fetch_add(1, Ordering::Relaxed);
+            Some(P::text("x"))
+        }
+    );
+    let cached = symbol!("streaming::cached", print = P::fenced("[", P::arg(0), "]"));
+    let callback = symbol!(
+        "streaming::dynamic",
+        print = |_, _, _| Some(P::fenced("[", P::arg(0), "]"))
+    );
+    for outer in [cached, callback] {
+        let expr = function!(outer, child);
+        for opts in [
+            PrintOptions::new(),
+            PrintOptions::latex(),
+            PrintOptions::typst(),
+        ] {
+            VISITS.store(0, Ordering::Relaxed);
+            let printer = expr.printer(opts);
+            assert!(write!(Stop, "{printer}").is_err());
+            assert_eq!(VISITS.load(Ordering::Relaxed), 0);
+            assert_eq!(printer.to_string(), "[x]");
+            assert_eq!(VISITS.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    // A native scripted head must also write the head before asking either
+    // the subscript or the argument for its custom display.
+    let expr = function!(symbolica::transcendental::bessel_k(), child, child);
+    for (opts, expected) in [
+        (PrintOptions::latex(), r"K_{x}\!\left(x\right)"),
+        (PrintOptions::typst(), "K_(x)(x)"),
+    ] {
+        VISITS.store(0, Ordering::Relaxed);
+        let printer = expr.printer(opts);
+        assert!(write!(Stop, "{printer}").is_err());
+        assert_eq!(VISITS.load(Ordering::Relaxed), 0);
+        assert_eq!(printer.to_string(), expected);
+        assert_eq!(VISITS.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn native_and_custom_radicals_share_notation() {
+    let sqrt = symbol!("streaming::square", print = P::root(P::arg(0), None));
+    let nth = symbol!(
+        "streaming::nth",
+        print = P::root(P::arg(0), Some(P::arg(1)))
+    );
+    for (custom, native) in [
+        (function!(sqrt, parse!("x+y")), parse!("(x+y)^(1/2)")),
+        (function!(nth, parse!("x+y"), 3), parse!("(x+y)^(1/3)")),
+    ] {
+        for opts in [PrintOptions::latex(), PrintOptions::typst()] {
+            assert_eq!(
+                custom.printer(opts.clone()).to_string(),
+                native.printer(opts).to_string()
+            );
+        }
+    }
+    let expr = function!(nth, parse!("(a+b+c+d)^30").expand(), 3);
+    let page = expr
+        .as_view()
+        .render_mathml_page(&PrintOptions::mathml(), &MathMlPageOptions::new().limit(5));
+    assert!(page.body().contains("<mroot>"));
+    assert_eq!(page.markers.len(), 1);
+    assert_eq!(page.markers[0].path, vec![0]);
+    assert!(page.markers[0].start > 0);
+}
+
+#[test]
+fn hiding_a_zero_order_keeps_the_original_path_into_a_custom_argument() {
+    let bracket = symbol!("streaming::bracket", print = P::fenced("[", P::arg(0), "]"));
+    let psi = symbolica::transcendental::polygamma();
+    let sum = parse!("(a+b+c+d)^30").expand();
+    for (order, latex, typst) in [
+        (0, r"\psi\!\left([x]\right)", "psi([x])"),
+        (2, r"\psi^{(2)}\!\left([x]\right)", "psi^((2))([x])"),
+    ] {
+        let small = function!(psi, order, function!(bracket, parse!("x")));
+        assert_eq!(small.printer(PrintOptions::latex()).to_string(), latex);
+        assert_eq!(small.printer(PrintOptions::typst()).to_string(), typst);
+
+        let expr = function!(psi, order, function!(bracket, &sum));
+        let cache = MathMlCursorCache::new(expr.as_view());
+        let opts = PrintOptions::mathml();
+        let page = expr
+            .as_view()
+            .render_mathml_page_cached(&opts, &MathMlPageOptions::new(), &cache, None)
+            .unwrap();
+        assert!(page.body().contains("<mi>ψ</mi>"));
+        assert_eq!(page.body().starts_with("<mrow><msup>"), order != 0);
+        assert!(page.body().contains("<mo>[</mo>"));
+        let marker = page.markers.iter().find(|m| m.path == [1, 0]).unwrap();
+        assert!(marker.start > 0);
+        let child = cache.locate(&marker.path).unwrap();
+        assert_eq!(child, sum.as_view());
+        let resumed = child.render_mathml_page(
+            &opts,
+            &MathMlPageOptions::new().start(marker.start).limit(5),
+        );
+        assert_eq!(
+            (resumed.start, resumed.end),
+            (marker.start, marker.start + 5)
+        );
+    }
+}
+
+#[test]
+fn conjugation_groups_across_native_and_custom_scripts() {
+    let square = symbol!(
+        "streaming::power",
+        print = P::arg(0).superscript(P::text("2"))
+    );
+    let expr = function!(square, parse!("conj(z)"));
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"\left({z}^{*}\right)^{2}"
+    );
+    assert_eq!(expr.printer(PrintOptions::typst()).to_string(), "(z^*)^(2)");
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert_eq!(html.matches("<mo>(</mo>").count(), 1, "{html}");
+    let sum = symbol!("streaming::plus", print = P::infix("+"));
+    let expr = function!(Symbol::CONJ, function!(sum, parse!("a"), parse!("b")));
+    assert_eq!(expr.printer(PrintOptions::typst()).to_string(), "(a+b)^*");
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert_eq!(html.matches("<mo>(</mo>").count(), 1, "{html}");
+}
+
+#[test]
+fn ordered_indices_and_aligned_scripts_have_distinct_layouts() {
+    let r = symbol!(
+        "display_tests::curvature",
+        print = P::tensor("R", "^___").unwrap()
+    );
+    let expr = function!(r, 0, 1, 2, 3);
+    assert_eq!(expr.to_string(), "R^(0)_(1,2,3)");
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"R^{0}{}_{1\,2\,3}"
+    );
+    assert_eq!(
+        expr.printer(PrintOptions::typst()).to_string(),
+        r#"R^(0)""_(1 thin 2 thin 3)"#
+    );
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(html.contains("<mmultiscripts><mi>R</mi><none/>"), "{html}");
+    assert_eq!(html.matches("<none/>").count(), 4);
+    // Native leaves need no viewer path. Composite arguments are navigable.
+    let child = parse!("f(x)");
+    let children = function!(r, &child, &child, &child, &child);
+    let html = children.printer(PrintOptions::mathml()).to_string();
+    for i in 0..4 {
+        assert!(
+            html.contains(&format!("data-symbolica-path=\"{i}\"")),
+            "{html}"
+        );
+    }
+    assert!(r.is_exportable());
+    assert!(!function!(r, 0, 1).to_string().contains("R^"));
+
+    let pair = symbol!(
+        "display_tests::pair",
+        print = P::text("T").scripts(P::arg(0), "a")
+    );
+    let expr = function!(pair, 2);
+    assert_eq!(expr.to_string(), "T_(2)^(a)");
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"T_{2}^{a}"
+    );
+    assert_eq!(expr.printer(PrintOptions::typst()).to_string(), "T_(2)^(a)");
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains("<msubsup><mi>T</mi>") && html.contains("<mi>a</mi></msubsup>"),
+        "{html}"
+    );
+    assert_eq!(
+        expr.pow(2).printer(PrintOptions::latex()).to_string(),
+        "(T_{2}^{a})^{2}"
+    );
+}
+
+#[test]
+fn multiscripts_keep_both_sides_and_each_aligned_column() {
+    let form = P::text("T")
+        .multiscripts(
+            [P::arg(0).upper(), ScriptPair::both(P::arg(1), P::arg(2))],
+            [ScriptPair::both(P::arg(3), P::arg(4)), P::arg(5).lower()],
+        )
+        .unwrap();
+    let t = symbol!("display_tests::multiscripts", print = form);
+    let expr = function!(t, 1, 2, 3, 4, 5, 6);
+    assert!(t.is_exportable());
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"{}^{1}{}_{2}^{3}T_{4}^{5}{}_{6}"
+    );
+    assert_eq!(
+        expr.printer(PrintOptions::typst()).to_string(),
+        r#"attach("", tl: 1)attach(T, bl: 2, tl: 3)_(4)^(5)""_(6)"#
+    );
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains(concat!(
+            "<mmultiscripts><mi>T</mi>",
+            "<mrow><mn>4</mn></mrow><mrow><mn>5</mn></mrow>",
+            "<mrow><mn>6</mn></mrow><none/><mprescripts/>",
+            "<none/><mrow><mn>1</mn></mrow>",
+            "<mrow><mn>2</mn></mrow><mrow><mn>3</mn></mrow></mmultiscripts>"
+        )),
+        "{html}"
+    );
+    assert_eq!(
+        expr.pow(2).printer(PrintOptions::latex()).to_string(),
+        r"({}^{1}{}_{2}^{3}T_{4}^{5}{}_{6})^{2}"
+    );
+
+    let pre = symbol!(
+        "display_tests::prescripts",
+        print = P::text("C")
+            .multiscripts([ScriptPair::both(P::arg(0), P::arg(1))], [])
+            .unwrap()
+    );
+    let isotope = function!(pre, 6, 14);
+    assert_eq!(
+        isotope.pow(2).printer(PrintOptions::latex()).to_string(),
+        r"{}_{6}^{14}C^{2}"
+    );
+    assert!(P::text("T").multiscripts([], []).is_err());
+    assert!(
+        P::text("T")
+            .multiscripts([P::arg(0).lower()], [P::arg(0).upper()])
+            .is_err()
+    );
+    assert!(
+        P::text("T")
+            .multiscripts(std::iter::repeat(P::text("i").lower()), [])
+            .is_err()
+    );
+    assert!(
+        P::text("T")
+            .multiscripts([], std::iter::repeat_n(ScriptPair::both("i", "j"), 64))
+            .is_err()
+    );
+}
+
+#[test]
+fn tensor_positions_can_follow_each_call() {
+    use IndexPosition::{Lower, Upper};
+
+    let up = symbol!("display_tests::up", print = P::arg(0));
+    let down = symbol!("display_tests::down", print = P::arg(0));
+    let tensor = symbol!(
+        "display_tests::dynamic_tensor",
+        print = move |atom, _, _| {
+            let AtomView::Fun(call) = atom else {
+                return None;
+            };
+            let positions = call.iter().map(|arg| {
+                if arg.get_symbol() == Some(up) {
+                    Upper
+                } else {
+                    Lower
+                }
+            });
+            P::text("T").positions(positions).ok()
+        }
+    );
+    let a = function!(tensor, function!(up, 1), function!(down, 2));
+    let b = function!(
+        tensor,
+        function!(down, 1),
+        function!(up, 2),
+        function!(down, 3)
+    );
+    assert_eq!(a.printer(PrintOptions::latex()).to_string(), r"T^{1}{}_{2}");
+    assert_eq!(b.to_string(), "T_(1)^(2)_(3)");
+    assert_eq!(P::text("T").positions([Upper, Lower]), P::tensor("T", "^_"));
+    assert!(P::text("T").positions([]).is_err());
+    assert!(P::arg(0).positions([Upper]).is_err());
+    assert!(
+        P::text("T")
+            .subscript(P::arg(0))
+            .positions([Lower])
+            .is_err()
+    );
+    assert!(P::text("T").positions([Lower; 126]).is_ok());
+    assert!(P::text("T").positions(std::iter::repeat(Upper)).is_err());
+}
+
+#[test]
+fn tensor_indices_preserve_original_slots_and_validate_composition() {
+    let base = P::styled("A", MathStyle::Bold);
+    let pattern = base
+        .clone()
+        .indices([P::index(1).lower(), P::arg(0).upper(), P::text("b").lower()])
+        .unwrap();
+    assert_eq!(
+        pattern,
+        P::tensor_with_indices(base, "_^_", [P::index(1), P::arg(0), "b".into()]).unwrap()
+    );
+    assert!(
+        P::text("T")
+            .indices([P::arg(0).upper(), P::index(0).lower()])
+            .is_err()
+    );
+    let t = symbol!("display_tests::permute", print = pattern);
+    let expr = function!(t, 7, 0);
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"\mathbf{A}_{i}{}^{7}{}_{b}"
+    );
+    let html = function!(t, parse!("f(7)"), 0)
+        .printer(PrintOptions::mathml())
+        .to_string();
+    assert!(
+        html.find("data-symbolica-path=\"1\"").unwrap()
+            < html.find("data-symbolica-path=\"0\"").unwrap()
+    );
+    assert!(P::tensor("T", "").is_err());
+    assert!(P::tensor("T", "^x").is_err());
+    assert!(P::tensor("T", &"_".repeat(127)).is_err());
+    assert!(P::tensor_with_indices("T", "__", [P::arg(0)]).is_err());
+    assert!(P::tensor_with_indices("T", "_", [P::arg(0), P::arg(1)]).is_err());
+    assert!(P::tensor_with_indices("T", "_^", [P::arg(0), P::index(0)]).is_err());
+}
+
+#[test]
+fn at_reuses_a_layout_and_keeps_original_descendant_paths() {
+    let p = symbol!("at_tests::p", print = P::text("standalone"));
+    let vector = Arc::new(P::text("p").subscript(P::arg(0)));
+    let dot = symbol!(
+        "at_tests::dot",
+        print = P::infix_between(P::at(0, vector.clone()), "·", P::at(1, vector))
+    );
+    let rep = parse!("mink(4)");
+    let right = function!(p, 3, &rep);
+    let expr = function!(dot, function!(p, 2, &rep), &right);
+    assert_eq!(right.to_string(), "standalone");
+    assert_eq!(expr.to_string(), "p_(2)·p_(3)");
+    assert_eq!(
+        expr.printer(PrintOptions::latex()).to_string(),
+        r"p_{2}\cdot p_{3}"
+    );
+    assert_eq!(
+        expr.printer(PrintOptions::typst()).to_string(),
+        "p_(2) dot p_(3)"
+    );
+    let sum = parse!("(a+b+c+d)^32").expand();
+    let expr = function!(
+        dot,
+        function!(p, &sum, &rep),
+        function!(p, parse!("g(3)"), &rep)
+    );
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let page = expr
+        .as_view()
+        .render_mathml_page_cached(
+            &PrintOptions::mathml(),
+            &MathMlPageOptions::new(),
+            &cache,
+            None,
+        )
+        .unwrap();
+    assert!(page.html().contains("data-symbolica-path=\"0\""));
+    assert!(page.html().contains("data-symbolica-path=\"1/0\""));
+    assert!(!page.html().contains("mink"));
+    assert_eq!(page.markers.len(), 1);
+    assert_eq!(page.markers[0].path, [0, 0]);
+    assert_eq!(cache.locate(&page.markers[0].path), Some(sum.as_view()));
+}
+
+#[test]
+fn at_passes_precedence_through_multiple_scopes_and_prints_each_visible_child_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let visible = symbol!(
+        "at_tests::visible",
+        print = move |_, _, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            Some(P::infix("+"))
+        }
+    );
+    let wrapper = symbol!(
+        "at_tests::wrapper",
+        print = |_, _, _| -> Option<String> { panic!("a local layout must bypass the wrapper") }
+    );
+    let outer = symbol!(
+        "at_tests::nested",
+        print = P::infix_between(P::at(0, P::at(1, P::arg(1))), "·", P::arg(1))
+    );
+    let child = function!(wrapper, 4, function!(wrapper, 5, function!(visible, 1, 2)));
+    let expr = function!(outer, child, 3);
+    assert_eq!(expr.to_string(), "(1+2)·3");
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(html.contains("data-symbolica-path=\"0/1/1\""), "{html}");
+    assert_eq!(html.matches(">(</mo>").count(), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn at_preflights_nested_shapes_even_for_cached_callbacks() {
+    static LAYOUT: LazyLock<P> = LazyLock::new(|| {
+        P::sequence([
+            P::text("prefix"),
+            P::arg(0),
+            P::at(1, P::at(0, P::index(1))),
+        ])
+    });
+    let f = symbol!("at_tests::project", print = |_, _, _| Some(&*LAYOUT));
+    let flat = f.get_print_function().unwrap();
+    let valid = function!(f, 9, parse!("dual(mink(4,0))"));
+    assert_eq!(valid.to_string(), "prefix9i");
+    let html = valid.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains("data-symbolica-path=\"1/0/1\"><mi>i</mi>"),
+        "{html}"
+    );
+    for bad in ["7", "dual(7)", "dual(mink(4))", "dual()"] {
+        let expr = function!(f, 9, parse!(bad));
+        for options in [PrintOptions::new(), PrintOptions::mathml()] {
+            assert!(flat(expr.as_view(), &options, &PrintState::new()).is_none());
+            let text = expr.printer(options).to_string();
+            assert!(!text.contains("prefix"), "{text}");
+            assert!(text.contains("project"), "{text}");
+        }
+    }
+    assert_eq!(valid.to_string(), "prefix9i");
+    let invalid = symbol!("at_tests::invalid");
+    for layout in [
+        P::sequence([P::at(0, P::arg(1)), P::arg(0)]),
+        P::at(0, P::sequence([P::index(1), P::arg(1)])),
+        P::at(0, P::sequence([P::arguments(), P::arg(0)])),
+        P::at(1, P::arg(0)),
+        P::at(0, P::arg(128)),
+        (0..32).fold(P::arg(0), |p, _| P::at(0, p)),
+    ] {
+        assert!(invalid.register_display(layout).is_err());
+    }
+}
+
+#[test]
+fn at_argument_lists_expand_independently_of_root_paging() {
+    use symbolica::printer::mathml::MathMlExpansion;
+    let inner = symbol!("at_tests::args");
+    let outer = symbol!(
+        "at_tests::lists",
+        print = P::sequence([
+            P::at(0, P::fenced("[", P::arguments(), "]")),
+            P::at(1, P::fenced("[", P::arguments(), "]")),
+        ])
+    );
+    let list = FunctionBuilder::new(inner)
+        .add_args((0..100).map(Atom::num))
+        .finish();
+    let expr = function!(outer, &list, &list);
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let expanded = [MathMlExpansion::new(vec![1], 12)];
+    let page = expr
+        .as_view()
+        .render_mathml_page_cached(
+            &PrintOptions::mathml(),
+            &MathMlPageOptions::new()
+                .layout(MathMlLayout::COMPACT)
+                .expansions(&expanded),
+            &cache,
+            None,
+        )
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.markers.len(), 2);
+    assert_eq!(page.markers[0].path, [0]);
+    assert_eq!(page.markers[1].path, [1]);
+    assert_eq!(page.markers[1].start, 12);
+    assert!(page.markers[0].start < 12);
+    assert_eq!(cache.locate(&page.markers[1].path), Some(list.as_view()));
+    let short = function!(outer, function!(inner, 1, 2), function!(inner, 3));
+    assert_eq!(short.to_string(), "[1,2][3]");
+}
+
+#[test]
+fn ordered_factor_ranges_keep_endpoints_and_factor_precedence() {
+    let chain = symbol!(
+        "range_tests::chain",
+        print = P::fenced("[", P::factors(2..), "]").scripts(P::arg(0), P::arg(1))
+    );
+    let value = function!(chain, 1, 2, parse!("a+b"), parse!("c"));
+    assert_eq!(value.to_string(), "[(a+b)*c]_(1)^(2)");
+    assert_eq!(
+        value.printer(PrintOptions::latex()).to_string(),
+        "[(a+b) c]_{1}^{2}"
+    );
+    assert_eq!(
+        value.printer(PrintOptions::typst()).to_string(),
+        "[(a+b) c]_(1)^(2)"
+    );
+    let html = value
+        .printer(PrintOptions::mathml().multiplication_operator('·'))
+        .to_string();
+    assert!(html.contains("&#x2062;"), "{html}");
+    assert_eq!(html.matches(">(</mo>").count(), 1, "{html}");
+    let product = symbol!("range_tests::product", print = P::factors(1..));
+    let power = parse!("range_tests::product(1,x,y)^2");
+    assert_eq!(
+        power.printer(PrintOptions::latex()).to_string(),
+        "(x y)^{2}"
+    );
+    assert_eq!(function!(product, 0, 7).to_string(), "7");
+    let labels = symbol!(
+        "range_tests::labels",
+        print = P::join(1..=2, ArgumentSeparator::Space)
+    );
+    let labels = function!(labels, 0, 4, 5, 6);
+    assert_eq!(labels.to_string(), "4 5");
+    assert_eq!(labels.printer(PrintOptions::latex()).to_string(), r"4\,5");
+    assert_eq!(
+        labels.printer(PrintOptions::typst()).to_string(),
+        "4 thin 5"
+    );
+}
+
+#[test]
+fn argument_ranges_validate_before_output_and_page_beyond_fixed_slots() {
+    let invalid = symbol!("range_tests::invalid");
+    for layout in [
+        P::sequence([P::args(1..), P::arg(2)]),
+        P::sequence([P::arg(2), P::args(1..=2)]),
+        P::sequence([P::args(..1), P::args(1..)]),
+        P::sequence([P::arguments(), P::args(1..)]),
+    ] {
+        assert!(invalid.register_display(layout).is_err());
+    }
+    let bounded = symbol!(
+        "range_tests::bounded",
+        print = P::fenced("[", P::args(2..305), "]")
+    );
+    assert!(function!(bounded, 1, 2).to_string().contains("bounded"));
+    let expr = FunctionBuilder::new(bounded)
+        .add_args((0..400).map(Atom::num))
+        .finish();
+    let cache = MathMlCursorCache::new(expr.as_view());
+    for start in [0, 1, 200, 301] {
+        let page = expr
+            .as_view()
+            .render_mathml_page_cached(
+                &PrintOptions::mathml(),
+                &MathMlPageOptions::new().start(start).limit(2),
+                &cache,
+                None,
+            )
+            .unwrap();
+        assert_eq!((page.start, page.end, page.total), (start, start + 2, 303));
+        assert_eq!(
+            page.markers.first().map(|m| m.start),
+            (start < 301).then_some(start + 2)
+        );
+        assert!(page.html().contains(&format!("<mn>{}</mn>", start + 2)));
+        assert!(page.html().contains(&format!("<mn>{}</mn>", start + 3)));
+        assert!(!page.html().contains(&format!("<mn>{}</mn>", start + 4)));
+    }
+    let wrapper = symbol!("range_tests::wrapper", print = P::at(0, P::args(1..3)));
+    assert_eq!(function!(wrapper, parse!("f(1,2,3,4)")).to_string(), "2,3");
+    assert!(
+        function!(wrapper, parse!("f(1,2)"))
+            .to_string()
+            .contains("wrapper")
+    );
+}
+
+#[test]
+fn scoped_layouts_page_in_original_coordinates_and_delegate() {
+    use symbolica::printer::mathml::MathMlAborted;
+    let head = symbol!("range_tests::scoped", print = P::text("default"));
+    let alias = symbol!("range_tests::alias", print = P::text("old"));
+    let expr = function!(head, 21, 22, 23, function!(alias, 42), 25);
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let opts = PrintOptions::mathml();
+    let page = MathMlPageOptions::new().limit(1).start(1);
+    let layout = Arc::new(P::fenced("[", P::args(2..), "]").subscript(P::arg(0)));
+    let label = Arc::new(P::text("new"));
+    let mut calls = Vec::new();
+    let result = expr
+        .as_view()
+        .render_mathml_page_with_printer(&opts, &page, &cache, &mut |atom, _, _| {
+            let symbol = atom.get_symbol().unwrap();
+            calls.push(symbol);
+            Ok(if symbol == head {
+                Some(layout.clone())
+            } else if symbol == alias {
+                Some(label.clone())
+            } else {
+                None
+            })
+        })
+        .unwrap();
+    assert_eq!(calls, [head, alias]);
+    assert_eq!((result.start, result.end, result.total), (1, 2, 3));
+    assert!(result.html().contains("data-symbolica-path=\"3\""));
+    assert!(result.html().contains("<mi>new</mi>"));
+    assert!(result.html().contains("<mn>21</mn>"));
+    assert_eq!(result.markers[0].start, 2);
+    assert!(
+        expr.as_view()
+            .render_mathml_page(&opts, &page)
+            .html()
+            .contains("default")
+    );
+    static SHARED: LazyLock<P> = LazyLock::new(|| P::args(2..));
+    let aborted =
+        expr.as_view()
+            .render_mathml_page_with_printer(&opts, &page, &cache, &mut |atom, _, _| {
+                if atom.get_symbol() == Some(head) {
+                    Ok(Some(&*SHARED))
+                } else {
+                    Err(MathMlAborted)
+                }
+            });
+    assert!(aborted.is_err());
+    let fallback = expr
+        .as_view()
+        .render_mathml_page_with_printer(&opts, &page, &cache, &mut |_, _, _| {
+            Ok(Some(P::args(9..)))
+        })
+        .unwrap();
+    assert!(fallback.html().contains("default"));
+}
+
+#[test]
+fn styles_compose_in_any_order_and_conflicts_are_rejected() {
+    use MathStyle as S;
+    assert_eq!(S::Bold | S::Italic, S::Italic | S::Bold);
+    assert_eq!(S::Bold | S::Bold, S::Bold);
+    let label = symbol!("style_tests::letter");
+    for style in [S::Upright | S::Italic, S::Fraktur | S::Blackboard | S::Bold] {
+        assert!(label.register_display(P::styled("A", style).hat()).is_err());
+    }
+    let form = P::styled("A", S::Bold | S::Calligraphic);
+    label.register_display(form.clone()).unwrap();
+    let a = label.to_atom();
+    assert_eq!(a.to_string(), "𝓐");
+    assert_eq!(
+        a.printer(PrintOptions::latex()).to_string(),
+        r"\boldsymbol{\mathcal{A}}"
+    );
+    assert_eq!(a.printer(PrintOptions::typst()).to_string(), "bold(cal(A))");
+    assert!(a.printer(PrintOptions::mathml()).to_string().contains("𝓐"));
+    assert_eq!(form.clone().accent(Accent::Slashed), form.slashed());
+}
+
+#[test]
+fn accents_scope_scripts_and_group_like_atoms() {
+    let base = P::styled("p", MathStyle::Bold | MathStyle::Italic);
+    let head = symbol!(
+        "accent_tests::head",
+        print = base.clone().hat().subscript(P::index(0))
+    );
+    let whole = symbol!(
+        "accent_tests::whole",
+        print = base.subscript(P::index(0)).hat()
+    );
+    let a = function!(head, 0);
+    let b = function!(whole, 0);
+    assert_eq!(a.to_string(), "hat(𝒑)_(i)");
+    assert_eq!(b.to_string(), "hat(𝒑_(i))");
+    assert_eq!(
+        a.printer(PrintOptions::latex()).to_string(),
+        r"\hat{\boldsymbol{p}}_{i}"
+    );
+    assert_eq!(
+        b.printer(PrintOptions::latex()).to_string(),
+        r"\widehat{\boldsymbol{p}_{i}}"
+    );
+    assert_eq!(
+        b.printer(PrintOptions::typst()).to_string(),
+        "hat(bold(italic(p))_(i))"
+    );
+    let a = a.printer(PrintOptions::mathml()).to_string();
+    let b = b.printer(PrintOptions::mathml()).to_string();
+    assert!(a.contains("<msub><mover") && b.contains("<mover accent=\"true\"><mrow><msub>"));
+    let over = symbol!(
+        "accent_tests::over",
+        print = P::infix("+").overline().superscript(P::text("n"))
+    );
+    let value = function!(over, 2, 3);
+    assert_eq!(value.to_string(), "overline(2+3)^(n)");
+    assert_eq!(
+        value.printer(PrintOptions::latex()).to_string(),
+        r"\overline{2+3}^{n}"
+    );
+    let bad = symbol!("accent_tests::bad");
+    assert!(
+        bad.register_display(P::sequence([P::arg(0).vec(), P::arg(0).bar()]))
+            .is_err()
+    );
+}
+
+#[test]
+fn accented_argument_ranges_retain_page_boundaries() {
+    let group = symbol!(
+        "accent_tests::group",
+        print = P::args(1..).underline().tilde()
+    );
+    let expr = function!(group, 0, 1, 2, 3, 4);
+    assert_eq!(
+        expr.printer(PrintOptions::typst()).to_string(),
+        r"tilde(underline(1\,2\,3\,4))"
+    );
+    let cache = MathMlCursorCache::new(expr.as_view());
+    for start in [0, 2] {
+        let page = expr
+            .as_view()
+            .render_mathml_page_cached(
+                &PrintOptions::mathml(),
+                &MathMlPageOptions::new().start(start).limit(2),
+                &cache,
+                None,
+            )
+            .unwrap();
+        assert_eq!((page.start, page.end, page.total), (start, start + 2, 4));
+        assert!(page.html().contains("<mover") && page.html().contains("<munder"));
+        assert!(page.html().contains(&format!("<mn>{}</mn>", start + 1)));
+        assert!(page.html().contains(&format!("<mn>{}</mn>", start + 2)));
+        assert!(!page.html().contains(&format!("<mn>{}</mn>", start + 3)));
+    }
+}

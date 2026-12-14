@@ -111,8 +111,8 @@ use crate::{
         series::Series,
     },
     printer::{
-        AtomPrinter, ColorMode, PrintMode, PrintOptions, PrintState, PrintUserData,
-        PrintUserDataKey,
+        AtomPrinter, ColorMode, PrintFragment, PrintMode, PrintOptions, PrintOutput, PrintState,
+        PrintUserData, PrintUserDataKey,
     },
     solve::{Solution, SolutionCondition, SolveDomain},
     state::{RecycledAtom, State, Workspace},
@@ -173,6 +173,7 @@ pub use integer::stub_info;
 mod integration;
 mod matrix;
 mod polynomial;
+mod print;
 mod reconstruction;
 mod series;
 mod symbolic_integration;
@@ -192,6 +193,7 @@ pub use integer::*;
 pub use integration::*;
 pub use matrix::*;
 pub use polynomial::*;
+pub use print::{PythonAssociativity, PythonPrecedence, PythonPrint};
 pub use series::*;
 pub use symbolic_integration::*;
 
@@ -725,6 +727,9 @@ pub fn create_symbolica_module<'a, 'b>(
         m.py().get_type::<reconstruction::errors::UnusablePrime>(),
     )?;
     m.add_class::<PythonPrintMode>()?;
+    m.add_class::<PythonPrecedence>()?;
+    m.add_class::<PythonAssociativity>()?;
+    m.add_class::<PythonPrint>()?;
     m.add_class::<PythonCondition>()?;
     m.add_class::<PythonReplacement>()?;
     m.add_class::<PythonFunctionDefinition>()?;
@@ -1683,14 +1688,39 @@ fn python_callable_fingerprint(callable: &Bound<'_, PyAny>) -> PyResult<Vec<u8>>
     Ok(out)
 }
 
+fn call_print_function(
+    py: Python<'_>,
+    function: &Py<PyAny>,
+    input: AtomView<'_>,
+    opts: &PrintOptions,
+    state: &PrintState,
+) -> PyResult<Option<PrintOutput>> {
+    let kwargs = print_options_to_dict(opts, state, py)?;
+    let result = function.call(
+        py,
+        (PythonExpression::from(input.to_owned()),),
+        Some(&kwargs),
+    )?;
+    if let Ok(fragment) = result.extract::<PythonPrint>(py) {
+        Ok(Some(fragment.0.into()))
+    } else {
+        Ok(result
+            .extract::<Option<String>>(py)?
+            .map(|s| PrintFragment::raw(s).into()))
+    }
+}
+
 enum PythonPrintDefinition {
+    Template(Arc<PrintFragment>),
     Callback(Py<PyAny>, Vec<u8>),
     Formats(Vec<(PythonPrintMode, String)>, Vec<u8>),
 }
 
 impl PythonPrintDefinition {
     fn from_py(value: &Bound<'_, PyAny>) -> PyResult<Self> {
-        if let Ok(dict) = value.cast::<PyDict>() {
+        if let Ok(template) = value.extract::<PythonPrint>() {
+            Ok(Self::Template(template.0))
+        } else if let Ok(dict) = value.cast::<PyDict>() {
             let mut formats = Vec::with_capacity(dict.len());
             for (key, value) in dict.iter() {
                 let mode = if let Ok(mode) = key.extract::<PythonPrintMode>() {
@@ -1740,13 +1770,14 @@ impl PythonPrintDefinition {
             ))
         } else {
             Err(exceptions::PyTypeError::new_err(
-                "print must be a callable or a dictionary",
+                "print must be a callable or a dictionary or a Print template",
             ))
         }
     }
 
     fn apply_to(&self, py: Python<'_>, symbol: SymbolBuilder) -> SymbolBuilder {
         match self {
+            Self::Template(display) => symbol.with_display(display.as_ref().clone()),
             Self::Formats(formats, key) => {
                 let formats = formats.clone();
                 symbol.with_keyed_print_function(
@@ -1760,16 +1791,9 @@ impl PythonPrintDefinition {
             }
             Self::Callback(function, key) => {
                 let function = function.clone_ref(py);
-                symbol.with_keyed_print_function(
+                symbol.with_keyed_structured_print_function(
                     move |input, opts, state| match Python::attach(|py| {
-                        let kwargs = print_options_to_dict(opts, state, py)?;
-                        function
-                            .call(
-                                py,
-                                (PythonExpression::from(input.to_owned()),),
-                                Some(&kwargs),
-                            )?
-                            .extract::<Option<String>>(py)
+                        call_print_function(py, &function, input, opts, state)
                     }) {
                         Ok(value) => value,
                         Err(err) => {
@@ -1917,9 +1941,9 @@ fn python_evaluation_fingerprint(eval: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 ///     receives the normalized function and returns its replacement. The symbol name
 ///     cannot be used in a transformer, as this would define the symbol recursively;
 ///     use a wildcard with the same attributes instead.
-/// print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-///     A function that is called when printing the variable/function, which is provided as its first argument.
-///     This function should return a string, or `None` if the default print function should be used.
+/// print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+///     Pass a static `Print` template or a function receiving the variable or call as its first argument.
+///     Return a string, a `Print` template with pageable children, or `None` for default printing.
 ///     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
 ///     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
 ///     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
@@ -2561,7 +2585,7 @@ PyFunctionInfo {
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
                     default: ParameterDefault::Expr(NONE_ARG),
-                    type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
+                    type_info: || TypeInfo::unqualified("typing.Optional[Print | typing.Callable[..., typing.Optional[str | Print]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",
@@ -3184,7 +3208,7 @@ PyFunctionInfo {
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
                     default: ParameterDefault::Expr(NONE_ARG),
-                    type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
+                    type_info: || TypeInfo::unqualified("typing.Optional[Print | typing.Callable[..., typing.Optional[str | Print]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",
@@ -3316,9 +3340,9 @@ normalization : Transformer | Callable[[Expression], Expression] | None
     receives the normalized function and returns its replacement. The symbol name
     cannot be used in a transformer, as this would define the symbol recursively;
     use a wildcard with the same attributes instead.
-print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-    A function that is called when printing the variable/function, which is provided as its first argument.
-    This function should return a string, or `None` if the default print function should be used.
+print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+    Pass a static `Print` template or a function receiving the variable or call as its first argument.
+    Return a string, a `Print` template with pageable children, or `None` for default printing.
     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.

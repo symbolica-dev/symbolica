@@ -141,13 +141,30 @@ self_cell!(
     }
 );
 
-type ExpressionRenderer = dyn FnMut(Python<'_>, AtomView<'_>, &PrintOptions, &PrintState) -> PyResult<Option<String>>
+type ExpressionRenderer = dyn FnMut(Python<'_>, AtomView<'_>, &PrintOptions, &PrintState) -> PyResult<Option<PrintOutput>>
     + Send;
 
 struct PageSource {
     cursors: CachedExpression,
     options: PrintOptions,
     renderer: Option<Box<ExpressionRenderer>>,
+}
+
+fn scoped_page(
+    atom: AtomView<'_>,
+    options: &PrintOptions,
+    request: &MathMlPageOptions<'_>,
+    cursors: &MathMlCursorCache<'_>,
+    mut render: impl FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> PyResult<Option<PrintOutput>>,
+) -> PyResult<MathMlPage> {
+    let mut error = None;
+    let page = atom.render_mathml_page_with_printer(options, request, cursors, &mut |a, o, s| {
+        render(a, o, s).map_err(|err| {
+            error = Some(err);
+            mathml::MathMlAborted
+        })
+    });
+    page.map_err(|_| error.expect("callback error aborted rendering"))
 }
 
 impl MathMLPageSource for PageSource {
@@ -178,28 +195,20 @@ impl MathMLPageSource for PageSource {
                 "Invalid expansion budget",
             ));
         }
-        let mut error = None;
-        let mut renderer = self.renderer.as_mut();
-        let has_renderer = renderer.is_some();
-        let mut render = |atom: AtomView<'_>, options: &PrintOptions, state: &PrintState| {
-            renderer.as_mut().unwrap()(py, atom, options, state).map_err(|err| {
-                error = Some(err);
-                mathml::MathMlAborted
-            })
-        };
         let expansions = native_expansions(expansions);
-        let page = atom
-            .render_mathml_page_cached(
-                &self.options,
-                &MathMlPageOptions::new()
-                    .start(start)
-                    .limit(size)
-                    .layout(layout)
-                    .expansions(&expansions),
-                cursors,
-                has_renderer.then_some(&mut render as &mut mathml::SemanticPrinter<'_>),
-            )
-            .map_err(|mathml::MathMlAborted| error.unwrap())?;
+        let request = MathMlPageOptions::new()
+            .start(start)
+            .limit(size)
+            .layout(layout)
+            .expansions(&expansions);
+        let page = if let Some(render) = self.renderer.as_mut() {
+            scoped_page(atom, &self.options, &request, cursors, |a, o, s| {
+                render(py, a, o, s)
+            })?
+        } else {
+            atom.render_mathml_page_cached(&self.options, &request, cursors, None)
+                .expect("no scoped printer to abort rendering")
+        };
         let (kind, unit) = match atom {
             AtomView::Fun(_) if page.opaque => ("Function", "expressions"),
             AtomView::Add(_) => ("Sum", "terms"),
@@ -266,6 +275,44 @@ impl MathMLViewer {
             >,
         >,
     ) -> Self {
+        match renderer {
+            Some(mut render) => {
+                Self::expression_with_printer(expression, options, move |py, a, o, s| {
+                    Ok(render(py, a, o, s)?.map(PrintFragment::raw))
+                })
+            }
+            None => Self::from_expression(expression, options, None),
+        }
+    }
+
+    /// Create a viewer with a local layout callback, including shared and
+    /// static layouts. Returning None delegates to the symbol's own notation.
+    pub fn expression_with_printer<R: Into<PrintOutput>>(
+        expression: Py<PythonExpression>,
+        options: PrintOptions,
+        mut printer: impl FnMut(
+            Python<'_>,
+            AtomView<'_>,
+            &PrintOptions,
+            &PrintState,
+        ) -> PyResult<Option<R>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::from_expression(
+            expression,
+            options,
+            Some(Box::new(move |py, a, o, s| {
+                Ok(printer(py, a, o, s)?.map(Into::into))
+            })),
+        )
+    }
+
+    fn from_expression(
+        expression: Py<PythonExpression>,
+        options: PrintOptions,
+        renderer: Option<Box<ExpressionRenderer>>,
+    ) -> Self {
         Self::new(PageSource {
             cursors: CachedExpression::new(expression, |owner| {
                 MathMlCursorCache::new(owner.get().expr.as_view())
@@ -286,8 +333,16 @@ pub(super) fn viewer(
     options: PrintOptions,
     size: Option<usize>,
     font_size: Option<f64>,
+    print: Option<Py<PyAny>>,
 ) -> PyResult<Py<PyAny>> {
-    let viewer = MathMLViewer::expression(expression, options, None);
+    let viewer = match print {
+        Some(function) => {
+            MathMLViewer::expression_with_printer(expression, options, move |py, a, o, s| {
+                call_print_function(py, &function, a, o, s)
+            })
+        }
+        None => MathMLViewer::expression(expression, options, None),
+    };
     match size {
         Some(size) => viewer.page_size(size),
         None => viewer.automatic_product_preview(),
@@ -485,20 +540,27 @@ pub(super) fn formatted(
     options: PrintOptions,
     size: Option<usize>,
     font_size: Option<f64>,
+    print: Option<Py<PyAny>>,
 ) -> PyResult<PythonFormattedOutput> {
     let size = page_size(size)?;
     let font_size = self::font_size(font_size)?;
     let notebook_expression = expression.clone_ref(py);
     let notebook_options = options.clone();
-    Ok(PythonFormattedOutput::lazy(move |_, backend| {
+    let notebook_print = print.as_ref().map(|f| f.clone_ref(py));
+    Ok(PythonFormattedOutput::lazy(move |py, backend| {
         if backend == FormattedOutputBackend::Latex {
             return Ok(None);
         }
         let expression = &expression.get().expr;
-        let page = expression.as_view().render_mathml_page(
-            &options,
-            &MathMlPageOptions::new().limit(size.unwrap_or(mathml::DEFAULT_PAGE_SIZE)),
-        );
+        let request = MathMlPageOptions::new().limit(size.unwrap_or(mathml::DEFAULT_PAGE_SIZE));
+        let atom = expression.as_view();
+        let page = if let Some(function) = &print {
+            scoped_page(atom, &options, &request, &MathMlCursorCache::new(atom), |a, o, s| {
+                call_print_function(py, function, a, o, s)
+            })?
+        } else {
+            atom.render_mathml_page(&options, &request)
+        };
         Ok(Some(match backend {
             FormattedOutputBackend::Html => preview(&page, font_size),
             FormattedOutputBackend::Text if page.is_partial() => format!(
@@ -525,6 +587,7 @@ pub(super) fn formatted(
             notebook_options.clone(),
             size,
             font_size,
+            notebook_print.as_ref().map(|f| f.clone_ref(py)),
         )
     }))
 }
@@ -535,7 +598,7 @@ pub(super) fn formatted_preview(
     expression: Py<PythonExpression>,
     options: PrintOptions,
 ) -> PyResult<PythonFormattedOutput> {
-    formatted(py, expression, options, None, None)
+    formatted(py, expression, options, None, None, None)
 }
 
 fn paging_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -757,8 +820,10 @@ mod tests {
             assert_eq!(refcount()?, before + 1);
             let viewer = viewer.into_python(py)?;
             assert_eq!(calls.load(Relaxed), 0);
-            for count in 1..=2 {
-                let page = viewer.call_method1(py, "_render_page", (0,))?;
+            // Identical requests reuse a validated page. Rendering another
+            // layout invokes the same mutable callback with its state intact.
+            for (layout, count) in [(0, 1), (0, 1), (1, 2), (0, 1)] {
+                let page = viewer.call_method1(py, "_render_page", (layout,))?;
                 let page = page.bind(py).cast::<PyDict>()?;
                 assert!(
                     page.get_item("html")?
@@ -772,6 +837,7 @@ mod tests {
                     "expressions"
                 );
             }
+            assert_eq!(calls.load(Relaxed), 2);
             let ordinary = MathMLViewer::expression(owner.clone_ref(py), default_options(), None)
                 .into_python(py)?;
             let page = ordinary.call_method1(py, "_render_page", (0,))?;

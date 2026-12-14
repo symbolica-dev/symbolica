@@ -1,0 +1,1134 @@
+//! Presentation templates. Argument references are relative to the current call.
+use super::*;
+use crate::atom::SymbolBuilder;
+use std::{
+    ops::{Bound, RangeBounds},
+    sync::Arc,
+};
+
+mod output;
+pub use output::PrintOutput;
+
+const MAX_TEMPLATE_NODES: usize = 128;
+
+/// A display template for a variable or function. Child indices are zero-based.
+/// Use each top-level argument exactly once, or use [`Self::arguments`] for any arity.
+/// [`Self::args`] and [`Self::factors`] select a range. Other arguments
+/// may be shown separately or omitted. [`Self::at`] selects a child's layout.
+/// A mismatched arity falls back to ordinary printing. A template without
+/// arguments replaces the entire expression. Templates support up to 32
+/// levels and 128 nodes. Use [`Self::arguments`] for arbitrarily long lists.
+/// In MathML the fixed markup must fit the leaf budget. The children use the
+/// page's shared rendering budget.
+///
+/// ```
+/// use symbolica::prelude::*;
+/// let coef = symbol!("example::coef");
+/// let expr = parse!("example::coef(x+y)");
+/// coef.register_display(PrintFragment::fenced("[", PrintFragment::arg(0), "]")).unwrap();
+/// assert_eq!(expr.to_string(), "[x+y]");
+/// ```
+///
+/// Combine styled identifiers with named indices, or use [Self::arg] to keep numeric subscripts.
+/// ```
+/// use symbolica::prelude::*;
+/// use PrintFragment as P;
+/// let p = symbol!("example::p", print = P::styled("p", MathStyle::Bold)
+///     .subscript(P::index(0)));
+/// let dot = symbol!("example::dot", print = P::infix("·"));
+/// let expr = function!(dot, function!(p, 0), function!(p, 1));
+/// assert_eq!(expr.to_string(), "𝐩_(i)·𝐩_(j)");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PrintFragment {
+    /// A literal identifier, escaped for the output format.
+    Text(String),
+    /// A literal identifier with explicit lettering.
+    Styled(String, MathStyle),
+    /// Trusted, mode-specific source. In MathML use a fragment without a math
+    /// root, viewer paths, or markers. Prefer [`Self::text`] for user input.
+    Raw(String),
+    /// Render one argument with its own notation.
+    Argument(usize),
+    /// Apply a local layout to a child, using that child's argument numbering.
+    At(usize, Arc<Self>),
+    /// Name a numeric index, preserving other arguments as ordinary children.
+    Index(usize),
+    /// An operator between all arguments of a call with at least two arguments.
+    InfixArguments(InfixOperator),
+    /// An operator between two explicit operands.
+    Infix(InfixOperator, Box<Self>, Box<Self>),
+    /// A quotient, with independent numerator and denominator children.
+    Fraction(Box<Self>, Box<Self>),
+    /// A radical, with an optional degree (square root by default).
+    Root(Box<Self>, Option<Box<Self>>),
+    /// Explicit outward precedence for an otherwise opaque composition.
+    WithPrecedence(Precedence, Box<Self>),
+    /// Render the native comma-separated, pageable argument list.
+    Arguments,
+    /// A half-open range of arguments, with an optional exclusive end.
+    ArgumentRange {
+        start: usize,
+        end: Option<usize>,
+        separator: ArgumentSeparator,
+    },
+    /// Juxtapose several fragments.
+    Sequence(Vec<Self>),
+    /// Delimit a fragment.
+    Fenced(String, Box<Self>, String),
+    /// A decoration applied to its entire child.
+    Accent(Accent, Box<Self>),
+    /// Attach a subscript.
+    Subscript(Box<Self>, Box<Self>),
+    /// Attach a superscript.
+    Superscript(Box<Self>, Box<Self>),
+    /// A lower and an upper script aligned on the same base.
+    Scripts(Box<Self>, Box<Self>, Box<Self>),
+    /// Script columns on either side of a base, each side in reading order.
+    MultiScripts {
+        base: Box<Self>,
+        left: Box<[ScriptPair]>,
+        right: Box<[ScriptPair]>,
+    },
+}
+
+/// How a run of arguments is typeset. The renderer chooses the actual spacing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgumentSeparator {
+    /// Ordinary function arguments.
+    Comma,
+    /// Spaced labels, without arithmetic grouping.
+    Space,
+    /// Ordered factors, with multiplicative precedence and operand grouping.
+    Product,
+}
+
+impl ArgumentSeparator {
+    pub(super) fn operand(self) -> Parent {
+        match self {
+            Self::Product => Parent::Operand(Precedence::Product, true),
+            _ => Parent::Free,
+        }
+    }
+}
+
+/// Placement of an argument in [PrintFragment::positions].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPosition {
+    Lower,
+    Upper,
+}
+
+/// One nonempty column of lower and/or upper scripts. A one-sided column
+/// stores only its fragment. Aligned columns share a single horizontal slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScriptPair {
+    Lower(PrintFragment),
+    Upper(PrintFragment),
+    Both {
+        lower: PrintFragment,
+        upper: Box<PrintFragment>,
+    },
+}
+
+/// The index type used by the tensor helpers.
+pub use self::ScriptPair as TensorIndex;
+
+impl ScriptPair {
+    /// Align two fragments, lower first, in one column.
+    pub fn both(lower: impl Into<PrintFragment>, upper: impl Into<PrintFragment>) -> Self {
+        Self::Both {
+            lower: lower.into(),
+            upper: Box::new(upper.into()),
+        }
+    }
+
+    /// Every column has one fragment, and an aligned pair has a second one.
+    pub(super) fn first(&self) -> &PrintFragment {
+        match self {
+            Self::Lower(part) | Self::Upper(part) | Self::Both { lower: part, .. } => part,
+        }
+    }
+
+    pub(super) fn parts(&self) -> [Option<&PrintFragment>; 2] {
+        match self {
+            Self::Lower(part) => [Some(part), None],
+            Self::Upper(part) => [None, Some(part)],
+            Self::Both { lower, upper } => [Some(lower), Some(upper)],
+        }
+    }
+
+    // Adjacent one-sided indices share a script in flat output. Each aligned
+    // pair keeps its own column, even if its neighbours are also aligned.
+    pub(super) fn runs(columns: &[Self]) -> impl Iterator<Item = &[Self]> {
+        columns.chunk_by(|a, b| {
+            matches!(
+                (a, b),
+                (Self::Lower(_), Self::Lower(_)) | (Self::Upper(_), Self::Upper(_))
+            )
+        })
+    }
+}
+
+impl From<String> for PrintFragment {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for PrintFragment {
+    fn from(value: &str) -> Self {
+        Self::text(value)
+    }
+}
+
+impl PrintFragment {
+    /// Construct a literal identifier.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text(text.into())
+    }
+    /// Construct an identifier with explicit lettering. Combine styles
+    /// with `|`, for example `MathStyle::Bold | MathStyle::Italic`.
+    pub fn styled(text: impl Into<String>, style: MathStyle) -> Self {
+        Self::Styled(text.into(), style)
+    }
+    /// Decorate the entire fragment. Apply an accent before a subscript
+    /// to decorate the base alone, or after it to include the script.
+    /// The child retains its native MathML paging and expression paths.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use {MathStyle as S, PrintFragment as P};
+    /// let p = P::styled("p", S::Bold | S::Italic);
+    /// let component = symbol!("example::component", print = p.hat().subscript(P::index(0)));
+    /// assert_eq!(function!(component, 0).to_string(), "hat(𝒑)_(i)");
+    /// ```
+    pub fn accent(self, accent: Accent) -> Self {
+        Self::Accent(accent, Box::new(self))
+    }
+
+    /// Place a hat over this fragment.
+    pub fn hat(self) -> Self {
+        self.accent(Accent::Hat)
+    }
+
+    /// Place a tilde over this fragment.
+    pub fn tilde(self) -> Self {
+        self.accent(Accent::Tilde)
+    }
+
+    /// Place a short bar over this fragment.
+    pub fn bar(self) -> Self {
+        self.accent(Accent::Bar)
+    }
+
+    /// Mark a vector with a right arrow.
+    pub fn vec(self) -> Self {
+        self.accent(Accent::Vec)
+    }
+
+    /// Place one dot above this fragment.
+    pub fn dot(self) -> Self {
+        self.accent(Accent::Dot)
+    }
+
+    /// Place two dots above this fragment.
+    pub fn ddot(self) -> Self {
+        self.accent(Accent::DDot)
+    }
+
+    /// Apply Feynman slash notation. LaTeX requires the `slashed` package.
+    pub fn slashed(self) -> Self {
+        self.accent(Accent::Slashed)
+    }
+
+    /// Strike through this fragment. LaTeX requires the `cancel` package.
+    pub fn cancel(self) -> Self {
+        self.accent(Accent::Cancel)
+    }
+
+    /// Draw a line over the full width of this fragment.
+    pub fn overline(self) -> Self {
+        self.accent(Accent::Overline)
+    }
+
+    /// Draw a line under the full width of this fragment.
+    pub fn underline(self) -> Self {
+        self.accent(Accent::Underline)
+    }
+
+    /// Insert trusted source for the current print mode.
+    pub fn raw(source: impl Into<String>) -> Self {
+        Self::Raw(source.into())
+    }
+    /// Reference the argument at a zero-based index.
+    pub fn arg(index: usize) -> Self {
+        Self::Argument(index)
+    }
+    /// Render argument `index` with a replacement layout. Inside it, [`Self::arg`],
+    /// [`Self::index`], [`Self::arguments`] and further `at` calls refer to the
+    /// selected child. Its own printer is bypassed, but visible descendants
+    /// retain their printers and original MathML paths.
+    ///
+    /// A local layout may omit metadata, such as a representation's dimension.
+    /// Each selected argument must exist and appear at most once. A missing
+    /// argument makes the entire outer template fall back to native notation.
+    /// The layout may also be a shared `Arc<PrintFragment>`.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    /// let dot = symbol!("example::dot", print = P::infix_between(
+    ///     P::at(0, P::text("p").subscript(P::arg(0))),
+    ///     "·",
+    ///     P::at(1, P::text("q").subscript(P::arg(0))),
+    /// ));
+    /// let p = parse!("p(2,mink(4))");
+    /// let q = parse!("q(3,mink(4))");
+    /// assert_eq!(function!(dot, p, q).to_string(), "p_(2)·q_(3)");
+    /// ```
+    pub fn at(index: usize, layout: impl Into<Arc<Self>>) -> Self {
+        Self::At(index, layout.into())
+    }
+
+    /// Name nonnegative integer arguments up to i64::MAX as i, j, …, h,
+    /// ii, ij, and so on. Other arguments keep their own notation and paging.
+    pub fn index(argument: usize) -> Self {
+        Self::Index(argument)
+    }
+    /// Join all arguments with an operator. Calls with fewer than two
+    /// arguments retain their native notation. Use [Self::infix_between]
+    /// for two explicit operands.
+    /// Defaults recognize relations, sums and powers. Other symbols use
+    /// product precedence. Use [InfixOperator] to choose the precedence
+    /// and which equal-precedence operands may omit parentheses.
+    pub fn infix(operator: impl Into<InfixOperator>) -> Self {
+        Self::InfixArguments(operator.into())
+    }
+    /// Compose an infix expression from custom operands.
+    pub fn infix_between(left: Self, operator: impl Into<InfixOperator>, right: Self) -> Self {
+        Self::Infix(operator.into(), Box::new(left), Box::new(right))
+    }
+    /// Typeset a stacked fraction where supported, and inline division elsewhere.
+    pub fn fraction(numerator: Self, denominator: Self) -> Self {
+        Self::Fraction(Box::new(numerator), Box::new(denominator))
+    }
+
+    /// Display a square root or, with a degree, an indexed root.
+    pub fn root(radicand: Self, degree: Option<Self>) -> Self {
+        Self::Root(Box::new(radicand), degree.map(Box::new))
+    }
+
+    /// Override the binding strength of a fragment. On an infix expression
+    /// this also controls grouping of its operands.
+    pub fn with_precedence(mut self, precedence: Precedence) -> Self {
+        match &mut self {
+            Self::Infix(op, ..) | Self::InfixArguments(op) => op.precedence = precedence,
+            Self::WithPrecedence(p, _) => *p = precedence,
+            _ => return Self::WithPrecedence(precedence, Box::new(self)),
+        }
+        self
+    }
+
+    /// Reference all arguments, retaining native paging.
+    pub fn arguments() -> Self {
+        Self::Arguments
+    }
+    /// Show a comma-separated range of arguments. Page numbers are relative
+    /// to the range. Child paths always retain their original indices.
+    /// One pageable range per call can be combined with disjoint fixed slots.
+    pub fn args(range: impl RangeBounds<usize>) -> Self {
+        Self::join(range, ArgumentSeparator::Comma)
+    }
+
+    /// Display an ordered product without constructing a fragment per factor.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    /// let chain = symbol!("example::chain", print = P::fenced("[", P::factors(2..), "]")
+    ///     .scripts(P::arg(0), P::arg(1)));
+    /// let value = function!(chain, 1, 2, parse!("a+b"), parse!("c"));
+    /// assert_eq!(value.printer(PrintOptions::latex()).to_string(), "[(a+b) c]_{1}^{2}");
+    /// ```
+    pub fn factors(range: impl RangeBounds<usize>) -> Self {
+        Self::join(range, ArgumentSeparator::Product)
+    }
+
+    /// Display a range with a semantic separator, e.g.
+    /// `PrintFragment::join(1.., ArgumentSeparator::Space)`.
+    pub fn join(range: impl RangeBounds<usize>, separator: ArgumentSeparator) -> Self {
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&i) => i,
+            Bound::Excluded(&i) => i.saturating_add(1),
+        };
+        let end = match range.end_bound() {
+            Bound::Unbounded => None,
+            Bound::Excluded(&i) => Some(i),
+            Bound::Included(&i) => Some(i.saturating_add(1)),
+        };
+        Self::ArgumentRange {
+            start,
+            end,
+            separator,
+        }
+    }
+
+    /// Juxtapose the fragments in order.
+    pub fn sequence(parts: impl IntoIterator<Item = Self>) -> Self {
+        Self::Sequence(parts.into_iter().collect())
+    }
+    /// Surround the body with literal delimiters.
+    pub fn fenced(open: impl Into<String>, body: Self, close: impl Into<String>) -> Self {
+        Self::Fenced(open.into(), Box::new(body), close.into())
+    }
+    /// Attach a subscript to this fragment.
+    pub fn subscript(self, script: Self) -> Self {
+        Self::Subscript(Box::new(self), Box::new(script))
+    }
+    /// Attach a superscript to this fragment.
+    pub fn superscript(self, script: Self) -> Self {
+        Self::Superscript(Box::new(self), Box::new(script))
+    }
+
+    /// Align a lower and an upper script in the same column. Chaining
+    /// [Self::subscript] and [Self::superscript] instead nests the scripts.
+    pub fn scripts(self, lower: impl Into<Self>, upper: impl Into<Self>) -> Self {
+        Self::Scripts(
+            Box::new(self),
+            Box::new(lower.into()),
+            Box::new(upper.into()),
+        )
+    }
+
+    /// Place this fragment above the baseline in [Self::indices].
+    pub fn upper(self) -> TensorIndex {
+        TensorIndex::Upper(self)
+    }
+
+    /// Place this fragment below the baseline in [Self::indices].
+    pub fn lower(self) -> TensorIndex {
+        TensorIndex::Lower(self)
+    }
+
+    /// Attach one index per argument in order. The positions may be computed
+    /// lazily from the arguments of the current call in a print callback.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use IndexPosition::{Upper, Lower};
+    /// use PrintFragment as P;
+    /// let r = P::text("R").positions([Upper, Lower, Lower, Lower])?;
+    /// assert_eq!(r, P::tensor("R", "^___")?);
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    pub fn positions(
+        self,
+        positions: impl IntoIterator<Item = IndexPosition>,
+    ) -> Result<Self, &'static str> {
+        let positions = positions.into_iter();
+        let mut columns = Vec::with_capacity(positions.size_hint().0.min(MAX_TEMPLATE_NODES - 2));
+        for (i, position) in positions.enumerate() {
+            if i >= MAX_TEMPLATE_NODES - 2 {
+                return Err("display template exceeds 128 nodes");
+            }
+            columns.push(match position {
+                IndexPosition::Upper => Self::arg(i).upper(),
+                IndexPosition::Lower => Self::arg(i).lower(),
+            });
+        }
+        if columns.is_empty() {
+            return Err("expected at least one script column");
+        }
+        let right = columns.into_boxed_slice();
+        // Sequential slots are unique by construction. Only a composite
+        // base or argument reference can introduce extra nodes or conflicts.
+        if matches!(self, Self::Text(_) | Self::Styled(..) | Self::Raw(_)) {
+            Ok(Self::MultiScripts {
+                base: Box::new(self),
+                left: Box::default(),
+                right,
+            })
+        } else {
+            self.checked_multiscripts(Box::default(), right)
+        }
+    }
+
+    /// Attach ordered indices to the right of this fragment. Use
+    /// [ScriptPair::both] to align two scripts in a single column.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    /// let t = P::text("T").indices([P::arg(1).upper(), P::index(0).lower()])?;
+    /// assert_eq!(t, P::tensor_with_indices("T", "^_", [P::arg(1), P::index(0)])?);
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    pub fn indices(
+        self,
+        indices: impl IntoIterator<Item = ScriptPair>,
+    ) -> Result<Self, &'static str> {
+        let right = indices.into_iter().take(MAX_TEMPLATE_NODES - 1).collect();
+        self.checked_multiscripts(Box::default(), right)
+    }
+
+    /// Attach columns on either side in left-to-right order. Each column
+    /// holds a lower script, an upper script, or both. Empty sides are allowed,
+    /// provided there is at least one column in total.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    /// let isotope = P::text("C").multiscripts(
+    ///     [ScriptPair::both(P::arg(0), P::arg(1))],
+    ///     [P::arg(2).upper()],
+    /// )?;
+    /// let c = symbol!("example::isotope", print = isotope);
+    /// assert_eq!(function!(c, 6, 14, 2).to_string(), "_(6)^(14)C^(2)");
+    /// # Ok::<(), &'static str>(())
+    /// ```
+    pub fn multiscripts(
+        self,
+        left: impl IntoIterator<Item = ScriptPair>,
+        right: impl IntoIterator<Item = ScriptPair>,
+    ) -> Result<Self, &'static str> {
+        // Read at most one column past the node limit, even for an unbounded
+        // iterator. The base and the enclosing fragment need two nodes.
+        let limit = MAX_TEMPLATE_NODES - 1;
+        let left: Box<[_]> = left.into_iter().take(limit).collect();
+        let right = right.into_iter().take(limit - left.len()).collect();
+        self.checked_multiscripts(left, right)
+    }
+
+    fn checked_multiscripts(
+        self,
+        left: Box<[ScriptPair]>,
+        right: Box<[ScriptPair]>,
+    ) -> Result<Self, &'static str> {
+        let result = Self::MultiScripts {
+            base: Box::new(self),
+            left,
+            right,
+        };
+        result.check()?;
+        Ok(result)
+    }
+
+    /// Attach one index per argument, in order. Use ^ for an upper index
+    /// and _ for a lower index. Numeric arguments retain their values.
+    /// See [Self::positions] for typed positions and [Self::indices] for explicit indices.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let r = symbol!("example::riemann", print = PrintFragment::tensor("R", "^___").unwrap());
+    /// assert_eq!(function!(r, 0, 1, 2, 3).to_string(), "R^(0)_(1,2,3)");
+    /// ```
+    pub fn tensor(base: impl Into<Self>, positions: &str) -> Result<Self, &'static str> {
+        base.into().positions(Self::parse_positions(positions)?)
+    }
+
+    fn parse_positions(
+        positions: &str,
+    ) -> Result<impl ExactSizeIterator<Item = IndexPosition> + '_, &'static str> {
+        if positions.len() > MAX_TEMPLATE_NODES - 2 {
+            return Err("display template exceeds 128 nodes");
+        }
+        if positions.is_empty() || !positions.bytes().all(|c| matches!(c, b'^' | b'_')) {
+            return Err("tensor positions must be a nonempty string of ^ and _");
+        }
+        Ok(positions.bytes().map(|c| {
+            if c == b'^' {
+                IndexPosition::Upper
+            } else {
+                IndexPosition::Lower
+            }
+        }))
+    }
+
+    /// Use explicit fragments for reordered, named, or composed tensor indices.
+    pub fn tensor_with_indices(
+        base: impl Into<Self>,
+        positions: &str,
+        indices: impl IntoIterator<Item = Self>,
+    ) -> Result<Self, &'static str> {
+        let positions = Self::parse_positions(positions)?;
+        let mut indices = indices.into_iter();
+        let mut slots = Vec::with_capacity(positions.len());
+        const LENGTH: &str = "expected one index per tensor position";
+        for position in positions {
+            let index = indices.next().ok_or(LENGTH)?;
+            slots.push(match position {
+                IndexPosition::Upper => index.upper(),
+                IndexPosition::Lower => index.lower(),
+            });
+        }
+        if indices.next().is_some() {
+            return Err(LENGTH);
+        }
+        base.into()
+            .checked_multiscripts(Box::default(), slots.into_boxed_slice())
+    }
+
+    // Bound the template independently of the size of its arguments. In
+    // particular, repeated references could multiply work at each nested call.
+    pub(crate) fn check(&self) -> Result<Slots, &'static str> {
+        self.check_for(None)
+    }
+
+    // Preflight the whole layout before writing or calling child printers.
+    // A cached layout can be reused on calls with different nested shapes.
+    fn check_for(&self, atom: Option<AtomView<'_>>) -> Result<Slots, &'static str> {
+        fn visit(
+            part: &PrintFragment,
+            depth: usize,
+            nodes: &mut usize,
+            slots: &mut Slots,
+            atom: Option<AtomView<'_>>,
+        ) -> Result<(), &'static str> {
+            use PrintFragment::*;
+            *nodes += 1;
+            if depth > 32 || *nodes > MAX_TEMPLATE_NODES {
+                return Err("display template exceeds 32 levels or 128 nodes");
+            }
+            match part {
+                Text(_) | Raw(_) => (),
+                Styled(_, style) => style.check()?,
+                Argument(i) | Index(i) | At(i, _) => {
+                    if *i >= 128 {
+                        return Err("use arguments() for large argument lists");
+                    }
+                    let bit = 1u128 << i;
+                    if slots.all.is_some() {
+                        return Err(
+                            "a full list (arguments or infix) must be the only argument reference",
+                        );
+                    }
+                    if slots.indices & bit != 0
+                        || slots.range.is_some_and(|(start, end)| {
+                            *i >= start && end.is_none_or(|stop| *i < stop)
+                        })
+                    {
+                        return Err("duplicate argument reference");
+                    }
+                    slots.indices |= bit;
+                    if let At(_, layout) = part {
+                        slots.scoped = true;
+                        let child = match atom {
+                            None => None,
+                            Some(AtomView::Fun(f)) => {
+                                Some(f.iter().nth(*i).ok_or("missing display argument")?)
+                            }
+                            Some(_) => return Err("expected a function argument"),
+                        };
+                        let mut inner = Slots::default();
+                        visit(layout, depth + 1, nodes, &mut inner, child)?;
+                        if let Some(child) = child {
+                            // Unreferenced slots in this scope are intentionally hidden.
+                            let required = inner.required();
+                            if (inner.all.is_some() || inner.range.is_some() || required > 0)
+                                && !matches!(child, AtomView::Fun(f) if f.get_nargs() >= required)
+                            {
+                                return Err("missing display argument");
+                            }
+                        }
+                    }
+                }
+                ArgumentRange { start, end, .. } => {
+                    if slots.all.is_some() || slots.range.is_some() {
+                        return Err("only one argument range is allowed per scope");
+                    }
+                    if end.is_some_and(|stop| stop < *start) {
+                        return Err("argument range ends before its start");
+                    }
+                    // Only fixed slots are limited to 128. The range can be arbitrarily long.
+                    let from_index =
+                        |n: usize| u128::MAX.checked_shl(n.min(128) as u32).unwrap_or(0);
+                    if slots.indices & from_index(*start) & !end.map_or(0, from_index) != 0 {
+                        return Err("duplicate argument reference");
+                    }
+                    slots.range = Some((*start, *end));
+                }
+                Arguments | InfixArguments(_) => {
+                    if slots.all.is_some() || slots.indices != 0 || slots.range.is_some() {
+                        return Err(
+                            "a full list (arguments or infix) must be the only argument reference",
+                        );
+                    }
+                    slots.all = Some(if matches!(part, InfixArguments(_)) {
+                        2
+                    } else {
+                        0
+                    });
+                }
+                Accent(_, body) | WithPrecedence(_, body) | Fenced(_, body, _) => {
+                    visit(body, depth + 1, nodes, slots, atom)?
+                }
+                Sequence(parts) => {
+                    for p in parts {
+                        visit(p, depth + 1, nodes, slots, atom)?;
+                    }
+                }
+                Scripts(base, lower, upper) => {
+                    for part in [base, lower, upper] {
+                        visit(part, depth + 1, nodes, slots, atom)?;
+                    }
+                }
+                MultiScripts { base, left, right } => {
+                    if left.is_empty() && right.is_empty() {
+                        return Err("expected at least one script column");
+                    }
+                    visit(base, depth + 1, nodes, slots, atom)?;
+                    for pair in left.iter().chain(right.iter()) {
+                        visit(pair.first(), depth + 1, nodes, slots, atom)?;
+                        if let ScriptPair::Both { upper, .. } = pair {
+                            visit(upper, depth + 1, nodes, slots, atom)?;
+                        }
+                    }
+                }
+                Root(body, None) => visit(body, depth + 1, nodes, slots, atom)?,
+                Root(base, Some(script))
+                | Fraction(base, script)
+                | Subscript(base, script)
+                | Superscript(base, script)
+                | Infix(_, base, script) => {
+                    visit(base, depth + 1, nodes, slots, atom)?;
+                    visit(script, depth + 1, nodes, slots, atom)?;
+                }
+            }
+            Ok(())
+        }
+        let mut slots = Slots::default();
+        visit(self, 1, &mut 0, &mut slots, atom)?;
+        Ok(slots)
+    }
+
+    fn arity(&self) -> Result<Arity, &'static str> {
+        let slots = self.check()?;
+        if slots.all.is_some() || slots.range.is_some() {
+            return Ok(Arity::Range(slots.required(), slots.scoped));
+        }
+        let count = slots.indices.count_ones();
+        if slots.indices.trailing_ones() != count {
+            return Err("display argument indices must start at zero and have no gaps");
+        }
+        Ok(if count == 0 {
+            Arity::Label
+        } else if slots.scoped {
+            Arity::Scoped(count as u8)
+        } else {
+            Arity::Fixed(count as u8)
+        })
+    }
+
+    /// Format a fragment after the caller has checked applicability.
+    pub(crate) fn format_checked(
+        &self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: PrintState,
+    ) -> Option<String> {
+        let mut out = String::new();
+        self.write_to(atom, opts, state, Parent::native(state), &mut out)
+            .ok()?
+            .then_some(out)
+    }
+
+    /// The caller checks applicability before the first write. A writer
+    /// error must propagate even after partial output.
+    pub(crate) fn write_to<W: fmt::Write>(
+        &self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: PrintState,
+        parent: Parent,
+        out: &mut W,
+    ) -> Result<bool, fmt::Error> {
+        if opts.mode.is_mathml() && !matches!(self, Self::Raw(_)) {
+            let Some(html) = mathml::format_fragment(self, atom, opts, state) else {
+                return Ok(false);
+            };
+            out.write_str(&html)?;
+            return Ok(true);
+        }
+        Flat::new(atom, opts, state, out).fragment(self, parent)?;
+        Ok(true)
+    }
+}
+
+pub(super) struct Flat<'a, 'w, W> {
+    atom: AtomView<'a>,
+    opts: &'w PrintOptions,
+    child: PrintState,
+    out: &'w mut W,
+}
+
+impl<'a, 'w, W: fmt::Write> Flat<'a, 'w, W> {
+    pub(super) fn new(
+        atom: AtomView<'a>,
+        opts: &'w PrintOptions,
+        state: PrintState,
+        out: &'w mut W,
+    ) -> Self {
+        let child = PrintState {
+            level: state.level.saturating_add(1),
+            bracket_level: state.bracket_level.saturating_add(1),
+            indentation_level: state.indentation_level,
+            top_level_add_child: false,
+            ..PrintState::new()
+        };
+        Flat {
+            atom,
+            opts,
+            child,
+            out,
+        }
+    }
+
+    fn literal(&mut self, s: &str, styled: bool) -> fmt::Result {
+        let out = &mut *self.out;
+        let latex = self.opts.mode.is_latex();
+        if latex {
+            let mut chars = s.chars().peekable();
+            while let Some(c) = chars.next() {
+                if styled && let Some(command) = alphabet::greek_latex(c) {
+                    out.write_str(command)?;
+                    if chars.peek().is_some_and(char::is_ascii_alphabetic) {
+                        out.write_str("{}")?;
+                    }
+                    continue;
+                }
+                match c {
+                    '#' | '$' | '%' | '&' | '_' | '{' | '}' => {
+                        out.write_char('\\')?;
+                        out.write_char(c)?;
+                    }
+                    '\\' => out.write_str("\\backslash{}")?,
+                    '^' => out.write_str("\\textasciicircum{}")?,
+                    '~' => out.write_str("\\textasciitilde{}")?,
+                    _ => out.write_char(c)?,
+                }
+            }
+        } else if self.opts.mode.is_typst()
+            && !(s.chars().count() == 1 && s.starts_with(char::is_alphanumeric))
+        {
+            write!(out, "{s:?}")?;
+        } else {
+            out.write_str(s)?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
+    const MATHML: bool = false;
+
+    fn mode(&self) -> PrintMode {
+        self.opts.mode
+    }
+    fn atom(&self) -> AtomView<'_> {
+        self.atom
+    }
+    fn write(&mut self, s: &str) -> fmt::Result {
+        self.out.write_str(s)
+    }
+
+    fn text(&mut self, s: &str, style: Option<MathStyle>) -> fmt::Result {
+        let Some(style) = style else {
+            return self.literal(s, false);
+        };
+        let lettering = style.lettering();
+        let latex = self.opts.mode.is_latex();
+        if !latex && !self.opts.mode.is_typst() {
+            return lettering.write_unicode(s, self.out);
+        }
+        let greek = latex && s.chars().any(|c| alphabet::greek_latex(c).is_some());
+        let (open, close) = if greek && lettering == alphabet::Lettering::Bold {
+            ("\\boldsymbol{", "}")
+        } else {
+            lettering.delimiters(latex)
+        };
+        self.out.write_str(open)?;
+        self.literal(s, true)?;
+        self.out.write_str(close)
+    }
+
+    fn delimiter(&mut self, s: &str) -> fmt::Result {
+        if matches!(s, "(" | ")" | "[" | "]" | "|") {
+            self.out.write_str(s)
+        } else {
+            self.literal(s, false)
+        }
+    }
+
+    fn operator(&mut self, op: &str) -> fmt::Result {
+        let out = &mut *self.out;
+        let opts = self.opts;
+        let latex = opts.mode.is_latex();
+        if latex {
+            match op {
+                "·" | "⋅" => out.write_str("\\cdot ")?,
+                "×" => out.write_str("\\times ")?,
+                "⊗" => out.write_str("\\otimes ")?,
+                "⊕" => out.write_str("\\oplus ")?,
+                "±" => out.write_str("\\pm ")?,
+                "∓" => out.write_str("\\mp ")?,
+                "−" => out.write_char('-')?,
+                _ => self.literal(op, false)?,
+            }
+        } else if opts.mode.is_typst() {
+            match op {
+                "·" | "⋅" => out.write_str(" dot ")?,
+                "+" | "-" | "−" | "±" | "∓" | "×" | "⊗" | "⊕" => out.write_str(op)?,
+                _ => self.literal(op, false)?,
+            }
+        } else {
+            out.write_str(op)?;
+        }
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn argument(&mut self, index: usize, slot: view::Slot, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        let arg = f.get(index);
+        if matches!(slot, view::Slot::Named)
+            && let Some(name) = alphabet::index_name(arg)
+        {
+            return self.literal(&name, false);
+        }
+        if matches!(parent, Parent::Free) {
+            arg.format(self.out, self.opts, self.child).map(|_| ())
+        } else {
+            arg.format_operand(self.out, self.opts, self.child, parent)
+        }
+    }
+
+    fn at(&mut self, index: usize, layout: &PrintFragment, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        Flat::new(f.get(index), self.opts, self.child, self.out).fragment(layout, parent)
+    }
+
+    fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        for (i, arg) in f.iter().enumerate() {
+            if i != 0 {
+                self.operator(&op.symbol)?;
+            }
+            arg.format_operand(self.out, self.opts, self.child, op.operand(i, len))?;
+        }
+        Ok(())
+    }
+
+    fn arguments(&mut self, list: view::Arguments, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        let product = list.separator == ArgumentSeparator::Product && list.len() > 1;
+        let mut previous_numeric = false;
+        for (i, arg) in f.iter().skip(list.start).take(list.len()).enumerate() {
+            if i != 0 {
+                match list.separator {
+                    // A list remains one operand inside hat(...), frac(...), etc.
+                    ArgumentSeparator::Comma if self.opts.mode.is_typst() => {
+                        self.out.write_str(r"\,")?
+                    }
+                    ArgumentSeparator::Comma => self.out.write_char(',')?,
+                    ArgumentSeparator::Space => self.out.write_str(match self.opts.mode {
+                        PrintMode::Latex => "\\,",
+                        PrintMode::Typst => " thin ",
+                        _ => " ",
+                    })?,
+                    ArgumentSeparator::Product
+                        if previous_numeric
+                            && matches!(arg, AtomView::Num(_))
+                            && (self.opts.mode.is_latex() || self.opts.mode.is_typst()) =>
+                    {
+                        self.operator("·")?
+                    }
+                    ArgumentSeparator::Product => {
+                        AtomPrinter::format_multiplication(self.out, self.opts)?
+                    }
+                }
+            }
+            previous_numeric = matches!(arg, AtomView::Num(_));
+            // Native arithmetic is already grouped by format_operand. Only
+            // the callbacks themselves need the surrounding product flag.
+            let mut state = self.child;
+            state.in_product = product && arg.get_symbol().is_some();
+            arg.format_operand(self.out, self.opts, state, parent)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Slots {
+    scoped: bool,
+    // Minimum arity for a template that consumes the whole argument list.
+    all: Option<usize>,
+    indices: u128,
+    range: Option<(usize, Option<usize>)>,
+}
+
+impl Slots {
+    fn required(&self) -> usize {
+        if let Some(minimum) = self.all {
+            return minimum;
+        }
+        let fixed = (u128::BITS - self.indices.leading_zeros()) as usize;
+        self.range
+            .map_or(fixed, |(start, end)| fixed.max(end.unwrap_or(start)))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arity {
+    Label,
+    Fixed(u8),
+    Scoped(u8),
+    Range(usize, bool),
+}
+
+impl Arity {
+    fn accepts(&self, atom: AtomView<'_>, layout: &PrintFragment) -> bool {
+        match self {
+            Self::Label => true,
+            Self::Range(required, scoped) => {
+                matches!(atom, AtomView::Fun(f) if f.get_nargs() >= *required)
+                    && (!scoped || layout.check_for(Some(atom)).is_ok())
+            }
+            Self::Fixed(n) | Self::Scoped(n) => {
+                matches!(atom, AtomView::Fun(f) if f.get_nargs() == *n as usize)
+                    && (!matches!(self, Self::Scoped(_)) || layout.check_for(Some(atom)).is_ok())
+            }
+        }
+    }
+}
+
+/// Immutable templates are checked once, before publication. Keep the arity
+/// alongside the template so symbols without displays need no extra space.
+#[derive(PartialEq, Eq)]
+pub(crate) struct RegisteredDisplay {
+    pub(crate) fragment: PrintFragment,
+    arity: Arity,
+}
+
+impl RegisteredDisplay {
+    pub(crate) fn new(fragment: PrintFragment) -> Result<Self, &'static str> {
+        Ok(Self {
+            arity: fragment.arity()?,
+            fragment,
+        })
+    }
+
+    pub(crate) fn applicable(&self, atom: AtomView<'_>) -> Option<&PrintFragment> {
+        self.arity
+            .accepts(atom, &self.fragment)
+            .then_some(&self.fragment)
+    }
+}
+
+type StructuredPrint =
+    dyn Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput> + Send + Sync;
+
+/// Keep the string callback API available to downstream printers. Native
+/// MathML consumes the structured result directly, without flattening it.
+pub(crate) struct CustomPrint {
+    pub(crate) flat: PrintFunction,
+    pub(crate) structured: Option<Arc<StructuredPrint>>,
+}
+
+impl From<PrintFunction> for CustomPrint {
+    fn from(flat: PrintFunction) -> Self {
+        Self {
+            flat,
+            structured: None,
+        }
+    }
+}
+
+impl CustomPrint {
+    pub(crate) fn structured(
+        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let callback = Arc::new(callback);
+        let structured = Some(callback.clone() as Arc<StructuredPrint>);
+        Self {
+            flat: Box::new(move |a, o, s| {
+                callback(a, o, s)?.applicable(a)?.format_checked(a, o, *s)
+            }),
+            structured,
+        }
+    }
+}
+
+// The macro gives inline closures their argument types through `callback`.
+// Inherent methods take precedence over trait methods, so an unconstrained
+// `None` or `Some("...".into())` still infers Option<String> as before.
+// An explicit fragment result or a static value uses ApplyPrint instead.
+#[doc(hidden)]
+pub struct PrintSpec<T>(pub T);
+
+impl<F> PrintSpec<F> {
+    pub fn callback<R>(callback: F) -> Self
+    where
+        F: Fn(AtomView, &PrintOptions, &PrintState) -> Option<R>,
+    {
+        Self(callback)
+    }
+}
+
+impl<F> PrintSpec<F>
+where
+    F: Fn(AtomView, &PrintOptions, &PrintState) -> Option<String> + Send + Sync + 'static,
+{
+    pub fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder.with_print_function(self.0)
+    }
+}
+
+#[doc(hidden)]
+pub trait ApplyPrint {
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder;
+}
+
+impl<F, R> ApplyPrint for PrintSpec<F>
+where
+    F: Fn(AtomView, &PrintOptions, &PrintState) -> Option<R> + Send + Sync + 'static,
+    R: Into<PrintOutput>,
+{
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder
+            .with_print_output(move |atom, opts, state| (self.0)(atom, opts, state).map(Into::into))
+    }
+}
+
+impl ApplyPrint for PrintSpec<PrintFragment> {
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder.with_display(self.0)
+    }
+}
+
+impl ApplyPrint for PrintSpec<String> {
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder.with_display(self.0.into())
+    }
+}
+
+impl ApplyPrint for PrintSpec<&str> {
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder.with_display(self.0.into())
+    }
+}

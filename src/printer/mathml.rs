@@ -3,6 +3,9 @@
 use super::*;
 mod compact;
 mod cursor;
+mod fragment;
+use fragment::Custom;
+pub(crate) use fragment::format_fragment;
 mod structured;
 use super::notation::{self, Notation};
 use cursor::MathMlChildren;
@@ -271,17 +274,20 @@ impl MathMlPage {
         }
         // A plain formatter has no live page metadata. Keep omissions visible,
         // without creating marker links that cannot be resolved by its caller.
-        let mut body = self.body.clone();
-        for index in 0..self.markers.len() {
-            body = body.replace(&MathMlMarker::token(index), "<mtext>⋯</mtext>");
-        }
-        std::borrow::Cow::Owned(body)
+        std::borrow::Cow::Owned(without_markers(self.body.clone(), self.markers.len()))
     }
 
     /// Whether anything was omitted from this page.
     pub fn is_partial(&self) -> bool {
         self.start != 0 || self.end < self.total || !self.markers.is_empty()
     }
+}
+
+fn without_markers(mut body: String, count: usize) -> String {
+    for index in 0..count {
+        body = body.replace(&MathMlMarker::token(index), "<mtext>⋯</mtext>");
+    }
+    body
 }
 
 /// The error returned when a [`SemanticPrinter`] aborts rendering.
@@ -298,12 +304,30 @@ impl std::error::Error for MathMlAborted {}
 
 /// A custom printer that may override the MathML of variables and functions.
 ///
-/// Return `Ok(Some(fragment))` to replace the rendering with a single grouped
-/// MathML fragment without a `<math>` root, `Ok(None)` to use the default
+/// The default result is a grouped MathML string without a `<math>` root.
+/// [`AtomView::render_mathml_page_with_printer`] accepts structured layouts
+/// and preserves their children's paths. Return `Ok(None)` to use the default
 /// rendering, and `Err(MathMlAborted)` to abort rendering. Keep any richer
 /// error information in the printer's captured state.
-pub type SemanticPrinter<'a> = dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<String>, MathMlAborted>
-    + 'a;
+pub type SemanticPrinter<'a, R = String> =
+    dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<R>, MathMlAborted> + 'a;
+
+enum Scoped<'r> {
+    Legacy(&'r mut SemanticPrinter<'r>),
+    Layout(&'r mut SemanticPrinter<'r, PrintOutput>),
+}
+
+enum Separator {
+    Standard(ArgumentSeparator),
+    Infix(Box<InfixOperator>),
+}
+
+struct SelectedArguments {
+    first: usize,
+    total: usize,
+    separator: Separator,
+    marker_base: usize,
+}
 
 struct Renderer<'a, 'r> {
     opts: &'a PrintOptions,
@@ -321,7 +345,7 @@ struct Renderer<'a, 'r> {
     expansions: &'a [MathMlExpansion],
     multiline_sums: bool,
     markers: Vec<MathMlMarker>,
-    semantic: Option<&'r mut SemanticPrinter<'r>>,
+    semantic: Option<Scoped<'r>>,
     probing_compact_tail: bool,
     compact_probe_remaining: usize,
     failed: bool,
@@ -386,11 +410,61 @@ pub(crate) fn visible_cost(fragment: &str, budget: usize) -> usize {
     cost
 }
 
+impl<'a, 'r> Renderer<'a, 'r> {
+    fn new(
+        opts: &'a PrintOptions,
+        state: PrintState,
+        layout: MathMlLayout,
+        limit: usize,
+        expansions: &'a [MathMlExpansion],
+        cursors: Option<&'a MathMlCursorCache<'a>>,
+        semantic: Option<Scoped<'r>>,
+    ) -> Self {
+        let (nested_limit, depth_limit) = (layout.nested_limit(), layout.depth_limit());
+        // Explicit paging/expansion requests may reveal more detail than the
+        // compact initial preview. Scale both budgets together, retaining a
+        // fixed ceiling even for many independently expanded subexpressions.
+        let requested = expansions
+            .iter()
+            .fold(limit, |total, e| total.saturating_add(e.count));
+        // Scripted tensors and fractions can exceed 16 KiB of markup while
+        // occupying only a few lines. Give the initial preview 64 KiB as well
+        // as the corresponding node allowance; keep the 256 KiB ceiling.
+        let budget_pages = requested
+            .div_ceil(DEFAULT_PAGE_SIZE)
+            .clamp(MIN_BUDGET_PAGES, 16);
+        Self {
+            opts,
+            state,
+            cursors,
+            nodes: MAX_NODES * budget_pages,
+            bytes: MAX_TEXT_BYTES * budget_pages,
+            budget_exhausted: false,
+            budget_holes: 0,
+            nested_limit,
+            depth_limit: depth_limit.min(MAX_DEPTH),
+            expansions,
+            multiline_sums: false,
+            markers: vec![],
+            semantic,
+            probing_compact_tail: false,
+            compact_probe_remaining: MAX_NODES,
+            failed: false,
+        }
+    }
+}
+
 impl Renderer<'_, '_> {
     fn row(body: String) -> String {
-        format!("<mrow>{body}</mrow>")
+        ["<mrow>", &body, "</mrow>"].concat()
     }
     fn fence(body: String) -> String {
+        let mut html = String::new();
+        Self::write_fence(&mut html, &body);
+        html
+    }
+
+    fn write_fence(html: &mut String, body: &str) {
         // Natural-size parentheses avoid the extra advance reserved for
         // stretchy operators in browsers. Keep stretching for tall content
         // and omissions: browser refinement can replace a compact subtree
@@ -409,8 +483,18 @@ impl Renderer<'_, '_> {
         .iter()
         .any(|tag| body.contains(tag))
             || body.contains("data-symbolica-marker=");
-        let size = if tall { "" } else { " stretchy=\"false\"" };
-        Self::row(format!("<mo{size}>(</mo>{body}<mo{size}>)</mo>"))
+        let (open, close) = if tall {
+            ("<mrow><mo>(</mo>", "<mo>)</mo></mrow>")
+        } else {
+            (
+                "<mrow><mo stretchy=\"false\">(</mo>",
+                "<mo stretchy=\"false\">)</mo></mrow>",
+            )
+        };
+        html.reserve(open.len() + body.len() + close.len());
+        html.push_str(open);
+        html.push_str(body);
+        html.push_str(close);
     }
     fn token(tag: &str, text: &str) -> String {
         format!("<{tag}>{}</{tag}>", AnsiHtmlFormatter::escape_html(text))
@@ -448,6 +532,11 @@ impl Renderer<'_, '_> {
         Self::row(format!("{sign}{body}"))
     }
 
+    fn sqrt(body: &str) -> String {
+        let d = Delimiters::root(PrintMode::MathML, false);
+        [d.open, body, d.close].concat()
+    }
+
     fn fraction(
         numerator: String,
         denominator: String,
@@ -461,10 +550,11 @@ impl Renderer<'_, '_> {
                 coefficient: false,
             },
         });
-        format!("<mfrac>{numerator}{denominator}</mfrac>")
+        let d = Delimiters::fraction(PrintMode::MathML);
+        [d.open, &numerator, &denominator, d.close].concat()
     }
 
-    fn leading_minus(atom: AtomView<'_>, fragment: &str) -> Option<usize> {
+    fn sign_position(atom: AtomView<'_>, fragment: &str) -> Option<usize> {
         // A sum's first term can be negative without negating the whole sum.
         // Only our number and product renderers emit a sign for the whole atom.
         if !matches!(atom, AtomView::Num(_) | AtomView::Mul(_)) || atom.mathml_complex_coefficient()
@@ -492,6 +582,11 @@ impl Renderer<'_, '_> {
                 offset += fragment[offset..].find('>')? + 1;
             }
         }
+        Some(offset)
+    }
+
+    fn leading_minus(atom: AtomView<'_>, fragment: &str) -> Option<usize> {
+        let offset = Self::sign_position(atom, fragment)?;
         fragment[offset..]
             .starts_with("<mo>−</mo>")
             .then_some(offset)
@@ -523,13 +618,28 @@ impl Renderer<'_, '_> {
         self.budget_holes = state.4;
     }
 
+    // Write the path directly into the row. Most paths need only one
+    // or two digits per index. Longer indices can grow the buffer normally.
+    fn open_tagged(path: &[usize], body_len: usize) -> String {
+        const OPEN: &str = "<mrow data-symbolica-path=\"";
+        let mut html =
+            String::with_capacity(OPEN.len() + path.len() * 3 + body_len + "\"></mrow>".len());
+        html.push_str(OPEN);
+        for (i, index) in path.iter().enumerate() {
+            if i != 0 {
+                html.push('/');
+            }
+            write!(html, "{index}").unwrap();
+        }
+        html.push_str("\">");
+        html
+    }
+
     fn tagged(body: String, path: &[usize]) -> String {
-        let path = path
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("<mrow data-symbolica-path=\"{path}\">{body}</mrow>")
+        let mut html = Self::open_tagged(path, body.len());
+        html.push_str(&body);
+        html.push_str("</mrow>");
+        html
     }
 
     // A marker is roughly four short glyphs wide, including its padding. Probe
@@ -643,7 +753,12 @@ impl Renderer<'_, '_> {
         for (i, child) in MathMlChildren::new(atom, range.start, self.cursors).take(range.len()) {
             path.push(i);
             let mut parts = None;
-            let html = self.render_factor(child, path, depth + 1, &mut parts, state);
+            let parent = if matches!(atom, AtomView::Add(_)) {
+                Parent::Sum
+            } else {
+                Parent::native(state)
+            };
+            let html = self.render_factor(child, path, depth + 1, &mut parts, state, parent);
             path.pop();
             if !tail.is_empty() {
                 visible.push_str(if product {
@@ -749,79 +864,9 @@ impl Renderer<'_, '_> {
         head.mathml.to_owned()
     }
 
-    /// Conventional layouts of built-in functions whose arguments become
-    /// scripts or delimiters, such as `ψ⁽ⁿ⁾(z)`, `Jₙ(z)`, `|z|` and `z*`.
-    /// Other argument counts use the ordinary function layout.
-    fn builtin(
-        &mut self,
-        atom: AtomView<'_>,
-        path: &mut Vec<usize>,
-        depth: usize,
-    ) -> Option<String> {
-        let AtomView::Fun(f) = atom else {
-            return None;
-        };
-        let notation = notation::notation(f.get_symbol())?;
-        let mut argument = |this: &mut Self, index: usize| {
-            path.push(index);
-            let html = this.render(f.get(index), path, depth + 1);
-            path.pop();
-            html
-        };
-        let html = match (notation, f.get_nargs()) {
-            (Notation::Abs, 1) => {
-                let body = argument(self, 0);
-                Self::row(format!(
-                    "<mo fence=\"true\">|</mo>{body}<mo fence=\"true\">|</mo>"
-                ))
-            }
-            (Notation::Conjugate, 1) => {
-                let mut body = argument(self, 0);
-                if !Self::script_base(f.get(0)) {
-                    body = Self::fence(body);
-                }
-                format!("<msup>{body}<mo>*</mo></msup>")
-            }
-            (Notation::DerivativeOrder(head), 2) => {
-                let head = if f.get(0).is_zero() {
-                    head.mathml.to_owned()
-                } else {
-                    let order = argument(self, 0);
-                    format!("<msup>{}{}</msup>", head.mathml, Self::fence(order))
-                };
-                let body = argument(self, 1);
-                Self::row(format!("{head}<mo>&#x2061;</mo>{}", Self::fence(body)))
-            }
-            (Notation::Indexed(head), 2) => {
-                let index = argument(self, 0);
-                let body = argument(self, 1);
-                Self::row(format!(
-                    "<msub>{}{index}</msub><mo>&#x2061;</mo>{}",
-                    head.mathml,
-                    Self::fence(body)
-                ))
-            }
-            _ => return None,
-        };
-        self.bytes = self.bytes.saturating_sub(64);
-        Some(html)
-    }
-
-    /// Whether an atom can carry a script without parentheses.
-    fn script_base(atom: AtomView<'_>) -> bool {
-        match atom {
-            AtomView::Var(_) => true,
-            AtomView::Fun(f) => notation::notation(f.get_symbol()) != Some(Notation::Conjugate),
-            AtomView::Num(n) => matches!(
-                n.get_coeff_view(),
-                CoefficientView::Natural(r, 1, 0, 1) if r >= 0
-            ),
-            _ => false,
-        }
-    }
-
     fn render(&mut self, atom: AtomView<'_>, path: &mut Vec<usize>, depth: usize) -> String {
-        self.render_factor(atom, path, depth, &mut None, self.state_at(depth))
+        let state = self.state_at(depth);
+        self.render_factor(atom, path, depth, &mut None, state, Parent::native(state))
     }
 
     fn state_at(&self, depth: usize) -> PrintState {
@@ -839,28 +884,40 @@ impl Renderer<'_, '_> {
     fn semantic(
         &mut self,
         atom: AtomView<'_>,
-        path: &[usize],
+        path: &mut Vec<usize>,
         state: PrintState,
-    ) -> Option<String> {
+        parent: Parent,
+        page: (usize, usize),
+    ) -> Option<Custom> {
         if !matches!(atom, AtomView::Var(_) | AtomView::Fun(_)) {
             return None;
         }
-        let semantic = self.semantic.as_mut()?;
-        match semantic(atom, self.opts, &state) {
-            Ok(Some(fragment)) => self.custom_fragment(atom, path, fragment, true),
-            Ok(None) => None,
+        let result = match self.semantic.as_mut()? {
+            Scoped::Legacy(f) => f(atom, self.opts, &state)
+                .map(|s| s.map(|raw| PrintOutput::Owned(PrintFragment::raw(raw)))),
+            Scoped::Layout(f) => f(atom, self.opts, &state),
+        };
+        // Release the callback borrow before descending. The same scoped
+        // printer can supply aliases or layouts for visible descendants.
+        let output = match result {
+            Ok(Some(PrintOutput::Owned(PrintFragment::Raw(raw)))) => {
+                return self
+                    .custom_fragment(atom, path, raw, true)
+                    .map(Custom::single);
+            }
+            Ok(value) => value?,
             Err(MathMlAborted) => {
                 self.failed = true;
-                Some(String::new())
+                return Some(Custom::single(String::new()));
             }
+        };
+        let fragment = output.applicable(atom)?;
+        if let PrintFragment::Raw(raw) = fragment {
+            return self
+                .custom_fragment(atom, path, raw.clone(), true)
+                .map(Custom::single);
         }
-    }
-
-    fn custom(&mut self, atom: AtomView<'_>, path: &[usize], state: PrintState) -> Option<String> {
-        let symbol = atom.get_symbol()?;
-        let callback = symbol.get_global_data().custom_print.as_ref()?;
-        let fragment = callback(atom, self.opts, &state)?;
-        self.custom_fragment(atom, path, fragment, false)
+        self.structured(fragment, atom, path, parent, page)
     }
 
     fn custom_fragment(
@@ -919,6 +976,7 @@ impl Renderer<'_, '_> {
         depth: usize,
         parts: &mut Option<FractionParts>,
         state: PrintState,
+        parent: Parent,
     ) -> String {
         if self.failed {
             return String::new();
@@ -946,8 +1004,8 @@ impl Renderer<'_, '_> {
             }
             return self.hole(atom, path);
         }
-        if let Some(custom) = self.semantic(atom, path, state) {
-            return custom;
+        if let Some(custom) = self.semantic(atom, path, state, parent, (0, self.nested_limit)) {
+            return custom.body;
         }
         // The native formatter reserves enough room for its largest leaf.
         // Scoped notation already has an exact byte/node check, so a small
@@ -979,8 +1037,8 @@ impl Renderer<'_, '_> {
             return self.hole(atom, path);
         }
         self.nodes -= 1;
-        if let Some(custom) = self.custom(atom, path, state) {
-            return custom;
+        if let Some(custom) = self.custom(atom, path, state, parent, (0, self.nested_limit)) {
+            return custom.body;
         }
         if let Some(builtin) = self.builtin(atom, path, depth) {
             return if depth > 0 {
@@ -1074,11 +1132,12 @@ impl Renderer<'_, '_> {
                         in_exp_base: true,
                         ..self.state_at(depth + 1)
                     },
+                    Parent::Power,
                 );
                 path.pop();
                 if let AtomView::Num(n) = exp {
                     if let CoefficientView::Natural(1, 2, 0, 1) = n.get_coeff_view() {
-                        return format!("<msqrt>{b}</msqrt>");
+                        return Self::sqrt(&b);
                     }
                     if let CoefficientView::Natural(-1, 1, 0, 1) = n.get_coeff_view() {
                         let html = Self::fraction("<mn>1</mn>".to_owned(), b, parts);
@@ -1087,14 +1146,10 @@ impl Renderer<'_, '_> {
                         return html;
                     }
                     if let CoefficientView::Natural(-1, 2, 0, 1) = n.get_coeff_view() {
-                        return Self::fraction(
-                            "<mn>1</mn>".to_owned(),
-                            format!("<msqrt>{b}</msqrt>"),
-                            parts,
-                        );
+                        return Self::fraction("<mn>1</mn>".to_owned(), Self::sqrt(&b), parts);
                     }
                 }
-                if !Self::script_base(base) {
+                if Parent::Script.groups_native(base, PrintMode::MathML) {
                     b = Self::fence(b);
                 }
                 path.push(1);
@@ -1107,6 +1162,7 @@ impl Renderer<'_, '_> {
                         in_exp: true,
                         ..self.state_at(depth + 1)
                     },
+                    Parent::Product,
                 );
                 path.pop();
                 let real_exponent = if let AtomView::Num(n) = exp {
@@ -1128,8 +1184,43 @@ impl Renderer<'_, '_> {
                 }
                 format!("<msup>{b}{e}</msup>")
             }
-            _ => self.sequence(atom, path, depth, 0, self.nested_limit).0,
+            _ => {
+                self.sequence(atom, path, depth, 0, self.nested_limit, parent)
+                    .0
+            }
         }
+    }
+
+    // Leave room for the other operands while rendering a large child.
+    // Return any unused capacity before visiting the next sibling.
+    fn with_sibling_budget<T>(
+        &mut self,
+        siblings: usize,
+        chained: bool,
+        render: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if siblings == 0 {
+            return render(self);
+        }
+        // A left-associated chain should not halve the remaining budget
+        // at every operator. Reserve a bounded preview per pending sibling.
+        let mut bytes = self.bytes.saturating_sub(MAX_LEAF_BYTES) / (siblings + 1);
+        let mut nodes = self.nodes / (siblings + 1);
+        if chained {
+            bytes = bytes.min(1024);
+            nodes = nodes.min(64);
+        }
+        let (bytes, nodes) = (bytes * siblings, nodes * siblings);
+        let exhausted = self.budget_exhausted;
+        self.bytes -= bytes;
+        self.nodes -= nodes;
+        let value = render(self);
+        self.bytes += bytes;
+        self.nodes += nodes;
+        if self.bytes >= MAX_LEAF_BYTES && self.nodes > 0 {
+            self.budget_exhausted = exhausted;
+        }
+        value
     }
 
     fn sequence(
@@ -1139,8 +1230,9 @@ impl Renderer<'_, '_> {
         depth: usize,
         start: usize,
         limit: usize,
+        parent: Parent,
     ) -> (String, usize) {
-        let (body, end) = self.sequence_inner(atom, path, depth, start, limit);
+        let (body, end) = self.sequence_inner(atom, path, depth, start, limit, parent, None);
         (
             if depth > 0 {
                 Self::tagged(body, path)
@@ -1158,29 +1250,51 @@ impl Renderer<'_, '_> {
         depth: usize,
         start: usize,
         limit: usize,
+        parent: Parent,
+        selected: Option<&SelectedArguments>,
     ) -> (String, usize) {
+        let operand = matches!(parent, Parent::Operand(..));
+        let bare_arguments = selected.is_some();
+        let first = selected.map_or(0, |s| s.first);
+        let total = selected.map_or_else(|| atom.mathml_child_count(), |s| s.total);
+        let separator = selected.map_or(&Separator::Standard(ArgumentSeparator::Comma), |s| {
+            &s.separator
+        });
+        let infix = matches!(separator, Separator::Infix(_));
+        // A tail probe must never visit arguments outside a selected slice,
+        // or render a factor without its multiplicative context.
+        let probe_tail = total == atom.mathml_child_count()
+            && matches!(separator, Separator::Standard(ArgumentSeparator::Comma));
         let mut limit = self
             .expansions
             .iter()
             .find(|e| e.path == *path)
-            .map_or(limit, |e| e.count);
+            .map_or(limit, |e| {
+                // The expansion count uses the same coordinates as the marker.
+                let offset = selected.map_or(0, |s| first - s.marker_base);
+                e.count.saturating_sub(offset).max(1)
+            });
         // A compact alternative must retain the ancestors of an expanded part.
         for MathMlExpansion { path: p, .. } in self.expansions {
-            if depth > 0 && p.starts_with(path) && p.len() > path.len() {
+            if depth > 0
+                && p.starts_with(path)
+                && p.len() > path.len()
+                && (first..total).contains(&p[path.len()])
+            {
                 limit = limit.max((p[path.len()] + 1).saturating_sub(start));
             }
         }
         // Responsive abbreviation should not replace a short trailing argument
         // or factor with a wider marker. Explicit root page sizes stay exact.
-        let limit = if depth > 0 && atom.mathml_derivative_head().is_none() {
+        let limit = if probe_tail && depth > 0 && atom.mathml_derivative_head().is_none() {
             self.compact_tail_limit(atom, start, limit.min(500))
         } else {
             limit.min(500)
         };
         if matches!(atom, AtomView::Mul(_)) {
-            return self.product(atom, path, depth, start, limit);
+            return self.product(atom, path, depth, start, limit, parent);
         }
-        if let Some((count, symbol)) = atom.mathml_derivative_head() {
+        if !bare_arguments && let Some((count, symbol)) = atom.mathml_derivative_head() {
             if symbol.get_name().len() > MAX_LEAF_BYTES {
                 return (self.hole(atom, path), count);
             }
@@ -1249,7 +1363,7 @@ impl Renderer<'_, '_> {
         let mut body = String::new();
         let expanded_sum = depth > 0
             && matches!(atom, AtomView::Add(_))
-            && (self.multiline_sums || self.expansions.iter().any(|e| e.path == *path));
+            && (operand || self.multiline_sums || self.expansions.iter().any(|e| e.path == *path));
         let previous_nested_limit = self.nested_limit;
         let previous_depth_limit = self.depth_limit;
         if matches!(atom, AtomView::Add(_)) && (depth == 0 || expanded_sum) {
@@ -1264,17 +1378,33 @@ impl Renderer<'_, '_> {
         let markers_before = self.markers.len();
         let mut arguments = Vec::new();
         let wrap = depth == 0 && matches!(atom, AtomView::Add(_));
+        let ordered = matches!(separator, Separator::Standard(ArgumentSeparator::Product))
+            && total - first > 1;
+        let mut product_rows = Vec::new();
+        let mut row_cost = 0;
         // Reserve the function head before rendering its arguments, so nested
         // long names cannot evade the text budget while unwinding recursion.
-        let head = if let AtomView::Fun(f) = atom {
+        let head = if !bare_arguments && let AtomView::Fun(f) = atom {
             Some(self.head(f.get_symbol()))
         } else {
             None
         };
+        let join = match separator {
+            Separator::Standard(ArgumentSeparator::Comma) => "<mo>,</mo>".to_owned(),
+            Separator::Standard(ArgumentSeparator::Space) => {
+                "<mspace width=\"0.167em\"/>".to_owned()
+            }
+            Separator::Standard(ArgumentSeparator::Product) => {
+                self.product_separator(false).into_owned()
+            }
+            Separator::Infix(op) => Self::token("mo", &op.symbol),
+        };
+        let mut previous_numeric = false;
         let mut end = start;
-        let total = atom.mathml_child_count();
         let mut tail = vec![].into_iter();
-        for (i, child) in MathMlChildren::new(atom, start, self.cursors).take(limit + 4) {
+        for (i, child) in MathMlChildren::new(atom, start, self.cursors)
+            .take((total - start).min(limit + if probe_tail { 4 } else { 0 }))
+        {
             if self.failed {
                 break;
             }
@@ -1299,8 +1429,39 @@ impl Renderer<'_, '_> {
                 break;
             }
             let checkpoint = self.checkpoint();
+            // Reserve the escaped operator before visiting the child. It
+            // will precede either the next operand or an omission marker.
+            if infix && i + 1 < total {
+                if i > start && self.bytes < MAX_LEAF_BYTES + join.len() {
+                    self.budget_exhausted = true;
+                    break;
+                }
+                self.bytes = self.bytes.saturating_sub(join.len());
+            }
             path.push(i);
-            let mut fragment = preview.unwrap_or_else(|| self.render(child, path, depth + 1));
+            let mut fragment = preview.unwrap_or_else(|| {
+                let parent = if let Separator::Infix(op) = separator {
+                    op.operand(i, total)
+                } else if matches!(atom, AtomView::Add(_)) {
+                    Parent::Sum
+                } else if bare_arguments {
+                    parent
+                } else {
+                    Parent::Free
+                };
+                let mut state = self.state_at(depth + 1);
+                state.in_product = ordered;
+                // Reserve one share for the remaining suffix, never one per operand.
+                let more = (ordered || infix) && i + 1 < total.min(start + limit);
+                let html = self.with_sibling_budget(usize::from(more), false, |renderer| {
+                    renderer.render_factor(child, path, depth + 1, &mut None, state, parent)
+                });
+                if bare_arguments && parent.groups_native(child, PrintMode::MathML) {
+                    Self::fence(html)
+                } else {
+                    html
+                }
+            });
             // Root pages keep their first bounded preview so opening an
             // oversized item always makes progress. A nested sum with no
             // complete first term should instead omit that whole sum, rather
@@ -1319,40 +1480,77 @@ impl Renderer<'_, '_> {
             }
             path.pop();
             let term_start = body.len();
-            let separator = match atom {
-                AtomView::Add(_) if wrap || expanded_sum => "<mo form=\"infix\">+</mo>".to_owned(),
-                AtomView::Add(_) => "<mo>+</mo>".to_owned(),
-                _ => "<mo>,</mo>".to_owned(),
+            let numeric = matches!(child, AtomView::Num(_));
+            let between = match atom {
+                AtomView::Add(_) if wrap || expanded_sum => "<mo form=\"infix\">+</mo>",
+                AtomView::Add(_) => "<mo>+</mo>",
+                _ if ordered
+                    && numeric
+                    && previous_numeric
+                    && self.opts.multiplication_operator == '·' =>
+                {
+                    "<mo>·</mo>"
+                }
+                _ => &join,
             };
-            if wrap {
+            previous_numeric = numeric;
+            if ordered {
+                // Preserve the selected order, even for reciprocals. Only
+                // the row packing and continuation notation are shared
+                // with the native (commutative) product.
+                let cost = visible_cost(&fragment, PRODUCT_ROW_COST) + usize::from(i > start);
+                if !body.is_empty() && row_cost + cost > PRODUCT_ROW_COST {
+                    product_rows.push(std::mem::take(&mut body));
+                    row_cost = 0;
+                }
+                row_cost += cost;
+                body.push_str(r#"<mrow data-symbolica-factor="">"#);
+                if i == start && start > first {
+                    body.push_str(r#"<mtext>⋯</mtext><mspace width="0.5em"/>"#);
+                }
+            } else if wrap {
                 body.push_str("<mrow data-symbolica-term=\"\" style=\"flex:0 0 auto\">");
             }
             if i > start {
                 if matches!(atom, AtomView::Add(_))
-                    && let Some(offset) = Self::leading_minus(child, &fragment)
+                    && let Some(offset) = Self::sign_position(child, &fragment)
                 {
-                    let sign = if wrap || expanded_sum {
+                    let minus = "<mo>−</mo>";
+                    let negative = fragment[offset..].starts_with(minus);
+                    let sign = if !negative {
+                        between
+                    } else if wrap || expanded_sum {
                         "<mo form=\"infix\">−</mo>"
                     } else {
-                        "<mo>−</mo>"
+                        minus
                     };
+                    let end = offset + if negative { minus.len() } else { 0 };
                     if fragment[..offset].contains("<mtable data-symbolica-product=") {
-                        // Keep an expanded negative term's sign beside its
-                        // first factor instead of centering it beside the table.
-                        fragment.replace_range(offset..offset + "<mo>−</mo>".len(), sign);
+                        // Keep either sign beside the first factor even if the
+                        // product later wraps onto several lines.
+                        fragment.replace_range(offset..end, sign);
                     } else {
                         body.push_str(sign);
-                        fragment.replace_range(offset..offset + "<mo>−</mo>".len(), "");
+                        if negative {
+                            fragment.replace_range(offset..end, "");
+                        }
                     }
                 } else if !body.ends_with("<mo>−</mo>") {
-                    body.push_str(&separator);
+                    body.push_str(between);
                 }
             }
-            body.push_str(&fragment);
-            if head.is_some() {
+            if infix && i == start && start > first {
+                // Keep the prefix and first visible operand together when wrapping.
+                body.push_str("<mrow><mtext>⋯</mtext><mspace width=\"0.5em\"/>");
+                body.push_str(&fragment);
+                body.push_str("</mrow>");
+            } else {
+                body.push_str(&fragment);
+            }
+            if !ordered && !infix && (bare_arguments || head.is_some()) {
                 arguments.push(fragment);
             }
-            if wrap {
+            if wrap || ordered {
                 body.push_str("</mrow>");
             }
             if expanded_sum {
@@ -1360,9 +1558,9 @@ impl Renderer<'_, '_> {
             }
             end = i + 1;
         }
-        if start > 0 {
+        if !ordered && !infix && start > first {
             body.insert_str(0, "<mtext>⋯</mtext><mspace width=\"0.5em\"/>");
-            if head.is_some() {
+            if bare_arguments || head.is_some() {
                 arguments.insert(0, "<mtext>⋯</mtext>".to_owned());
             }
         }
@@ -1370,15 +1568,20 @@ impl Renderer<'_, '_> {
         if end < total {
             // Root omissions also open a popup, so ordinary output needs no
             // global pager. The inspection view still offers Previous/Next.
-            if !matches!(atom, AtomView::Add(_)) {
-                body.push_str("<mo>,</mo>");
+            if ordered {
+                body.push_str(r#"<mrow data-symbolica-factor="">"#);
             }
-            let omission = self.hole_at(atom, path, end);
+            if !matches!(atom, AtomView::Add(_)) {
+                body.push_str(&join);
+            }
+            let omission = self.hole_at(atom, path, end - selected.map_or(0, |s| s.marker_base));
             body.push_str(&omission);
             if expanded_sum {
                 expanded_terms.push(omission.clone());
             }
-            if head.is_some() {
+            if ordered {
+                body.push_str("</mrow>");
+            } else if !infix && (bare_arguments || head.is_some()) {
                 arguments.push(omission);
             }
         }
@@ -1387,6 +1590,11 @@ impl Renderer<'_, '_> {
         let columns = previous_nested_limit.clamp(2, if self.multiline_sums { 6 } else { 8 });
         self.nested_limit = previous_nested_limit;
         self.depth_limit = previous_depth_limit;
+        // The template supplies the infix row. Keep the alternating
+        // operands and operators as its direct children for measured wrapping.
+        if infix {
+            return (body, end);
+        }
         // A few wide terms can overflow just as easily as a long sum. Keep
         // their boundaries available to the browser even when the static
         // fallback fits them on one row. Zero cell padding preserves inline
@@ -1408,19 +1616,24 @@ impl Renderer<'_, '_> {
             }
             body.push_str("</mtable>");
         }
-        if let Some(head) = head {
+        if ordered {
+            product_rows.push(body);
+            body = Self::product_table(product_rows);
+        } else if bare_arguments || head.is_some() {
             // Keep sibling arguments visible when one contains an omission.
             // Native MathML table rows preserve math layout inside each argument.
             if arguments.len() > 1 && (nested_markers || (end < total && arguments.len() > 3)) {
                 let last = arguments.len() - 1;
                 body = "<mtable columnalign=\"left\" rowspacing=\"0.45em\">".to_owned();
                 for (index, argument) in arguments.into_iter().enumerate() {
-                    let comma = if index < last { "<mo>,</mo>" } else { "" };
+                    let comma = if index < last { &join } else { "" };
                     body.push_str(&format!("<mtr><mtd>{argument}{comma}</mtd></mtr>"));
                 }
                 body.push_str("</mtable>");
             }
-            body = format!("{}<mo>&#x2061;</mo>{}", head, Self::fence(body));
+            if let Some(head) = head {
+                body = format!("{}<mo>&#x2061;</mo>{}", head, Self::fence(body));
+            }
         }
         let body = if wrap {
             format!(
@@ -1432,6 +1645,34 @@ impl Renderer<'_, '_> {
         (body, end)
     }
 
+    fn product_table(rows: Vec<String>) -> String {
+        let rows = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, r)| {
+                // Table cells have browser-default padding on every
+                // edge. Products need no outer space: add only the
+                // intended gap above continuation rows.
+                let padding = if index == 0 { "0" } else { "0.5em 0 0" };
+                format!(
+                    "<mtr><mtd style=\"padding:{padding}\">{}</mtd></mtr>",
+                    Self::row(r)
+                )
+            })
+            .collect::<String>();
+        format!(
+            "<mtable data-symbolica-product=\"\" data-symbolica-row-gap=\"0.5em\" columnalign=\"left\" rowspacing=\"0\">{rows}</mtable>"
+        )
+    }
+
+    fn product_separator(&self, numeric_pair: bool) -> std::borrow::Cow<'static, str> {
+        if self.opts.multiplication_operator == '·' && !numeric_pair {
+            "<mo>&#x2062;</mo><mspace width=\"0.167em\"/>".into()
+        } else {
+            Self::token("mo", &self.opts.multiplication_operator.to_string()).into()
+        }
+    }
+
     fn product(
         &mut self,
         atom: AtomView<'_>,
@@ -1439,12 +1680,13 @@ impl Renderer<'_, '_> {
         depth: usize,
         start: usize,
         limit: usize,
+        parent: Parent,
     ) -> (String, usize) {
         // Every root product needs factor boundaries: even two factors may be
         // wider than the available notebook cell. The browser repacks these
         // rows with the loaded font, while static output keeps a bounded fallback.
         let expanded = self.expansions.iter().any(|e| e.path == *path);
-        let multiline = depth == 0 || expanded;
+        let multiline = depth == 0 || expanded || matches!(parent, Parent::Operand(..));
         let previous_nested_limit = self.nested_limit;
         if expanded {
             // Reveal factors before spending the entire page budget inside the
@@ -1519,7 +1761,7 @@ impl Renderer<'_, '_> {
                 parts = preview_parts;
                 html
             } else {
-                self.render_factor(child, path, depth + 1, &mut parts, state)
+                self.render_factor(child, path, depth + 1, &mut parts, state, Parent::Product)
             };
             self.nodes += reserve.0;
             self.bytes += reserve.1;
@@ -1575,6 +1817,19 @@ impl Renderer<'_, '_> {
         self.nested_limit = previous_nested_limit;
         let mut omission = (end < atom.mathml_child_count()).then(|| self.hole_at(atom, path, end));
         let fraction = !denominator.is_empty();
+        // A root sum normally wraps between complete terms. A single
+        // long product can still be wider than the entire preview pane.
+        // Keep compact terms inline and expose the factors of wide ones.
+        let multiline = multiline
+            || (depth == 1
+                && matches!(parent, Parent::Sum)
+                && numerator.len().max(denominator.len()) > 1
+                && numerator
+                    .iter()
+                    .chain(&denominator)
+                    .map(|factor| visible_cost(&factor.html, PRODUCT_ROW_COST / 2))
+                    .sum::<usize>()
+                    >= PRODUCT_ROW_COST / 2);
         let sign_in_factor = negative && multiline && !fraction;
         let join = |factors: Vec<ProductFactor>, tail: Option<String>, leading_sign: bool| {
             let mut result = String::new();
@@ -1615,14 +1870,7 @@ impl Renderer<'_, '_> {
                 }
                 let numeric = leading.starts_with("<mn>");
                 if i > 0 && !result.ends_with("<mo>−</mo>") {
-                    if self.opts.multiplication_operator == '·' && !(previous_numeric && numeric) {
-                        result.push_str("<mo>&#x2062;</mo><mspace width=\"0.167em\"/>");
-                    } else {
-                        result.push_str(&Self::token(
-                            "mo",
-                            &self.opts.multiplication_operator.to_string(),
-                        ));
-                    }
+                    result.push_str(&self.product_separator(previous_numeric && numeric));
                 }
                 if leading_sign && i == 0 {
                     result.push_str("<mo>−</mo>");
@@ -1658,23 +1906,7 @@ impl Renderer<'_, '_> {
                         .unwrap_or(&tail);
                     rows.push(format!("<mrow data-symbolica-factor=\"\">{tail}</mrow>"));
                 }
-                let rows = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, r)| {
-                        // Table cells have browser-default padding on every
-                        // edge. Products need no outer space: add only the
-                        // intended gap above continuation rows.
-                        let padding = if index == 0 { "0" } else { "0.5em 0 0" };
-                        format!(
-                            "<mtr><mtd style=\"padding:{padding}\">{}</mtd></mtr>",
-                            Self::row(r)
-                        )
-                    })
-                    .collect::<String>();
-                format!(
-                    "<mtable data-symbolica-product=\"\" data-symbolica-row-gap=\"0.5em\" columnalign=\"left\" rowspacing=\"0\">{rows}</mtable>"
-                )
+                Self::product_table(rows)
             } else {
                 Self::row(result)
             }
@@ -1825,7 +2057,42 @@ impl<'a> AtomView<'a> {
             page,
             PrintState::new(),
             Some(cursors),
-            semantic,
+            semantic.map(Scoped::Legacy),
+        )
+    }
+
+    /// Render a page with a local structured printer. The callback may return a
+    /// [`PrintFragment`], a static reference, an Arc, or a [`PrintOutput`].
+    /// Use [`PrintFragment::raw`] for trusted MathML. Returning `None` or a
+    /// mismatched layout delegates to the symbol's normal notation.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use symbolica::printer::mathml::{MathMlCursorCache, MathMlPageOptions};
+    /// let expr = parse!("chain(i,j,a,b,c)");
+    /// let head = expr.get_symbol();
+    /// let cache = MathMlCursorCache::new(expr.as_view());
+    /// let page = expr.as_view().render_mathml_page_with_printer(
+    ///     &PrintOptions::mathml(), &MathMlPageOptions::new().limit(2), &cache,
+    ///     &mut |atom, _, _| Ok((atom.get_symbol() == head).then(|| PrintFragment::factors(2..))),
+    /// ).unwrap();
+    /// assert_eq!((page.end, page.total), (2, 3));
+    /// ```
+    pub fn render_mathml_page_with_printer<R: Into<PrintOutput>>(
+        self,
+        options: &PrintOptions,
+        page: &MathMlPageOptions<'_>,
+        cursors: &MathMlCursorCache<'_>,
+        printer: &mut SemanticPrinter<'_, R>,
+    ) -> Result<MathMlPage, MathMlAborted> {
+        self.render_mathml_page_with_state(
+            options,
+            page,
+            PrintState::new(),
+            Some(cursors),
+            Some(Scoped::Layout(&mut |a, o, s| {
+                Ok(printer(a, o, s)?.map(Into::into))
+            })),
         )
     }
 
@@ -1835,7 +2102,7 @@ impl<'a> AtomView<'a> {
         page: &MathMlPageOptions<'_>,
         state: PrintState,
         cursors: Option<&MathMlCursorCache<'_>>,
-        semantic: Option<&'r mut SemanticPrinter<'r>>,
+        semantic: Option<Scoped<'r>>,
     ) -> Result<MathMlPage, MathMlAborted> {
         let &MathMlPageOptions {
             start,
@@ -1844,7 +2111,6 @@ impl<'a> AtomView<'a> {
             expansions,
         } = page;
         let atom = self;
-        let (nested_limit, depth_limit) = (layout.nested_limit(), layout.depth_limit());
         let opts = PrintOptions {
             mode: PrintMode::MathML,
             color_mode: ColorMode::Never,
@@ -1854,58 +2120,46 @@ impl<'a> AtomView<'a> {
             max_terms: None,
             ..options.clone()
         };
-        // Explicit paging/expansion requests may reveal more detail than the
-        // compact initial preview. Scale both budgets together, retaining a
-        // fixed ceiling even for many independently expanded subexpressions.
-        let requested = expansions
-            .iter()
-            .fold(limit, |total, e| total.saturating_add(e.count));
-        // Scripted tensors and fractions can exceed 16 KiB of markup while
-        // occupying only a few lines. Give the initial preview 64 KiB as well
-        // as the corresponding node allowance; keep the 256 KiB ceiling.
-        let budget_pages = requested
-            .div_ceil(DEFAULT_PAGE_SIZE)
-            .clamp(MIN_BUDGET_PAGES, 16);
-        let mut renderer = Renderer {
-            opts: &opts,
-            state,
-            cursors,
-            nodes: MAX_NODES * budget_pages,
-            bytes: MAX_TEXT_BYTES * budget_pages,
-            budget_exhausted: false,
-            budget_holes: 0,
-            nested_limit,
-            depth_limit: depth_limit.min(MAX_DEPTH),
-            expansions,
-            multiline_sums: false,
-            markers: vec![],
-            semantic,
-            probing_compact_tail: false,
-            compact_probe_remaining: MAX_NODES,
-            failed: false,
-        };
+        let mut renderer =
+            Renderer::new(&opts, state, layout, limit, expansions, cursors, semantic);
         let sequence = matches!(atom, AtomView::Add(_) | AtomView::Mul(_) | AtomView::Fun(_));
         let custom = if matches!(atom, AtomView::Fun(_)) {
             if renderer.semantic.is_some() && renderer.hard_limit(atom, 0) {
-                Some(renderer.hole(atom, &[]))
+                Some(Custom::single(renderer.hole(atom, &[])))
             } else {
                 renderer
-                    .semantic(atom, &[], state)
-                    .or_else(|| renderer.custom(atom, &[], state))
-                    .or_else(|| renderer.builtin(atom, &mut vec![], 0))
+                    .semantic(
+                        atom,
+                        &mut vec![],
+                        state,
+                        Parent::native(state),
+                        (start, limit),
+                    )
+                    .or_else(|| {
+                        renderer.custom(
+                            atom,
+                            &mut vec![],
+                            state,
+                            Parent::native(state),
+                            (start, limit),
+                        )
+                    })
+                    .or_else(|| renderer.builtin(atom, &mut vec![], 0).map(Custom::single))
             }
         } else {
             None
         };
-        let total = if custom.is_none() && sequence {
+        let total = if let Some((_, total)) = custom.as_ref().and_then(|c| c.page) {
+            total
+        } else if custom.is_none() && sequence {
             atom.mathml_item_count().max(1)
         } else {
             1
         };
-        let has_custom = custom.is_some();
+        let has_custom = custom.as_ref().is_some_and(|c| c.page.is_none());
         let start = start.min(total - 1);
         let (body, end) = if let Some(fragment) = custom {
-            (fragment, 1)
+            (fragment.body, fragment.page.map_or(1, |(end, _)| end))
         } else if sequence
             && atom.mathml_child_count() > 0
             && !atom
@@ -1919,16 +2173,18 @@ impl<'a> AtomView<'a> {
                 && limit == DEFAULT_PAGE_SIZE
                 && expansions.is_empty()
             {
-                limit.min(nested_limit.max(4))
+                limit.min(renderer.nested_limit.max(4))
             } else {
                 limit
             };
-            renderer.sequence(atom, &mut vec![], 0, start, limit.max(1))
+            renderer.sequence(atom, &mut vec![], 0, start, limit.max(1), Parent::Free)
         } else if matches!(atom, AtomView::Fun(_)) && !renderer.hard_limit(atom, 0) {
             // A zero-argument function has already tried custom dispatch above.
             // Do not call a stateful scoped renderer twice for the same atom.
             (
-                renderer.sequence(atom, &mut vec![], 0, 0, limit.max(1)).0,
+                renderer
+                    .sequence(atom, &mut vec![], 0, 0, limit.max(1), Parent::Free)
+                    .0,
                 1,
             )
         } else {
@@ -2215,7 +2471,7 @@ mod tests {
             expansions: &[],
             multiline_sums: false,
             markers: vec![],
-            semantic: Some(&mut semantic),
+            semantic: Some(Scoped::Legacy(&mut semantic)),
             probing_compact_tail: false,
             compact_probe_remaining: 2,
             failed: false,
@@ -2262,7 +2518,7 @@ mod tests {
             expansions: &[],
             multiline_sums: false,
             markers: vec![],
-            semantic: Some(&mut semantic),
+            semantic: Some(Scoped::Legacy(&mut semantic)),
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
@@ -2330,7 +2586,7 @@ mod tests {
                 expansions: &[],
                 multiline_sums: false,
                 markers: vec![],
-                semantic: Some(&mut semantic),
+                semantic: Some(Scoped::Legacy(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
@@ -2390,12 +2646,13 @@ mod tests {
                 expansions: &[],
                 multiline_sums: false,
                 markers: vec![],
-                semantic: Some(&mut semantic),
+                semantic: Some(Scoped::Legacy(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
             };
-            let (html, end) = renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25);
+            let (html, end) =
+                renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25, Parent::Free);
             assert_eq!(end, 1, "{html}");
             assert_eq!(html.matches(fragment).count(), 1, "{html}");
             assert!(!html.contains("&#x2061;"), "{html}");
@@ -2438,12 +2695,13 @@ mod tests {
                 expansions: &[],
                 multiline_sums: true,
                 markers: vec![],
-                semantic: Some(&mut semantic),
+                semantic: Some(Scoped::Legacy(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
             };
-            let (html, end) = renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25);
+            let (html, end) =
+                renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25, Parent::Free);
             assert_eq!(end, 0, "{html}");
             assert!(!html.contains("&#x2061;"), "{html}");
             assert_eq!(renderer.markers.len(), 1);
@@ -2490,12 +2748,13 @@ mod tests {
                     expansions: &[],
                     multiline_sums: false,
                     markers: vec![],
-                    semantic: Some(&mut semantic),
+                    semantic: Some(Scoped::Legacy(&mut semantic)),
                     probing_compact_tail: false,
                     compact_probe_remaining: MAX_NODES,
                     failed: false,
                 };
-                let (html, end) = renderer.product(expression.as_view(), &mut vec![], 0, 0, 25);
+                let (html, end) =
+                    renderer.product(expression.as_view(), &mut vec![], 0, 0, 25, Parent::Free);
                 assert_eq!(end, 1, "{html}");
                 assert_eq!(html.matches(fragment).count(), 1, "{html}");
                 assert!(!html.contains("&#x2061;"), "{html}");

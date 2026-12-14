@@ -3666,9 +3666,9 @@ impl PythonExpression {
     ///     receives the normalized function and returns its replacement. The symbol name
     ///     cannot be used in a transformer, as this would define the symbol recursively;
     ///     use a wildcard with the same attributes instead.
-    /// print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-    ///     A function that is called when printing the variable/function, which is provided as its first argument.
-    ///     This function should return a string, or `None` if the default print function should be used.
+    /// print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+    ///     Pass a static `Print` template or a function receiving the variable or call as its first argument.
+    ///     Return a string, a `Print` template with pageable children, or `None` for default printing.
     ///     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
     ///     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     ///     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
@@ -4704,7 +4704,7 @@ impl PythonExpression {
         py: Python<'_>,
         page_size: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        display::viewer(py, slf, display::default_options(), page_size, None)
+        display::viewer(py, slf, display::default_options(), page_size, None, None)
     }
 
     /// Return native MathML or a live pager in marimo notebooks.
@@ -4935,6 +4935,8 @@ impl PythonExpression {
     /// print modes retain their original text notation; `mode=PrintMode.MathML`
     /// explicitly selects MathML. Text-layout options
     /// apply to the text view; MathML uses native fractions, powers and fences.
+    /// The optional `print` callback is local to this MathML display. Return a
+    /// Print layout, trusted MathML text, or None to delegate to the symbol.
     /// Custom printers receive `PrintMode.MathML` and return MathML fragments,
     /// or `None` for the default rendering. Their output must fit the rendering
     /// budget; callback implementations are responsible for bounding their work.
@@ -4962,7 +4964,7 @@ impl PythonExpression {
             show_namespaces = false,
             hide_namespace = None,
             include_attributes = false,
-            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None)
+            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None, print = None)
         )]
     #[pyo3(
         text_signature = "($self, max_terms=100, mode=..., max_line_length=80, \
@@ -4974,7 +4976,7 @@ impl PythonExpression {
         multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
         show_namespaces=False, hide_namespace=None, include_attributes=False, \
-        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None)"
+        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None)"
     )]
     pub fn formatted(
         slf: Py<Self>,
@@ -5004,7 +5006,12 @@ impl PythonExpression {
         mathml: bool,
         page_size: Option<usize>,
         font_size: Option<f64>,
+        #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
+        print: Option<Py<PyAny>>,
     ) -> PyResult<PythonFormattedOutput> {
+        if print.as_ref().is_some_and(|f| !f.bind(py).is_callable()) {
+            return Err(exceptions::PyTypeError::new_err("print must be callable"));
+        }
         if matches!(mode, PythonPrintMode::MathML)
             || (mathml && matches!(mode, PythonPrintMode::Symbolica))
         {
@@ -5043,7 +5050,13 @@ impl PythonExpression {
                 },
                 page_size,
                 font_size,
+                print,
             );
+        }
+        if print.is_some() {
+            return Err(exceptions::PyValueError::new_err(
+                "scoped printing requires a MathML display",
+            ));
         }
 
         let expression = slf.get();
@@ -5425,6 +5438,24 @@ impl PythonExpression {
                 self.expr
             ))),
         }
+    }
+
+    /// Register a process-local template for the symbol of this variable or
+    /// function. Already parsed expressions use it too. Repeating an identical
+    /// registration is allowed. Conflicting registrations raise ValueError.
+    ///
+    /// >>> expr = E("coef(x)")
+    /// >>> S("coef").register_display(Print.fenced("[", Print.arg(0), "]"))
+    /// >>> expr.format()
+    /// '[x]'
+    pub fn register_display(&self, display: PythonPrint) -> PyResult<()> {
+        let symbol = self
+            .expr
+            .get_symbol()
+            .ok_or_else(|| exceptions::PyTypeError::new_err("expected a variable or function"))?;
+        symbol
+            .register_display(display.into_fragment())
+            .map_err(exceptions::PyValueError::new_err)
     }
 
     /// Get the data of a variable or function if the current atom
@@ -9749,7 +9780,7 @@ PyMethodsInfo {
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
                     default: ParameterDefault::Expr(NONE_ARG),
-                    type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
+                    type_info: || TypeInfo::unqualified("typing.Optional[Print | typing.Callable[..., typing.Optional[str | Print]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",
@@ -9882,9 +9913,9 @@ normalization : Transformer | Callable[[Expression], Expression] | None
     receives the normalized function and returns its replacement. The symbol name
     cannot be used in a transformer, as this would define the symbol recursively;
     use a wildcard with the same attributes instead.
-print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-    A function that is called when printing the variable/function, which is provided as its first argument.
-    This function should return a string, or `None` if the default print function should be used.
+print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+    Pass a static `Print` template or a function receiving the variable or call as its first argument.
+    Return a string, a `Print` template with pageable children, or `None` for default printing.
     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
@@ -10018,7 +10049,7 @@ data: str | int | Expression | bytes | list | dict | None = None
                     name: "print",
                     kind: ParameterKind::KeywordOnly,
                     default: ParameterDefault::Expr(NONE_ARG),
-                    type_info: || TypeInfo::unqualified("typing.Optional[typing.Callable[..., typing.Optional[str]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
+                    type_info: || TypeInfo::unqualified("typing.Optional[Print | typing.Callable[..., typing.Optional[str | Print]] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str]]"),
                 },
                 ParameterInfo {
                     name: "derivative",

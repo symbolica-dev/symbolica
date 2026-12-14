@@ -223,6 +223,26 @@ class MathMLDisplayTests(unittest.TestCase):
             finally:
                 viewer.close()
 
+    def test_sum_signs_stay_with_the_first_factor_of_wide_terms(self):
+        products = ["*".join(f"factor{i}{j}" for j in range(6)) for i in range(3)]
+        expr = E(f"{products[0]} - {products[1]} + {products[2]}")
+        viewer = expr.formatted().mathml_viewer()
+        try:
+            math = ElementTree.fromstring(viewer.page()["html"])
+            terms = math.findall(".//*[@data-symbolica-term]")
+            self.assertEqual(len(terms), 3)
+            for index, term in enumerate(terms):
+                factors = term.findall(".//*[@data-symbolica-factor]")
+                self.assertEqual(len(factors), 6)
+                first = "".join(factors[0].itertext())
+                self.assertTrue("".join(term.itertext()).startswith(first))
+                if "factor1" in first:
+                    self.assertTrue(first.startswith("−"))
+                elif index:
+                    self.assertTrue(first.startswith("+"))
+        finally:
+            viewer.close()
+
     def test_two_large_factors_retain_all_terms_and_reflow_boundaries(self):
         left = E("+".join(f"product_left_{i}" for i in range(12)))
         right = E("+".join(f"product_right_{i}" for i in range(12)))

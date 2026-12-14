@@ -1471,7 +1471,7 @@ def S(
     tags: Sequence[str] | None = None,
     aliases: Sequence[str] | None = None,
     normalization: Transformer | Callable[[Expression], Expression] | None = None,
-    print: Callable[..., str | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
+    print: Print | Callable[..., str | Print | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
     derivative: Callable[[Expression, int], Expression] | None = None,
     series: Callable[[Sequence[Series]], tuple[Expression, Expression] | None]
     | None = None,
@@ -1589,12 +1589,12 @@ def S(
         A transformer that is called after every normalization. Note that the symbol
         name cannot be used in the transformer as this will lead to a definition of the
         symbol. Use a wildcard with the same attributes instead.
-    print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-        A function that is called when printing the variable/function, which is provided as its first argument.
-        This function should return a string, or `None` if the default print function should be used.
+    print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+        Pass a static `Print` template or a function receiving the variable or call as its first argument.
+        Return a string, a `Print` template with pageable children, or `None` for default printing.
         The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
         Alternatively, provide a dictionary mapping mode names (case-insensitive strings
-        or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
+        or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
         Values replace the entire variable or function call verbatim. Missing modes use default printing.
         The dictionary is copied when the symbol is defined; duplicate modes are rejected.
     derivative: Callable[[Expression, int], Expression] | None:
@@ -1644,7 +1644,7 @@ def S(
     tags: Sequence[str] | None = None,
     aliases: Sequence[str] | None = None,
     normalization: Transformer | Callable[[Expression], Expression] | None = None,
-    print: Callable[..., str | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
+    print: Print | Callable[..., str | Print | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
     derivative: Callable[[Expression, int], Expression] | None = None,
     series: Callable[[Sequence[Series]], tuple[Expression, Expression] | None]
     | None = None,
@@ -2193,6 +2193,136 @@ class SolutionSet:
             Whether this object is already being displayed.
         """
 
+class Precedence(Enum):
+    """Binding strength from weakest to strongest."""
+
+    Lowest = ...
+    Relation = ...
+    Sum = ...
+    Product = ...
+    Power = ...
+    Atom = ...
+
+class Associativity(Enum):
+    """Sides on which equal-precedence operands may omit parentheses."""
+
+    NonAssociative = ...
+    Left = ...
+    Right = ...
+    Both = ...
+
+_MathStyle = Literal["upright", "italic", "bold", "calligraphic", "blackboard", "fraktur"]
+_Accent = Literal["hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cancel", "overline", "underline"]
+
+class Print:
+    """An immutable display template with zero-based argument references.
+
+    Strings inside a composition are escaped literal text. A callback can reuse
+    a Print object without copying its layout. Cache the layout by index
+    positions, for example, and let each call supply its children.
+
+    >>> p = S("momentum", print=Print.text("p", style="bold").subscript(Print.index(0)))
+    >>> dot = S("scalar_product", print=Print.infix("·"))
+    >>> dot(p(0), p(1)).format()
+    '𝐩_(i)·𝐩_(j)'
+    """
+
+    @staticmethod
+    def text(
+        text: str,
+        style: _MathStyle | Sequence[_MathStyle] | None = None,
+    ) -> Print:
+        """Combine styles with a tuple, e.g. Print.text("p", style=("bold", "italic")).
+
+        Choose at most one shape and one family. Special families take priority
+        over shape. Bold is available for ordinary, calligraphic and fraktur letters.
+        """
+    def accent(self, kind: _Accent) -> Print:
+        """Decorate this fragment, including any scripts already attached."""
+    def hat(self) -> Print: ...
+    def tilde(self) -> Print: ...
+    def bar(self) -> Print: ...
+    def vec(self) -> Print: ...
+    def dot(self) -> Print: ...
+    def ddot(self) -> Print: ...
+    def slashed(self) -> Print: ...
+    def cancel(self) -> Print: ...
+    def overline(self) -> Print: ...
+    def underline(self) -> Print: ...
+    @staticmethod
+    def raw(source: str) -> Print: ...
+    @staticmethod
+    def arg(index: int) -> Print: ...
+    @staticmethod
+    def at(index: int, layout: Print) -> Print:
+        """Render a child using a layout relative to its own arguments.
+
+        Print.at(0, Print.arg(1)) shows the second argument of the first
+        child. Unselected metadata is omitted. A missing argument makes
+        the entire outer template fall back to native notation.
+        """
+    @staticmethod
+    def index(argument: int) -> Print:
+        """Name integer arguments from 0 to 2**63 - 1 as i, j, …, h, ii, ij, and so on.
+
+        Other arguments keep their notation and paging.
+        Use Print.arg(argument) to keep numeric subscripts.
+        """
+    @staticmethod
+    def infix(
+        operator: str, left: Print | str | None = None, right: Print | str | None = None, *,
+        precedence: Precedence | None = None,
+        associativity: Associativity | None = None,
+    ) -> Print:
+        """Join all arguments of a call with at least two arguments.
+        Supplying either operand selects a binary layout with defaults arg(0) and arg(1).
+        Relations, sums and powers are recognized. Other operators use product precedence.
+        Equal-precedence operands are grouped unless associativity permits otherwise.
+        """
+    def with_precedence(self, precedence: Precedence) -> Print:
+        """Set binding strength, including operand grouping for an infix operator."""
+    @staticmethod
+    def fraction(numerator: Print | str | None = None, denominator: Print | str | None = None) -> Print:
+        """A fraction with independently pageable children, defaulting to arguments 0 and 1."""
+    @staticmethod
+    def root(radicand: Print | str | None = None, degree: Print | str | None = None) -> Print:
+        """A square root of argument 0 by default, or an indexed root with a degree."""
+    @staticmethod
+    def arguments() -> Print: ...
+    @staticmethod
+    def args(
+        start: int = 0, stop: int | None = None, *,
+        separator: Literal["comma", "space", "product"] = "comma",
+    ) -> Print:
+        """Show a pageable slice, excluding stop. Fixed slots outside the slice
+        may be used elsewhere in the same layout. The renderer chooses spacing.
+        """
+    @staticmethod
+    def factors(start: int = 0, stop: int | None = None) -> Print:
+        """Display a slice as an ordered product, grouping sums as factors."""
+    @staticmethod
+    def sequence(parts: Sequence[Print | str]) -> Print: ...
+    @staticmethod
+    def fenced(open: str, body: Print | str, close: str) -> Print: ...
+    @staticmethod
+    def tensor(base: Print | str, positions: str, *, indices: Sequence[Print | str] | None = None) -> Print:
+        """Attach ordered indices. Each ^ raises one argument and each _ lowers one.
+
+        Print.tensor("R", "^___") places argument 0 above and arguments 1, 2, 3 below.
+        Supply indices to reorder arguments or insert literal labels.
+        """
+    def scripts(self, lower: Print | str, upper: Print | str) -> Print:
+        """Align a lower and upper label in a single column."""
+    def multiscripts(
+        self,
+        *,
+        left: Sequence[tuple[Print | str | None, Print | str | None]] | None = None,
+        right: Sequence[tuple[Print | str | None, Print | str | None]] | None = None,
+    ) -> Print:
+        """Attach (lower, upper) pairs in left-to-right order. Use None for a missing script."""
+    def subscript(self, script: Print | str) -> Print: ...
+    def superscript(self, script: Print | str) -> Print: ...
+
 class PrintMode(Enum):
     """Specifies the print mode."""
 
@@ -2597,7 +2727,7 @@ class Expression:
         tags: Sequence[str] | None = None,
         aliases: Sequence[str] | None = None,
         normalization: Transformer | Callable[[Expression], Expression] | None = None,
-        print: Callable[..., str | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
+        print: Print | Callable[..., str | Print | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
         derivative: Callable[[Expression, int], Expression] | None = None,
         series: Callable[[Sequence[Series]], tuple[Expression, Expression] | None]
         | None = None,
@@ -2715,12 +2845,12 @@ class Expression:
             A transformer that is called after every normalization. Note that the symbol
             name cannot be used in the transformer as this will lead to a definition of the
             symbol. Use a wildcard with the same attributes instead.
-        print : Callable[..., str | None] | dict[str | PrintMode, str] | None:
-            A function that is called when printing the variable/function, which is provided as its first argument.
-            This function should return a string, or `None` if the default print function should be used.
+        print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
+            Pass a static `Print` template or a function receiving the variable or call as its first argument.
+            Return a string, a `Print` template with pageable children, or `None` for default printing.
             The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
             Alternatively, provide a dictionary mapping mode names (case-insensitive strings
-            or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
+            or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
             Values replace the entire variable or function call verbatim. Missing modes use default printing.
             The dictionary is copied when the symbol is defined; duplicate modes are rejected.
         derivative: Callable[[Expression, int], Expression] | None:
@@ -2772,7 +2902,7 @@ class Expression:
         tags: Sequence[str] | None = None,
         aliases: Sequence[str] | None = None,
         normalization: Transformer | Callable[[Expression], Expression] | None = None,
-        print: Callable[..., str | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
+        print: Print | Callable[..., str | Print | None] | dict[str, str] | dict[PrintMode, str] | dict[str | PrintMode, str] | None = None,
         derivative: Callable[[Expression, int], Expression] | None = None,
         series: Callable[[Sequence[Series]], tuple[Expression, Expression] | None]
         | None = None,
@@ -4165,6 +4295,7 @@ class Expression:
         mathml: bool = True,
         page_size: int | None = None,
         font_size: float | None = None,
+        print: Callable[..., str | Print | None] | None = None,
     ) -> FormattedOutput:
         """
         Display native MathML with bounded pagination. Use mathml=False for the
@@ -4176,6 +4307,9 @@ class Expression:
         .mathml_viewer() on the result for a pager without notebook packages, for
         example to connect a custom frontend. Nested detail adapts to the available width. Paged output uses a short text
         summary; max_terms controls the legacy text view and small expressions.
+        The print callback applies only to this MathML display and viewer. It
+        receives the expression and the same keyword options as S(print=...).
+        Return a Print layout, trusted MathML string or None to delegate.
         Custom printers receive PrintMode.MathML and return bounded MathML fragments,
         or None for the standard renderer. Fragments are atomic for paging;
         callback implementations must bound their own work. Text-layout options
@@ -4348,6 +4482,9 @@ class Expression:
         Get the attributes of a variable or function if the current atom
         is a variable or function, otherwise throw an error.
         """
+
+    def register_display(self, display: Print) -> None:
+        """Set a process-local display template for an existing symbol."""
 
     def get_symbol_data(
         self, key: str | int | Expression | None = None

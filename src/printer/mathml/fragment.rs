@@ -1,0 +1,406 @@
+//! Render the template's small, fixed markup and leave its arguments to the
+//! same renderer. Reserve the markup budget before visiting any children.
+use super::*;
+
+pub(super) struct Custom {
+    pub body: String,
+    // An argument-list template participates in root paging. A fixed layout
+    // such as a scripted head stays together but can have nested omissions.
+    pub page: Option<(usize, usize)>, // (exclusive end, total) in the selected range
+}
+
+impl Custom {
+    pub fn single(body: String) -> Self {
+        Self { body, page: None }
+    }
+}
+
+/// A built-in has a small fixed shell and renders its children immediately.
+/// For a user template, stage just the markup and slots to check the budget
+/// before asking the renderer for any children.
+struct MathMl<'a, 'b, 'p, 'r> {
+    atom: AtomView<'a>,
+    path: &'b mut Vec<usize>,
+    direct: Option<(&'b mut Renderer<'p, 'r>, usize)>,
+    markup: String,
+    base_depth: usize,
+    slots: Vec<Pending>,
+}
+
+// Store only the relative scope during staging. Template indices are below
+// 128, so typical nested paths fit inline without allocating per operand.
+struct Pending {
+    offset: usize,
+    scope: smallvec::SmallVec<[u8; 4]>,
+    target: Target,
+    parent: Parent,
+}
+
+enum Target {
+    Child(usize),
+    List(SelectedArguments),
+}
+
+impl MathMl<'_, '_, '_, '_> {
+    fn defer(&mut self, target: Target, parent: Parent) {
+        self.slots.push(Pending {
+            offset: self.markup.len(),
+            scope: self.path[self.base_depth..]
+                .iter()
+                .map(|&i| i as u8)
+                .collect(),
+            target,
+            parent,
+        });
+    }
+}
+
+impl Backend for MathMl<'_, '_, '_, '_> {
+    const MATHML: bool = true;
+    fn mode(&self) -> PrintMode {
+        PrintMode::MathML
+    }
+    fn atom(&self) -> AtomView<'_> {
+        self.atom
+    }
+
+    fn write(&mut self, s: &str) -> fmt::Result {
+        if self.direct.is_some() {
+            // Only allocate once a built-in has matched its special arity.
+            if self.markup.is_empty() {
+                self.markup.reserve(128);
+            }
+        } else if self.markup.len() + s.len() > MAX_LEAF_BYTES {
+            return Err(fmt::Error);
+        }
+        self.markup.push_str(s);
+        Ok(())
+    }
+
+    fn text(&mut self, text: &str, style: Option<MathStyle>) -> fmt::Result {
+        if text.len() > MAX_LEAF_BYTES {
+            return Err(fmt::Error);
+        }
+        if let Some(style) = style {
+            // MathML Core only requires the normal variant. Use explicit
+            // glyphs so browsers need not implement the other variants.
+            self.write("<mi mathvariant=\"normal\">")?;
+            self.write(&AnsiHtmlFormatter::escape_html(
+                &style.lettering().unicode(text),
+            ))?;
+            self.write("</mi>")
+        } else {
+            self.write(&Renderer::token("mi", text))
+        }
+    }
+
+    fn operator(&mut self, text: &str) -> fmt::Result {
+        if text.len() > MAX_LEAF_BYTES {
+            return Err(fmt::Error);
+        }
+        self.write(&Renderer::token("mo", text))
+    }
+
+    fn delimiter(&mut self, text: &str) -> fmt::Result {
+        self.operator(text)
+    }
+
+    fn argument(&mut self, i: usize, slot: view::Slot, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        let arg = f.get(i);
+        let wrap = parent.groups_native(arg, PrintMode::MathML);
+        if let Some((renderer, depth)) = &mut self.direct {
+            self.path.push(i);
+            let depth = *depth + 1;
+            let body = renderer.render_factor(
+                arg,
+                self.path,
+                depth,
+                &mut None,
+                renderer.state_at(depth),
+                parent,
+            );
+            self.path.pop();
+            if wrap || matches!(slot, view::Slot::Fenced) {
+                Renderer::write_fence(&mut self.markup, &body);
+            } else {
+                self.markup.push_str(&body);
+            }
+        } else if matches!(slot, view::Slot::Named)
+            && let Some(name) = alphabet::index_name(arg)
+        {
+            self.path.push(i);
+            let tag = Renderer::tagged(Renderer::token("mi", &name), self.path);
+            self.path.pop();
+            self.write(&tag)?;
+        } else {
+            if wrap {
+                self.write("<mrow><mo>(</mo>")?;
+            }
+            self.defer(Target::Child(i), parent);
+            if wrap {
+                self.write("<mo>)</mo></mrow>")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn at(&mut self, index: usize, layout: &PrintFragment, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        if self.path.len() + 1 >= 64 {
+            return Err(fmt::Error);
+        }
+        let outer = self.atom;
+        self.atom = f.get(index);
+        self.path.push(index);
+        let result = self
+            .write(&Renderer::open_tagged(self.path, 0))
+            .and_then(|()| self.fragment(layout, parent))
+            .and_then(|()| self.write("</mrow>"));
+        // A failed staging pass must leave the path intact for native fallback.
+        self.path.pop();
+        self.atom = outer;
+        result
+    }
+
+    fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result {
+        if op.symbol.len() > MAX_LEAF_BYTES {
+            return Err(fmt::Error);
+        }
+        // Defer one list, even for thousands of operands.
+        self.defer(
+            Target::List(SelectedArguments {
+                first: 0,
+                total: len,
+                separator: Separator::Infix(Box::new(op.clone())),
+                marker_base: 0,
+            }),
+            Parent::Free,
+        );
+        Ok(())
+    }
+
+    fn arguments(&mut self, list: view::Arguments, parent: Parent) -> fmt::Result {
+        // Opening an at() child uses its own printer, so the marker
+        // addresses the original call. Ordinary pages reopen this range.
+        let marker_base = if self.path.len() == self.base_depth {
+            list.start
+        } else {
+            0
+        };
+        self.defer(
+            Target::List(SelectedArguments {
+                first: list.start,
+                total: list.end,
+                separator: Separator::Standard(list.separator),
+                marker_base,
+            }),
+            parent,
+        );
+        Ok(())
+    }
+}
+
+impl Renderer<'_, '_> {
+    pub(super) fn builtin(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        depth: usize,
+    ) -> Option<String> {
+        let AtomView::Fun(f) = atom else {
+            return None;
+        };
+        let notation = notation::notation(f.get_symbol())?;
+        let mut output = MathMl {
+            atom,
+            path,
+            direct: Some((self, depth)),
+            markup: String::new(),
+            base_depth: depth,
+            slots: Vec::new(),
+        };
+        output
+            .builtin(notation, f, Parent::Free)?
+            .expect("writing a built-in to a String");
+        let body = output.markup;
+        self.bytes = self.bytes.saturating_sub(64);
+        Some(body)
+    }
+
+    pub(super) fn custom(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        state: PrintState,
+        parent: Parent,
+        page: (usize, usize),
+    ) -> Option<Custom> {
+        let data = atom.get_symbol()?.get_global_data();
+        let output;
+        let fragment = if let Some(callback) = &data.custom_print {
+            if let Some(structured) = &callback.structured {
+                output = structured(atom, self.opts, &state)?;
+                output.applicable(atom)?
+            } else {
+                let raw = (callback.flat)(atom, self.opts, &state)?;
+                let raw = if parent.groups_raw() {
+                    Self::fence(raw)
+                } else {
+                    raw
+                };
+                return self
+                    .custom_fragment(atom, path, raw, false)
+                    .map(Custom::single);
+            }
+        } else {
+            data.display.get()?.applicable(atom)?
+        };
+        if let PrintFragment::Raw(raw) = fragment {
+            let raw = if parent.groups_raw() {
+                Self::fence(raw.clone())
+            } else {
+                raw.clone()
+            };
+            return self
+                .custom_fragment(atom, path, raw, false)
+                .map(Custom::single);
+        }
+        self.structured(fragment, atom, path, parent, page)
+    }
+
+    pub(super) fn structured(
+        &mut self,
+        fragment: &PrintFragment,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        parent: Parent,
+        (start, limit): (usize, usize),
+    ) -> Option<Custom> {
+        // Include the outer rows in the fixed markup. This charges exactly
+        // what we emit, without constructing the path or wrapping children twice.
+        let depth = path.len();
+        let mut template = MathMl {
+            atom,
+            markup: if depth == 0 {
+                String::new()
+            } else {
+                Self::open_tagged(path, 0)
+            },
+            path,
+            direct: None,
+            base_depth: depth,
+            slots: Vec::new(),
+        };
+        template.markup.push_str("<mrow>");
+        template.fragment(fragment, parent).ok()?;
+        template.markup.push_str("</mrow>");
+        if depth != 0 {
+            template.markup.push_str("</mrow>");
+        }
+        let MathMl { markup, slots, .. } = template;
+        let bytes = markup.len();
+        let nodes = markup.bytes().filter(|&b| b == b'<').count();
+        if bytes > MAX_LEAF_BYTES || nodes > MAX_NODES {
+            return None;
+        }
+        if bytes > self.bytes || nodes > self.nodes {
+            self.budget_exhausted = true;
+            self.budget_holes += 1;
+            return Some(Custom::single(self.hole(atom, path)));
+        }
+        self.bytes -= bytes;
+        self.nodes -= nodes;
+        if slots.is_empty() {
+            return Some(Custom::single(markup));
+        }
+        let mut body = String::with_capacity(bytes);
+        let mut offset = 0;
+        let mut page = None;
+        let mut slots_left = slots.into_iter();
+        while let Some(slot) = slots_left.next() {
+            body.push_str(&markup[offset..slot.offset]);
+            offset = slot.offset;
+            let mut local = atom;
+            for &i in &slot.scope {
+                let AtomView::Fun(f) = local else {
+                    unreachable!()
+                };
+                path.push(i as usize);
+                local = f.get(i as usize);
+            }
+            let AtomView::Fun(f) = local else {
+                unreachable!()
+            };
+            let chained =
+                matches!(parent, Parent::Operand(..)) && matches!(slot.parent, Parent::Operand(..));
+            self.with_sibling_budget(slots_left.len(), chained, |renderer| match slot.target {
+                Target::Child(i) => {
+                    path.push(i);
+                    let child_depth = path.len();
+                    body.push_str(&renderer.render_factor(
+                        f.get(i),
+                        path,
+                        child_depth,
+                        &mut None,
+                        renderer.state_at(child_depth),
+                        slot.parent,
+                    ));
+                    if slot.scope.is_empty() && f.get_nargs() == 1 {
+                        page = Some((1, 1));
+                    }
+                }
+                Target::List(selection) => {
+                    let first = selection.first;
+                    let len = selection.total - first;
+                    let (relative, limit) = if slot.scope.is_empty() {
+                        (start.min(len.saturating_sub(1)), limit.max(1))
+                    } else {
+                        (0, renderer.nested_limit)
+                    };
+                    let (args, next) = renderer.sequence_inner(
+                        local,
+                        path,
+                        path.len(),
+                        first + relative,
+                        limit,
+                        slot.parent,
+                        Some(&selection),
+                    );
+                    body.push_str(&args);
+                    if slot.scope.is_empty() {
+                        page = Some(((next - first).max(1), len.max(1)));
+                    }
+                }
+            });
+            path.truncate(depth);
+        }
+        body.push_str(&markup[offset..]);
+        Some(Custom { body, page })
+    }
+}
+
+// String-only consumers of Symbol::get_print_function have no parent page.
+pub(crate) fn format_fragment(
+    fragment: &PrintFragment,
+    atom: AtomView<'_>,
+    opts: &PrintOptions,
+    state: PrintState,
+) -> Option<String> {
+    let limit = opts.max_terms.unwrap_or(500);
+    let mut renderer = Renderer::new(opts, state, MathMlLayout::DETAILED, limit, &[], None, None);
+    let body = renderer
+        .structured(
+            fragment,
+            atom,
+            &mut vec![],
+            Parent::native(state),
+            (0, limit),
+        )?
+        .body;
+    Some(without_markers(body, renderer.markers.len()))
+}
