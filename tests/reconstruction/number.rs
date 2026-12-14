@@ -283,3 +283,17 @@ fn a_number_has_no_variables_or_hints() {
     ));
     assert_eq!(reconstructor.stats().probes, 0);
 }
+
+#[test]
+fn verification_agreements_belong_to_one_number_candidate() {
+    let primes = first_primes(10);
+    let x = Rational::from(Integer::from(primes[0]) * Integer::from(primes[1]) + 7);
+    let mut rec = Rational::reconstructor()
+        .verification_primes(2)
+        .max_primes(10);
+    assert_eq!(rec.reconstruct(|f, _| modulo(&x, f)), Ok(x));
+    // The spurious candidate 7 agrees at the second prime only. The
+    // eventual correct candidate still needs two checks of its own.
+    assert!(rec.stats().probes >= 5);
+    assert_eq!(rec.stats().probes, rec.stats().successful_images + 3);
+}

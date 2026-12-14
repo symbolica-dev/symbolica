@@ -18,6 +18,26 @@ use crate::{
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 #[test]
+fn partial_fraction_digits_and_collisions() {
+    let field = Zp64::new(101);
+    let poly = |s: &str| {
+        parse!(s)
+            .to_polynomial::<_, u16>(&field, None)
+            .to_univariate_from_univariate(0)
+    };
+    let factor = poly("(x+2)*(2*x+1)");
+    let numerator = poly("(3+x+7*((x+2)*(2*x+1))^2)*(x+4)+5*((x+2)*(2*x+1))^3");
+    let project = |d| numerator.partial_fraction_coefficients(&poly(d), &factor, 3);
+    assert_eq!(
+        project("((x+2)*(2*x+1))^3*(x+4)").unwrap(),
+        [3, 1, 0, 0, 7, 0].map(|i| field.to_element(i))
+    );
+    assert!(project("((x+2)*(2*x+1))^3*(x+2)").is_none());
+    assert!(project("((x+2)*(2*x+1))^4").is_none());
+    assert!(project("((x+2)*(2*x+1))^3+1").is_none());
+}
+
+#[test]
 fn positive_root_bound_does_not_underflow_or_overflow() {
     let tiny = parse!("2^2000*x-1")
         .to_polynomial::<_, u16>(&Z, None)

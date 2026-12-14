@@ -1910,7 +1910,7 @@ impl PythonPolynomial {
     #[doc = reconstruction::polynomial_reconstruct_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = true, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, verification_primes = 1, max_primes = None, max_time = None, degree_race = true, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct(
         _cls: &Bound<'_, PyType>,
@@ -1925,6 +1925,7 @@ impl PythonPolynomial {
         bma_degree_bounds: Option<Vec<i64>>,
         max_probes: Option<i64>,
         max_attempts: Option<i64>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         degree_race: bool,
@@ -1944,6 +1945,7 @@ impl PythonPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes,
             max_primes,
             max_time,
             degree_race,
@@ -1966,7 +1968,7 @@ impl PythonPolynomial {
     #[doc = reconstruction::polynomial_reconstruct_multiple_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = true, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, verification_primes = 1, max_primes = None, max_time = None, degree_race = true, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_multiple(
         _cls: &Bound<'_, PyType>,
@@ -1981,6 +1983,7 @@ impl PythonPolynomial {
         bma_degree_bounds: Option<Vec<i64>>,
         max_probes: Option<i64>,
         max_attempts: Option<i64>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         degree_race: bool,
@@ -2000,6 +2003,7 @@ impl PythonPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes,
             max_primes,
             max_time,
             degree_race,
@@ -3500,6 +3504,7 @@ impl PythonFiniteFieldPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes: 1,
             max_primes: None,
             max_time,
             degree_race,
@@ -3560,6 +3565,7 @@ impl PythonFiniteFieldPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes: 1,
             max_primes: None,
             max_time,
             degree_race,
@@ -8980,7 +8986,7 @@ impl PythonRationalPolynomial {
     #[doc = reconstruction::rational_polynomial_reconstruct_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = true, denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, verification_primes = 1, max_primes = None, max_time = None, degree_race = true, denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct(
         _cls: &Bound<'_, PyType>,
@@ -8995,6 +9001,7 @@ impl PythonRationalPolynomial {
         bma_degree_bounds: Option<Vec<i64>>,
         max_probes: Option<i64>,
         max_attempts: Option<i64>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         degree_race: bool,
@@ -9015,6 +9022,7 @@ impl PythonRationalPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes,
             max_primes,
             max_time,
             degree_race,
@@ -9040,7 +9048,7 @@ impl PythonRationalPolynomial {
     #[doc = reconstruction::rational_polynomial_reconstruct_multiple_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, max_primes = None, max_time = None, degree_race = true, denominator_hints = None, output_denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, variables, *, method = "automatic", seed = None, verification_points = 3, initial_degree_bound = None, max_degree = None, bma_degree_bounds = None, max_probes = None, max_attempts = None, verification_primes = 1, max_primes = None, max_time = None, degree_race = true, denominator_hints = None, output_denominator_hints = None, batch = false, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_multiple(
         _cls: &Bound<'_, PyType>,
@@ -9055,6 +9063,7 @@ impl PythonRationalPolynomial {
         bma_degree_bounds: Option<Vec<i64>>,
         max_probes: Option<i64>,
         max_attempts: Option<i64>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         degree_race: bool,
@@ -9078,6 +9087,7 @@ impl PythonRationalPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes,
             max_primes,
             max_time,
             degree_race,
@@ -9836,6 +9846,7 @@ impl PythonFiniteFieldRationalPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes: 1,
             max_primes: None,
             max_time,
             degree_race,
@@ -9900,6 +9911,7 @@ impl PythonFiniteFieldRationalPolynomial {
             bma_degree_bounds,
             max_probes,
             max_attempts,
+            verification_primes: 1,
             max_primes: None,
             max_time,
             degree_race,

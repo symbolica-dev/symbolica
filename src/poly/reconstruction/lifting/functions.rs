@@ -14,9 +14,11 @@
 //!   most recent full pass;
 //! - `frozen`: the coefficients assumed known, handed to support reuse at the
 //!   next prime;
-//! - `factors`, `pending_factors`, `factor_search_done`: a one-shot search for
-//!   small univariate factors, which is untried, pending confirmation, then
-//!   active or abandoned;
+//! - `factors`: factors removed from the current CRT. With several variables
+//!   a one-shot content search sets `pending_factors`. In one variable
+//!   `denominator_lift` tracks the remaining square-free parts by multiplicity;
+//! - `partial`: the lifted sum and the residues still being combined for
+//!   known univariate denominator factors;
 //! - the counters of consecutive failed images, undecided checks and unusable
 //!   primes, and the work of this output.
 //!
@@ -27,7 +29,8 @@
 //!    so they do not depend on the earlier primes. The raw values of the
 //!    oracle are scaled by the output's denominator hints (`None` where a hint
 //!    vanishes), and with active factors also divided by them (`None` where a
-//!    factor vanishes).
+//!    factor vanishes). In one variable the learned factors are applied
+//!    inside support reuse only, so the cache and fallback stay unscaled.
 //! 2. With `reuse_coefficients`, try support reuse
 //!    ([`support_reuse::reconstruct`]). It needs one homogeneous component (a
 //!    side and a total degree) whose coefficients are all frozen and whose part
@@ -52,11 +55,12 @@
 //!    coefficient are images of the same rational number. For a polynomial
 //!    output, an image with a non-constant denominator ends the lifting with
 //!    `NotAPolynomial`.
-//! 3. A pending factor hypothesis is confirmed by exact division of this
-//!    image. Then the lifting switches to the quotient: the state is rebuilt
-//!    from the quotients at all primes in the current CRT modulus, this
-//!    image is replaced by its quotient, and later oracle values
-//!    are divided by the factors.
+//! 3. In one variable, try small denominator factors from the first image
+//!    and lift the remaining square-free parts across primes. Support reuse
+//!    tries each reduction immediately and checks the restored fraction.
+//!    With several variables a pending content hypothesis first needs exact
+//!    division at a new prime. Both paths rebuild the reduced CRT from all
+//!    retained images (see [`Lifting::remove_factors`]).
 //! 4. If the support of the image differs from the stored one, restart from
 //!    this image (a support reset). Otherwise combine every coefficient by
 //!    Chinese remaindering and multiply `M` by `p`.
@@ -65,7 +69,10 @@
 //!    partial pass (see [`Lifting::defer_guesses`]).
 //! 6. Freeze a coefficient when its guess equals the previous one, or when
 //!    `|num| * den < M / 2^GUESS_MARGIN_BITS`.
-//! 7. If a coefficient has no guess yet, possibly start the factor search
+//! 7. For each learned univariate denominator factor, try lifting the
+//!    corresponding partial fraction. A complete lift gives a candidate.
+//!    A partial lift predicts the next image only, keeping the CRT of the
+//!    reduced fraction intact. For several variables, try a content search
 //!    (once, after [`FACTOR_SEARCH_MIN_IMAGES`] successful images, with
 //!    `reuse_coefficients` and `reuse_rational_factors`), and wait for the
 //!    next prime. See [`content_factors::Factors::discover`] for the search.
@@ -80,7 +87,8 @@
 //! point is one probe of the oracle scaled by the hints, without the factors,
 //! and repeated points are skipped. A mismatch, including a pole of the
 //! candidate where the oracle has a value, rejects it, and the lifting
-//! continues with its state kept. `verification_points` matches accept it. A
+//! continues with its state kept. Acceptance needs `verification_points`
+//! matches at each of `verification_primes` distinct primes. A
 //! prime at which a candidate coefficient's denominator vanishes, or the
 //! oracle gives too few values to decide, is undecided; after
 //! [`MAX_CONSECUTIVE_FAILED_IMAGES`] consecutive undecided primes (not reset
@@ -103,10 +111,10 @@ use super::super::{
     hints::Hints,
 };
 use super::*;
-use super::{content_factors::Factors, support_reuse};
+use super::{content_factors::Factors, denominator::DenominatorLift, support_reuse};
 use crate::arith;
 use crate::domains::{
-    Ring, RingOps,
+    Field, Ring, RingOps,
     finite_field::{FiniteFieldCore, ToFiniteField},
     integer::{Integer, Z},
     rational::{Q, Rational, RationalField},
@@ -120,13 +128,14 @@ pub(super) const MAX_CONSECUTIVE_FAILED_IMAGES: usize = 4;
 /// A coefficient guess with `|num| * den < M / 2^GUESS_MARGIN_BITS` is frozen
 /// before it repeats; a wrong small guess is caught by the checks of the next
 /// image (tuned empirically).
-const GUESS_MARGIN_BITS: u32 = 32;
-/// The factor search runs at most once, after this many successful images
+pub(super) const GUESS_MARGIN_BITS: u32 = 32;
+/// The multivariate content search runs at most once, after this many successful images
 /// (tuned empirically).
 const FACTOR_SEARCH_MIN_IMAGES: usize = 3;
 
 /// A candidate over Q, waiting for the verification phase of its round.
 struct Candidate {
+    checks_left: usize,
     numerator: MultivariatePolynomial<RationalField, u16>,
     denominator: MultivariatePolynomial<RationalField, u16>,
 }
@@ -171,6 +180,9 @@ pub(super) struct Lifting {
     frozen: Vec<Option<Rational>>,
     factors: Option<Factors>,
     pending_factors: Option<Factors>,
+    denominator_lift: Option<Box<DenominatorLift>>,
+    partial: Option<Box<denominator::PartialFractions>>,
+    confirm_denominator: bool,
     /// Prime factors of the current CRT modulus, used to recover its images.
     crt_primes: Vec<u64>,
     factor_search_done: bool,
@@ -221,6 +233,9 @@ impl Lifting {
             frozen: Vec::new(),
             factors: None,
             pending_factors: None,
+            denominator_lift: None,
+            partial: None,
+            confirm_denominator: false,
             crt_primes: Vec::new(),
             factor_search_done: false,
             failed_images,
@@ -341,7 +356,11 @@ impl Lifting {
             return Err(Error::ProbeLimit);
         }
         let hints = self.hints.image(field);
-        let modular_factors = self.factors.as_ref().map(|factors| factors.modular(field));
+        let modular_factors = self
+            .factors
+            .as_ref()
+            .filter(|_| self.variables.len() > 1)
+            .map(|factors| factors.modular(field));
         let mut oracle = Mapped::new(black_box, |f, p, value| {
             let raw = hints.scale_value(f, p, value)?;
             if let Some([numerator, denominator]) = &modular_factors {
@@ -375,8 +394,16 @@ impl Lifting {
                     Polynomial::new(field, None, self.variables.clone()),
                     oracle,
                     settings,
-                    &self.support,
-                    &self.frozen,
+                    support_reuse::Prediction {
+                        support: &self.support,
+                        frozen: &self.frozen,
+                        partial: self.partial.as_deref(),
+                        denominator_factor: self
+                            .factors
+                            .as_ref()
+                            .filter(|_| self.variables.len() == 1)
+                            .map(|factors| factors.modular_denominator(field)),
+                    },
                     handover,
                     &mut self.stats,
                 )
@@ -391,6 +418,7 @@ impl Lifting {
             attempt => {
                 if attempt.is_some() {
                     self.stats.support_fallbacks += 1;
+                    self.partial = None;
                 }
                 // The probes of a refuted reuse count.
                 settings.max_probes = self.remaining_probes();
@@ -438,48 +466,54 @@ impl Lifting {
         }
     }
 
-    /// Recover the images already combined into the current CRT residues,
-    /// then divide them by the proposed factors without probing the oracle.
-    fn reduced_crt_images(&self, factors: &Factors) -> Option<Vec<Fraction>> {
-        self.crt_primes
-            .iter()
-            .map(|&prime| {
-                let field = Zp64::new(prime);
-                let numerator = Polynomial::new(&field, None, self.variables.clone());
-                let mut sides = [numerator.zero(), numerator];
-                for ((side, exponents), residue) in self.support.iter().zip(&self.residues) {
-                    sides[*side].append_monomial_back(residue.to_finite_field(&field), exponents);
-                }
-                let [numerator, denominator] = sides;
-                factors.reduce(&Fraction {
-                    numerator,
-                    denominator,
-                })
-            })
-            .collect()
+    /// Recover every retained image in the current normalization, without
+    /// probing the oracle again.
+    fn crt_images(&self) -> impl Iterator<Item = Fraction> + '_ {
+        self.crt_primes.iter().map(|&prime| {
+            let field = Zp64::new(prime);
+            let numerator = Polynomial::new(&field, None, self.variables.clone());
+            let mut sides = [numerator.zero(), numerator];
+            for ((side, exponents), residue) in self.support.iter().zip(&self.residues) {
+                sides[*side].append_monomial_back(residue.to_finite_field(&field), exponents);
+            }
+            let [numerator, denominator] = sides;
+            Fraction {
+                numerator,
+                denominator,
+            }
+        })
+    }
+
+    /// The first image after a change of normalization starts a fresh CRT
+    /// and clears all guesses. Later changes of support reset it as usual.
+    fn rebuild_crt(&mut self, images: Vec<Fraction>) {
+        self.support.clear();
+        for image in images {
+            self.combine_image(&image);
+        }
     }
 
     /// Update the coefficient residues, restarting the CRT on a support change.
     fn combine_image(&mut self, image: &Fraction) {
-        let prime = image.numerator.ring().get_prime();
+        let field = image.numerator.ring();
+        let prime = field.get_prime();
         let image_support = support_of(image);
-        let cs = residues_of(image);
+        let cs = image
+            .numerator
+            .coefficients
+            .iter()
+            .chain(&image.denominator.coefficients);
         if image_support != self.support {
             self.stats.support_resets += usize::from(!self.support.is_empty());
             self.support = image_support;
             self.previous_guesses.clear();
             self.stalled = false;
             self.frozen.clear();
-            self.residues = cs;
+            self.residues = cs.map(|c| Integer::from(field.from_element(c))).collect();
             self.modulus = prime.into();
             self.crt_primes.clear();
         } else {
-            let p = Integer::from(prime);
-            for (residue, c) in self.residues.iter_mut().zip(cs) {
-                *residue =
-                    Integer::chinese_remainder(c, residue.clone(), p.clone(), self.modulus.clone());
-            }
-            self.modulus *= &p;
+            extend_crt(&mut self.modulus, &mut self.residues, field, cs);
         }
         self.crt_primes.push(prime);
     }
@@ -526,6 +560,126 @@ impl Lifting {
         tested
     }
 
+    /// Switch normalization only if the proposed factors divide the new
+    /// image and every retained image. Replay the CRT without oracle calls.
+    fn remove_factors(&mut self, image: &Fraction, factors: &Factors) -> Option<Fraction> {
+        let reduced = factors.reduce(image)?;
+        let previous = self
+            .crt_images()
+            .map(|r| factors.reduce(&r))
+            .collect::<Option<_>>()?;
+        self.rebuild_crt(previous);
+        Some(reduced)
+    }
+
+    /// A univariate image always comes back in the original coordinates,
+    /// even when reuse solved the smaller problem. A failed exact division
+    /// refutes the hypothesis. Restore the original CRT before adding the
+    /// new image, even when earlier primes appeared to confirm the factor.
+    fn learn_denominator(
+        &mut self,
+        mut image: Fraction,
+        pieces: &mut Vec<(content_factors::IntegerPolynomial, usize)>,
+    ) -> Fraction {
+        let first = self.stats.successful_images == 1;
+        if first {
+            self.denominator_lift = DenominatorLift::start(&image.denominator);
+        }
+        if let Some(factors) = &self.factors {
+            let Some(reduced) = factors.reduce(&image) else {
+                // H divided each retained monic D exactly. The reduced
+                // image represented H*f, so multiplying its denominator
+                // by H and making it monic inverts the reduction, including
+                // the scale of the numerator. The sides remain coprime.
+                let previous = self
+                    .crt_images()
+                    .map(|r| {
+                        let field = r.denominator.ring();
+                        let den = &r.denominator * &factors.modular_denominator(field);
+                        Fraction::from_num_den(r.numerator, den, field, false)
+                    })
+                    .collect();
+                self.rebuild_crt(previous);
+                self.factors = None;
+                self.denominator_lift = None;
+                self.partial = None;
+                self.confirm_denominator = false;
+                self.stats.denominator_fallbacks += 1;
+                return image;
+            };
+            if self.confirm_denominator {
+                self.stats.factor_reductions += 1;
+                self.confirm_denominator = false;
+            }
+            image = reduced;
+        }
+        let Some(lift) = &mut self.denominator_lift else {
+            return image;
+        };
+        let candidate = lift.learn(&image.denominator, first, pieces);
+        if lift.finished() {
+            self.denominator_lift = None;
+        }
+        if let Some(candidate) = candidate
+            && let Some(reduced) = self.remove_factors(&image, &candidate)
+        {
+            if let Some(active) = &mut self.factors {
+                active.extend_denominator(candidate);
+            } else {
+                self.factors = Some(candidate);
+            }
+            self.stats.factor_hypotheses += 1;
+            self.confirm_denominator = true;
+            image = reduced;
+        } else {
+            pieces.clear();
+        }
+        image
+    }
+
+    /// The ordinary CRT stays in reduced coordinates N/R. Residues are
+    /// predictions only, so rejecting one does not discard any images.
+    fn lift_partial_fractions(
+        &mut self,
+        image: &Fraction,
+        pieces: Vec<(content_factors::IntegerPolynomial, usize)>,
+    ) {
+        let Some(factors) = &self.factors else {
+            return;
+        };
+        let degree = factors.denominator_degree();
+        if self.stats.support_fallbacks > 0
+            || image.numerator.degree(0) >= degree + image.denominator.degree(0)
+        {
+            self.partial = None;
+            return;
+        }
+        // Even subtracting every known block leaves deg R numerator
+        // unknowns. Sparse support reuse can already do at least as well.
+        if self.partial.is_none()
+            && (pieces.is_empty()
+                || image.numerator.nterms() < 2
+                || image.numerator.nterms() <= image.denominator.degree(0) as usize)
+        {
+            return;
+        }
+        let mut partial = self
+            .partial
+            .take()
+            .unwrap_or_else(|| Box::new(denominator::PartialFractions::new(image)));
+        // combine_image already included the current prime.
+        let previous = self.crt_images().take(self.crt_primes.len() - 1);
+        let sample = self.stalled.then_some(self.crt_primes.len());
+        partial.update(factors, pieces, previous, image, sample);
+        if image.denominator.is_one() && partial.degree() == degree {
+            let numerator = partial.into_numerator();
+            let denominator = numerator.one();
+            self.set_candidate(numerator, denominator);
+        } else {
+            self.partial = Some(partial);
+        }
+    }
+
     /// Combine a successful image with the earlier ones, and set the candidate
     /// when every coefficient has a guess.
     fn lift(&mut self, mut image: Fraction) -> Result<()> {
@@ -535,22 +689,24 @@ impl Lifting {
         if self.settings.polynomial && !image.denominator.is_constant() {
             return Err(Error::NotAPolynomial);
         }
-        if let Some(candidate) = self.pending_factors.take()
-            && let Some(reduced) = candidate.reduce(&image)
-            && let Some(previous) = self.reduced_crt_images(&candidate)
+        let mut pieces = Vec::new();
+        if self.variables.len() == 1
+            && self.settings.reuse_coefficients
+            && self.settings.reuse_rational_factors
         {
-            // Switch representations only after exact division succeeds at
-            // every retained prime and at this independent confirmation prime.
-            self.support.clear();
-            for quotient in previous {
-                self.combine_image(&quotient);
-            }
+            image = self.learn_denominator(image, &mut pieces);
+        } else if let Some(candidate) = self.pending_factors.take()
+            && let Some(reduced) = self.remove_factors(&image, &candidate)
+        {
             image = reduced;
             self.factors = Some(candidate);
             self.stats.factor_reductions += 1;
         }
         self.combine_image(&image);
         if self.stalled && self.defer_guesses(&image) {
+            if self.partial.is_some() || !pieces.is_empty() {
+                self.lift_partial_fractions(&image, pieces);
+            }
             return Ok(());
         }
         let modulus = &self.modulus;
@@ -603,8 +759,13 @@ impl Lifting {
             && self.previous_guesses == guesses;
         self.previous_guesses = guesses.clone();
         let Some(coefficients) = guesses.into_iter().collect::<Option<Vec<_>>>() else {
+            if self.partial.is_some() || !pieces.is_empty() {
+                self.lift_partial_fractions(&image, pieces);
+                return Ok(());
+            }
             if self.settings.reuse_coefficients
                 && self.settings.reuse_rational_factors
+                && self.variables.len() > 1
                 && !self.factor_search_done
                 && self.stats.successful_images >= FACTOR_SEARCH_MIN_IMAGES
             {
@@ -623,14 +784,23 @@ impl Lifting {
                 denominator.append_monomial(c, ex);
             }
         }
+        self.set_candidate(numerator, denominator);
+        Ok(())
+    }
+
+    fn set_candidate(
+        &mut self,
+        mut numerator: MultivariatePolynomial<RationalField, u16>,
+        mut denominator: MultivariatePolynomial<RationalField, u16>,
+    ) {
         if let Some(factors) = &self.factors {
             factors.restore(&mut numerator, &mut denominator);
         }
         self.candidate = Some(Candidate {
+            checks_left: self.settings.verification_primes,
             numerator,
             denominator,
         });
-        Ok(())
     }
 
     /// The verification phase of the candidate at the prime of `field` (see
@@ -705,17 +875,22 @@ impl Lifting {
         verdict
     }
 
-    /// Commit the outcome of a verification phase: an agreeing candidate is
-    /// the result, a refuted one is dropped and the lifting continues, and an
-    /// undecided one counts towards the limit of undecided checks.
+    /// Keep the same candidate across successful checks. A refutation drops
+    /// it along with all its previous agreements.
     pub(super) fn commit_check(&mut self, CheckOutcome(verdict): CheckOutcome) {
         self.consecutive_unusable = 0;
-        let candidate = self
+        let mut candidate = self
             .candidate
             .take()
             .expect("a check is committed for a candidate");
         match verdict {
             Ok(Verdict::Agrees) => {
+                self.undecided_checks = 0;
+                candidate.checks_left -= 1;
+                if candidate.checks_left > 0 {
+                    self.candidate = Some(candidate);
+                    return;
+                }
                 self.result = Some(Ok(RationalPolynomial::from_num_den(
                     candidate.numerator,
                     candidate.denominator,
@@ -723,11 +898,17 @@ impl Lifting {
                     true,
                 )));
             }
-            Ok(Verdict::Refuted) => self.undecided_checks = 0,
+            Ok(Verdict::Refuted) => {
+                self.stats.candidate_refutations += 1;
+                self.undecided_checks = 0;
+            }
             Ok(Verdict::Undecided) => {
                 self.undecided_checks += 1;
                 if self.undecided_checks >= MAX_CONSECUTIVE_FAILED_IMAGES {
                     self.result = Some(Err(Error::PrimeLimit));
+                } else if candidate.checks_left < self.settings.verification_primes {
+                    // Preserve agreements when a later check cannot decide.
+                    self.candidate = Some(candidate);
                 }
             }
             Err(error) => self.result = Some(Err(error)),
@@ -761,14 +942,53 @@ fn support_of(image: &Fraction) -> Vec<(usize, Vec<u16>)> {
         .collect()
 }
 
-/// The coefficients of `image` as integers, in the order of [`support_of`].
-fn residues_of(image: &Fraction) -> Vec<Integer> {
-    let field = image.numerator.ring();
-    image
-        .numerator
-        .coefficients
-        .iter()
-        .chain(&image.denominator.coefficients)
-        .map(|c| Integer::from(field.from_element(c)))
-        .collect()
+/// Extend all coefficient residues from M to M p using one inversion.
+/// For each coefficient r choose k in [0,p) such that r + k M = c mod p.
+/// The first residues are in [0,M), later ones in (-M/2,M/2), so at
+/// most one subtraction gives the symmetric representative modulo M p.
+pub(super) fn extend_crt<'a>(
+    modulus: &mut Integer,
+    residues: &mut [Integer],
+    field: &Zp64,
+    coefficients: impl Iterator<Item = &'a Element>,
+) {
+    let inverse = field.inv(&modulus.to_finite_field(field));
+    let next = &*modulus * Integer::from(field.get_prime());
+    let half = &next >> 1usize;
+    for (r, c) in residues.iter_mut().zip(coefficients) {
+        let delta = field.sub(c, &r.to_finite_field(field));
+        if !field.is_zero(&delta) {
+            let k = Integer::from(field.from_element(&field.mul(&delta, &inverse)));
+            *r += &*modulus * &k;
+            if *r > half {
+                *r -= &next;
+            }
+        }
+    }
+    *modulus = next;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_inverse_matches_scalar_crt() {
+        let mut primes = PrimeIteratorU64::new(1 << 61);
+        let p = primes.next().unwrap();
+        let mut modulus = Integer::from(p);
+        let mut residues = [0, 1, p - 1, p / 2, p - 7].map(Integer::from);
+        for i in 1..=30 {
+            let p = primes.next().unwrap();
+            let field = Zp64::new(p);
+            let values = [0, 1, p - 1, i * i + 5, p - 13 * i];
+            let mut expected = residues.clone();
+            for (r, c) in expected.iter_mut().zip(values) {
+                *r = Integer::chinese_remainder(c.into(), r.clone(), p.into(), modulus.clone());
+            }
+            let coefficients = values.map(|c| Integer::from(c).to_finite_field(&field));
+            extend_crt(&mut modulus, &mut residues, &field, coefficients.iter());
+            assert_eq!(residues, expected);
+        }
+    }
 }

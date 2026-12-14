@@ -93,6 +93,7 @@ impl Settings {
             ));
         }
         for (name, zero) in [
+            ("verification_primes", self.verification_primes == 0),
             ("initial_degree_bound", self.initial_degree_bound == 0),
             ("max_degree", self.max_degree == Some(0)),
             ("max_probes", self.max_probes == Some(0)),
@@ -287,6 +288,8 @@ impl ReconstructionStats {
             support_fallbacks,
             factor_reductions,
             factor_hypotheses,
+            denominator_fallbacks,
+            candidate_refutations,
             unused_probes: _,
             batches: _,
             replayed_probes: _,
@@ -302,6 +305,8 @@ impl ReconstructionStats {
         self.support_fallbacks += support_fallbacks;
         self.factor_reductions += factor_reductions;
         self.factor_hypotheses += factor_hypotheses;
+        self.denominator_fallbacks += denominator_fallbacks;
+        self.candidate_refutations += candidate_refutations;
     }
 
     /// Set the counters of the session from `log`, the oracle calls of the

@@ -45,6 +45,8 @@ STATS_KEYS = {
     "support_fallbacks",
     "factor_reductions",
     "factor_hypotheses",
+    "denominator_fallbacks",
+    "candidate_refutations",
 }
 METHODS = {
     "automatic",
@@ -168,6 +170,7 @@ def test_wrong_return_type_raises_type_error():
         dict(method="unknown"),
         dict(method="polynomial_bma"),  # a rational output without hints
         dict(verification_points=0),
+        dict(verification_primes=0),
         dict(initial_degree_bound=0),
         dict(initial_degree_bound=70000),
         dict(max_degree=-1),
@@ -441,6 +444,30 @@ def three_functions(prime, point):
 
 
 THREE = [HIDDEN, "x^3*y+1", "1/(x+y+3)"]
+
+
+def test_denominator_fallback_is_distinct_from_a_wrong_numerator():
+    p = 2305843009213693967  # the first prime above 2^61
+
+    # The same first image suggests 1/(2*x+3)^24 for both outputs.
+    def black_box(prime, point):
+        t = point[0]
+        d = pow(2 * t + 3, 24, prime)
+        other = (d + p * t) % prime
+        return [
+            pow(other, -1, prime) if other else None,
+            (p + 1) * pow(d, -1, prime) if d else None,
+        ]
+
+    results, stats = RationalPolynomial.reconstruct_multiple(black_box, [x], return_stats=True)
+    assert results[0] == E(f"1/((2*x+3)^24+{p}*x)").to_rational_polynomial([x])
+    assert results[1] == E(f"{p + 1}/(2*x+3)^24").to_rational_polynomial([x])
+    assert stats["candidate_refutations"] == 2
+    assert stats["denominator_fallbacks"] == 1
+    first, second = stats["output_stats"]
+    assert first["denominator_fallbacks"] == 1
+    assert second["denominator_fallbacks"] == 0
+    assert second["factor_reductions"] == 1
 
 
 def test_reconstruct_multiple_equals_reconstruct_per_function():
@@ -1746,3 +1773,50 @@ def test_replay_of_another_degree_race_setting():
     assert result == expected
     assert again.calls + replayed["replayed_probes"] == replayed["probes"] == stats["probes"]
     assert replayed["replayed_probes"] > 0
+
+
+def test_distinct_verification_primes():
+    for cls in (RationalPolynomial, Polynomial):
+        f = lambda prime, point: point[0] + 1
+        _, single = cls.reconstruct(f, [x], return_stats=True)
+        result, stats = cls.reconstruct(
+            f, [x], verification_primes=3, return_stats=True
+        )
+        assert stats["probes"] == single["probes"] + 6
+        assert stats["primes"] == 4
+        assert len(set(stats["used_primes"])) == 4
+        assert cls.reconstruct_multiple(
+            lambda p, point: [f(p, point)] * 2, [x], verification_primes=2
+        ) == [result, result]
+        with pytest.raises(ReconstructionError):
+            cls.reconstruct(f, [x], verification_primes=2, max_primes=2)
+
+    number, stats = Expression.reconstruct_number(
+        lambda prime: 3, verification_primes=2, return_stats=True
+    )
+    assert number == E("3")
+    assert stats["primes"] == 3
+    assert Expression.reconstruct_numbers(
+        lambda prime: [3, 4], verification_primes=2
+    ) == [E("3"), E("4")]
+
+
+def test_verification_skips_missing_and_unusable_primes():
+    checks = []
+
+    def oracle(prime, point):
+        if prime > 2**62:
+            if not checks or checks[-1] != prime:
+                checks.append(prime)
+            if len(checks) == 2:
+                raise UnusablePrime()
+            if len(checks) == 3:
+                return None
+        return point[0] + 1
+
+    _, stats = RationalPolynomial.reconstruct(
+        oracle, [x], verification_primes=2, return_stats=True
+    )
+    assert len(checks) == 4
+    assert stats["successful_images"] == 1
+    assert stats["unusable_primes"] == 1

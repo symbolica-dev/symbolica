@@ -4128,12 +4128,13 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, verification_primes = 1, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_number(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         black_box: Bound<'_, PyAny>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
@@ -4143,7 +4144,13 @@ impl PythonExpression {
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
         let settings = reconstruction::Settings::number(
-            max_primes, max_time, n_cores, lookahead, progress, replay,
+            verification_primes,
+            max_primes,
+            max_time,
+            n_cores,
+            lookahead,
+            progress,
+            replay,
         );
         let (number, stats) = reconstruction::reconstruct::<Rational>(
             py,
@@ -4164,12 +4171,13 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_multiple_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, verification_primes = 1, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_numbers(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         black_box: Bound<'_, PyAny>,
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
@@ -4179,7 +4187,13 @@ impl PythonExpression {
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
         let settings = reconstruction::Settings::number(
-            max_primes, max_time, n_cores, lookahead, progress, replay,
+            verification_primes,
+            max_primes,
+            max_time,
+            n_cores,
+            lookahead,
+            progress,
+            replay,
         );
         let results = reconstruction::reconstruct_multiple::<Rational>(
             py,

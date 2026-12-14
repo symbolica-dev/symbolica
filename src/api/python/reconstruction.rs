@@ -206,6 +206,7 @@ pub struct Settings {
     pub bma_degree_bounds: Option<Vec<i64>>,
     pub max_probes: Option<i64>,
     pub max_attempts: Option<i64>,
+    pub verification_primes: i64,
     pub max_primes: Option<i64>,
     pub max_time: Option<f64>,
     pub degree_race: bool,
@@ -232,6 +233,7 @@ impl Settings {
     /// the settings that a number ignores (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
     pub fn number(
+        verification_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
@@ -248,6 +250,7 @@ impl Settings {
             bma_degree_bounds: None,
             max_probes: None,
             max_attempts: None,
+            verification_primes,
             max_primes,
             max_time,
             degree_race: true,
@@ -354,6 +357,11 @@ impl Settings {
             .verification_points(bounded(
                 "verification_points",
                 self.verification_points,
+                usize_max,
+            )?)
+            .verification_primes(bounded(
+                "verification_primes",
+                self.verification_primes,
                 usize_max,
             )?)
             .degree_race(self.degree_race)
@@ -1056,6 +1064,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         support_fallbacks,
         factor_reductions,
         factor_hypotheses,
+        denominator_fallbacks,
+        candidate_refutations,
         unused_probes,
         batches,
         replayed_probes,
@@ -1095,6 +1105,8 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         ("support_fallbacks", support_fallbacks),
         ("factor_reductions", factor_reductions),
         ("factor_hypotheses", factor_hypotheses),
+        ("denominator_fallbacks", denominator_fallbacks),
+        ("candidate_refutations", candidate_refutations),
     ] {
         dict.set_item(name, *value)?;
     }
@@ -1712,8 +1724,8 @@ raises `UnusablePrime`, and the reconstruction moves on to another prime.
 With the same settings and black box, the black box is called at the same
 points and gives the same result, for a given Symbolica version. The result is
 probabilistic: a candidate is accepted only after it agrees with the black box
-at `verification_points` fresh random points, modulo a prime that was not used to
-build it. With primes of 61 bits or more a wrong result is very unlikely.
+at `verification_points` fresh random points for each of `verification_primes`
+distinct primes outside the set used to build the candidate.
 
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "RationalPolynomial.reconstruct(black_box, [x, y], batch=True)"),
@@ -1760,6 +1772,10 @@ max_probes: int | None
     limit).
 max_attempts: int | None
     The largest number of attempts per prime image (default: no limit).
+verification_primes: int
+    The number of distinct fresh primes at which the same candidate must
+    agree before acceptance (default 1). Must be positive. Each prime counts
+    towards `max_primes`.
 max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
@@ -2006,8 +2022,8 @@ raises `UnusablePrime`, and the reconstruction moves on to another prime.
 With the same settings and black box, the black box is called at the same
 points and gives the same result, for a given Symbolica version. The result is
 probabilistic: a candidate is accepted only after it agrees with the black box
-at `verification_points` fresh random points, modulo a prime that was not used to
-build it. With primes of 61 bits or more a wrong result is very unlikely.
+at `verification_points` fresh random points for each of `verification_primes`
+distinct primes outside the set used to build the candidate.
 
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "Polynomial.reconstruct(black_box, [x, y], batch=True)"),
@@ -2054,6 +2070,10 @@ max_probes: int | None
     limit).
 max_attempts: int | None
     The largest number of attempts per prime image (default: no limit).
+verification_primes: int
+    The number of distinct fresh primes at which the same candidate must
+    agree before acceptance (default 1). Must be positive. Each prime counts
+    towards `max_primes`.
 max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
@@ -2297,6 +2317,10 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts of each function per prime image
     (default: no limit).
+verification_primes: int
+    The number of distinct fresh primes at which the same candidate must
+    agree before acceptance (default 1). Must be positive. Each prime counts
+    towards `max_primes`.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2562,6 +2586,10 @@ max_probes: int | None
 max_attempts: int | None
     The largest number of attempts of each polynomial per prime image
     (default: no limit).
+verification_primes: int
+    The number of distinct fresh primes at which the same candidate must
+    agree before acceptance (default 1). Must be positive. Each prime counts
+    towards `max_primes`.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2720,10 +2748,10 @@ macro_rules! number_calls_doc {
         concat!(
             r#"The black box is called once per prime, at the consecutive primes above 2^61,
 and the reconstruction reads the values in increasing order of the primes.
-Each value checks the candidate of the earlier primes, which is the result
-when it agrees; otherwise the value joins the Chinese remaindering of the
-earlier values, and rational number reconstruction gives the next candidate.
-So a number costs two calls when it is small, and about one more per 61 bits
+Each value checks the current candidate. Acceptance requires agreement at
+`verification_primes` distinct primes. A mismatch joins the earlier values
+in the Chinese remainder calculation to give a new candidate. By default
+a small number costs two calls, with about one more per 61 bits
 of `|numerator| * denominator`. The values at all primes must be the
 reductions of the same rationals: otherwise no candidate ever agrees, so set
 `max_primes` or `max_time` for a call that must end.
@@ -2788,7 +2816,11 @@ pub(crate) use number_calls_doc;
 // `Expression.reconstruct_numbers` that both share.
 macro_rules! number_keywords_doc {
     () => {
-        r#"max_primes: int | None
+        r#"verification_primes: int
+    The number of distinct fresh primes at which the same candidate must
+    agree before acceptance (default 1). Must be positive. Each prime counts
+    towards `max_primes`.
+max_primes: int | None
     The largest number of primes, and so of calls of the black box, also with
     `n_cores` above 1 (default: no limit). At least 2: one value and one
     check.
@@ -3103,6 +3135,7 @@ reconstruct_stub!(
             PositionalOrKeyword,
             "typing.Callable[[int], int | None]"
         ),
+        stub_param!("verification_primes", "int" = "1"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("n_cores", "int" = "1"),
@@ -3134,6 +3167,7 @@ reconstruct_stub!(
             PositionalOrKeyword,
             "typing.Callable[[int], typing.Sequence[int | None] | None]"
         ),
+        stub_param!("verification_primes", "int" = "1"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("n_cores", "int" = "1"),
@@ -3172,6 +3206,7 @@ reconstruct_stubs!(
         stub_param!("bma_degree_bounds", "typing.Sequence[int] | None" = "None"),
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
+        stub_param!("verification_primes", "int" = "1"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("degree_race", "bool" = "True"),
@@ -3243,6 +3278,7 @@ reconstruct_stubs!(
         stub_param!("bma_degree_bounds", "typing.Sequence[int] | None" = "None"),
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
+        stub_param!("verification_primes", "int" = "1"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("degree_race", "bool" = "True"),

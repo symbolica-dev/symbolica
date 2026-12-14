@@ -200,6 +200,49 @@ impl<F: Field> UnivariatePolynomial<F> {
         )
     }
 
+    /// For N/D and B = F^k, return N (D/B)^(-1) mod B in base F.
+    /// Each digit occupies deg F consecutive coefficients, including zeros.
+    /// Skip the projection if B does not divide D or collides with another
+    /// factor at this prime. All polynomials use the same field and variable.
+    pub(in crate::poly) fn partial_fraction_coefficients(
+        &self,
+        denominator: &Self,
+        factor: &Self,
+        power: usize,
+    ) -> Option<Vec<F::Element>> {
+        debug_assert!(power > 0 && factor.degree() > 0);
+        let dense = Dense { field: &self.ring };
+        let block = factor.pow(power);
+        let modulus = &block.coefficients;
+        let mut cofactor = dense.div_exact(&denominator.coefficients, modulus)?;
+        dense.remainder(&mut cofactor, modulus);
+        // The Euclidean row gives b (D/B) = r mod B. A nonzero constant
+        // r gives the inverse b/r. A nontrivial gcd gives no such row.
+        let mut row = dense.bounded(Cow::Borrowed(modulus), cofactor, 0, block.degree() - 1)?;
+        if row.r.is_empty() {
+            return None;
+        }
+        dense.normalize(&mut row.r, 0, &mut row.b);
+        let mut residue = self.coefficients.clone();
+        dense.remainder(&mut residue, modulus);
+        residue = dense.mul_mod(&residue, &row.b, modulus);
+
+        let mut digits = vec![self.ring.zero(); block.degree()];
+        for digit in digits.chunks_exact_mut(factor.degree()) {
+            if residue.len() <= digit.len() {
+                digit[..residue.len()].clone_from_slice(&residue);
+                break;
+            }
+            let mut quotient = vec![self.ring.zero(); residue.len() - digit.len()];
+            dense.divide(&mut residue, &factor.coefficients, |i, c| {
+                quotient[i] = c.clone()
+            });
+            digit[..residue.len()].clone_from_slice(&residue);
+            residue = quotient;
+        }
+        Some(digits)
+    }
+
     // Reuse both Newton buffers for a sampled row. Borrowed moduli only
     // need copying if the Euclidean algorithm takes at least one step.
     pub(in crate::poly) fn reconstruct_residue(

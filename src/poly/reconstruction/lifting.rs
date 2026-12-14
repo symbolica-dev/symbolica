@@ -50,7 +50,8 @@
 //!    at `q_k`, the `k`-th verification prime: every output with a candidate
 //!    checks it there ([`Lifting::verification_phase`], then
 //!    [`Lifting::commit_check`]). The check points are keyed by the prime, so
-//!    the outputs share them. A round without a candidate leaves `q_k`
+//!    the outputs share them. Additional checks keep the candidate across
+//!    rounds without taking new images. A round without a candidate leaves `q_k`
 //!    unused. Tying `q_k` to the round rather than drawing it when needed
 //!    makes the primes and points of every output a function of the round and
 //!    of its own values only, not of the rounds in which other outputs had
@@ -119,7 +120,7 @@
 //!
 //! The guess margin, the factor-search thresholds and the factor acceptance
 //! threshold are tuned empirically; their constants are in [`functions`] and in
-//! [`content_factors`]. A support mismatch always restarts from the newest
+//! [`content_factors`] and [`denominator`]. A support mismatch restarts from the newest
 //! image, even after several agreeing ones.
 use super::driver::{add_announced_outputs, run_phase};
 use super::hints::OutputHints;
@@ -131,6 +132,7 @@ use functions::{History, Lifting};
 use std::collections::HashSet;
 
 mod content_factors;
+mod denominator;
 mod functions;
 pub(super) mod number;
 mod support_reuse;
@@ -352,7 +354,11 @@ impl<'s> Rounds<'s> {
                 finish(outputs, values, &create, Error::PrimeLimit);
                 break;
             }
-            if let Some(prime) = self.schedule.next_round() {
+            // Advance both sequences even when only checks remain. Never
+            // report an image phase at a prime no output needs.
+            let image = self.schedule.next_round();
+            if let Some(prime) = image.filter(|_| outputs.iter().any(|o| Phase::Image.includes(o)))
+            {
                 let field = Zp64::new(prime);
                 let images =
                     collect_phase(outputs, values, &create, Phase::Image, |output, raw| {
@@ -367,7 +373,7 @@ impl<'s> Rounds<'s> {
                     }
                     reported => reported?,
                 }
-            } else {
+            } else if image.is_none() {
                 // The image primes are exhausted, but a candidate needs only
                 // a verification prime: it is still checked in this round.
                 add_announced_outputs(outputs, values, &create);

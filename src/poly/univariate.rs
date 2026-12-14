@@ -267,13 +267,12 @@ impl<F: Field> Dense<'_, F> {
         left
     }
 
-    fn div_exact_monic(
+    fn div_exact(
         &self,
         dividend: &[F::Element],
         divisor: &[F::Element],
     ) -> Option<Vec<F::Element>> {
         debug_assert!(divisor.len() >= 2);
-        debug_assert!(self.field.is_one(divisor.last().unwrap()));
         if dividend.len() < divisor.len() {
             return None;
         }
@@ -406,7 +405,7 @@ where
                 if left.len() <= 1 || left.len() == factor.len() {
                     continue;
                 }
-                let right = dense.div_exact_monic(&factor, &left)?;
+                let right = dense.div_exact(&factor, &left)?;
                 split = Some((left, right));
                 break;
             }

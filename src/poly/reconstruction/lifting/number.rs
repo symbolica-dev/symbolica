@@ -16,11 +16,11 @@
 //!   is the same for every call; the seed plays no part.
 //! - Each output reads its value at `s_1, s_2, ...` in turn, one prime per
 //!   phase (see `run_phase`), until it has a result. A value checks the
-//!   waiting candidate, if any: the candidate is the result when it agrees.
+//!   waiting candidate, if any: accept it after `verification_primes` agreements.
 //!   Otherwise the value is combined with the earlier ones by Chinese
 //!   remaindering, and maximal quotient rational reconstruction gives the
-//!   next candidate. So every value is both a check and an image, and a
-//!   number that needs `k` primes for its reconstruction costs `k + 1`.
+//!   next candidate. With no skipped primes or spurious agreements, a
+//!   number that needs `k` images costs `k + verification_primes` calls.
 //! - `None` (no value at this prime) leaves a waiting candidate undecided;
 //!   after [`MAX_CONSECUTIVE_FAILED_IMAGES`] in a row the output fails with
 //!   `PrimeLimit`. An unusable prime counts as for a function, up to
@@ -92,7 +92,7 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
     // over stop there as well, so that the oracle is called at most
     // `max_probes` times.
     let window_limit = limit.min(settings.max_probes.unwrap_or(usize::MAX));
-    let mut outputs = vec![Number::new(settings.max_probes)];
+    let mut outputs = vec![Number::new(settings)];
     let mut history = outputs[0].clone();
     // The primes at which an output met `UnusablePrime`.
     let mut unusable = 0;
@@ -266,6 +266,8 @@ struct Number {
     modulus: Integer,
     /// The candidate that the next value checks.
     candidate: Option<Rational>,
+    verification_primes: usize,
+    agreements: usize,
     consecutive_unusable: usize,
     consecutive_poles: usize,
     result: Option<Result<Rational>>,
@@ -273,9 +275,11 @@ struct Number {
 }
 
 impl Number {
-    fn new(max_probes: Option<usize>) -> Self {
+    fn new(settings: &Settings) -> Self {
         Self {
-            max_probes,
+            max_probes: settings.max_probes,
+            verification_primes: settings.verification_primes,
+            agreements: 0,
             residue: Integer::zero(),
             modulus: Integer::one(),
             candidate: None,
@@ -364,11 +368,17 @@ impl Number {
             if !field.is_zero(&denominator) {
                 let numerator = candidate.numerator_ref().to_finite_field(field);
                 if field.div(&numerator, &denominator) == value {
-                    self.result = Some(Ok(candidate));
+                    self.agreements += 1;
+                    if self.agreements == self.verification_primes {
+                        self.result = Some(Ok(candidate));
+                    } else {
+                        self.candidate = Some(candidate);
+                    }
                     return;
                 }
             }
         }
+        self.agreements = 0;
         // Refuted, or no candidate: the value is the next image.
         self.stats.successful_images += 1;
         let prime = Integer::from(field.get_prime());
