@@ -114,57 +114,62 @@ where
             rng: rand::rng(),
         }
     }
+}
 
-    #[inline]
+// Dense arithmetic used by root finding and rational reconstruction.
+struct Dense<'a, F: Field> {
+    field: &'a F,
+}
+
+impl<F: Field> Dense<'_, F> {
     fn truncate(&self, polynomial: &mut Vec<F::Element>) {
-        while polynomial
-            .last()
-            .is_some_and(|coefficient| self.field.is_zero(coefficient))
-        {
+        while polynomial.last().is_some_and(|c| self.field.is_zero(c)) {
             polynomial.pop();
         }
     }
 
-    fn make_monic(&self, polynomial: &mut Vec<F::Element>) {
-        let Some(leading_coefficient) = polynomial.last().copied() else {
-            return;
-        };
-        if self.field.is_one(&leading_coefficient) {
-            return;
-        }
-
-        let inverse = self.field.inv(&leading_coefficient);
-        for coefficient in polynomial {
-            self.field.mul_assign(coefficient, &inverse);
-        }
-    }
-
-    /// Replaces `polynomial` by its remainder modulo the monic `modulus`.
-    fn rem_monic(&self, polynomial: &mut Vec<F::Element>, modulus: &[F::Element]) {
-        debug_assert!(modulus.len() >= 2);
-        debug_assert!(self.field.is_one(modulus.last().unwrap()));
-
-        while polynomial.len() >= modulus.len() {
-            let leading_coefficient = *polynomial.last().unwrap();
-            let shift = polynomial.len() - modulus.len();
-            if !self.field.is_zero(&leading_coefficient) {
-                for (coefficient, modulus_coefficient) in polynomial[shift..]
-                    .iter_mut()
-                    .zip(modulus)
-                    .take(modulus.len() - 1)
-                {
-                    self.field.sub_mul_assign(
-                        coefficient,
-                        modulus_coefficient,
-                        &leading_coefficient,
-                    );
-                }
+    fn normalize(&self, p: &mut [F::Element], at: usize, companion: &mut [F::Element]) {
+        if !self.field.is_one(&p[at]) {
+            let inv = self.field.inv(&p[at]);
+            for c in p.iter_mut().chain(companion) {
+                self.field.mul_assign(c, &inv);
             }
-
-            // The leading term cancels because the modulus is monic.
-            polynomial.pop();
-            self.truncate(polynomial);
         }
+    }
+
+    fn make_monic(&self, polynomial: &mut [F::Element]) {
+        if !polynomial.is_empty() {
+            self.normalize(polynomial, polynomial.len() - 1, &mut []);
+        }
+    }
+
+    // Reduce in place, streaming nonzero quotient terms in descending order.
+    fn divide(
+        &self,
+        dividend: &mut Vec<F::Element>,
+        divisor: &[F::Element],
+        mut quotient: impl FnMut(usize, &F::Element),
+    ) {
+        let lc = divisor.last().expect("division by zero polynomial");
+        let inverse = (!self.field.is_one(lc)).then(|| self.field.inv(lc));
+        while dividend.len() >= divisor.len() {
+            let shift = dividend.len() - divisor.len();
+            let mut q = dividend.pop().unwrap();
+            if let Some(inv) = &inverse {
+                self.field.mul_assign(&mut q, inv);
+            }
+            if !self.field.is_zero(&q) {
+                for (a, b) in dividend[shift..].iter_mut().zip(divisor) {
+                    self.field.sub_mul_assign(a, b, &q);
+                }
+                quotient(shift, &q);
+            }
+            self.truncate(dividend);
+        }
+    }
+
+    fn remainder(&self, dividend: &mut Vec<F::Element>, divisor: &[F::Element]) {
+        self.divide(dividend, divisor, |_, _| {});
     }
 
     fn mul_mod(
@@ -192,7 +197,7 @@ where
                 }
             }
         }
-        self.rem_monic(&mut product, modulus);
+        self.remainder(&mut product, modulus);
         product
     }
 
@@ -219,7 +224,7 @@ where
                 }
             }
         }
-        self.rem_monic(&mut square, modulus);
+        self.remainder(&mut square, modulus);
         square
     }
 
@@ -230,7 +235,7 @@ where
         modulus: &[F::Element],
     ) -> Vec<F::Element> {
         let mut power = base.to_vec();
-        self.rem_monic(&mut power, modulus);
+        self.remainder(&mut power, modulus);
         let mut result = vec![self.field.one()];
 
         while exponent != 0 {
@@ -255,7 +260,7 @@ where
             if right.len() == 1 {
                 return vec![self.field.one()];
             }
-            self.rem_monic(&mut left, &right);
+            self.remainder(&mut left, &right);
             std::mem::swap(&mut left, &mut right);
             self.make_monic(&mut right);
         }
@@ -276,26 +281,7 @@ where
         let mut remainder = dividend.to_vec();
         let mut quotient =
             vec![self.field.zero(); dividend.len().saturating_sub(divisor.len()) + 1];
-        while remainder.len() >= divisor.len() {
-            let leading_coefficient = *remainder.last().unwrap();
-            let shift = remainder.len() - divisor.len();
-            quotient[shift] = leading_coefficient;
-            if !self.field.is_zero(&leading_coefficient) {
-                for (coefficient, divisor_coefficient) in remainder[shift..]
-                    .iter_mut()
-                    .zip(divisor)
-                    .take(divisor.len() - 1)
-                {
-                    self.field.sub_mul_assign(
-                        coefficient,
-                        divisor_coefficient,
-                        &leading_coefficient,
-                    );
-                }
-            }
-            remainder.pop();
-            self.truncate(&mut remainder);
-        }
+        self.divide(&mut remainder, divisor, |i, c| quotient[i] = c.clone());
 
         if remainder.is_empty() {
             self.truncate(&mut quotient);
@@ -323,7 +309,7 @@ where
     }
 
     fn evaluate(&self, polynomial: &[F::Element], value: &F::Element) -> F::Element {
-        let Some(mut result) = polynomial.last().copied() else {
+        let Some(mut result) = polynomial.last().cloned() else {
             return self.field.zero();
         };
         for coefficient in polynomial.iter().rev().skip(1) {
@@ -331,7 +317,12 @@ where
         }
         result
     }
+}
 
+impl<F: DenseRootPrimeField> DenseFiniteFieldRootContext<'_, F>
+where
+    F::Element: Copy + PartialEq,
+{
     /// Finds every root when `coefficients` defines a square-free polynomial
     /// that splits into distinct nonzero linear factors over the context field.
     /// Returns `None` when any of these conditions is not satisfied.
@@ -339,8 +330,9 @@ where
         &mut self,
         coefficients: &[F::Element],
     ) -> Option<Vec<F::Element>> {
+        let dense = Dense { field: self.field };
         let mut polynomial = coefficients.to_vec();
-        self.truncate(&mut polynomial);
+        dense.truncate(&mut polynomial);
         if polynomial.is_empty() {
             return None;
         }
@@ -352,27 +344,27 @@ where
         if self.field.is_zero(&polynomial[0]) {
             return None;
         }
-        self.make_monic(&mut polynomial);
+        dense.make_monic(&mut polynomial);
 
         if degree == 1 {
             let root = self.field.neg(&polynomial[0]);
             return self
                 .field
-                .is_zero(&self.evaluate(&polynomial, &root))
+                .is_zero(&dense.evaluate(&polynomial, &root))
                 .then_some(vec![root]);
         }
 
         let split_exponent = (self.field.prime_u64() - 1) / 2;
-        let mut character = self.pow_mod(
+        let mut character = dense.pow_mod(
             &[self.field.zero(), self.field.one()],
             split_exponent,
             &polynomial,
         );
         let mut nonresidue_factor = character.clone();
-        self.offset_by_one(&mut character, false);
-        self.offset_by_one(&mut nonresidue_factor, true);
-        let residue_factor = self.gcd_monic(polynomial.clone(), character);
-        let nonresidue_factor = self.gcd_monic(polynomial.clone(), nonresidue_factor);
+        dense.offset_by_one(&mut character, false);
+        dense.offset_by_one(&mut nonresidue_factor, true);
+        let residue_factor = dense.gcd_monic(polynomial.clone(), character);
+        let nonresidue_factor = dense.gcd_monic(polynomial.clone(), nonresidue_factor);
 
         // x^(p-1)-1 has every nonzero field element as a simple root. The two
         // gcd degrees cover the input degree exactly only when all input roots
@@ -408,13 +400,13 @@ where
                     .field
                     .to_element_u64(self.rng.random_range(0..self.field.prime_u64()));
                 let mut character =
-                    self.pow_mod(&[shift, self.field.one()], split_exponent, &factor);
-                self.offset_by_one(&mut character, false);
-                let left = self.gcd_monic(factor.clone(), character);
+                    dense.pow_mod(&[shift, self.field.one()], split_exponent, &factor);
+                dense.offset_by_one(&mut character, false);
+                let left = dense.gcd_monic(factor.clone(), character);
                 if left.len() <= 1 || left.len() == factor.len() {
                     continue;
                 }
-                let right = self.div_exact_monic(&factor, &left)?;
+                let right = dense.div_exact_monic(&factor, &left)?;
                 split = Some((left, right));
                 break;
             }
@@ -427,7 +419,7 @@ where
         if roots.len() != degree
             || roots
                 .iter()
-                .any(|root| !self.field.is_zero(&self.evaluate(&polynomial, root)))
+                .any(|root| !self.field.is_zero(&dense.evaluate(&polynomial, root)))
         {
             return None;
         }
@@ -645,19 +637,6 @@ pub struct UnivariatePolynomial<F: Ring> {
     pub(crate) variable: Arc<PolyVariable>,
     /// Ring containing the coefficients.
     pub(crate) ring: F,
-}
-
-/// A reduced Padé approximant and the number of unused reconstruction orders.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PadeApproximant<F: Ring> {
-    /// Numerator in the input variable.
-    pub numerator: UnivariatePolynomial<F>,
-    /// Denominator in the input variable, normalized at the expansion point.
-    pub denominator: UnivariatePolynomial<F>,
-    /// Known orders beyond the sum of the two degrees plus one. For series,
-    /// this is measured before restoring the Laurent shift. Zero is tight.
-    /// Even a large surplus can arise by chance in a finite prefix.
-    pub surplus: usize,
 }
 
 impl<R: Ring> InternalOrdering for UnivariatePolynomial<R> {
@@ -1286,10 +1265,13 @@ impl<F: Ring> SelfRing for UnivariatePolynomial<F> {
     }
 }
 
+mod reconstruction;
 mod roots;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::poly) use reconstruction::visit_convergents;
+pub use reconstruction::{CauchyApproximant, PadeApproximant, PadeInfo};
 pub use roots::{ComplexDisk, ExactComplexPolynomial, IsolatedRoot, RootLocation};
 
 impl UnivariatePolynomial<IntegerRing> {
@@ -2257,113 +2239,6 @@ impl<F: EuclideanDomain> UnivariatePolynomial<F> {
 }
 
 impl<F: Field> UnivariatePolynomial<F> {
-    /// Reconstruct a rational function from the coefficients below `t^order`
-    /// by maximal-quotient rational reconstruction. Missing coefficients are zero.
-    ///
-    /// Among admissible Euclidean convergents, choose the one with greatest
-    /// surplus, breaking ties by smallest denominator degree. The denominator
-    /// has constant term one. Returns `None` for order zero. A zero prefix
-    /// yields `0/1` with surplus `order - 1`.
-    ///
-    /// Use the surplus to decide when to check the result at a fresh point
-    /// or against additional coefficients.
-    ///
-    /// ```
-    /// use symbolica::prelude::*;
-    ///
-    /// let s = UnivariatePolynomial::from_coefficients(
-    ///     &Q, vec![1.into(), 2.into(), 2.into(), 2.into(), 2.into()], PolyVariable::from(symbol!("t")).into(),
-    /// );
-    /// let p = s.rational_reconstruct_mod_pow(5).filter(|p| p.surplus >= 2).unwrap();
-    /// assert_eq!(p.numerator.coefficients(), &[Rational::from(1), Rational::from(1)]);
-    /// assert_eq!(p.denominator.coefficients(), &[Rational::from(1), Rational::from(-1)]);
-    /// ```
-    pub fn rational_reconstruct_mod_pow(&self, order: usize) -> Option<PadeApproximant<F>> {
-        self.pade_approximant(order, None)
-    }
-
-    /// Compute the Padé approximant with numerator degree at most `deg_n`
-    /// and denominator degree at most `deg_d`, using the first
-    /// `deg_n + deg_d + 1` coefficients. The denominator has constant term one.
-    /// Returns `None` if no such pair exists or the order overflows.
-    pub fn rational_approximant(&self, deg_n: usize, deg_d: usize) -> Option<PadeApproximant<F>> {
-        let order = deg_n.checked_add(deg_d)?.checked_add(1)?;
-        self.pade_approximant(order, Some(deg_n))
-    }
-
-    fn pade_approximant(
-        &self,
-        order: usize,
-        numerator_bound: Option<usize>,
-    ) -> Option<PadeApproximant<F>> {
-        let last = order.checked_sub(1)?;
-        let prefix = &self.coefficients[..order.min(self.coefficients.len())];
-        let mut r1 = Self::from_coefficients(&self.ring, prefix.to_vec(), self.variable.clone());
-        let mut b1 = self.one();
-        let degree = r1.degree();
-        // All subsequent quotient degrees sum to at most degree.
-        if r1.is_zero() || numerator_bound.map_or(order - degree >= degree, |bound| degree <= bound)
-        {
-            return Some(PadeApproximant {
-                numerator: r1,
-                denominator: b1,
-                surplus: last - degree,
-            });
-        }
-
-        let mut r0 = self.monomial(self.ring.one(), order);
-        let mut b0 = self.zero();
-        let mut best = None;
-        let mut best_gap = 0;
-        while !r1.is_zero() {
-            // r_i = b_i * input mod t^order and deg(b1) = order - deg(r0).
-            let gap = r0.degree() - r1.degree();
-            let within_bound = numerator_bound.is_none_or(|bound| r1.degree() <= bound);
-            if within_bound && gap > best_gap && !self.ring.is_zero(&b1.coefficients[0]) {
-                best = Some((r1.clone(), b1.clone()));
-                best_gap = gap;
-            }
-            // At the first remainder within the fixed bound the denominator is
-            // still within its bound. Every subsequent denominator exceeds it.
-            if numerator_bound.is_some() && within_bound
-                || numerator_bound.is_none() && best_gap >= r1.degree()
-            {
-                break;
-            }
-
-            // Scale the row to keep intermediate rational coefficients small.
-            let inv = self.ring.inv(&r1.lcoeff());
-            r1 = r1.mul_coeff(&inv);
-            b1 = b1.mul_coeff(&inv);
-            // Apply each quotient term to both columns in place. This avoids
-            // allocating a shifted polynomial for each term of a division.
-            b0.coefficients
-                .resize(b1.coefficients.len() + gap, self.ring.zero());
-            while r0.coefficients.len() >= r1.coefficients.len() {
-                let shift = r0.coefficients.len() - r1.coefficients.len();
-                let q = r0.coefficients.pop().unwrap(); // r1 is monic
-                for (a, b) in r0.coefficients[shift..].iter_mut().zip(&r1.coefficients) {
-                    self.ring.sub_mul_assign(a, b, &q);
-                }
-                for (a, b) in b0.coefficients[shift..].iter_mut().zip(&b1.coefficients) {
-                    self.ring.sub_mul_assign(a, b, &q);
-                }
-                r0.truncate();
-            }
-            std::mem::swap(&mut r0, &mut r1);
-            std::mem::swap(&mut b0, &mut b1);
-        }
-        // Consecutive rows have determinant ±t^order up to a unit. Any
-        // common factor divides t^order, and b(0) != 0 excludes t.
-        let (num, den) = best?;
-        let inv = self.ring.inv(&den.coefficients[0]);
-        Some(PadeApproximant {
-            numerator: num.mul_coeff(&inv),
-            denominator: den.mul_coeff(&inv),
-            surplus: best_gap - 1,
-        })
-    }
-
     /// Make the polynomial monic, i.e., make the leading coefficient `1` by
     /// multiplying all monomials with `1/lcoeff`.
     pub fn make_monic(self) -> Self {
