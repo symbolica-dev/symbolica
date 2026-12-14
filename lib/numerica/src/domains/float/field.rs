@@ -10,7 +10,9 @@ use crate::{
     printer::{self, PrintMode},
 };
 
-use super::{Complex, DoubleFloat, ErrorPropagatingFloat, F64, Float, Numeric, RealBall, Scalar};
+use super::{
+    Complex, DoubleFloat, ErrorPropagatingFloat, F64, FixedFloat, Float, Numeric, RealBall, Scalar,
+};
 use crate::domains::{
     EuclideanDomain, Field, InternalOrdering, Ring, RingPrinter, SampleableRing, SelfRing,
 };
@@ -71,7 +73,19 @@ impl Default for FloatField<DoubleFloat> {
     }
 }
 
+impl<const N: usize> Default for FloatField<FixedFloat<N>> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Default for FloatField<Complex<F64>> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> Default for FloatField<Complex<FixedFloat<N>>> {
     fn default() -> Self {
         Self::new()
     }
@@ -91,10 +105,26 @@ impl FloatField<DoubleFloat> {
     }
 }
 
+impl<const N: usize> FloatField<FixedFloat<N>> {
+    pub const fn new() -> Self {
+        FloatField {
+            rep: FixedFloat::ZERO,
+        }
+    }
+}
+
 impl FloatField<Complex<F64>> {
     pub const fn new() -> Self {
         FloatField {
             rep: Complex::new(F64(0.), F64(0.)),
+        }
+    }
+}
+
+impl<const N: usize> FloatField<Complex<FixedFloat<N>>> {
+    pub const fn new() -> Self {
+        FloatField {
+            rep: Complex::new(FixedFloat::ZERO, FixedFloat::ZERO),
         }
     }
 }
@@ -330,9 +360,9 @@ impl<T: Scalar + Hash + Eq + InternalOrdering> SampleableRing for FloatField<T> 
 }
 
 macro_rules! impl_real_embedding_for_float {
-    ($($t:ty),* $(,)?) => {
+    ($($(const $n:ident =>)? $t:ty),* $(,)?) => {
         $(
-            impl RealEmbedding for FloatField<$t> {
+            impl $(<const $n: usize>)? RealEmbedding for FloatField<$t> {
                 type Error = FloatComparisonError;
 
                 fn try_sign(
@@ -361,12 +391,12 @@ macro_rules! impl_real_embedding_for_float {
     };
 }
 
-impl_real_embedding_for_float!(F64, DoubleFloat, Float);
+impl_real_embedding_for_float!(F64, DoubleFloat, const N => FixedFloat<N>, Float);
 
 macro_rules! impl_real_embedding_for_complex_float {
-    ($($t:ty),* $(,)?) => {
+    ($($(const $n:ident =>)? $t:ty),* $(,)?) => {
         $(
-            impl RealEmbedding for FloatField<Complex<$t>> {
+            impl $(<const $n: usize>)? RealEmbedding for FloatField<Complex<$t>> {
                 type Error = FloatComparisonError;
 
                 fn try_sign(
@@ -401,7 +431,7 @@ macro_rules! impl_real_embedding_for_complex_float {
     };
 }
 
-impl_real_embedding_for_complex_float!(F64, DoubleFloat, Float);
+impl_real_embedding_for_complex_float!(F64, DoubleFloat, const N => FixedFloat<N>, Float);
 
 fn try_cmp_real_balls(
     a: &RealBall,
@@ -549,6 +579,28 @@ impl SelfRing for DoubleFloat {
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
         Float::from(*self).format(opts, state, f)
+    }
+}
+
+impl<const N: usize> SelfRing for FixedFloat<N> {
+    #[inline(always)]
+    fn is_zero(&self) -> bool {
+        Scalar::is_zero(self)
+    }
+
+    #[inline(always)]
+    fn is_one(&self) -> bool {
+        Scalar::is_one(self)
+    }
+
+    #[inline(always)]
+    fn format<W: std::fmt::Write>(
+        &self,
+        opts: &printer::PrintOptions,
+        state: printer::PrintState,
+        f: &mut W,
+    ) -> Result<bool, fmt::Error> {
+        self.to_float().format(opts, state, f)
     }
 }
 

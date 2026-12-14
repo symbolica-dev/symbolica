@@ -2,7 +2,7 @@
 import unittest
 from decimal import Decimal
 
-from symbolica import ComplexFloat, E, Expression, Float, N, S
+from symbolica import ComplexFloat, E, Expression, Float, FunctionDefinition, N, S
 
 
 class ScalarIntegration(unittest.TestCase):
@@ -58,9 +58,9 @@ class ScalarIntegration(unittest.TestCase):
         with self.assertRaises(ValueError):
             Expression.num("not a number")
 
-    def test_evaluator_returns_scalars_for_both_precision_backends(self):
+    def test_evaluator_returns_scalars_for_all_precision_backends(self):
         x = S("scalar_evaluator_x")
-        for digits in [32, 60]:
+        for digits in [32, 60, 77]:
             ev = (x*x).evaluator([x])
             for value in [Float("1.25", decimal_digits=digits), Decimal("1.25")]:
                 result = ev.evaluate_with_prec([value], digits)
@@ -73,6 +73,76 @@ class ScalarIntegration(unittest.TestCase):
                 self.assertEqual(result[0], ComplexFloat("-4.6875", "6.25"))
             self.assertEqual(ev.evaluate([1.25]).dtype.name, "float64")
             self.assertEqual(ev.evaluate_complex([1.25+2.5j]).dtype.name, "complex128")
+
+    def test_evaluator_uses_float256_only_at_77_digits(self):
+        x, y = S("scalar_precision_x", "scalar_precision_y")
+        identity = x.evaluator([x])
+        high = Float.from_ratio(2**300 + 1, 2**300, precision=320)
+        for digits, bits in [(32, 106), (76, 320), (77, 256), (78, 320)]:
+            (real,) = identity.evaluate_with_prec([high], digits)
+            (z,) = identity.evaluate_complex_with_prec([(high, -high)], digits)
+            self.assertEqual((real.precision, z.real.precision, z.imag.precision), (bits,) * 3)
+            self.assertEqual(real, high if bits == 320 else 1)
+            self.assertEqual(z, ComplexFloat(real, -real))
+
+        # Float's precision tracking would reduce this power to a single bit.
+        base = Float.from_ratio(2**255 + 1, 2**255, precision=256)
+        exponent = Float(2**255, precision=256)
+        (result,) = (x**y).evaluator([x, y]).evaluate_with_prec([base, exponent], 77)
+        self.assertEqual(result.precision, 256)
+        self.assertEqual(result, Float.from_ratio(
+            78688883013276200091698248537162581920209762369847930022367595957783191892987,
+            2**254, precision=256))
+        (third,) = E("1/3").evaluator([]).evaluate_with_prec([], 77)
+        self.assertEqual(third, Float.from_ratio(1, 3, precision=256))
+        (pi,) = E("pi").evaluator([]).evaluate_complex_with_prec([], 77)
+        self.assertEqual(pi.real, Float.pi(precision=256))
+        self.assertEqual(pi.imag.precision, 256)
+
+    def test_float256_evaluator_exceptional_inputs_and_results(self):
+        x = S("scalar_exceptional_x")
+        inverse = (1 / x).evaluator([x])
+        self.assertTrue(inverse.evaluate_with_prec([0], 77)[0].is_infinite())
+        self.assertEqual(inverse.evaluate_with_prec([2], 77)[0].precision, 256)
+        self.assertTrue(x.evaluator([x]).evaluate_with_prec([float("nan")], 77)[0].is_nan())
+        root = E("sqrt(scalar_exceptional_x)").evaluator([x])
+        self.assertTrue(root.evaluate_with_prec([-1], 77)[0].is_nan())
+        self.assertEqual(root.evaluate_complex_with_prec([(-1, -0.0)], 77)[0].imag, -1)
+        with self.assertRaises(ValueError):
+            inverse.evaluate_with_prec([], 77)
+        with self.assertRaises(ValueError):
+            inverse.evaluate_complex_with_prec([], 77)
+        with self.assertRaises(ValueError):
+            (x + Expression.I).evaluator([x]).evaluate_with_prec([1], 77)
+
+        seen = []
+        def zero(args):
+            seen.append(args[0])
+            return 0
+        f = S("scalar_once_callback", eval={"decimal": zero})
+        ev = (1 / f(x)).evaluator([x])
+        self.assertTrue(ev.evaluate_with_prec([2], 77)[0].is_infinite())
+        self.assertEqual(seen, [2])
+
+    def test_float256_preserves_complex_branch_cuts_after_arithmetic(self):
+        x = S("scalar_cut_x")
+        # The reciprocal of -1 + 0i has imaginary part -0. A square
+        # of -i produces the same signed zero without a zero imaginary input.
+        for text, value in [("1/scalar_cut_x", (-1, 0)), ("scalar_cut_x^2", (0, -1))]:
+            root = E(f"sqrt({text})").evaluator([x])
+            log = E(f"log({text})").evaluator([x])
+            for digits in [76, 77, 78]:
+                self.assertEqual(root.evaluate_complex_with_prec([value], digits)[0], -1j)
+                self.assertLess(log.evaluate_complex_with_prec([value], digits)[0].imag, 0)
+
+        y, f = S("scalar_cut_y", "scalar_cut_f")
+        power = ((1 / x)**y).evaluator([x, y])
+        self.assertEqual(power.evaluate_complex_with_prec([(-1, 0), (0.5, 0)], 77)[0], -1j)
+
+        # A non-inlined function can receive a computed value as a parameter.
+        definition = FunctionDefinition(f, [y], E("sqrt(scalar_cut_y)"), inlining="never")
+        nested = f(1 / x).evaluator([x], functions=[definition])
+        self.assertEqual(nested.evaluate_complex_with_prec([(-1, 0)], 77)[0], -1j)
 
     def test_root_finders_return_scalars(self):
         x = S("scalar_root_x")

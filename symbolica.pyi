@@ -19061,10 +19061,17 @@ class Evaluator:
         fit the supported range; violations raise ValueError. Values outside
         the u32 argument range raise OverflowError during Python conversion.
 
-        Evaluate the expression for a single input. The precision of the input parameters is honored, and
-        all constants are converted to a float with a decimal precision set by `decimal_digit_precision`.
+        Evaluate one set of real inputs.
 
-        If `decimal_digit_precision` is set to 32, a much faster evaluation using double-float arithmetic is performed.
+        A request for 32 decimal digits selects 106-bit double-float arithmetic and
+        a request for 77 selects 256-bit Float256 arithmetic. These fixed precisions
+        apply to inputs, constants and intermediate results. They cannot recover
+        digits already lost in the inputs.
+
+        Other precisions use arbitrary-precision arithmetic, which keeps input
+        precision and uses `decimal_digit_precision` for constants. At 77 digits,
+        evaluations with user callbacks, negative zero inputs or values outside
+        the Float256 range also use this path.
 
         Examples
         --------
@@ -19120,10 +19127,19 @@ class Evaluator:
         fit the supported range; violations raise ValueError. Values outside
         the u32 argument range raise OverflowError during Python conversion.
 
-        Evaluate the expression for a single complex input, represented as a tuple of real and imaginary parts.
-        The precision of the input parameters is honored, and all constants are converted to a float with a decimal precision set by `decimal_digit_precision`.
+        Evaluate one set of complex inputs.
 
-        If `decimal_digit_precision` is set to 32, a much faster evaluation using double-float arithmetic is performed.
+        A request for 32 decimal digits selects 106-bit double-float arithmetic and
+        a request for 77 selects 256-bit Float256 arithmetic. These fixed precisions
+        apply to inputs, constants and intermediate results. They cannot recover
+        digits already lost in the inputs.
+
+        Other precisions use arbitrary-precision arithmetic, which keeps input
+        precision and uses `decimal_digit_precision` for constants. At 77 digits,
+        evaluations with user callbacks, negative zero inputs or values outside
+        the Float256 range also use this path. Complex square roots, logarithms
+        and general powers of intermediate results use arbitrary precision
+        to preserve signed zeros on branch cuts.
 
         Examples
         --------

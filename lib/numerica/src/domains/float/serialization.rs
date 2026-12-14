@@ -6,13 +6,8 @@
 //! native limb padding without depending on native endianness or word size.
 //! Zero and NaN each have one encoding, independent of their in-memory sign.
 
-use super::Float;
+use super::{Float, limbs::Word};
 use std::cmp::Ordering;
-
-#[cfg(feature = "float-mpfr")]
-type Word = gmp_mpfr_sys::gmp::limb_t;
-#[cfg(feature = "float-astro")]
-type Word = astro_float::Word;
 
 const ZERO: u8 = 0;
 const POSITIVE: u8 = 1;
@@ -171,20 +166,7 @@ impl Float {
     }
 
     fn with_binary_parts<R>(&self, operation: impl FnOnce(Parts<'_>) -> R) -> R {
-        #[cfg(feature = "float-mpfr")]
-        {
-            let value = self.as_raw();
-            let significand = value.get_significand().unwrap();
-            // SAFETY: this helper is called only for live, finite nonzero MPFR
-            // values. Use exp_t directly to avoid Rug's narrowing to i32.
-            let exponent = unsafe { gmp_mpfr_sys::mpfr::get_exp(value.as_raw()) } as i64;
-            operation(Parts::new(significand.as_limbs(), exponent))
-        }
-        #[cfg(feature = "float-astro")]
-        {
-            let (words, exponent) = self.as_raw().binary_parts().unwrap();
-            operation(Parts::new(words, exponent))
-        }
+        self.with_significand(|words, exp| operation(Parts::new(words, exp)))
     }
 
     /// Size of the canonical binary value payload, excluding precision and error.

@@ -257,6 +257,43 @@ mod astro {
             (bits != 0).then_some((words, i64::from(exponent)))
         }
 
+        pub(crate) fn from_normalized_words(
+            words: &[astro_float::Word],
+            exp: i32,
+            negative: bool,
+            prec: u32,
+        ) -> Self {
+            // On 32-bit targets the backend has a narrower exponent range.
+            // Use the exact subnormal import path for values below emin.
+            #[cfg(target_pointer_width = "32")]
+            if exp < astro_float::EXPONENT_MIN {
+                let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let first = bytes.iter().position(|&b| b != 0).unwrap();
+                let mut out = Self::from_binary_parts(
+                    prec.max((words.len() * 32) as u32),
+                    negative,
+                    i64::from(exp),
+                    &bytes[first..],
+                )
+                .unwrap();
+                if out.prec != prec {
+                    out.set_prec(prec);
+                }
+                return out;
+            }
+            let bits = words.len() * astro_float::WORD_BIT_SIZE;
+            let sign = if negative { Sign::Neg } else { Sign::Pos };
+            let mut value = BigFloat::from_raw_parts(words, bits, sign, exp, false);
+            assert!(
+                !value.is_nan() && !value.is_inf(),
+                "Cannot construct exact binary float in Astro"
+            );
+            if bits != prec as usize {
+                value.set_precision(precision(prec), ROUNDING_MODE).unwrap();
+            }
+            Self { value, prec }
+        }
+
         /// Decode an exact finite value from normalized little-endian bytes.
         /// The value is `sign * integer(significand) * 2^(normalized_exponent - 8*len)`.
         pub(crate) fn from_binary_parts(

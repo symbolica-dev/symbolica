@@ -82,6 +82,26 @@ assert_eq!(solution.into_vec(), [(-1, 3), (2, 3), (0, 1)]);
 
 The solution is exactly $(-1/3, 2/3, 0)$.
 
+### Choose a fixed binary precision
+
+`FixedFloat<N>` stores its significand in `N` 64-bit limbs. `Float128`,
+`Float192`, and `Float256` are aliases for two, three, and four limbs.
+Addition, subtraction, multiplication, division, and square root run on the
+stack and round to nearest with ties to even.
+
+```rust
+use numerica::domains::float::{FixedFloat, Float192};
+
+let x: FixedFloat<3> = Float192::from_u64(2);
+let root = x.try_sqrt().unwrap();
+assert_eq!(root.to_float().prec(), 192);
+assert_eq!(root.to_f64(), 2.0_f64.sqrt());
+```
+
+Use the checked methods such as `try_div` to handle division by zero or
+exponent limits. The operators panic on arithmetic errors. Use `Float` for
+runtime precision, very large significands, infinities, or NaNs.
+
 ### See when digits are lost
 
 Subtracting nearly equal numbers can erase much of their accuracy.

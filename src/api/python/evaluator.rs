@@ -1,11 +1,12 @@
 use super::*;
-use crate::domains::float::ElementaryFunctions;
+use crate::domains::float::{ElementaryFunctions, Float256};
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::CompiledEvaluatorScratch;
 #[cfg(feature = "native_code_generation")]
 use crate::evaluate::{CompiledCode, ExportedCode};
 use crate::evaluate::{
-    EvaluatorScratch, ExportedConstantFunction, FunctionRegistrationOptions, InliningPolicy,
+    EvaluationDomain, EvaluatorScratch, ExportedConstantFunction, FunctionRegistrationOptions,
+    InliningPolicy,
 };
 use crate::state::StateMap;
 #[cfg(feature = "native_code_generation")]
@@ -1545,6 +1546,9 @@ pub struct PythonExpressionEvaluator {
     jit_complex: PyOnceLock<Option<Arc<JITCompiledEvaluator<Complex<f64>>>>>,
     eval_double_float: PyOnceLock<Arc<PooledEvaluator<DoubleFloat>>>,
     eval_double_float_complex: PyOnceLock<Arc<PooledEvaluator<Complex<DoubleFloat>>>>,
+    eval_float256: PyOnceLock<Arc<PooledEvaluator<Float256>>>,
+    eval_float256_complex: PyOnceLock<Arc<PooledEvaluator<Complex<Float256>>>>,
+    complex_branch_cut: std::sync::OnceLock<bool>,
     eval_arb_prec: PrecisionCache<Float>,
     eval_arb_prec_complex: PrecisionCache<Complex<Float>>,
     pub jit_compile: bool,
@@ -1570,6 +1574,9 @@ impl Clone for PythonExpressionEvaluator {
             jit_complex: clone_once_lock(py, &self.jit_complex),
             eval_double_float: clone_once_lock(py, &self.eval_double_float),
             eval_double_float_complex: clone_once_lock(py, &self.eval_double_float_complex),
+            eval_float256: clone_once_lock(py, &self.eval_float256),
+            eval_float256_complex: clone_once_lock(py, &self.eval_float256_complex),
+            complex_branch_cut: self.complex_branch_cut.clone(),
             eval_arb_prec: self.eval_arb_prec.clone(),
             eval_arb_prec_complex: self.eval_arb_prec_complex.clone(),
             jit_compile: self.jit_compile,
@@ -1599,6 +1606,9 @@ impl PythonExpressionEvaluator {
             jit_complex: PyOnceLock::new(),
             eval_double_float: PyOnceLock::new(),
             eval_double_float_complex: PyOnceLock::new(),
+            eval_float256: PyOnceLock::new(),
+            eval_float256_complex: PyOnceLock::new(),
+            complex_branch_cut: std::sync::OnceLock::new(),
             eval_arb_prec: PrecisionCache::new(),
             eval_arb_prec_complex: PrecisionCache::new(),
             jit_compile: jit_compile && cfg!(symbolica_jit),
@@ -1629,59 +1639,81 @@ impl PythonExpressionEvaluator {
         })
     }
 
-    fn evaluate_double_float(
+    // A fixed-precision evaluation can be retried in Float if the inputs
+    // are still available and no user code can run twice. A failed scratch
+    // is discarded by ScratchPool::with; the cached evaluator is immutable.
+    fn try_float256<'a, R>(
         &self,
-        py: Python<'_>,
-        inputs: Vec<PythonMultiPrecisionFloat>,
-    ) -> PyResult<Vec<PythonMultiPrecisionFloat>> {
-        if self.rational_constants.iter().any(|c| !c.is_real()) {
-            return Err(exceptions::PyValueError::new_err(
-                "Evaluator contains complex coefficients. Use evaluate_complex instead.",
-            ));
+        digits: u32,
+        mut components: impl Iterator<Item = &'a Float>,
+        evaluate: impl FnOnce() -> PyResult<R>,
+    ) -> Option<PyResult<R>> {
+        // ceil(77 * log2(10)) = 256. Float256 has no non-finite values or
+        // signed zero, which can select a side of a complex branch cut.
+        if digits != 77
+            || !self.eval_complex.can_retry_with_float()
+            || components
+                .any(|x| !x.as_raw().is_finite() || (x.is_sign_negative() && x.as_raw().is_zero()))
+        {
+            return None;
         }
-
-        let eval = self.eval_double_float.get_or_init(py, || {
-            Arc::new(PooledEvaluator::new(
-                self.eval_complex
-                    .set_coeff(&self.rational_constants)
-                    .map_coeff(&|x| (&x.re).into()),
-            ))
-        });
-
-        let inputs = inputs
-            .into_iter()
-            .map(|x| x.0.to_double_float())
-            .collect::<Vec<_>>();
-        let mut out = vec![0f64.into(); self.eval_complex.get_output_len()];
-        eval.evaluate(&inputs, &mut out)?;
-        Ok(out.into_iter().map(|x| Float::from(x).into()).collect())
+        Float256::catch_arithmetic(std::panic::AssertUnwindSafe(evaluate)).ok()
     }
 
-    fn evaluate_double_float_complex(
+    fn evaluate_fixed<T>(
         &self,
         py: Python<'_>,
-        inputs: Vec<PythonMultiPrecisionComplex>,
-    ) -> PyResult<Vec<PythonMultiPrecisionComplex>> {
-        let eval = self.eval_double_float_complex.get_or_init(py, || {
+        cache: &PyOnceLock<Arc<PooledEvaluator<T>>>,
+        inputs: &[PythonMultiPrecisionFloat],
+        convert: fn(&Float) -> T,
+    ) -> PyResult<Vec<PythonMultiPrecisionFloat>>
+    where
+        T: ElementaryFunctions + EvaluationDomain + for<'a> From<&'a Rational> + Into<Float>,
+    {
+        let eval = cache.get_or_init(py, || {
             Arc::new(PooledEvaluator::new(
                 self.eval_complex
                     .set_coeff(&self.rational_constants)
-                    .map_coeff(&|x| Complex::new((&x.re).into(), (&x.im).into())),
+                    .map_coeff(&|x| T::from(&x.re)),
             ))
         });
-
-        let inputs = inputs
-            .into_iter()
-            .map(|x| Complex::new(x.0.re.to_double_float(), x.0.im.to_double_float()))
-            .collect::<Vec<_>>();
-        let mut out =
-            vec![Complex::from(DoubleFloat::from(0.)); self.eval_complex.get_output_len()];
+        let inputs = inputs.iter().map(|x| convert(&x.0)).collect::<Vec<_>>();
+        let mut out = vec![T::new_zero(); self.eval_complex.get_output_len()];
         eval.evaluate(&inputs, &mut out)?;
         Ok(out
             .into_iter()
-            .map(|x| {
-                PythonMultiPrecisionComplex(Complex::new(Float::from(x.re), Float::from(x.im)))
-            })
+            .map(|x| PythonMultiPrecisionFloat(x.into()))
+            .collect())
+    }
+
+    fn evaluate_fixed_complex<T>(
+        &self,
+        py: Python<'_>,
+        cache: &PyOnceLock<Arc<PooledEvaluator<Complex<T>>>>,
+        inputs: &[PythonMultiPrecisionComplex],
+        convert: fn(&Float) -> T,
+    ) -> PyResult<Vec<PythonMultiPrecisionComplex>>
+    where
+        T: ElementaryFunctions + for<'a> From<&'a Rational> + Into<Float>,
+        Complex<T>: ElementaryFunctions + EvaluationDomain,
+    {
+        let eval = cache.get_or_init(py, || {
+            Arc::new(PooledEvaluator::new(
+                self.eval_complex
+                    .set_coeff(&self.rational_constants)
+                    .map_coeff(&|x| Complex::new(T::from(&x.re), T::from(&x.im))),
+            ))
+        });
+        let inputs = inputs
+            .iter()
+            .map(|x| Complex::new(convert(&x.0.re), convert(&x.0.im)))
+            .collect::<Vec<_>>();
+        let mut out =
+            vec![Complex::new(T::new_zero(), T::new_zero()); self.eval_complex.get_output_len()];
+        eval.evaluate(&inputs, &mut out)?;
+        Ok(out
+            .into_iter()
+            .map(|x| PythonMultiPrecisionComplex(Complex::new(x.re.into(), x.im.into())))
             .collect())
     }
 
@@ -1785,6 +1817,14 @@ impl PythonExpressionEvaluator {
                 .map_or(0, |eval| eval.scratches.len())
             + self
                 .eval_double_float_complex
+                .get(py)
+                .map_or(0, |eval| eval.scratches.len())
+            + self
+                .eval_float256
+                .get(py)
+                .map_or(0, |eval| eval.scratches.len())
+            + self
+                .eval_float256_complex
                 .get(py)
                 .map_or(0, |eval| eval.scratches.len())
             + self.eval_arb_prec.pooled_scratch_count()
@@ -2466,10 +2506,17 @@ impl PythonExpressionEvaluator {
         inputs.output(out, py)
     }
 
-    /// Evaluate the expression for a single input. The precision of the input parameters is honored, and
-    /// all constants are converted to a float with a decimal precision set by `decimal_digit_precision`.
+    /// Evaluate one set of real inputs.
     ///
-    /// If `decimal_digit_precision` is set to 32, a much faster evaluation using double-float arithmetic is performed.
+    /// A request for 32 decimal digits selects 106-bit double-float arithmetic and
+    /// a request for 77 selects 256-bit Float256 arithmetic. These fixed precisions
+    /// apply to inputs, constants and intermediate results. They cannot recover
+    /// digits already lost in the inputs.
+    ///
+    /// Other precisions use arbitrary-precision arithmetic, which keeps input
+    /// precision and uses `decimal_digit_precision` for constants. At 77 digits,
+    /// evaluations with user callbacks, negative zero inputs or values outside
+    /// the Float256 range also use this path.
     ///
     /// Examples
     /// --------
@@ -2493,10 +2540,6 @@ impl PythonExpressionEvaluator {
         decimal_digit_precision: u32,
         py: Python<'_>,
     ) -> PyResult<Vec<PythonMultiPrecisionFloat>> {
-        if decimal_digit_precision == 32 {
-            return self.evaluate_double_float(py, inputs);
-        }
-
         let prec = Float::decimal_digits_to_bits(decimal_digit_precision as f64)
             .map_err(exceptions::PyValueError::new_err)?;
 
@@ -2504,6 +2547,22 @@ impl PythonExpressionEvaluator {
             return Err(exceptions::PyValueError::new_err(
                 "Evaluator contains complex coefficients. Use evaluate_complex instead.",
             ));
+        }
+
+        if decimal_digit_precision == 32 {
+            return self.evaluate_fixed(
+                py,
+                &self.eval_double_float,
+                &inputs,
+                Float::to_double_float,
+            );
+        }
+        if let Some(result) =
+            self.try_float256(decimal_digit_precision, inputs.iter().map(|x| &x.0), || {
+                self.evaluate_fixed(py, &self.eval_float256, &inputs, Float256::from_float)
+            })
+        {
+            return result;
         }
 
         let eval = self.eval_arb_prec.get_or_build(prec, || {
@@ -2672,10 +2731,19 @@ impl PythonExpressionEvaluator {
         inputs.output(out, py)
     }
 
-    /// Evaluate the expression for a single complex input, represented as a tuple of real and imaginary parts.
-    /// The precision of the input parameters is honored, and all constants are converted to a float with a decimal precision set by `decimal_digit_precision`.
+    /// Evaluate one set of complex inputs.
     ///
-    /// If `decimal_digit_precision` is set to 32, a much faster evaluation using double-float arithmetic is performed.
+    /// A request for 32 decimal digits selects 106-bit double-float arithmetic and
+    /// a request for 77 selects 256-bit Float256 arithmetic. These fixed precisions
+    /// apply to inputs, constants and intermediate results. They cannot recover
+    /// digits already lost in the inputs.
+    ///
+    /// Other precisions use arbitrary-precision arithmetic, which keeps input
+    /// precision and uses `decimal_digit_precision` for constants. At 77 digits,
+    /// evaluations with user callbacks, negative zero inputs or values outside
+    /// the Float256 range also use this path. Complex square roots, logarithms
+    /// and general powers of intermediate results use arbitrary precision
+    /// to preserve signed zeros on branch cuts.
     ///
     /// Examples
     /// --------
@@ -2701,7 +2769,31 @@ impl PythonExpressionEvaluator {
         py: Python<'_>,
     ) -> PyResult<Vec<PythonMultiPrecisionComplex>> {
         if decimal_digit_precision == 32 {
-            return self.evaluate_double_float_complex(py, inputs);
+            return self.evaluate_fixed_complex(
+                py,
+                &self.eval_double_float_complex,
+                &inputs,
+                Float::to_double_float,
+            );
+        }
+        if decimal_digit_precision == 77
+            && !*self
+                .complex_branch_cut
+                .get_or_init(|| self.eval_complex.has_complex_branch_cut_on_intermediate())
+            && let Some(result) = self.try_float256(
+                decimal_digit_precision,
+                inputs.iter().flat_map(|x| [&x.0.re, &x.0.im]),
+                || {
+                    self.evaluate_fixed_complex(
+                        py,
+                        &self.eval_float256_complex,
+                        &inputs,
+                        Float256::from_float,
+                    )
+                },
+            )
+        {
+            return result;
         }
 
         let prec = Float::decimal_digits_to_bits(decimal_digit_precision as f64)
