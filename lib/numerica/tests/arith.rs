@@ -14,18 +14,18 @@ macro_rules! check_batches {
             calls += 1;
             values[i].clone()
         };
-        assert_eq!(arith!(Z, term($first) $(++ term($next))*), expected);
+        assert_eq!(arith!(Z, term($first) $(.+ term($next))*), expected);
         let factor = |_: usize| Integer::from(-1);
         assert_eq!(arith!(Z, factor($first) $(.* factor($next))*), 1);
 
         let mut acc = Integer::from(7);
-        arith!(Z, acc += &values[$first] * &values[0] $(++ &values[$next] * &values[0])*);
+        arith!(Z, acc += &values[$first] * &values[0] $(.+ &values[$next] * &values[0])*);
         assert_eq!(acc, 7 + 2 * expected);
-        arith!(Z, acc -= &values[$first] * &values[0] $(++ &values[$next] * &values[0])*);
+        arith!(Z, acc -= &values[$first] * &values[0] $(.+ &values[$next] * &values[0])*);
         assert_eq!(acc, 7);
 
         let extra = arith!(Z,
-            0 $(++ term($next) ++ &values[$next] * &values[0] ++ (1 + 2))*,
+            0 $(.+ term($next) .+ &values[$next] * &values[0] .+ (1 + 2))*,
         );
         assert_eq!(calls, 2 * indices.len() - 1);
         let remaining = expected - (2 + $first as i32);
@@ -33,7 +33,7 @@ macro_rules! check_batches {
 
         let mut slots = [Integer::from(7)];
         let result = arith!(Z,
-            slots[0] += &values[$first] * &values[0] $(++ &values[$next] * &values[0])*,
+            slots[0] += &values[$first] * &values[0] $(.+ &values[$next] * &values[0])*,
             &slots[0] - &1,
         );
         assert_eq!(result, 6 + 2 * expected);

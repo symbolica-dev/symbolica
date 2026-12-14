@@ -37,19 +37,19 @@ impl<R: Ring> ArithRing for R {}
 /// `add_mul_assign` or `sub_mul_assign`. Write `a += (b * c)` for separate
 /// `mul` and `add_assign` calls.
 ///
-/// Use `a ++ b ++ c` to call [`Ring::sum`](crate::domains::Ring::sum) once
+/// Use `a .+ b .+ c` to call [`Ring::sum`](crate::domains::Ring::sum) once
 /// with the owned terms in source order. The separator binds more loosely
-/// than ordinary addition, so `a + b ++ c` sums two terms.
+/// than ordinary addition, so `a + b .+ c` sums two terms.
 /// Long flat batches expand by repetition. Calls, indexed values, and products
 /// of two factors can be mixed in a sum. Enclose more involved terms in
-/// parentheses, e.g. `f(x) ++ (a + b) ++ values[i] * c`, to keep each term's
+/// parentheses, e.g. `f(x) .+ (a + b) .+ values[i] * c`, to keep each term's
 /// parsing depth independent of the length of the batch. For a batch of
 /// products in an assignment, group the individual factors to preserve fusion.
-/// When every term is an outermost product, `acc += a*b ++ c*d` calls
+/// When every term is an outermost product, `acc += a*b .+ c*d` calls
 /// [`Ring::add_mul_assign_many`](crate::domains::Ring::add_mul_assign_many)
 /// with the pairs `[(a, b), (c, d)]`. Its factors must be element references.
 /// Use `-=` for the subtracting variant. Parenthesizing the whole batch as
-/// `acc += (a*b ++ c*d)` computes the products, sums them, then adds to `acc`.
+/// `acc += (a*b .+ c*d)` computes the products, sums them, then adds to `acc`.
 ///
 /// A leading dot calls a method on the selected ring. Its arguments are ordinary
 /// Rust expressions, so iterators, closures, scalar exponents and mutable
@@ -79,7 +79,7 @@ impl<R: Ring> ArithRing for R {}
 /// let xs = [Integer::from(2), Integer::from(3)];
 /// let ys = [Integer::from(5), Integer::from(7)];
 /// let mut acc = Integer::from(1);
-/// arith!(Z, acc += &xs[0] * &ys[0] ++ &xs[1] * &ys[1]);
+/// arith!(Z, acc += &xs[0] * &ys[0] .+ &xs[1] * &ys[1]);
 /// let result = arith!(Z, acc + .sum(xs));
 /// assert_eq!(result, 37);
 /// ```
@@ -103,14 +103,14 @@ macro_rules! arith {
 #[macro_export]
 macro_rules! __arith {
     (@parse $r:ident; $($input:tt)+) => {
-        $crate::__arith!(@sum $r []; ++ $($input)+)
+        $crate::__arith!(@sum $r []; .+ $($input)+)
     };
 
     // Prefix the first term with the separator too, so one repetition matches
     // calls, indexed values, single token trees and products in any order.
     // Keep the two operands of each product separate until assignment dispatch.
     (@sum $r:ident $ops:tt;
-        $(+ + $a:tt $($an:ident)? $(($($args:tt)*))? $([$($idx:tt)*])?
+        $(. + $a:tt $($an:ident)? $(($($args:tt)*))? $([$($idx:tt)*])?
             $(* $b:tt $($bn:ident)? $(($($bargs:tt)*))? $([$($bidx:tt)*])?)?)+
         $(, $($tail:tt)*)?
     ) => {
@@ -118,7 +118,7 @@ macro_rules! __arith {
             $(([$a $($an)? $(($($args)*))? $([$($idx)*])?]
                 $([$b $($bn)? $(($($bargs)*))? $([$($bidx)*])?])?))+]; $($($tail)*)?)
     };
-    (@sum $r:ident $ops:tt; + + $($input:tt)+) => {
+    (@sum $r:ident $ops:tt; . + $($input:tt)+) => {
         $crate::__arith!(@factors $r $ops; .* $($input)+)
     };
     (@factors $r:ident $ops:tt;
@@ -214,7 +214,7 @@ macro_rules! __arith {
     (@leaf $r:ident $ops:tt; $x:tt; /= $($tail:tt)*) => {
         $crate::__arith!(@op $r (assign div_assign) $x $ops; $($tail)*)
     };
-    (@leaf $r:ident $ops:tt; $x:tt; + + $($tail:tt)+) => {
+    (@leaf $r:ident $ops:tt; $x:tt; . + $($tail:tt)+) => {
         $crate::__arith!(@op $r (batch) $x $ops; $($tail)+)
     };
     (@leaf $r:ident $ops:tt; $x:tt; + $($tail:tt)*) => {
@@ -251,7 +251,7 @@ macro_rules! __arith {
     // Reduce pending operators of equal or higher precedence before pushing
     // the next operator. Assignment is only valid at the start of an update.
     (@op $r:ident (assign $method:ident) $place:tt []; $($tail:tt)+) => {
-        $crate::__arith!(@sum $r [(assign $method $place)]; ++ $($tail)+)
+        $crate::__arith!(@sum $r [(assign $method $place)]; .+ $($tail)+)
     };
     (@op $r:ident (assign $method:ident) $x:tt $ops:tt; $($tail:tt)*) => {
         ::core::compile_error!("expected a single assignment destination in arith!")
@@ -280,7 +280,7 @@ macro_rules! __arith {
     (@op $r:ident (sum $method:ident) $x:tt [$($ops:tt)*]; $($tail:tt)+) => {
         $crate::__arith!(@start $r [(sum $method $x) $($ops)*]; []; $($tail)+)
     };
-    // Keep all terms of one ++ chain together until its enclosing operation.
+    // Keep all terms of one .+ chain together until its enclosing operation.
     (@op $r:ident (batch) $x:tt [(batch $($terms:tt)+) $($ops:tt)*]; $($tail:tt)+) => {
         $crate::__arith!(@start $r [(batch $($terms)+ $x) $($ops)*]; []; $($tail)+)
     };
@@ -464,7 +464,7 @@ mod tests {
             order.push(n);
             Integer::from(n)
         };
-        let result = arith!(Z, 1 + factor(2) .* factor(3) .* factor(4) ++ 5);
+        let result = arith!(Z, 1 + factor(2) .* factor(3) .* factor(4) .+ 5);
         assert_eq!(result, 30);
         assert_eq!(order, [2, 3, 4]);
         // The quotient belongs to the second factor: 4 * (9 / 2).
@@ -499,16 +499,16 @@ mod tests {
             order.push(n);
             Integer::from(n)
         };
-        let total = arith!(Z, term(1) + term(2) ++ term(3) * term(4) ++ term(5));
+        let total = arith!(Z, term(1) + term(2) .+ term(3) * term(4) .+ term(5));
         assert_eq!(total, 20);
         assert_eq!(order, [1, 2, 3, 4, 5]);
 
         let (a, b) = (Integer::from(2), Integer::from(3));
         let mut acc = Integer::from(5);
         arith!(Z,
-            acc += &a * &b ++ &a * &a ++ &b * &b,
-            acc -= &a * &a ++ &b * &b,
-            acc += &a * &b ++ &a ^ 2,
+            acc += &a * &b .+ &a * &a .+ &b * &b,
+            acc -= &a * &a .+ &b * &b,
+            acc += &a * &b .+ &a ^ 2,
         );
         assert_eq!(acc, 21);
     }
@@ -520,7 +520,7 @@ mod tests {
         let mut grouped = f.neg(f.mul(&a, &b));
         let mut fused = grouped;
         let mut direct = grouped;
-        arith!(f, grouped += (&a * &b ++ &zero * &b), fused += &a * &b ++ &zero * &b);
+        arith!(f, grouped += (&a * &b .+ &zero * &b), fused += &a * &b .+ &zero * &b);
         f.add_mul_assign_many(&mut direct, [(&a, &b), (&zero, &b)]);
         assert_eq!(grouped, zero);
         assert_eq!(fused, direct);

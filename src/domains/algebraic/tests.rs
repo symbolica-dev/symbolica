@@ -937,8 +937,8 @@ fn extension_sampling_degree_bounds() {
     for (bound, expected) in [
         (Some(0), field.one()),
         (Some(1), arith!(field, &1 + &g)),
-        (Some(usize::MAX), arith!(field, 1 ++ g.clone() ++ &g ^ 2)),
-        (None, arith!(field, 1 ++ g.clone() ++ &g ^ 2)),
+        (Some(usize::MAX), arith!(field, 1 .+ g.clone() .+ &g ^ 2)),
+        (None, arith!(field, 1 .+ g.clone() .+ &g ^ 2)),
     ] {
         let policy = AlgebraicSamplingPolicy {
             max_degree: bound,

@@ -2063,7 +2063,7 @@ mod test {
         assert!(field.is_zero(&zero));
         assert!(field.is_zero(&field.sub(&zero, &zero)));
         assert!(field.is_zero(&field.mul(&p, &zero)));
-        assert!(field.is_zero(&crate::arith!(field, &p * &0 ++ &0 * &p ++ -0)));
+        assert!(field.is_zero(&crate::arith!(field, &p * &0 .+ &0 * &p .+ -0)));
         assert_eq!(crate::arith!(field, &0 + &p), p);
     }
 
@@ -2107,7 +2107,7 @@ mod test {
         assert_eq!(acc, acc0);
 
         assert_eq!(
-            crate::arith!(field, &a * &b ++ &c * &d ++ -(&a * &c) ++ acc0.clone()),
+            crate::arith!(field, &a * &b .+ &c * &d .+ -(&a * &c) .+ acc0.clone()),
             expected
         );
         assert_eq!(

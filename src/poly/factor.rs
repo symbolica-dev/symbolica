@@ -18078,7 +18078,7 @@ mod test {
             AlgebraicExtension::galois_field(Z2, 5, crate::poly::PolyVariable::Temporary(0));
         assert_eq!(field.poly().exponents, [0, 2, 5]);
         let alpha = field.generator();
-        let sample_y = crate::arith!(field, 1 ++ &alpha ^ 2 ++ &alpha ^ 4);
+        let sample_y = crate::arith!(field, 1 .+ &alpha ^ 2 .+ &alpha ^ 4);
         let sample_z = crate::arith!(field, &alpha + &(&alpha ^ 3));
         let variables = Some(Arc::new(
             ["x", "y", "z"].map(|name| symbol!(name).into()).to_vec(),

@@ -2502,7 +2502,7 @@ mod test {
         assert_eq!(acc, acc0);
 
         assert_eq!(
-            crate::arith!(field, &a * &b ++ &c * &d ++ -(&a * &c) ++ acc0.clone()),
+            crate::arith!(field, &a * &b .+ &c * &d .+ -(&a * &c) .+ acc0.clone()),
             expected
         );
         assert_eq!(
