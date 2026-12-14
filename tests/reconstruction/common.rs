@@ -234,6 +234,7 @@ settings! {
     max_primes: usize,
     max_time: Duration,
     degree_race: bool,
+    degree_race_limit: Option<u16>,
     ben_or_tiwari_race: bool,
     ben_or_tiwari_lines: bool,
     adaptive_lifting: bool,

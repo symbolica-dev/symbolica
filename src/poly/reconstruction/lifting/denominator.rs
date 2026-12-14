@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 // Bound the extra work on large or sparse inputs.
 const MAX_DEGREE: u16 = 512;
 const MAX_RECOMBINED_DEGREE: u16 = 8;
-const MAX_PAIR_FACTORS: usize = 64;
-const MAX_TRIPLE_FACTORS: usize = 32;
+// Count partial products as well as completed ones. Many small factors
+// can be paired off cheaply even when there are hundreds of pieces.
+const RECOMBINATION_BUDGET: usize = 32_768;
 const DIRECT_FACTOR_DEGREE: u16 = 32;
 
 /// Avoid a full distinct-degree factorization of a large, apparently
@@ -63,54 +64,89 @@ fn promising(field: &Zp64, constant: &Element) -> bool {
     false
 }
 
-/// Only factors of equal multiplicity can belong to the same square-free
-/// rational factor. Try pairs first, then triples among the leftovers.
+/// Extend a set of equal-multiplicity factors in decreasing index order.
+/// Leave the indices of a successful product in `selected` for removal.
+/// The degree budget bounds the recursion depth as well as the product.
+fn match_product(
+    pending: &[(Polynomial, usize)],
+    selected: &mut Vec<usize>,
+    left: usize,
+    degree_left: u16,
+    constant: Element,
+    modulus: &Integer,
+    budget: &mut usize,
+) -> Option<IntegerPolynomial> {
+    let last = *selected.last().unwrap();
+    let (part, power) = &pending[last];
+    let field = part.ring();
+    for i in left - 1..last {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let (next, k) = &pending[i];
+        let degree = next.degree(0);
+        if k != power || degree + (left - 1) as u16 > degree_left {
+            continue;
+        }
+        let c = field.mul(&constant, &next.get_constant());
+        selected.push(i);
+        if left > 1 {
+            if let Some(product) = match_product(
+                pending,
+                selected,
+                left - 1,
+                degree_left - degree,
+                c,
+                modulus,
+                budget,
+            ) {
+                return Some(product);
+            }
+        } else if promising(field, &c) {
+            let mut product = next.clone();
+            for &j in &selected[..selected.len() - 1] {
+                product = &product * &pending[j].0;
+            }
+            if let Some(product) = lift_small_factor(&product, modulus) {
+                return Some(product);
+            }
+        }
+        selected.pop();
+    }
+    None
+}
+
+/// Try pairs first, then larger subsets of the leftovers. Limiting the
+/// work instead of the prefix lets a late factor match an early one.
 fn recombine(
     pending: &mut Vec<(Polynomial, usize)>,
     pieces: &mut Vec<(IntegerPolynomial, usize)>,
     modulus: &Integer,
 ) {
-    for (triple, limit) in [(false, MAX_PAIR_FACTORS), (true, MAX_TRIPLE_FACTORS)] {
-        // Removing a match also removes one or two earlier entries from
-        // the prefix still to be searched.
-        let mut remaining = pending.len().min(limit);
-        'next: while remaining > 0 {
+    let mut budget = RECOMBINATION_BUDGET;
+    let mut selected = Vec::with_capacity(MAX_RECOMBINED_DEGREE as usize);
+    for size in 2..=MAX_RECOMBINED_DEGREE as usize {
+        let mut remaining = pending.len();
+        while remaining >= size && budget > 0 {
             remaining -= 1;
-            let i = remaining;
-            let (a, k) = &pending[i];
-            let f = a.ring();
-            for j in 0..i {
-                let (b, l) = &pending[j];
-                let degree = a.degree(0) + b.degree(0);
-                if l != k || degree > MAX_RECOMBINED_DEGREE {
-                    continue;
-                }
-                let c = f.mul(&a.get_constant(), &b.get_constant());
-                if triple {
-                    for h in 0..j {
-                        let (d, m) = &pending[h];
-                        if m == k
-                            && degree + d.degree(0) <= MAX_RECOMBINED_DEGREE
-                            && promising(f, &f.mul(&c, &d.get_constant()))
-                            && let Some(small) = lift_small_factor(&(a * b * d), modulus)
-                        {
-                            pieces.push((small, *k));
-                            pending.remove(i);
-                            pending.remove(j);
-                            pending.remove(h);
-                            remaining -= 2;
-                            continue 'next;
-                        }
-                    }
-                } else if promising(f, &c)
-                    && let Some(small) = lift_small_factor(&(a * b), modulus)
-                {
-                    pieces.push((small, *k));
+            let (part, power) = &pending[remaining];
+            selected.clear();
+            selected.push(remaining);
+            if let Some(product) = match_product(
+                pending,
+                &mut selected,
+                size - 1,
+                MAX_RECOMBINED_DEGREE - part.degree(0),
+                part.get_constant(),
+                modulus,
+                &mut budget,
+            ) {
+                pieces.push((product, *power));
+                for &i in &selected {
                     pending.remove(i);
-                    pending.remove(j);
-                    remaining -= 1;
-                    continue 'next;
                 }
+                remaining -= size - 1;
             }
         }
     }

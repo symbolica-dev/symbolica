@@ -288,6 +288,145 @@ fn adaptive_lifting_can_spend_more_probes_on_mixed_sizes() {
 }
 
 #[test]
+fn newton_steps_can_switch_centers_and_finish_in_one_image() {
+    let expected = q_fraction(&vars(&["x"]), "17+(x-3)^40*(x-5)^40", "(x-4)^20*(2*x-7)^12");
+    // Expanding at either 3 or 5 leaves large binomial coefficients.
+    // The Newton expansion at 3 and then 5 only needs 17, zeros and 1.
+    let settings = settings()
+        .method(BalancedZippel)
+        .verification_primes(2)
+        .max_primes(3);
+    let (stats, _) = assert_reconstructs_over_q(&expected, &settings);
+    assert_eq!(stats.successful_images, 1);
+    assert_eq!(stats.candidate_refutations, 0);
+}
+
+#[test]
+fn an_apparent_factor_of_the_remainder_can_disappear_at_the_next_prime() {
+    let p = PrimeIteratorU64::new(1 << 61).next().unwrap();
+    // Only in the first image does (x-3)^40 (x-5)^40 divide N-17.
+    let expected = q_fraction(
+        &vars(&["x"]),
+        &format!("17+(x-3)^40*(x-5)^40+{p}*(x-3)^2"),
+        "(x-4)^20*(2*x-7)^12",
+    );
+    let settings = settings().method(BalancedZippel).verification_primes(2);
+    let (stats, _) = assert_reconstructs_over_q(&expected, &settings);
+    assert!(stats.candidate_refutations >= 1);
+    assert_eq!(stats.denominator_fallbacks, 0);
+    assert_eq!(stats.support_resets, 0);
+}
+
+#[test]
+fn mixed_centers_leave_a_single_unknown_after_monomial_removal() {
+    let expected = q_fraction(
+        &vars(&["x"]),
+        "x^3*(17+(x-3)^40*(x-5)^40+(10^90+7)*(x-3)^30*(x-5)^30)",
+        "(x-4)^20*(2*x-7)^12",
+    );
+    let (stats, calls) = assert_reconstructs_over_q(&expected, &settings().method(BalancedZippel));
+    let second = PrimeIteratorU64::new(1 << 61).nth(1).unwrap();
+    assert_eq!(calls[&second], 1 + 3);
+    assert_eq!(stats.support_fallbacks, 0);
+}
+
+#[test]
+fn recombine_four_modular_pieces_of_a_single_denominator_factor() {
+    // Each base is Eisenstein at 2 and splits into four pieces at the
+    // first image prime. No pair or triple is a rational factor.
+    let expected = q_fraction(
+        &vars(&["x"]),
+        "(10^110+19)*x^2+(10^105+7)*x+3",
+        "(25*x^4+2*x+54)^4*(41*x^8+2*x+86)^3",
+    );
+    let (stats, calls) = assert_reconstructs_over_q(&expected, &settings().method(BalancedZippel));
+    let second = PrimeIteratorU64::new(1 << 61).nth(1).unwrap();
+    assert_eq!(calls[&second], 2 + 3);
+    assert_eq!(stats.factor_reductions, 1);
+    assert_eq!(stats.denominator_fallbacks, 0);
+}
+
+#[test]
+fn taylor_reuse_at_a_pole_only_interpolates_the_unknown_middle() {
+    let v = vars(&["x"]);
+    let settings = settings().method(BalancedZippel).verification_primes(2);
+    let second = PrimeIteratorU64::new(1 << 61).nth(1).unwrap();
+    for center in [4, -3, 23] {
+        let expected = q_fraction(
+            &v,
+            &format!("x^3*((x-({center}))^42+(10^110+13)*(x-({center}))^19+3)"),
+            &format!("(x-({center}))^18*(2*x-7)^15"),
+        );
+        for adaptive in [false, true] {
+            let (stats, calls) =
+                assert_reconstructs_over_q(&expected, &settings.clone().adaptive_lifting(adaptive));
+            // The expansion point is a pole. Only one shifted coefficient
+            // and the three independent image checks need oracle values.
+            assert_eq!(calls[&second], 1 + 3, "{stats:?}");
+            assert_eq!(stats.support_fallbacks, 0);
+        }
+    }
+}
+
+#[test]
+fn a_complete_taylor_candidate_with_a_hint_still_needs_all_checks() {
+    let p = PrimeIteratorU64::new(1 << 61).next().unwrap();
+    let mut checks = PrimeIteratorU64::new(1 << 62);
+    let q = checks.next().unwrap();
+    let v = vars(&["x"]);
+    let expected = q_fraction(&v, &format!("(x-4)^42+3+{p}*{q}"), "(x-4)^18*(2*x-7)^15");
+    // The shifted constant looks like 3 both at the first image and
+    // at the first verification prime. Only the second check refutes it.
+    let settings = settings()
+        .method(BalancedZippel)
+        .denominator_hint(expected.denominator.clone(), 1);
+    let mut one = settings.reconstructor::<QFraction>(&Z, v.clone());
+    assert_eq!(
+        one.reconstruct(q_oracle(&expected)).unwrap(),
+        q_fraction(&v, "(x-4)^42+3", "(x-4)^18*(2*x-7)^15")
+    );
+    assert_eq!(one.stats().successful_images, 1);
+    let (stats, calls) = assert_reconstructs_over_q(&expected, &settings.verification_primes(2));
+    assert_eq!(calls[&q], 3);
+    assert_eq!(calls[&checks.next().unwrap()], 1);
+    // Later ordinary coefficient guesses can also be refuted.
+    assert!(stats.candidate_refutations >= 1);
+    assert_eq!(stats.support_resets, 0);
+}
+
+#[test]
+fn refuting_a_shifted_coefficient_preserves_the_original_crt() {
+    let p = PrimeIteratorU64::new(1 << 61).next().unwrap();
+    let expected = q_fraction(
+        &vars(&["x"]),
+        &format!("(x-4)^42+(10^110+13)*(x-4)^19+{p}*(x-4)^2+3"),
+        "(x-4)^18*(2*x-7)^15",
+    );
+    let (stats, _) = assert_reconstructs_over_q(&expected, &settings().method(BalancedZippel));
+    assert_eq!(stats.support_fallbacks, 1);
+    assert_eq!(stats.denominator_fallbacks, 0);
+    assert_eq!(stats.support_resets, 0);
+}
+
+#[test]
+fn a_frozen_scalar_denominator_saves_an_image() {
+    let expected = q_fraction(
+        &vars(&["x"]),
+        "(10^40+7)*x^2-(10^39+3)*x+1",
+        "(10^24+7)*(2*x-7)^23",
+    );
+    // The constant reveals the 80-bit denominator after two images. The
+    // third has room for the 133-bit numerator, but not their product.
+    let settings = settings()
+        .method(BalancedZippel)
+        .verification_primes(2)
+        .max_primes(5);
+    let (stats, _) = assert_reconstructs_over_q(&expected, &settings);
+    assert_eq!(stats.successful_images, 3);
+    assert_eq!(stats.candidate_refutations, 0);
+}
+
+#[test]
 fn first_image_factors_reduce_shared_univariate_probes() {
     let vars = vars(&["x"]);
     let mut outputs = vec![q_fraction(&vars, "x+5", "(2*x+3)^6")];

@@ -81,7 +81,9 @@
 //! denominator (see [Denominator hints](#denominator-hints)) and how the oracle
 //! is evaluated (see [Multi-core evaluation](#multi-core-evaluation)).
 //! [`degree_race`](Reconstructor::degree_race) (on by default) saves probes
-//! when numerator and denominator degrees differ a lot. One reconstructor
+//! when numerator and denominator degrees differ a lot.
+//! [`degree_race_limit`](Reconstructor::degree_race_limit) optionally caps
+//! the smaller degree searched by that shortcut. One reconstructor
 //! serves any number of calls, each with its own oracle.
 //!
 //! # The oracle
@@ -484,8 +486,8 @@
 //! [`output_stats`](Reconstructor::output_stats) of a call of its own.
 //!
 //! The settings of the interpolation do not apply: the method, the degree
-//! settings, `max_attempts` and `degree_race` are ignored (but checked for
-//! their ranges), and so are [`seed`](Reconstructor::seed), since the primes
+//! settings, `max_attempts`, `degree_race` and `degree_race_limit` are ignored
+//! (but checked for their ranges), and so are [`seed`](Reconstructor::seed), since the primes
 //! are fixed and nothing is random, and
 //! [`verification_points`](Reconstructor::verification_points), since the
 //! check uses one value per verification prime (see
@@ -635,6 +637,20 @@
 //! assert!(hinted.stats().probes < plain.stats().probes);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! ## Known numerator factors
+//!
+//! If `f = F Q / D` and `F` is known, have the oracle return `f / F` and
+//! return `None` where `F` vanishes. Reconstruct `Q / D` and multiply the
+//! result by `F`. This can save probes even at the first prime. The
+//! denominator hint methods multiply the oracle value by the given factor,
+//! so use them only for factors of the denominator.
+//!
+//! For a dense univariate numerator over Q, the lifting step can also
+//! discover a small remainder `a` in `N = a + (x-c) Q` after removing
+//! the denominator. It tries small integer centers on the saved images
+//! and can change centers at each division. A root gives `a = 0`.
+//! A nonzero remainder can be just as useful if it lifts early.
 //!
 //! # Multi-core evaluation
 //!
@@ -1575,8 +1591,10 @@
 //!   small univariate factors. For one variable `lifting/denominator.rs`
 //!   learns factors from the first image, lifts the remaining square-free
 //!   parts across primes and tries partial fractions as each factor becomes
-//!   available. `lifting/number.rs` lifts rational numbers,
-//!   with one sequence of primes that are images and checks at once.
+//!   available. `lifting/numerator.rs` tries a common scalar denominator
+//!   and Taylor and Newton expansions of the reduced numerator.
+//!   `lifting/number.rs` lifts rational numbers, with one sequence of
+//!   primes that are images and checks at once.
 //!
 //! [`SMOOTH_PRIMES`]: crate::domains::finite_field::SMOOTH_PRIMES
 
@@ -4282,29 +4300,46 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
-    /// Also try rational functions with a much smaller numerator or denominator
-    /// degree on every univariate slice (default: true).
+    /// Race standard interpolation against a search for unequal numerator
+    /// and denominator degrees on each univariate slice (default: true).
     ///
-    /// The candidates use the same samples as Thiele interpolation, so this
-    /// trades a little arithmetic for fewer oracle calls on slices whose
-    /// numerator and denominator degrees differ a lot, polynomial slices
-    /// included. For a polynomial output only polynomial candidates take
-    /// part. A candidate that agrees with its checks but has a degree above
+    /// Both methods use the same samples. Standard Thiele interpolation
+    /// grows the two degrees in turn. The extra search can find a degree
+    /// pair such as `(100, 5)` much sooner. The first method to pass its
+    /// checks wins, trading arithmetic for fewer oracle calls. Polynomial
+    /// outputs only need polynomial candidates.
+    ///
+    /// A candidate that agrees with its checks but has a degree above
     /// the current bound also ends the attempt early, so that the retry at a
     /// larger bound starts sooner. The race only ends a slice early and adds
     /// no samples of its own. Each candidate needs as many agreeing samples
     /// ([`verification_points`](Self::verification_points)) as Thiele
     /// interpolation. A slice has many candidates, though, so where a wrong
     /// one could pass a check with a noticeable chance (a prime that is
-    /// small compared to the degree bound, as below about 2^28 with three
-    /// verification points or 2^54 with one at the largest degree bound, and
-    /// below lower primes at smaller bounds), the candidates need more
-    /// checks, enough to make a wrong one at most as likely to pass as a
-    /// wrong Thiele interpolant, and on a field that is too small for that
-    /// the race stops. Turn it off to save its arithmetic when the oracle is
-    /// very cheap.
+    /// small compared to the degree bound and the number of candidates),
+    /// the race requires more checks or stops if the field is too small.
+    /// Turn it off to save its arithmetic when the oracle is very cheap,
+    /// or cap the search with [`degree_race_limit`](Self::degree_race_limit).
     pub fn degree_race(mut self, race: bool) -> Self {
         self.settings.degree_race = race;
+        self
+    }
+
+    /// Limit the smaller of the numerator and denominator degrees tried by
+    /// the [`degree_race`](Self::degree_race) on each univariate slice.
+    ///
+    /// By default (`None`) the search grows with the samples up to the
+    /// current degree bound. For example, `Some(5)` allows degree pairs
+    /// `(100, 5)` and `(5, 100)` and excludes `(100, 6)` from the race.
+    /// `Some(0)` tries only polynomials and their reciprocals.
+    ///
+    /// A smaller limit can save time when probes are cheap or the degrees
+    /// are nearly equal. It can cost extra probes when the degrees differ
+    /// greatly. Thiele interpolation and [`max_degree`](Self::max_degree)
+    /// are unchanged.
+    /// Setting this limit does not enable a disabled race.
+    pub fn degree_race_limit(mut self, limit: Option<u16>) -> Self {
+        self.settings.degree_race_limit = limit;
         self
     }
 
@@ -4468,7 +4503,11 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     // versions.
 
     /// Over Q, reconstruct later images from the support and the stable
-    /// coefficients of earlier ones (default: true).
+    /// coefficients of earlier ones (default: true). With learned or
+    /// supplied denominator factors in one variable, reuse a common scalar
+    /// denominator of the stable coefficients. For a dense polynomial
+    /// remainder, try Taylor and Newton expansions when they need fewer
+    /// probes. Centers are chosen automatically from the saved images.
     #[doc(hidden)]
     pub fn reuse_coefficients(mut self, reuse: bool) -> Self {
         self.settings.reuse_coefficients = reuse;
@@ -4744,6 +4783,7 @@ struct Settings {
     /// reconstructor.
     deadline: Deadline,
     degree_race: bool,
+    degree_race_limit: Option<u16>,
     /// See [`Reconstructor::ben_or_tiwari_race`].
     ben_or_tiwari_race: bool,
     /// See [`Reconstructor::ben_or_tiwari_lines`].
@@ -4812,6 +4852,7 @@ impl Default for Settings {
             max_time: None,
             deadline: Deadline::default(),
             degree_race: true,
+            degree_race_limit: None,
             ben_or_tiwari_race: false,
             ben_or_tiwari_lines: false,
             adaptive_lifting: false,

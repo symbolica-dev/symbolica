@@ -19,6 +19,8 @@
 //!   `denominator_lift` tracks the remaining square-free parts by multiplicity;
 //! - `partial`: the lifted sum and the residues still being combined for
 //!   known univariate denominator factors;
+//! - `expansion`: a Taylor or Newton expansion when it needs fewer samples
+//!   than either ordinary reuse or partial fractions;
 //! - the counters of consecutive failed images, undecided checks and unusable
 //!   primes, and the work of this output.
 //!
@@ -69,10 +71,14 @@
 //!    partial pass (see [`Lifting::defer_guesses`]).
 //! 6. Freeze a coefficient when its guess equals the previous one, or when
 //!    `|num| * den < M / 2^GUESS_MARGIN_BITS`.
-//! 7. For each learned univariate denominator factor, try lifting the
+//! 7. With univariate denominator factors, also try clearing a common
+//!    scalar denominator learned from frozen numerator coefficients.
+//!    For each learned univariate denominator factor, try lifting the
 //!    corresponding partial fraction. A complete lift gives a candidate.
 //!    A partial lift predicts the next image only, keeping the CRT of the
-//!    reduced fraction intact. For several variables, try a content search
+//!    reduced fraction intact. For a polynomial remainder, compare this
+//!    cost with recovering a middle interval of Taylor or Newton coefficients.
+//!    For several variables, try a content search
 //!    (once, after [`FACTOR_SEARCH_MIN_IMAGES`] successful images, with
 //!    `reuse_coefficients` and `reuse_rational_factors`), and wait for the
 //!    next prime. See [`content_factors::Factors::discover`] for the search.
@@ -182,6 +188,7 @@ pub(super) struct Lifting {
     pending_factors: Option<Factors>,
     denominator_lift: Option<Box<DenominatorLift>>,
     partial: Option<Box<denominator::PartialFractions>>,
+    expansion: Option<Box<numerator::Expansion>>,
     confirm_denominator: bool,
     /// Prime factors of the current CRT modulus, used to recover its images.
     crt_primes: Vec<u64>,
@@ -235,6 +242,7 @@ impl Lifting {
             pending_factors: None,
             denominator_lift: None,
             partial: None,
+            expansion: None,
             confirm_denominator: false,
             crt_primes: Vec::new(),
             factor_search_done: false,
@@ -398,6 +406,7 @@ impl Lifting {
                         support: &self.support,
                         frozen: &self.frozen,
                         partial: self.partial.as_deref(),
+                        expansion: self.expansion.as_deref(),
                         denominator_factor: self
                             .factors
                             .as_ref()
@@ -418,7 +427,6 @@ impl Lifting {
             attempt => {
                 if attempt.is_some() {
                     self.stats.support_fallbacks += 1;
-                    self.partial = None;
                 }
                 // The probes of a refuted reuse count.
                 settings.max_probes = self.remaining_probes();
@@ -680,10 +688,58 @@ impl Lifting {
         }
     }
 
+    fn reuse_numerator(&self) -> bool {
+        self.variables.len() == 1
+            && self.settings.reuse_coefficients
+            && self.stats.support_fallbacks == 0
+            && self.stats.candidate_refutations == 0
+            && (self.factors.is_some() || !self.hints.is_empty())
+    }
+
+    /// Compare ordinary support reuse, partial fractions, and expansions
+    /// of the reduced numerator, in that order for equal costs.
+    fn predict_univariate(
+        &mut self,
+        image: &Fraction,
+        pieces: Vec<(content_factors::IntegerPolynomial, usize)>,
+    ) {
+        if self.partial.is_some() || !pieces.is_empty() {
+            self.lift_partial_fractions(image, pieces);
+        }
+        if !image.denominator.is_one() || self.candidate.is_some() || !self.reuse_numerator() {
+            return;
+        }
+        let mut budget = self.frozen.iter().filter(|c| c.is_none()).count();
+        if let (Some(factors), Some(partial)) = (&self.factors, &self.partial)
+            && partial.degree() > 0
+        {
+            budget = budget.min((factors.denominator_degree() - partial.degree()) as usize);
+        }
+        if let Some(prediction) = numerator::Expansion::predict(
+            &image.numerator,
+            &self.residues[..image.numerator.nterms()],
+            &self.frozen[..image.numerator.nterms()],
+            &self.modulus,
+            budget,
+        ) {
+            if prediction.unknowns == 0 {
+                let numerator = prediction.expand();
+                let denominator = numerator.one();
+                self.set_candidate(numerator, denominator);
+            } else {
+                self.expansion = Some(Box::new(prediction));
+            }
+        }
+    }
+
     /// Combine a successful image with the earlier ones, and set the candidate
     /// when every coefficient has a guess.
     fn lift(&mut self, mut image: Fraction) -> Result<()> {
         self.stats.successful_images += 1;
+        self.expansion = None;
+        if self.stats.support_fallbacks != 0 {
+            self.partial = None;
+        }
         // A polynomial over Q reduces to a polynomial modulo every prime at
         // which the oracle has values.
         if self.settings.polynomial && !image.denominator.is_constant() {
@@ -704,15 +760,15 @@ impl Lifting {
         }
         self.combine_image(&image);
         if self.stalled && self.defer_guesses(&image) {
-            if self.partial.is_some() || !pieces.is_empty() {
-                self.lift_partial_fractions(&image, pieces);
+            if self.variables.len() == 1 {
+                self.predict_univariate(&image, pieces);
             }
             return Ok(());
         }
         let modulus = &self.modulus;
         let reconstruct =
             |r: &Integer| Rational::maximal_quotient_reconstruction(r, modulus, None).ok();
-        let guesses: Vec<_> = if self.settings.reuse_coefficients {
+        let mut guesses: Vec<_> = if self.settings.reuse_coefficients {
             self.residues.iter().map(reconstruct).collect()
         } else {
             // Without coefficient reuse, nothing is gained from partial
@@ -750,6 +806,19 @@ impl Lifting {
                 }
             })
             .collect();
+        // The primitive denominator can still have a scalar multiplier.
+        // Already frozen coefficients often reveal it before the largest
+        // numerators can lift by rational reconstruction on their own.
+        if self.reuse_numerator() {
+            let count = image.numerator.nterms();
+            numerator::reuse_denominator(
+                &self.residues[..count],
+                &mut self.frozen[..count],
+                &mut guesses[..count],
+                modulus,
+                &guess_bound,
+            );
+        }
         // Only skip after the factor search has had its opportunity and
         // every previous guess has repeated (hence is frozen).
         self.stalled = self.settings.adaptive_lifting
@@ -759,11 +828,9 @@ impl Lifting {
             && self.previous_guesses == guesses;
         self.previous_guesses = guesses.clone();
         let Some(coefficients) = guesses.into_iter().collect::<Option<Vec<_>>>() else {
-            if self.partial.is_some() || !pieces.is_empty() {
-                self.lift_partial_fractions(&image, pieces);
-                return Ok(());
-            }
-            if self.settings.reuse_coefficients
+            if self.variables.len() == 1 {
+                self.predict_univariate(&image, pieces);
+            } else if self.settings.reuse_coefficients
                 && self.settings.reuse_rational_factors
                 && self.variables.len() > 1
                 && !self.factor_search_done

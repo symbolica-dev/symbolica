@@ -135,6 +135,7 @@ mod content_factors;
 mod denominator;
 mod functions;
 pub(super) mod number;
+mod numerator;
 mod support_reuse;
 
 /// The methods other than the BMA ones reconstruct images modulo the

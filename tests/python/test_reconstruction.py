@@ -173,6 +173,8 @@ def test_wrong_return_type_raises_type_error():
         dict(verification_primes=0),
         dict(initial_degree_bound=0),
         dict(initial_degree_bound=70000),
+        dict(degree_race_limit=-1),
+        dict(degree_race_limit=65536),
         dict(max_degree=-1),
         dict(max_probes=0),
         dict(max_attempts=0),
@@ -1756,6 +1758,28 @@ def test_replay_of_numbers_on_several_cores(lookahead):
     assert mixed_stats["replayed_probes"] == serial.calls
     assert mixed.calls == stats["probes"] - serial.calls
     assert mixed_stats["unused_replay_samples"] == 0
+
+
+def test_degree_race_limit_applies_in_both_directions():
+    def pair(prime, point):
+        t = point[0]
+        a = (pow(t, 100, prime) + 7) % prime
+        b = (pow(t, 5, prime) + 3) % prime
+        return [a * pow(b, -1, prime) if b else None, b * pow(a, -1, prime) if a else None]
+
+    def run(**options):
+        return FiniteFieldRationalPolynomial.reconstruct_multiple(
+            pair, [x], P61, method="balanced_zippel", seed=3, return_stats=True, **options
+        )
+
+    expected, stats = run()
+    for limit in [None, 5, 4, 0]:
+        results, limited = run(degree_race_limit=limit)
+        assert results == expected
+        if limit in (None, 5):
+            assert limited["probes"] == stats["probes"]
+        else:
+            assert all(s["probes"] > stats["probes"] for s in limited["output_stats"])
 
 
 def test_replay_of_another_degree_race_setting():

@@ -42,6 +42,7 @@ pub(super) struct Prediction<'a> {
     pub frozen: &'a [Option<Rational>],
     pub denominator_factor: Option<Polynomial>,
     pub partial: Option<&'a denominator::PartialFractions>,
+    pub expansion: Option<&'a numerator::Expansion>,
 }
 
 /// Reconstruct the predicted image in the field and variables of `template`.
@@ -64,6 +65,7 @@ pub(super) fn reconstruct(
         frozen,
         denominator_factor,
         partial,
+        expansion,
     } = prediction;
     let field = template.ring().clone();
     let mut known = [template.zero(), template.zero()];
@@ -112,7 +114,17 @@ pub(super) fn reconstruct(
     // A rejected coefficient hypothesis is unlikely to improve with another
     // direction. Fall back immediately; ordinary reconstruction owns retries.
     ctx.stats.attempts = 1;
-    let image = if let Some(partial) = partial
+    let image = if let Some(expansion) = expansion
+        && let Some(transform) = expansion.modular(&ctx.field)
+    {
+        let fixed = [ctx.template.zero(), ctx.template.one()];
+        univariate(
+            &mut ctx,
+            &fixed,
+            &[(0..expansion.unknowns).collect(), Vec::new()],
+            Some(&transform),
+        )
+    } else if let Some(partial) = partial
         && let Some(k) = &denominator_factor
         && let Some(image) = interpolate_partial(&mut ctx, &known[1], &components, k, partial)
     {
@@ -242,7 +254,7 @@ fn univariate(
     ctx: &mut Context<'_>,
     known: &[Polynomial; 2],
     powers: &[Vec<u16>; 2],
-    partial: Option<&[Polynomial; 2]>,
+    transform_pair: Option<&[Polynomial; 2]>,
 ) -> Result<Fraction> {
     let [num, den] = powers;
     let mut line = LineSamples::new(ctx, |t| vec![t]);
@@ -267,7 +279,8 @@ fn univariate(
     }
     let f = ctx.field.clone();
     let [a, b] = known.each_ref().map(|p| p.to_univariate_from_univariate(0));
-    let transform = partial.map(|pair| pair.each_ref().map(|p| p.to_univariate_from_univariate(0)));
+    let transform =
+        transform_pair.map(|pair| pair.each_ref().map(|p| p.to_univariate_from_univariate(0)));
     let mut interpolant = NewtonInterpolator::with_capacity(&f, n);
     let draws = ((n + 1) * DRAWS_PER_SAMPLE) as u64;
     let mut announced = n as u64;
@@ -320,7 +333,7 @@ fn univariate(
             denominator: known[1].clone(),
         }
     };
-    if let Some([offset, factor]) = partial {
+    if let Some([offset, factor]) = transform_pair {
         image.numerator = offset * &image.denominator + factor * &image.numerator;
     }
     Ok(image)

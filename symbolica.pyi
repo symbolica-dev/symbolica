@@ -10000,6 +10000,7 @@ class Polynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10161,9 +10162,17 @@ class Polynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -10330,6 +10339,7 @@ class Polynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10491,9 +10501,17 @@ class Polynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -10660,6 +10678,7 @@ class Polynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -10774,7 +10793,7 @@ class Polynomial:
             `batch=True` at each point of a list, see above.
         variables: Sequence[Expression]
             The variables of the polynomials, as for `Expression.to_polynomial(vars=...)`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every polynomial.
         max_probes: int | None
             The largest number of points that each polynomial uses, over all primes
@@ -10959,6 +10978,7 @@ class Polynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -11073,7 +11093,7 @@ class Polynomial:
             `batch=True` at each point of a list, see above.
         variables: Sequence[Expression]
             The variables of the polynomials, as for `Expression.to_polynomial(vars=...)`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every polynomial.
         max_probes: int | None
             The largest number of points that each polynomial uses, over all primes
@@ -12837,6 +12857,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -12997,9 +13018,17 @@ class FiniteFieldPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -13166,6 +13195,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -13326,9 +13356,17 @@ class FiniteFieldPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         batch: bool
             Call the black box once per batch of points, as
             `black_box(prime, points)`, or `black_box(prime, points, required)` with
@@ -13495,6 +13533,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -13611,7 +13650,7 @@ class FiniteFieldPolynomial:
             The variables of the polynomials, as for `Expression.to_polynomial(vars=...)`.
         prime: int
             The odd prime of the finite field, as for `reconstruct`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every polynomial.
         max_probes: int | None
             The largest number of points that each polynomial uses (default: no
@@ -13789,6 +13828,7 @@ class FiniteFieldPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         batch: bool = False,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
@@ -13905,7 +13945,7 @@ class FiniteFieldPolynomial:
             The variables of the polynomials, as for `Expression.to_polynomial(vars=...)`.
         prime: int
             The odd prime of the finite field, as for `reconstruct`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every polynomial.
         max_probes: int | None
             The largest number of points that each polynomial uses (default: no
@@ -14430,6 +14470,7 @@ class RationalPolynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -14592,9 +14633,17 @@ class RationalPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -14778,6 +14827,7 @@ class RationalPolynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -14940,9 +14990,17 @@ class RationalPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -15126,6 +15184,7 @@ class RationalPolynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -15243,7 +15302,7 @@ class RationalPolynomial:
             `batch=True` at each point of a list, see above.
         variables: Sequence[Expression]
             The variables of the functions, as for `Expression.to_polynomial(vars=...)`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every function.
         max_probes: int | None
             The largest number of points that each function uses, over all primes
@@ -15481,6 +15540,7 @@ class RationalPolynomial:
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -15598,7 +15658,7 @@ class RationalPolynomial:
             `batch=True` at each point of a list, see above.
         variables: Sequence[Expression]
             The variables of the functions, as for `Expression.to_polynomial(vars=...)`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every function.
         max_probes: int | None
             The largest number of points that each function uses, over all primes
@@ -16206,6 +16266,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -16367,9 +16428,17 @@ class FiniteFieldRationalPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -16545,6 +16614,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         batch: bool = False,
         n_cores: int = 1,
@@ -16706,9 +16776,17 @@ class FiniteFieldRationalPolynomial:
             checked between black-box calls and between the steps of the
             reconstruction, so a long step can overrun it.
         degree_race: bool
-            Also try rational functions with a much smaller numerator or denominator
-            degree on every univariate slice (default: True). This saves probes
-            when the two degrees differ a lot, at the cost of some arithmetic.
+            On each univariate slice, try unequal numerator and denominator
+            degrees alongside standard interpolation using the same samples
+            (default: True). The first method to pass its checks wins. This
+            extra arithmetic can save probes when the degrees differ greatly.
+        degree_race_limit: int | None
+            Cap the smaller of the two degrees tried by the race (default:
+            None, no extra cap). For example, 5 allows degrees (100, 5) and
+            (5, 100). Zero tries only polynomials and their reciprocals.
+            Standard interpolation still runs up to `max_degree`. Ignored
+            when `degree_race=False`. A smaller cap can save time when probes
+            are cheap or the two degrees are nearly equal.
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None
             Known or suspected factors of the denominator, each a polynomial or a
             `(polynomial, power)` tuple; a bare factor has power 1 (default: no
@@ -16884,6 +16962,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -17002,7 +17081,7 @@ class FiniteFieldRationalPolynomial:
             The variables of the functions, as for `Expression.to_polynomial(vars=...)`.
         prime: int
             The odd prime of the finite field, as for `reconstruct`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every function.
         max_probes: int | None
             The largest number of points that each function uses (default: no
@@ -17195,6 +17274,7 @@ class FiniteFieldRationalPolynomial:
         max_attempts: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
+        degree_race_limit: int | None = None,
         denominator_hints: Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]] | None = None,
         output_denominator_hints: dict[int, Sequence[Expression | Polynomial | tuple[Expression | Polynomial, int]]] | None = None,
         batch: bool = False,
@@ -17313,7 +17393,7 @@ class FiniteFieldRationalPolynomial:
             The variables of the functions, as for `Expression.to_polynomial(vars=...)`.
         prime: int
             The odd prime of the finite field, as for `reconstruct`.
-        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race
+        method, seed, verification_points, initial_degree_bound, max_degree, bma_degree_bounds, degree_race, degree_race_limit
             As for `reconstruct`; they apply to every function.
         max_probes: int | None
             The largest number of points that each function uses (default: no
