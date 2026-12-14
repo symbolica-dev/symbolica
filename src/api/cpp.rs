@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use smartstring::{LazyCompact, SmartString};
 
-use crate::domains::SelfRing;
 use crate::domains::finite_field::{FiniteField, FiniteFieldCore, Mersenne64, Zp, Zp64};
 use crate::domains::integer::{IntegerRing, Z};
 use crate::domains::rational::Q;
@@ -14,7 +13,8 @@ use crate::poly::PolyVariable;
 use crate::{GLOBAL_SETTINGS, license::LicenseManager, symbol};
 use crate::{
     domains::factorized_rational_polynomial::FactorizedRationalPolynomial,
-    domains::rational_polynomial::RationalPolynomial, printer::PrintOptions, printer::PrintState,
+    domains::rational_polynomial::RationalPolynomial, printer::legacy::PrintOptions,
+    printer::legacy::PrintState,
 };
 
 struct LocalState {
@@ -169,10 +169,10 @@ unsafe extern "C" fn simplify(
 
     let token = Token::parse(cstr, ParseSettings::polynomial()).unwrap();
 
-    let opts = PrintOptions {
+    let mut render = crate::printer::Render::new(PrintOptions {
         explicit_rational_polynomial,
         ..PrintOptions::file()
-    };
+    });
 
     macro_rules! to_rational {
         ($in_field: expr, $exp_size: ty) => {
@@ -187,7 +187,8 @@ unsafe extern "C" fn simplify(
                     )
                     .unwrap();
 
-                r.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                render
+                    .write_to(&r, &mut symbolica.local_state.buffer)
                     .unwrap();
             } else if prime <= u32::MAX as c_ulonglong {
                 let field = Zp::new(prime as u32);
@@ -200,7 +201,8 @@ unsafe extern "C" fn simplify(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                render
+                    .write_to(&rf, &mut symbolica.local_state.buffer)
                     .unwrap();
             } else if prime == Mersenne64::PRIME {
                 let field = FiniteField::<Mersenne64>::new(Mersenne64::new());
@@ -213,7 +215,8 @@ unsafe extern "C" fn simplify(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                render
+                    .write_to(&rf, &mut symbolica.local_state.buffer)
                     .unwrap();
             } else {
                 let field = Zp64::new(prime as u64);
@@ -226,7 +229,8 @@ unsafe extern "C" fn simplify(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                render
+                    .write_to(&rf, &mut symbolica.local_state.buffer)
                     .unwrap();
             }
 
@@ -293,7 +297,7 @@ unsafe extern "C" fn simplify_factorized(
                     )
                     .unwrap();
 
-                r.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                opts.write_value(&r, PrintState::new(), &mut symbolica.local_state.buffer)
                     .unwrap();
             } else if prime <= u32::MAX as c_ulonglong {
                 let field = Zp::new(prime as u32);
@@ -306,7 +310,7 @@ unsafe extern "C" fn simplify_factorized(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                opts.write_value(&rf, PrintState::new(), &mut symbolica.local_state.buffer)
                     .unwrap();
             } else if prime == Mersenne64::PRIME {
                 let field = FiniteField::<Mersenne64>::new(Mersenne64::new());
@@ -319,7 +323,7 @@ unsafe extern "C" fn simplify_factorized(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                opts.write_value(&rf, PrintState::new(), &mut symbolica.local_state.buffer)
                     .unwrap();
             } else {
                 let field = Zp64::new(prime as u64);
@@ -332,7 +336,7 @@ unsafe extern "C" fn simplify_factorized(
                     )
                     .unwrap();
 
-                rf.format(&opts, PrintState::new(), &mut symbolica.local_state.buffer)
+                opts.write_value(&rf, PrintState::new(), &mut symbolica.local_state.buffer)
                     .unwrap();
             }
 

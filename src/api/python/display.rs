@@ -1,8 +1,13 @@
 //! Lazy notebook paging shared by Expression and FormattedOutput.
 use super::*;
+use crate::printer::Frame;
 use crate::printer::mathml::{
     self, MathMlCursorCache, MathMlExpansion, MathMlLayout, MathMlPage, MathMlPageOptions,
 };
+use numerica::printer::mathml::python::{
+    DEFAULT_FONT_SIZE, FONT_SIZE_PROPERTY, font_size_declaration, set_font_size,
+};
+pub(super) use numerica::printer::mathml::python::{resolved_font_size, sized_html};
 
 pub(super) mod algebraic;
 mod html;
@@ -15,6 +20,67 @@ pub use provider::{MathMLPageRequest, MathMLPageSource, MathMLViewer};
 pub(super) use provider::{MathMLPageRequest, MathMLPageSource, MathMLViewer};
 mod paging;
 
+pub(super) trait PythonDisplay: crate::printer::RenderExt {
+    fn display_text(&self, options: &RenderOptions) -> String {
+        self.render().with(options).to_string()
+    }
+
+    fn display_page(&self, options: &RenderOptions, page: &MathMlPageOptions<'_>) -> MathMlPage {
+        Render::borrowed(options)
+            .mathml_page(self, page)
+            .expect("a non-strict preview has no fallible callback")
+    }
+}
+
+impl<T: crate::printer::RenderExt> PythonDisplay for T {}
+
+impl MathMLPageRequest<'_> {
+    // The request and returned markers use absolute paths. The renderer sees
+    // only the path below the provider's selected value (e.g. a matrix cell).
+    fn terms(
+        &self,
+        value: &impl PythonDisplay,
+        options: &RenderOptions,
+        path: &[usize],
+        kind: String,
+    ) -> PyResult<MathMLPage> {
+        let layout = if self.layout == 0 {
+            MathMlLayout::DETAILED
+        } else {
+            let nested = (self.size >> self.layout).max(1);
+            MathMlLayout::all()
+                .find(|l| l.nested_limit() <= nested)
+                .unwrap_or(MathMlLayout::COMPACT)
+        };
+        let expansions = native_expansions(self.expansions);
+        let page = Render::borrowed(options)
+            .mathml_page_at(
+                value,
+                path,
+                &MathMlPageOptions::new()
+                    .start(self.start)
+                    .limit(self.size)
+                    .layout(layout)
+                    .expansions(&expansions),
+            )
+            .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
+            .ok_or_else(|| exceptions::PyValueError::new_err("Unknown algebraic subexpression"))?;
+        let mut result = MathMLPage::new(page.html(), page.start, page.end, page.total);
+        result.kind = kind;
+        result.unit = "terms".into();
+        result.markers = page
+            .markers
+            .into_iter()
+            .map(|marker| {
+                let mut path = self.path.to_vec();
+                path.extend(marker.path);
+                MathMLMarker::new(path, marker.label, marker.start)
+            })
+            .collect();
+        Ok(result)
+    }
+}
+
 /// Convert the stable provider expansions to the native representation.
 pub(super) fn native_expansions(expansions: &[(Vec<usize>, usize)]) -> Vec<MathMlExpansion> {
     expansions
@@ -23,13 +89,6 @@ pub(super) fn native_expansions(expansions: &[(Vec<usize>, usize)]) -> Vec<MathM
         .collect()
 }
 
-/// The CSS custom property that sets the MathML font size. Unset, the MathML
-/// root falls back to [`DEFAULT_FONT_SIZE`], so notebook CSS may also set it.
-const FONT_SIZE_PROPERTY: &str = "--symbolica-math-font-size";
-const DEFAULT_FONT_SIZE: f64 = 21.;
-/// The session-wide MathML font size in CSS pixels, set from Python.
-static FONT_SIZE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
-
 /// Validate a MathML font size in CSS pixels.
 pub(super) fn font_size(size: Option<f64>) -> PyResult<Option<f64>> {
     match size {
@@ -37,29 +96,6 @@ pub(super) fn font_size(size: Option<f64>) -> PyResult<Option<f64>> {
             "font_size must be between 1 and 1000 pixels",
         )),
         size => Ok(size),
-    }
-}
-
-/// The font size for one output: its own, else the session-wide one. `None`
-/// keeps the default, or a size set by the notebook through CSS.
-pub(super) fn resolved_font_size(size: Option<f64>) -> Option<f64> {
-    size.or_else(|| *FONT_SIZE.lock().unwrap_or_else(|e| e.into_inner()))
-}
-
-/// The inline declaration of the resolved font size, if any.
-fn font_size_declaration(size: Option<f64>) -> String {
-    resolved_font_size(size)
-        .map(|size| format!("{FONT_SIZE_PROPERTY}:{size}px;"))
-        .unwrap_or_default()
-}
-
-/// Apply the resolved font size to MathML without its own HTML container.
-pub(super) fn sized_html(html: String, size: Option<f64>) -> String {
-    let declaration = font_size_declaration(size);
-    if declaration.is_empty() {
-        html
-    } else {
-        format!("<span style=\"display:contents;{declaration}\">{html}</span>")
     }
 }
 
@@ -75,7 +111,7 @@ pub(super) fn sized_html(html: String, size: Option<f64>) -> String {
 #[pyfunction]
 #[pyo3(signature = (size))]
 pub(super) fn set_mathml_font_size(size: Option<f64>) -> PyResult<()> {
-    *FONT_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = font_size(size)?;
+    set_font_size(font_size(size)?);
     Ok(())
 }
 
@@ -86,13 +122,12 @@ pub(super) fn set_mathml_font_size(size: Option<f64>) -> PyResult<()> {
 )]
 #[pyfunction]
 pub(super) fn get_mathml_font_size() -> Option<f64> {
-    *FONT_SIZE.lock().unwrap_or_else(|e| e.into_inner())
+    resolved_font_size(None)
 }
 
-pub(super) fn default_options() -> PrintOptions {
-    PrintOptions::new()
+pub(super) fn default_options() -> RenderOptions {
+    RenderOptions::new()
         .mode(PrintMode::MathML)
-        .multiplication_operator('·')
         .num_exp_as_superscript(true)
         .max_terms(Some(100))
 }
@@ -106,7 +141,7 @@ pub(super) fn with_math(format: impl FnOnce(&dyn Fn(&Atom) -> String) -> String)
         fragments.push(preview(
             &atom
                 .as_view()
-                .render_mathml_page(&default_options(), &MathMlPageOptions::new()),
+                .display_page(&default_options(), &MathMlPageOptions::new()),
             None,
         ));
         marker
@@ -141,17 +176,23 @@ self_cell!(
     }
 );
 
-type ExpressionRenderer = dyn FnMut(Python<'_>, AtomView<'_>, &PrintOptions, &PrintState) -> PyResult<Option<String>>
-    + Send;
+type ExpressionRenderer =
+    dyn FnMut(Python<'_>, AtomView<'_>, PrintContext<'_>) -> PyResult<Option<PrintOutput>> + Send;
 
 struct PageSource {
     cursors: CachedExpression,
-    options: PrintOptions,
+    options: RenderOptions,
     renderer: Option<Box<ExpressionRenderer>>,
+    strict: bool,
 }
 
-impl MathMLPageSource for PageSource {
-    fn page(&mut self, py: Python<'_>, request: MathMLPageRequest<'_>) -> PyResult<MathMLPage> {
+impl PageSource {
+    fn page(
+        &mut self,
+        py: Python<'_>,
+        request: MathMLPageRequest<'_>,
+        frame: &Frame,
+    ) -> PyResult<(MathMLPage, Vec<Frame>)> {
         let MathMLPageRequest {
             path,
             start,
@@ -178,28 +219,24 @@ impl MathMLPageSource for PageSource {
                 "Invalid expansion budget",
             ));
         }
-        let mut error = None;
-        let mut renderer = self.renderer.as_mut();
-        let has_renderer = renderer.is_some();
-        let mut render = |atom: AtomView<'_>, options: &PrintOptions, state: &PrintState| {
-            renderer.as_mut().unwrap()(py, atom, options, state).map_err(|err| {
-                error = Some(err);
-                mathml::MathMlAborted
-            })
-        };
         let expansions = native_expansions(expansions);
-        let page = atom
-            .render_mathml_page_cached(
-                &self.options,
-                &MathMlPageOptions::new()
-                    .start(start)
-                    .limit(size)
-                    .layout(layout)
-                    .expansions(&expansions),
-                cursors,
-                has_renderer.then_some(&mut render as &mut mathml::SemanticPrinter<'_>),
-            )
-            .map_err(|mathml::MathMlAborted| error.unwrap())?;
+        let request = MathMlPageOptions::new()
+            .start(start)
+            .limit(size)
+            .layout(layout)
+            .expansions(&expansions);
+        let mut render = Render::borrowed(&self.options).strict(self.strict);
+        render.initial = frame.clone();
+        let page = if let Some(printer) = &mut self.renderer {
+            render
+                .with_try_print(|a, ctx| printer(py, a, ctx))
+                .mathml_page_cached(atom, &request, cursors)
+                .map_err(PythonExpression::print_error)?
+        } else {
+            render
+                .mathml_page_cached(atom, &request, cursors)
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
+        };
         let (kind, unit) = match atom {
             AtomView::Fun(_) if page.opaque => ("Function", "expressions"),
             AtomView::Add(_) => ("Sum", "terms"),
@@ -208,32 +245,38 @@ impl MathMLPageSource for PageSource {
             AtomView::Pow(_) => ("Power", "expressions"),
             _ => ("Value", "expressions"),
         };
-        let mut result = MathMLPage::new(page.html(), page.start, page.end, page.total);
+        // A root omission at offset zero would open this very same page.
+        // Keep the static ellipsis and remove the link together with its target.
+        let root_hole = matches!(page.markers.as_slice(), [m] if m.path.is_empty() && m.start == 0);
+        let html = if root_hole {
+            page.static_html()
+        } else {
+            page.html()
+        };
+        let mut result = MathMLPage::new(html, page.start, page.end, page.total);
         result.kind = kind.into();
         result.unit = unit.into();
-        // A root omission cannot navigate anywhere new. It is emitted before
-        // descending, so dropping it does not renumber any other marker links.
-        debug_assert!(
-            page.markers.len() <= 1
-                || page
-                    .markers
-                    .iter()
-                    .all(|hole| !hole.path.is_empty() || hole.start != 0)
-        );
-        result.markers = page
+        if root_hole {
+            return Ok((result, Vec::new()));
+        }
+        let (markers, frames) = page
             .markers
             .into_iter()
-            .filter(|hole| !hole.path.is_empty() || hole.start != 0)
             .map(|hole| {
                 let mut target = path.to_vec();
                 target.extend(hole.path);
-                MathMLMarker::new(target, hole.label, hole.start)
+                (
+                    MathMLMarker::new(target, hole.label, hole.start),
+                    hole.frame,
+                )
             })
-            .collect();
-        Ok(result)
+            .unzip();
+        result.markers = markers;
+        Ok((result, frames))
     }
 }
 
+#[cfg_attr(not(any(feature = "python_export", test)), allow(dead_code))]
 impl MathMLViewer {
     /// Retain an immutable Python expression and its bounded cursor cache.
     ///
@@ -252,7 +295,7 @@ impl MathMLViewer {
     /// with a busy-source error instead of blocking; other viewers are independent.
     pub fn expression(
         expression: Py<PythonExpression>,
-        options: PrintOptions,
+        options: impl Into<RenderOptions>,
         renderer: Option<
             Box<
                 dyn FnMut(
@@ -266,12 +309,62 @@ impl MathMLViewer {
             >,
         >,
     ) -> Self {
-        Self::new(PageSource {
+        let options = options.into();
+        match renderer {
+            Some(mut render) => {
+                let options = options.into_mathml();
+                let compat = options.legacy();
+                Self::expression_with_render(expression, options, move |py, a, ctx| {
+                    Ok(render(py, a, &compat, &ctx.legacy_state())?.map(PrintFragment::raw))
+                })
+            }
+            None => Self::from_expression(expression, options, None, false),
+        }
+    }
+
+    /// Browse an expression with a contextual printer. Returning `None` tries
+    /// the symbol's registered printer and then native notation.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// use symbolica::{prelude::*, api::python::{MathMLViewer, PythonExpression}};
+    /// use pyo3::Py;
+    /// fn viewer(expr: Py<PythonExpression>) -> MathMLViewer {
+    ///     MathMLViewer::expression_with_render(expr, RenderOptions::mathml(), |_, _, ctx| {
+    ///         Ok(ctx.is_script().then(|| PrintFragment::text("i")))
+    ///     })
+    /// }
+    /// ```
+    pub fn expression_with_render<R: Into<PrintOutput>>(
+        expression: Py<PythonExpression>,
+        options: RenderOptions,
+        mut printer: impl FnMut(Python<'_>, AtomView<'_>, PrintContext<'_>) -> PyResult<Option<R>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::from_expression(
+            expression,
+            options,
+            Some(Box::new(move |py, a, ctx| {
+                Ok(printer(py, a, ctx)?.map(Into::into))
+            })),
+            false,
+        )
+    }
+
+    fn from_expression(
+        expression: Py<PythonExpression>,
+        options: RenderOptions,
+        renderer: Option<Box<ExpressionRenderer>>,
+        strict: bool,
+    ) -> Self {
+        Self::with_context(PageSource {
             cursors: CachedExpression::new(expression, |owner| {
                 MathMlCursorCache::new(owner.get().expr.as_view())
             }),
             options,
             renderer,
+            strict,
         })
         .layout_count(MathMlLayout::COUNT)
         .supports_expansion(true)
@@ -283,11 +376,17 @@ impl MathMLViewer {
 pub(super) fn viewer(
     py: Python<'_>,
     expression: Py<PythonExpression>,
-    options: PrintOptions,
+    options: impl Into<RenderOptions>,
     size: Option<usize>,
     font_size: Option<f64>,
+    print: Option<Py<PyAny>>,
+    strict: bool,
 ) -> PyResult<Py<PyAny>> {
-    let viewer = MathMLViewer::expression(expression, options, None);
+    let renderer = print.map(|function| -> Box<ExpressionRenderer> {
+        let printer = PythonPrinter::new(py, &function);
+        Box::new(move |py, a, ctx| printer.call(py, a, ctx))
+    });
+    let viewer = MathMLViewer::from_expression(expression, options.into(), renderer, strict);
     match size {
         Some(size) => viewer.page_size(size),
         None => viewer.automatic_product_preview(),
@@ -321,7 +420,7 @@ pub(super) fn print_options(
     symmetric_representation_for_finite_field: bool,
     explicit_rational_polynomial: bool,
     number_thousands_separator: Option<char>,
-    multiplication_operator: char,
+    multiplication_operator: Option<char>,
     double_star_for_exponentiation: bool,
     function_brackets: (char, char),
     num_exp_as_superscript: bool,
@@ -331,71 +430,79 @@ pub(super) fn print_options(
     include_attributes: bool,
     max_terms: Option<usize>,
     custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
-) -> PrintOptions {
-    PrintOptions {
-        max_line_length,
-        indentation,
-        fill_indented_lines,
-        terms_on_new_line,
-        color_mode: ColorMode::Never,
-        color_top_level_sum,
-        color_builtin_symbols,
-        bracket_level_colors,
-        print_ring,
-        symmetric_representation_for_finite_field,
-        explicit_rational_polynomial,
-        number_thousands_separator,
-        multiplication_operator,
-        double_star_for_exponentiation,
-        function_brackets,
-        num_exp_as_superscript,
-        mode: mode.into(),
-        precision,
-        hide_all_namespaces: !show_namespaces,
-        hide_namespace: if show_namespaces {
-            hide_namespace.map(|s| std::borrow::Cow::Owned(s.to_owned()))
+) -> RenderOptions {
+    use crate::printer::IntegerFormat;
+    let mode: PrintMode = mode.into();
+    let mut options = RenderOptions::new()
+        .mode(mode)
+        .max_line_length(max_line_length)
+        .indentation(indentation)
+        .fill_indented_lines(fill_indented_lines)
+        .terms_on_new_line(terms_on_new_line)
+        .color_mode(ColorMode::Never)
+        .color_top_level_sum(color_top_level_sum)
+        .color_builtin_symbols(color_builtin_symbols)
+        .bracket_level_colors(bracket_level_colors)
+        .print_ring(print_ring)
+        .symmetric_finite_field(symmetric_representation_for_finite_field)
+        .explicit_rational_polynomial(explicit_rational_polynomial)
+        .thousands_separator(number_thousands_separator)
+        .multiplication_operator(multiplication_operator.or((!mode.is_mathml()).then_some('·')))
+        .double_star_for_exponentiation(double_star_for_exponentiation)
+        .function_brackets(function_brackets)
+        .num_exp_as_superscript(num_exp_as_superscript)
+        .num_sub_as_subscript(num_exp_as_superscript)
+        .precision(precision)
+        .hide_all_namespaces(!show_namespaces)
+        .include_attributes(include_attributes)
+        .max_terms(max_terms);
+    if explicit_rational_polynomial {
+        options.numbers.integer_format = IntegerFormat::HexLarge;
+    }
+    if show_namespaces {
+        options.namespaces.hide_namespace = hide_namespace.map(|s| s.to_owned().into());
+    }
+    if let Some(settings) = custom_print_mode {
+        options = options.custom_print_mode(settings.into_iter().map(|(k, v)| (k, v.0)));
+    }
+    options
+}
+
+impl PythonPrintMode {
+    pub(super) fn for_display(self, mathml: bool) -> Self {
+        if mathml && self == Self::Symbolica {
+            Self::MathML
         } else {
-            None
-        },
-        include_attributes,
-        max_terms,
-        custom_print_mode: custom_print_mode
-            .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-            .unwrap_or_default(),
-        ..PrintOptions::new()
+            self
+        }
     }
 }
 
-/// Whether `formatted` renders native MathML: an explicit MathML mode, or the
-/// default Symbolica mode unless `mathml=False`.
-pub(super) fn uses_mathml(options: &PrintOptions, mathml: bool) -> bool {
-    options.mode.is_mathml() || (mathml && options.mode.is_symbolica())
+fn text_fallback(options: &RenderOptions) -> RenderOptions {
+    options
+        .clone()
+        .mode(PrintMode::Symbolica)
+        .multiplication_operator(options.style.multiplication_operator.unwrap_or('·'))
+        .color_mode(ColorMode::Never)
 }
 
 /// The highlighted text output of `formatted`, for print modes other than
 /// MathML. `format` renders the value with the options it is given.
 pub(super) fn text_output(
-    options: &PrintOptions,
-    format: impl Fn(&PrintOptions) -> String,
+    options: &RenderOptions,
+    format: impl Fn(&RenderOptions) -> String,
 ) -> PythonFormattedOutput {
-    let text = format(&PrintOptions {
-        color_mode: ColorMode::Never,
-        ..options.clone()
-    });
-    let colored = format(&PrintOptions {
-        color_mode: ColorMode::Always,
-        ..options.clone()
-    });
-    let latex = format(&PrintOptions {
-        max_line_length: options.max_line_length,
-        precision: options.precision,
-        hide_all_namespaces: options.hide_all_namespaces,
-        hide_namespace: options.hide_namespace.clone(),
-        include_attributes: options.include_attributes,
-        max_terms: options.max_terms,
-        custom_print_mode: options.custom_print_mode.clone(),
-        ..(*LATEX_PRINT_OPTIONS).clone()
-    });
+    let text = format(&options.clone().color_mode(ColorMode::Never));
+    let colored = format(&options.clone().color_mode(ColorMode::Always));
+    let mut latex_options = RenderOptions::latex()
+        .max_line_length(options.layout.max_line_length)
+        .precision(options.numbers.precision)
+        .namespaces(options.namespaces.clone().color_namespace(false))
+        .max_terms(options.layout.max_terms);
+    latex_options
+        .custom_print_mode
+        .clone_from(&options.custom_print_mode);
+    let latex = format(&latex_options);
     PythonFormattedOutput::new(
         text,
         Some(crate::printer::AnsiHtmlFormatter::new(&colored).to_string()),
@@ -446,10 +553,8 @@ pub(super) fn algebraic_fragment_html(fragment: &str, font_size: Option<f64>) ->
     )
 }
 
-pub(super) fn algebraic_html(value: &impl mathml::AlgebraicMathMl) -> String {
-    let page = value
-        .page(&default_options(), &[], &MathMlPageOptions::new())
-        .unwrap();
+pub(super) fn algebraic_html(value: &impl PythonDisplay) -> String {
+    let page = value.display_page(&default_options(), &MathMlPageOptions::new());
     algebraic_fragment_html(&page.fragment(), None)
 }
 
@@ -460,7 +565,7 @@ pub(super) fn preview(page: &MathMlPage, font_size: Option<f64>) -> String {
 /// A cell embedded in a larger result must not become its own scrollport.
 /// The containing result owns horizontal overflow, including math glyph ink.
 pub(super) fn embedded_preview(atom: AtomView<'_>) -> String {
-    let page = atom.render_mathml_page(&default_options(), &MathMlPageOptions::new());
+    let page = atom.display_page(&default_options(), &MathMlPageOptions::new());
     preview_with_scroll(&page, false, None)
 }
 
@@ -482,37 +587,46 @@ fn preview_with_scroll(page: &MathMlPage, scroll: bool, font_size: Option<f64>) 
 pub(super) fn formatted(
     py: Python<'_>,
     expression: Py<PythonExpression>,
-    options: PrintOptions,
+    options: RenderOptions,
     size: Option<usize>,
     font_size: Option<f64>,
+    print: Option<Py<PyAny>>,
+    strict: bool,
 ) -> PyResult<PythonFormattedOutput> {
     let size = page_size(size)?;
     let font_size = self::font_size(font_size)?;
     let notebook_expression = expression.clone_ref(py);
     let notebook_options = options.clone();
-    Ok(PythonFormattedOutput::lazy(move |_, backend| {
+    let notebook_print = print.as_ref().map(|f| f.clone_ref(py));
+    Ok(PythonFormattedOutput::lazy(move |py, backend| {
         if backend == FormattedOutputBackend::Latex {
             return Ok(None);
         }
-        let expression = &expression.get().expr;
-        let page = expression.as_view().render_mathml_page(
-            &options,
-            &MathMlPageOptions::new().limit(size.unwrap_or(mathml::DEFAULT_PAGE_SIZE)),
-        );
+        let expression = expression.get();
+        let request = MathMlPageOptions::new().limit(size.unwrap_or(mathml::DEFAULT_PAGE_SIZE));
+        let atom = expression.expr.as_view();
+        let page = if let Some(function) = &print {
+            let printer = PythonPrinter::new(py, function);
+            Render::borrowed(&options)
+                .with_try_print(|a, ctx| printer.call(py, a, ctx))
+                .mathml_page(&atom, &request)
+                .map_err(PythonExpression::print_error)?
+        } else {
+            Render::borrowed(&options).mathml_page(&atom, &request).map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?
+        };
+        if strict {
+            page.check_prints().map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+        }
         Ok(Some(match backend {
             FormattedOutputBackend::Html => preview(&page, font_size),
             FormattedOutputBackend::Text if page.is_partial() => format!(
                 "Symbolica expression preview (items 1–{} of {}; use .formatted(page_size=25) to navigate)",
                 page.end, page.total
             ),
-            FormattedOutputBackend::Text => expression.format_string(
-                &PrintOptions {
-                    mode: PrintMode::Symbolica,
-                    color_mode: ColorMode::Never,
-                    ..options.clone()
-                },
-                PrintState::new(),
-            ),
+            FormattedOutputBackend::Text => expression.render_text(py,
+                &text_fallback(&options),
+                print.as_ref(), strict,
+            )?,
             FormattedOutputBackend::Latex => unreachable!(),
         }))
     })
@@ -525,6 +639,7 @@ pub(super) fn formatted(
             notebook_options.clone(),
             size,
             font_size,
+            notebook_print.as_ref().map(|f| f.clone_ref(py)), strict,
         )
     }))
 }
@@ -533,9 +648,9 @@ pub(super) fn formatted(
 pub(super) fn formatted_preview(
     py: Python<'_>,
     expression: Py<PythonExpression>,
-    options: PrintOptions,
+    options: RenderOptions,
 ) -> PyResult<PythonFormattedOutput> {
-    formatted(py, expression, options, None, None)
+    formatted(py, expression, options, None, None, None, false)
 }
 
 fn paging_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -662,10 +777,11 @@ mod tests {
                     .page_size(2)
                     .into_python(py)?;
                 for layout in MathMlLayout::all() {
-                    let expected = owner.get().expr.as_view().render_mathml_page(
-                        &options,
-                        &MathMlPageOptions::new().limit(2).layout(layout),
-                    );
+                    let expected = owner
+                        .get()
+                        .expr
+                        .as_view()
+                        .display_page(&options, &MathMlPageOptions::new().limit(2).layout(layout));
                     let actual = viewer.call_method1(py, "_render_page", (layout.index(),))?;
                     let actual = actual.bind(py).cast::<PyDict>()?;
                     assert_eq!(
@@ -757,8 +873,10 @@ mod tests {
             assert_eq!(refcount()?, before + 1);
             let viewer = viewer.into_python(py)?;
             assert_eq!(calls.load(Relaxed), 0);
-            for count in 1..=2 {
-                let page = viewer.call_method1(py, "_render_page", (0,))?;
+            // Identical requests reuse a validated page. Rendering another
+            // layout invokes the same mutable callback with its state intact.
+            for (layout, count) in [(0, 1), (0, 1), (1, 2), (0, 1)] {
+                let page = viewer.call_method1(py, "_render_page", (layout,))?;
                 let page = page.bind(py).cast::<PyDict>()?;
                 assert!(
                     page.get_item("html")?
@@ -772,6 +890,7 @@ mod tests {
                     "expressions"
                 );
             }
+            assert_eq!(calls.load(Relaxed), 2);
             let ordinary = MathMLViewer::expression(owner.clone_ref(py), default_options(), None)
                 .into_python(py)?;
             let page = ordinary.call_method1(py, "_render_page", (0,))?;

@@ -3737,7 +3737,7 @@ mod test {
         atom::{Atom, AtomCore, AtomView},
         domains::float::Float,
         parse,
-        printer::{AtomPrinter, PrintOptions},
+        printer::{AtomPrinter, legacy::PrintOptions},
         symbol,
     };
 

@@ -2366,8 +2366,8 @@ mod unlock_tests {
         // A built-in function with its own notation, which is not printed yet.
         let tan = crate::parse!("tan(y)");
         let latex = || {
-            use crate::atom::AtomCore;
-            format!("{}", tan.printer(crate::printer::PrintOptions::latex()))
+            use crate::printer::RenderExt;
+            tan.render().latex().to_string()
         };
         std::thread::scope(|scope| {
             scope

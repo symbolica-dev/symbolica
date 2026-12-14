@@ -11,11 +11,30 @@ function render({ model, el }) {
   // Notebook themes reset native controls. Keep the pager's controls and layout
   // isolated while inheriting the host's light/dark theme colours.
   const root = el.shadowRoot || el.attachShadow({ mode: 'open' });
+  // VS Code paints cell actions outside the output webview. A top-layer
+  // popover can still be covered there, so keep details in the cell layout.
+  const inlinePreview = doc.body.hasAttribute('data-vscode-theme-kind')
+    || !!doc.defaultView.getComputedStyle(el).getPropertyValue('--vscode-editor-background');
+  if (inlinePreview) {
+    // VS Code's Jupyter renderer forces white on nested wrappers outside
+    // the shadow root. Keep the editor's horizontal alignment, but let
+    // the math content alone provide vertical spacing.
+    el.setAttribute('data-symbolica-vscode-viewer', '');
+    if (!doc.getElementById('symbolica-vscode-output-style')) {
+      const style = doc.createElement('style');
+      style.id = 'symbolica-vscode-output-style';
+      style.textContent = `.cell-output-ipywidget-background:has([data-symbolica-vscode-viewer]) {
+        background-color:transparent!important;
+        padding-block:0!important;
+      }`;
+      doc.head.append(style);
+    }
+  }
   root.innerHTML = `<style>
     :host {
       display:block; position:relative;
       contain:inline-size; width:100%; min-width:0; max-width:100%;
-      color:var(--foreground,var(--jp-ui-font-color1,#202624));
+      color:var(--vscode-editor-foreground,var(--foreground,var(--jp-ui-font-color1,#202624)));
       font:13px/1.5 system-ui,sans-serif;
     }
     * { box-sizing:border-box; }
@@ -24,8 +43,8 @@ function render({ model, el }) {
     .toolbar { padding:8px 0; }
     button,select {
       font:inherit; color:inherit;
-      background:var(--background,var(--jp-layout-color1,#fff));
-      border:1px solid var(--border,var(--jp-border-color2,#dce2df));
+      background:var(--vscode-editor-background,var(--background,var(--jp-layout-color1,#fff)));
+      border:1px solid var(--vscode-widget-border,var(--border,var(--jp-border-color2,#dce2df)));
       border-radius:6px; min-height:30px; padding:4px 10px;
       transition:background .12s,border-color .12s;
     }
@@ -35,14 +54,14 @@ function render({ model, el }) {
     }
     button.page-arrow { width:30px; padding:5px; }
     button:hover:not(:disabled),select:hover:not(:disabled) {
-      background:var(--muted,var(--jp-layout-color2,#f3f5f4));
+      background:var(--vscode-toolbar-hoverBackground,var(--muted,var(--jp-layout-color2,#f3f5f4)));
     }
     button:disabled,select:disabled { opacity:.4; cursor:default; }
     button:focus-visible,select:focus-visible {
-      outline:2px solid var(--primary,var(--jp-brand-color1,#16846b)); outline-offset:2px;
+      outline:2px solid var(--vscode-textLink-foreground,var(--primary,var(--jp-brand-color1,#16846b))); outline-offset:2px;
     }
     .status {
-      color:var(--muted-foreground,var(--jp-ui-font-color2,#68716c));
+      color:var(--vscode-descriptionForeground,var(--muted-foreground,var(--jp-ui-font-color2,#68716c)));
       font-size:12px; padding-bottom:8px;
     }
     .math {
@@ -51,7 +70,7 @@ function render({ model, el }) {
     }
     .math.compact { border:0; padding:0; }
     .math:focus-visible {
-      outline:2px solid var(--primary,var(--jp-brand-color1,#16846b)); outline-offset:3px;
+      outline:2px solid var(--vscode-textLink-foreground,var(--primary,var(--jp-brand-color1,#16846b))); outline-offset:3px;
     }
     /* The container scrolls; an inline MathML root must not get its own
        miniature scrollbars around fractions and tall delimiters. */
@@ -62,6 +81,8 @@ function render({ model, el }) {
       width:fit-content; box-sizing:border-box; padding:.6em .1em;
       font-size:var(--symbolica-math-font-size,21px); zoom:var(--expression-zoom,1);
     }
+    /* Reserve a little extra depth for subscripts and fraction denominators. */
+    :host([data-symbolica-vscode-viewer]) .math-content { padding-block:.25em .45em; }
     .math-content > math { overflow:visible!important; }
     .math-flow { max-width:var(--symbolica-wrap-width,min(650px,80vw)); }
     .math-flow > math {
@@ -70,17 +91,18 @@ function render({ model, el }) {
     }
     /* MathML Core uses CSS alignment; columnalign alone is not portable. */
     mtable[data-symbolica-product] > mtr > mtd,
-    mtable[data-symbolica-sum] > mtr > mtd { text-align:left; }
+    mtable[data-symbolica-sum] > mtr > mtd,
+    mtable[data-symbolica-infix] > mtr > mtd { text-align:left; }
     [data-symbolica-continuation-separator] { display:none; }
     .zoom-feedback {
       position:absolute; top:4px; right:4px; padding:3px 8px; border-radius:4px;
-      background:var(--background,var(--jp-layout-color1,#fff));
+      background:var(--vscode-editor-background,var(--background,var(--jp-layout-color1,#fff)));
       box-shadow:0 1px 6px #0002; pointer-events:none; font-size:12px;
     }
     button.omission {
       font:500 13px/18px system-ui,sans-serif;
       box-sizing:border-box; min-width:20px; min-height:20px; padding:0 4px;
-      color:var(--primary,var(--jp-brand-color1,#16846b));
+      color:var(--vscode-textLink-foreground,var(--primary,var(--jp-brand-color1,#16846b)));
       background:color-mix(in srgb,currentColor 8%,transparent);
       border:1px solid color-mix(in srgb,currentColor 40%,transparent);
       border-radius:3px; margin:0 1px;
@@ -97,13 +119,21 @@ function render({ model, el }) {
       position:fixed; inset:auto; margin:0; padding:12px;
       width:360px; max-width:calc(100vw - 24px);
       max-height:calc(100vh - 24px); overflow:auto;
-      color:var(--foreground,var(--jp-ui-font-color1,#202624));
-      background:var(--background,var(--jp-layout-color1,#fff));
-      border:1px solid var(--border,var(--jp-border-color2,#dce2df));
+      color:var(--vscode-editor-foreground,var(--foreground,var(--jp-ui-font-color1,#202624)));
+      background:var(--vscode-editor-background,var(--background,var(--jp-layout-color1,#fff)));
+      border:1px solid var(--vscode-widget-border,var(--border,var(--jp-border-color2,#dce2df)));
       border-radius:8px; box-shadow:0 4px 20px #0002;
       font:13px/1.5 system-ui,sans-serif; z-index:10000;
     }
     .preview.pinned { width:720px; }
+    .preview.inline {
+      position:static; width:100%; max-width:100%; max-height:none;
+      border-color:color-mix(in srgb,currentColor 18%,transparent);
+      box-shadow:none; margin:4px 0 8px;
+    }
+    .preview.inline button, .preview.inline select {
+      border-color:color-mix(in srgb,currentColor 22%,transparent);
+    }
     .preview-header { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:8px; }
     .preview-heading { font-weight:600; }
     .preview-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; }
@@ -112,7 +142,7 @@ function render({ model, el }) {
        ink so a short preview doesn't acquire a tiny vertical scrollbar. */
     .preview-math { overflow:auto; max-height:160px; font-size:var(--symbolica-math-font-size,21px); padding:6px 2px; }
     .preview-math > math { overflow:visible!important; }
-    .preview-hint { margin-top:8px; color:var(--muted-foreground,var(--jp-ui-font-color2,#68716c)); font-size:12px; }
+    .preview-hint { margin-top:8px; color:var(--vscode-descriptionForeground,var(--muted-foreground,var(--jp-ui-font-color2,#68716c))); font-size:12px; }
   </style>
   <nav class="toolbar" aria-label="Expression controls"></nav>
   <div class="status" role="status" aria-live="polite"></div>
@@ -151,6 +181,8 @@ function render({ model, el }) {
   function setZoom(index) {
     scaleIndex = Math.max(0, Math.min(scales.length - 1, index));
     content.style.setProperty('--expression-zoom', scales[scaleIndex]);
+    // Fractional zoom changes glyph rounding even at the same layout width.
+    if (math.clientWidth && content.querySelector('mtable')) setWrapWidth(content, math.clientWidth);
     previewMath.style.zoom = scales[scaleIndex];
     zoomFeedback.textContent = `Zoom ${Math.round(scales[scaleIndex] * 100)}% · 0 to reset`;
     zoomFeedback.hidden = false;
@@ -160,6 +192,10 @@ function render({ model, el }) {
     else hidePreview();
   }
   const preview = root.querySelector('.preview');
+  if (inlinePreview) {
+    preview.removeAttribute('popover');
+    preview.classList.add('inline');
+  }
   // An explicit size overrides the default and any size inherited from the
   // notebook's CSS. Layout below measures the resulting font.
   function applyFontSize(size) {
@@ -244,7 +280,7 @@ function render({ model, el }) {
     }
   }
   function positionPreview() {
-    if (!activePreview) return;
+    if (!activePreview || inlinePreview) return;
     const box = activePreview.button.getBoundingClientRect();
     const width = preview.offsetWidth, height = preview.offsetHeight;
     preview.style.left = `${Math.max(12, Math.min(box.left, window.innerWidth - width - 12))}px`;
@@ -310,7 +346,7 @@ function render({ model, el }) {
       }
       previewSize.value = size;
       preview.hidden = false;
-      preview.showPopover?.();
+      if (!inlinePreview) preview.showPopover?.();
       positionPreview();
       button.setAttribute(pinned ? 'aria-controls' : 'aria-describedby', preview.id);
       button.setAttribute('aria-expanded', String(pinned));
@@ -398,6 +434,95 @@ function render({ model, el }) {
     }
     wrappedWidths.set(container, width);
   }
+  // The printer has already applied associativity and precedence. Only look
+  // through transparent rows, never through parentheses, scripts or accents.
+  // Collect adjacent operators of equal strength into a single measured run.
+  // A tighter subexpression remains one operand until it needs its own rows.
+  function prepareInfix(container, available, widthOf) {
+    const selector = 'mrow[data-symbolica-infix]';
+    const infixes = [...container.querySelectorAll(selector)];
+    // Short indexed scalar products should all use the same parentheses,
+    // regardless of the descenders in the index. Tall operands and wrapped
+    // runs still need their natural stretchy fences.
+    for (const node of infixes) {
+      const left = node.previousElementSibling, right = node.nextElementSibling;
+      if (left?.localName !== 'mo' || left.textContent !== '('
+          || right?.localName !== 'mo' || right.textContent !== ')') continue;
+      const stretch = node.querySelector('mtable,mfrac,msqrt,mroot,msup,msubsup,mover,munder,[data-symbolica-marker]');
+      if (!stretch && !left.hasAttribute('stretchy')) {
+        left.setAttribute('stretchy', 'false');
+        right.setAttribute('stretchy', 'false');
+      }
+    }
+    const candidates = infixes.filter(node => {
+      const cell = node.closest('[data-symbolica-cell]');
+      if (cell && cell !== container) return false;
+      // Include the space taken by surrounding fences and labels. Stop at
+      // the first enclosing layout which can itself split across lines.
+      let box = node;
+      while (box.parentElement?.localName === 'mrow' && !box.parentElement.matches(selector)
+          && !box.hasAttribute('data-symbolica-factor') && !box.hasAttribute('data-symbolica-term')) {
+        box = box.parentElement;
+      }
+      return widthOf(box) > available;
+    });
+    for (const root of candidates) {
+      if (!root.matches(selector)) continue; // Collected by an enclosing chain.
+      const rank = root.dataset.symbolicaInfix;
+      const create = tag => doc.createElementNS(root.namespaceURI, tag);
+      const body = create('mrow');
+      // A run alternates operands and operators, including a possible
+      // final omission. Snapshot the children before moving any of them.
+      function run(node) {
+        if (node.dataset.symbolicaInfix !== rank || node.childElementCount < 3
+            || node.childElementCount % 2 === 0) return null;
+        const parts = [...node.children];
+        return parts.every((part, i) => i % 2 === 0 || part.localName === 'mo') ? parts : null;
+      }
+      function collect(operand, prefix, parts) {
+        let node = operand;
+        while (node.localName === 'mrow' && node.childElementCount === 1
+            && (!node.attributes.length || (node.attributes.length === 1
+              && node.hasAttribute('data-symbolica-path')))) node = node.firstElementChild;
+        parts ??= run(node);
+        if (parts) {
+          node.removeAttribute('data-symbolica-infix');
+          collect(parts[0], prefix);
+          // Keep each intermediate call's path on its first operator.
+          // Moving the live nodes also preserves omission handlers.
+          if (operand !== root) node.replaceChildren(parts[1]);
+          for (let i = 1; i < parts.length; i += 2) {
+            parts[i].setAttribute('form', 'infix');
+            collect(parts[i + 1], i === 1 && operand !== root ? operand : parts[i]);
+          }
+          return;
+        }
+        const part = create('mrow');
+        part.setAttribute('data-symbolica-operand', '');
+        if (prefix) part.append(prefix);
+        part.append(operand);
+        body.append(part);
+      }
+      const parts = run(root);
+      if (!parts) continue;
+      collect(root, null, parts);
+      // The height can now change on every resize.
+      if (root.previousElementSibling?.textContent === '(' && root.nextElementSibling?.textContent === ')') {
+        root.previousElementSibling.removeAttribute('stretchy');
+        root.nextElementSibling.removeAttribute('stretchy');
+      }
+      const table = create('mtable'), row = create('mtr'), cell = create('mtd');
+      table.dataset.symbolicaInfix = rank;
+      table.dataset.symbolicaRowGap = '0.35em';
+      table.setAttribute('columnalign', 'left');
+      table.setAttribute('rowspacing', '0');
+      cell.style.padding = '0';
+      cell.append(body);
+      row.append(cell);
+      table.append(row);
+      root.replaceWith(table);
+    }
+  }
   function wrapToWidth(container, width) {
     const style = getComputedStyle(container);
     const {scale} = layoutMetrics(container);
@@ -443,7 +568,10 @@ function render({ model, el }) {
     // The kernel's product rows are a static fallback. Fit the final notation,
     // including decorated omissions, using the font actually loaded here.
     // Nested sums in a long factor use the same measured packing policy.
-    const tables = 'mtable[data-symbolica-product],mtable[data-symbolica-sum]';
+    prepareInfix(container, available, widthOf);
+    const tables = 'mtable[data-symbolica-product],mtable[data-symbolica-sum],mtable[data-symbolica-infix]';
+    const isPart = node => node.hasAttribute('data-symbolica-factor')
+      || node.hasAttribute('data-symbolica-term') || node.hasAttribute('data-symbolica-operand');
     // Descendants must not reserve the previous pass's outer continuation.
     // Clear stale row starts before measuring any table; recursive fits below
     // still reserve the continuations created during this pass.
@@ -480,7 +608,7 @@ function render({ model, el }) {
         }
         const factors = body?.localName === 'mrow'
           && [...body.childNodes].every(node => node.nodeType === 1
-            ? node.hasAttribute('data-symbolica-factor') || node.hasAttribute('data-symbolica-term')
+            ? isPart(node)
             : node.nodeType === 3 && !node.textContent.trim())
           ? [...body.children] : [];
         return { row, factors };
@@ -499,7 +627,7 @@ function render({ model, el }) {
           parent && parent !== container; child = parent, parent = parent.parentElement) {
         const children = [...parent.children];
         if (parent.localName === 'mrow'
-            && children.some(node => node.hasAttribute('data-symbolica-factor') || node.hasAttribute('data-symbolica-term'))) {
+            && children.some(isPart)) {
           // The surrounding product can move this factor between rows, but
           // a continuation's fixed prefix still takes space from its children.
           // Keep a small leading factor with the next factor: otherwise
@@ -571,7 +699,7 @@ function render({ model, el }) {
           gap.setAttribute('width', '0.25em');
           continuation.append(operator, gap);
         } else {
-          // The term itself already carries its + or −. Only indent it.
+          // A term or operand already carries its operator. Only indent it.
           continuation.setAttribute('data-symbolica-sum-continuation', '');
         }
       }
@@ -687,8 +815,7 @@ function render({ model, el }) {
         // limit. Avoid retrying every term when no nested table can reflow it.
         const indivisibleOverflow = packed.some(row => {
           const body = row.querySelector(':scope > mtd > mrow');
-          const factors = body ? [...body.children].filter(node =>
-            node.hasAttribute('data-symbolica-factor') || node.hasAttribute('data-symbolica-term')) : [];
+          const factors = body ? [...body.children].filter(isPart) : [];
           return factors.length === 1 && !factors[0].querySelector(tables)
             && widthOf(body) > limit + .5;
         });
@@ -954,6 +1081,8 @@ function render({ model, el }) {
       return;
     }
     button.onclick = () => showPreview(button, path, label, true, layout, start);
+    // Hover must not resize a notebook cell under the pointer.
+    if (inlinePreview) return;
     button.onmouseenter = () => showPreview(button, path, label, false, layout, start);
     button.onmouseleave = scheduleHide;
     button.onfocus = () => { if (!restoringFocus) showPreview(button, path, label, false, layout, start); };
@@ -962,7 +1091,7 @@ function render({ model, el }) {
   preview.onmouseenter = () => clearTimeout(hideTimer);
   preview.onmouseleave = scheduleHide;
   const outsidePointer = event => {
-    if (activePreview?.pinned && !event.composedPath().includes(preview)
+    if (!inlinePreview && activePreview?.pinned && !event.composedPath().includes(preview)
       && !event.composedPath().includes(activePreview.button)) hidePreview();
   };
   doc.addEventListener('pointerdown', outsidePointer, true);
@@ -1425,6 +1554,7 @@ function render({ model, el }) {
     pendingExpansions.length = 0;
     root.removeEventListener('keydown', onKeyDown);
     model.send({ action: 'dispose', view });
+    if (inlinePreview) el.removeAttribute('data-symbolica-vscode-viewer');
     root.replaceChildren();
   };
 }

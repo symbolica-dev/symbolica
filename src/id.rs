@@ -702,7 +702,7 @@ impl<'a, 'b> ReplaceBuilder<'a, 'b> {
     ///             m.get(x_)
     ///                 .unwrap()
     ///                 .to_atom()
-    ///                 .printer(PrintOptions::file()),
+    ///                 .render().file(),
     ///         ))
     ///     )
     /// });
@@ -6670,7 +6670,7 @@ mod test {
             WildcardRestriction,
         },
         parse,
-        printer::PrintOptions,
+        printer::RenderExt,
         symbol,
     };
 
@@ -6957,10 +6957,10 @@ mod test {
         let r = a.replace(p).with_map(move |m| {
             let s = format!(
                 "{}(mu{})*{}(mu{})",
-                m.get(v1).unwrap().to_atom().printer(PrintOptions::file()),
-                m.get_atom(v2).unwrap().printer(PrintOptions::file()),
-                m.get(v4).unwrap().to_atom().printer(PrintOptions::file()),
-                m.get_atom(v5).unwrap().printer(PrintOptions::file())
+                m.get(v1).unwrap().to_atom().render().file(),
+                m.get_atom(v2).unwrap().render().file(),
+                m.get(v4).unwrap().to_atom().render().file(),
+                m.get_atom(v5).unwrap().render().file()
             );
             parse!(&s)
         });

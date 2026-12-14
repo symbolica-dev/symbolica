@@ -20,7 +20,7 @@ use symbolica::{
     },
     linear_combination::LinearCombination,
     parse,
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
     symbol,
 };
 
@@ -840,7 +840,7 @@ impl Ring for RecordingMod6 {
         state: PrintState,
         output: &mut W,
     ) -> Result<bool, fmt::Error> {
-        Mod6.format(element, options, state, output)
+        options.write_element(&Mod6, element, state, output)
     }
 }
 
@@ -1019,6 +1019,24 @@ impl Ring for Mod6 {
         write!(output, "{element}")?;
         Ok(false)
     }
+}
+
+#[test]
+fn a_ring_with_only_format_still_prints_nested_elements() {
+    use symbolica::prelude::{Matrix, MultivariatePolynomial};
+
+    let mut poly = MultivariatePolynomial::<_, u16>::new(
+        &Mod6,
+        None,
+        Arc::new(vec![symbol!("legacy_ring::x").into()]),
+    );
+    poly.append_monomial_back(2, &[1]);
+    let opts = PrintOptions::file_no_namespace();
+    assert_eq!(opts.format_value(&poly, PrintState::new()), "2*x");
+    let matrix = Matrix::new_vec(vec![3], Mod6);
+    assert_eq!(matrix.to_string(), "{{3}}");
+    let math = PrintOptions::mathml().format_value(&matrix, PrintState::new());
+    assert!(math.contains("<mtd><mn>3</mn></mtd>"), "{math}");
 }
 
 #[test]

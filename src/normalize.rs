@@ -2112,7 +2112,7 @@ mod test {
     use crate::{
         atom::{Atom, AtomCore, AtomView},
         parse,
-        printer::PrintOptions,
+        printer::RenderExt,
         state::Workspace,
     };
 
@@ -2545,7 +2545,7 @@ mod test {
     fn pow_simplify() {
         assert_eq!(parse!("1^(1/2)"), parse!("1"));
         assert_eq!(
-            format!("{}", parse!("(v1^2)^v2").printer(PrintOptions::file())),
+            parse!("(v1^2)^v2").render().file().to_string(),
             "(symbolica::v1^2)^symbolica::v2"
         );
         assert_eq!(parse!("(v1^v2)^2"), parse!("v1^(2*v2)"));

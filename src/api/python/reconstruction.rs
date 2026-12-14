@@ -1807,6 +1807,25 @@ distinct primes outside the set used to build the candidate.
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "RationalPolynomial.reconstruct(black_box, [x, y], batch=True)"),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, RationalPolynomial
+>>> x, y = S('x', 'y')
+>>> def black_box(prime, point):
+...     x, y = point
+...     den = (x * y - 7) % prime
+...     if den == 0:
+...         return None  # a pole
+...     num = x * x * pow(3, -1, prime) + 5 * y
+...     return num * pow(den, -1, prime)
+>>> f = RationalPolynomial.reconstruct(black_box, [x, y])
+>>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
+True
+>>> f, stats = RationalPolynomial.reconstruct(
+...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
+>>> stats['probes'] > 0
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -1916,26 +1935,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, RationalPolynomial
->>> x, y = S('x', 'y')
->>> def black_box(prime, point):
-...     x, y = point
-...     den = (x * y - 7) % prime
-...     if den == 0:
-...         return None  # a pole
-...     num = x * x * pow(3, -1, prime) + 5 * y
-...     return num * pow(den, -1, prime)
->>> f = RationalPolynomial.reconstruct(black_box, [x, y])
->>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
-True
->>> f, stats = RationalPolynomial.reconstruct(
-...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
->>> stats['probes'] > 0
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -1975,6 +1975,19 @@ degree of the result. Prefer a prime of 61 bits or more, or raise
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p, batch=True)"),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, FiniteFieldRationalPolynomial
+>>> x, y = S('x', 'y')
+>>> p = 2305843009213693951  # 2^61 - 1
+>>> def black_box(prime, point):
+...     x, y = point
+...     den = (x + y + 4 * x * y) % prime
+...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
+>>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
+>>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -2075,20 +2088,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, FiniteFieldRationalPolynomial
->>> x, y = S('x', 'y')
->>> p = 2305843009213693951  # 2^61 - 1
->>> def black_box(prime, point):
-...     x, y = point
-...     den = (x + y + 4 * x * y) % prime
-...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
->>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
->>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2127,6 +2127,17 @@ distinct primes outside the set used to build the candidate.
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "Polynomial.reconstruct(black_box, [x, y], batch=True)"),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, Polynomial
+>>> x, y = S('x', 'y')
+>>> def black_box(prime, point):
+...     x, y = point
+...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
+>>> f = Polynomial.reconstruct(black_box, [x, y])
+>>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -2227,18 +2238,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, Polynomial
->>> x, y = S('x', 'y')
->>> def black_box(prime, point):
-...     x, y = point
-...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
->>> f = Polynomial.reconstruct(black_box, [x, y])
->>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2278,6 +2278,18 @@ degree of the result. Prefer a prime of 61 bits or more, or raise
 "#,
             $crate::api::python::reconstruction::batch_doc!("the value", "FiniteFieldPolynomial.reconstruct(black_box, [x, y], p, batch=True)"),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, FiniteFieldPolynomial
+>>> x, y = S('x', 'y')
+>>> p = 2305843009213693951  # 2^61 - 1
+>>> def black_box(prime, point):
+...     x, y = point
+...     return x**3 * y + 5 * x - 2
+>>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
+>>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -2370,19 +2382,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, FiniteFieldPolynomial
->>> x, y = S('x', 'y')
->>> p = 2305843009213693951  # 2^61 - 1
->>> def black_box(prime, point):
-...     x, y = point
-...     return x**3 * y + 5 * x - 2
->>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
->>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2420,6 +2420,58 @@ is probabilistic, as for `reconstruct`.
                 "RationalPolynomial.reconstruct_multiple(black_box, [x, y], batch=True, n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, RationalPolynomial
+>>> x, y = S('x', 'y')
+>>> def black_box(prime, point):
+...     x, y = point
+...     den = (x * y - 7) % prime
+...     if den == 0:
+...         return [x + y, None]  # a pole of the second function only
+...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
+>>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
+>>> f == E('x+y').to_rational_polynomial([x, y])
+True
+>>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
+True
+>>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
+...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
+...     return_stats=True)
+>>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
+True
+
+Functions of rational inputs, here the inverse of a matrix whose entries are
+rational functions. The entries are reduced modulo each prime once; a pole of
+an entry gives no values, and a prime that divides a denominator of their
+coefficients is unusable:
+
+>>> from functools import lru_cache
+>>> from symbolica import UnusablePrime
+>>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
+>>> @lru_cache(maxsize=1)
+... def entries_mod(prime):
+...     try:
+...         return [e.to_finite_field(prime) for e in entries]
+...     except ZeroDivisionError:
+...         return None
+>>> def inverse(prime, point):
+...     m = entries_mod(prime)
+...     if m is None:
+...         raise UnusablePrime
+...     try:
+...         a, b, c, d = (e.evaluate(point) for e in m)
+...     except ZeroDivisionError:
+...         return None
+...     det = (a * d - b * c) % prime
+...     if det == 0:
+...         return None
+...     inv = pow(det, -1, prime)
+...     return [d * inv, -b * inv, -c * inv, a * inv]
+>>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
+>>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -2502,59 +2554,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, RationalPolynomial
->>> x, y = S('x', 'y')
->>> def black_box(prime, point):
-...     x, y = point
-...     den = (x * y - 7) % prime
-...     if den == 0:
-...         return [x + y, None]  # a pole of the second function only
-...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
->>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
->>> f == E('x+y').to_rational_polynomial([x, y])
-True
->>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
-True
->>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
-...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
-...     return_stats=True)
->>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
-True
-
-Functions of rational inputs, here the inverse of a matrix whose entries are
-rational functions. The entries are reduced modulo each prime once; a pole of
-an entry gives no values, and a prime that divides a denominator of their
-coefficients is unusable:
-
->>> from functools import lru_cache
->>> from symbolica import UnusablePrime
->>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
->>> @lru_cache(maxsize=1)
-... def entries_mod(prime):
-...     try:
-...         return [e.to_finite_field(prime) for e in entries]
-...     except ZeroDivisionError:
-...         return None
->>> def inverse(prime, point):
-...     m = entries_mod(prime)
-...     if m is None:
-...         raise UnusablePrime
-...     try:
-...         a, b, c, d = (e.evaluate(point) for e in m)
-...     except ZeroDivisionError:
-...         return None
-...     det = (a * d - b * c) % prime
-...     if det == 0:
-...         return None
-...     inv = pow(det, -1, prime)
-...     return [d * inv, -b * inv, -c * inv, a * inv]
->>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
->>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2590,6 +2590,21 @@ is probabilistic, as for `reconstruct`.
                 "FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p, batch=True, n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, FiniteFieldRationalPolynomial
+>>> x, y = S('x', 'y')
+>>> p = 2305843009213693951  # 2^61 - 1
+>>> def black_box(prime, point):
+...     x, y = point
+...     den = (x + y + 4 * x * y) % prime
+...     if den == 0:
+...         return [3 * x, None]
+...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
+>>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
+>>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -2658,22 +2673,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, FiniteFieldRationalPolynomial
->>> x, y = S('x', 'y')
->>> p = 2305843009213693951  # 2^61 - 1
->>> def black_box(prime, point):
-...     x, y = point
-...     den = (x + y + 4 * x * y) % prime
-...     if den == 0:
-...         return [3 * x, None]
-...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
->>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
->>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2711,6 +2711,17 @@ is probabilistic, as for `reconstruct`.
                 "Polynomial.reconstruct_multiple(black_box, [x, y], batch=True, n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, Polynomial
+>>> x, y = S('x', 'y')
+>>> def black_box(prime, point):
+...     x, y = point
+...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
+>>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
+>>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -2773,18 +2784,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, Polynomial
->>> x, y = S('x', 'y')
->>> def black_box(prime, point):
-...     x, y = point
-...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
->>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
->>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -2822,6 +2822,18 @@ is probabilistic, as for `reconstruct`.
                 "FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p, batch=True, n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, S, FiniteFieldPolynomial
+>>> x, y = S('x', 'y')
+>>> p = 2305843009213693951  # 2^61 - 1
+>>> def black_box(prime, point):
+...     x, y = point
+...     return [x**3 * y + 5 * x - 2, x - y]
+>>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
+>>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+True
+
 Parameters
 ----------
 black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -2870,19 +2882,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, S, FiniteFieldPolynomial
->>> x, y = S('x', 'y')
->>> p = 2305843009213693951  # 2^61 - 1
->>> def black_box(prime, point):
-...     x, y = point
-...     return [x**3 * y + 5 * x - 2, x - y]
->>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
->>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-True"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -3115,6 +3115,18 @@ next prime.
                 "Expression.reconstruct_number(lambda p: pool.submit(f, p).result(), n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, Expression
+>>> def black_box(prime):
+...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+>>> r = Expression.reconstruct_number(black_box)
+>>> r == E('22/7-1/3')
+True
+>>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+>>> stats['probes']  # a value and its check
+2
+
 Parameters
 ----------
 black_box: Callable[[int], int | None]
@@ -3172,19 +3184,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None.
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, Expression
->>> def black_box(prime):
-...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
->>> r = Expression.reconstruct_number(black_box)
->>> r == E('22/7-1/3')
-True
->>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
->>> stats['probes']  # a value and its check
-2"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }
@@ -3216,6 +3216,19 @@ the result is the ReconstructionError of its failure, which is not raised.
                 "Expression.reconstruct_numbers(lambda p: pool.submit(f, p).result(), n_cores=8)"
             ),
             r#"
+Examples
+--------
+>>> from symbolica import E, Expression
+>>> def black_box(prime):
+...     third = pow(3, -1, prime)
+...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+>>> a, b, c = Expression.reconstruct_numbers(black_box)
+>>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+True
+>>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+>>> [s['probes'] for s in stats['output_stats']], stats['probes']
+([2, 2, 4], 4)
+
 Parameters
 ----------
 black_box: Callable[[int], Sequence[int | None] | None]
@@ -3270,20 +3283,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None.
 Exception
-    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-Examples
---------
->>> from symbolica import E, Expression
->>> def black_box(prime):
-...     third = pow(3, -1, prime)
-...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
->>> a, b, c = Expression.reconstruct_numbers(black_box)
->>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
-True
->>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
->>> [s['probes'] for s in stats['output_stats']], stats['probes']
-([2, 2, 4], 4)"#
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged."#
         )
     };
 }

@@ -38,7 +38,7 @@ use crate::kernels::{
     DensePolynomialMulRequest, DivisionAttempt, PolynomialKernels, TotalDegreePolynomialMulRequest,
     UnivariatePolynomialDivisionRequest,
 };
-use crate::printer::{AtomPrinter, PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 use super::gcd::PolynomialGCD;
 use super::univariate::UnivariatePolynomial;
@@ -690,12 +690,7 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        self.format(
-            element,
-            &opts.clone().mode(crate::printer::PrintMode::MathML),
-            state,
-            f,
-        )
+        opts.write_in_mathml(self, element, state, f)
     }
 
     fn format<W: std::fmt::Write>(
@@ -705,7 +700,7 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        element.format(opts, state, f)
+        crate::printer::AlgebraicSource::legacy_format(element, opts, state, f)
     }
 
     fn has_independent_elements(&self) -> bool {
@@ -1913,129 +1908,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> SelfRing for MultivariatePolynomial
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if opts.mode.is_mathml() {
-            return crate::printer::mathml::polynomial(self, opts, state, f);
-        }
-
-        let print_ring = opts.print_ring && !self.ring().has_independent_elements();
-
-        if self.is_constant() {
-            if self.is_zero() {
-                if state.in_sum {
-                    f.write_str("+")?;
-                }
-                f.write_char('0')?;
-                return Ok(false);
-            } else if !print_ring || state.level > 0 {
-                return self.ring().format(&self.coefficients[0], opts, state, f);
-            }
-        }
-
-        let add_paren = (self.nterms() > 1 || print_ring) && state.in_product
-            || ((state.in_exp || state.in_exp_base)
-                && (self.nterms() > 1
-                    || print_ring
-                    || self.exponents(0).iter().filter(|e| **e > E::zero()).count() > 1
-                    || !self.ring().is_one(&self.coefficients[0])));
-
-        if add_paren {
-            if state.in_sum {
-                f.write_str("+")?;
-                state.in_sum = false;
-            }
-
-            state.in_product = false;
-            state.in_exp = false;
-            state.in_exp_base = false;
-            f.write_str("(")?;
-        }
-        let in_product = state.in_product;
-
-        // Cache both forms: only variables raised to a further power need
-        // the grouping required for a power base.
-        let var_map: Vec<(String, String)> = self
-            .variables()
-            .as_ref()
-            .iter()
-            .map(|v| {
-                (
-                    v.format_string(
-                        opts,
-                        PrintState {
-                            in_exp: false,
-                            in_exp_base: false,
-                            ..state
-                        },
-                    ),
-                    v.format_string(
-                        opts,
-                        PrintState {
-                            in_exp: false,
-                            in_exp_base: true,
-                            ..state
-                        },
-                    ),
-                )
-            })
-            .collect();
-
-        state.level += 1;
-        for monomial in self {
-            let has_var = monomial.exponents.iter().any(|e| !e.is_zero());
-            state.in_product = in_product || has_var;
-            state.suppress_one = has_var; // any products before should not be considered
-            state.in_exp |= print_ring; // make sure to add parentheses
-
-            let mut suppressed_one = self.ring().format(monomial.coefficient, opts, state, f)?;
-
-            for (var_id, e) in var_map.iter().zip(monomial.exponents) {
-                if e.is_zero() {
-                    continue;
-                }
-                if suppressed_one {
-                    suppressed_one = false;
-                } else if !opts.mode.is_latex() {
-                    f.write_char(opts.multiplication_operator)?;
-                }
-
-                let powered = e.to_i32() != 1;
-                f.write_str(if powered { &var_id.1 } else { &var_id.0 })?;
-
-                if powered {
-                    if opts.mode.is_latex() {
-                        write!(f, "^{{{e}}}")?;
-                    } else if opts.double_star_for_exponentiation {
-                        write!(f, "**{e}")?;
-                    } else if opts.mode.is_symbolica() && opts.num_exp_as_superscript {
-                        state.superscript = true;
-                        AtomPrinter::format_digits(e.to_string(), opts, &state, f)?;
-                        state.superscript = false;
-                    } else {
-                        write!(f, "^{e}")?;
-                    }
-                }
-            }
-
-            state.in_sum = true;
-        }
-        state.level -= 1;
-
-        if self.is_zero() {
-            f.write_char('0')?;
-        }
-
-        if print_ring && state.level == 0 {
-            self.ring().format_ring(opts, state, f)?;
-        }
-
-        if add_paren {
-            f.write_str(")")?;
-        }
-
-        Ok(false)
+        crate::printer::AlgebraicSource::legacy_format(self, opts, state, f)
     }
 }
 
@@ -2066,8 +1942,7 @@ impl<F: Ring + std::fmt::Debug, E: Exponent + std::fmt::Debug, O: MonomialOrder>
 
 impl<F: Ring + Display, E: Exponent, O: MonomialOrder> Display for MultivariatePolynomial<F, E, O> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
-            .map(|_| ())
+        crate::printer::AlgebraicSource::fmt_display(self, f)
     }
 }
 

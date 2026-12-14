@@ -4,43 +4,24 @@ use crate::printer::mathml::{AlgebraicMathMl, MathMlPageOptions};
 
 struct Source<T> {
     value: T,
-    options: PrintOptions,
+    options: RenderOptions,
 }
 
-impl<T: AlgebraicMathMl + Send> MathMLPageSource for Source<T> {
+impl<T: AlgebraicMathMl + PythonDisplay + Send> MathMLPageSource for Source<T> {
     fn page(&mut self, _: Python<'_>, request: MathMLPageRequest<'_>) -> PyResult<MathMLPage> {
-        let expansions = native_expansions(request.expansions);
-        let page = self
-            .value
-            .page(
-                &self.options,
-                request.path,
-                &MathMlPageOptions::new()
-                    .start(request.start)
-                    .limit(request.size)
-                    .expansions(&expansions),
-            )
-            .ok_or_else(|| exceptions::PyValueError::new_err("Unknown algebraic subexpression"))?;
-        let mut result = MathMLPage::new(page.html(), page.start, page.end, page.total);
-        result.kind = self.value.kind().into();
-        result.unit = "terms".into();
-        result.markers = page
-            .markers
-            .into_iter()
-            .map(|m| {
-                let mut path = request.path.to_vec();
-                path.extend(m.path);
-                MathMLMarker::new(path, m.label, m.start)
-            })
-            .collect();
-        Ok(result)
+        request.terms(
+            &self.value,
+            &self.options,
+            request.path,
+            self.value.kind().into(),
+        )
     }
 }
 
-pub(in crate::api::python) fn viewer<T: AlgebraicMathMl + Send + 'static>(
+pub(in crate::api::python) fn viewer<T: AlgebraicMathMl + PythonDisplay + Send + 'static>(
     py: Python<'_>,
     value: T,
-    options: PrintOptions,
+    options: RenderOptions,
     size: usize,
     font_size: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
@@ -51,33 +32,31 @@ pub(in crate::api::python) fn viewer<T: AlgebraicMathMl + Send + 'static>(
         .into_python(py)
 }
 
-/// The `formatted` output of an algebraic value: native MathML when
-/// [`super::uses_mathml`], else highlighted text in the requested print mode.
-pub(in crate::api::python) fn formatted_with_options<T: AlgebraicMathMl + Send + Sync + 'static>(
+/// Render an algebraic value as native MathML or highlighted text.
+pub(in crate::api::python) fn formatted_with_options<
+    T: AlgebraicMathMl + PythonDisplay + Send + Sync + 'static,
+>(
     value: T,
-    options: PrintOptions,
-    mathml: bool,
+    options: RenderOptions,
     size: Option<usize>,
     font_size: Option<f64>,
 ) -> PyResult<PythonFormattedOutput> {
     let size = super::page_size(size)?;
     let font_size = super::font_size(font_size)?;
-    if super::uses_mathml(&options, mathml) {
-        let options = PrintOptions {
-            mode: PrintMode::MathML,
-            ..options
-        };
+    if options.mode.is_mathml() {
         return formatted(value, options, size, font_size);
     }
     Ok(super::text_output(&options, |options| {
-        value.format_string(options, PrintState::new())
+        value.display_text(options)
     }))
 }
 
 /// `size = None` selects the default preview of 25 terms.
-pub(in crate::api::python) fn formatted<T: AlgebraicMathMl + Send + Sync + 'static>(
+pub(in crate::api::python) fn formatted<
+    T: AlgebraicMathMl + PythonDisplay + Send + Sync + 'static,
+>(
     value: T,
-    options: PrintOptions,
+    options: RenderOptions,
     size: Option<usize>,
     font_size: Option<f64>,
 ) -> PyResult<PythonFormattedOutput> {
@@ -89,9 +68,7 @@ pub(in crate::api::python) fn formatted<T: AlgebraicMathMl + Send + Sync + 'stat
         if backend == FormattedOutputBackend::Latex {
             return Ok(None);
         }
-        let page = value
-            .page(&options, &[], &MathMlPageOptions::new().limit(size))
-            .unwrap();
+        let page = value.display_page(&options, &MathMlPageOptions::new().limit(size));
         Ok(Some(match backend {
             FormattedOutputBackend::Html => algebraic_fragment_html(&page.fragment(), font_size),
             FormattedOutputBackend::Text if page.is_partial() => format!(
@@ -101,14 +78,7 @@ pub(in crate::api::python) fn formatted<T: AlgebraicMathMl + Send + Sync + 'stat
                 page.end,
                 page.total
             ),
-            FormattedOutputBackend::Text => value.format_string(
-                &PrintOptions {
-                    mode: PrintMode::Symbolica,
-                    color_mode: ColorMode::Never,
-                    ..options.clone()
-                },
-                PrintState::new(),
-            ),
+            FormattedOutputBackend::Text => value.display_text(&super::text_fallback(&options)),
             FormattedOutputBackend::Latex => unreachable!(),
         }))
     })

@@ -5,14 +5,14 @@ use std::sync::{Arc, RwLock};
 
 use smartstring::{LazyCompact, SmartString};
 
-use crate::domains::SelfRing;
 use crate::domains::finite_field::{Zp, Zp64};
 use crate::domains::integer::Z;
 use crate::domains::rational::Q;
 use crate::parser::{ParseSettings, Token};
 use crate::poly::PolyVariable;
 use crate::{
-    domains::rational_polynomial::RationalPolynomial, printer::PrintOptions, printer::PrintState,
+    domains::rational_polynomial::RationalPolynomial,
+    printer::{Render, legacy::PrintOptions},
     symbol,
 };
 use once_cell::sync::Lazy;
@@ -63,6 +63,11 @@ fn simplify(input: String, prime: i64, explicit_rational_polynomial: bool) -> St
     let mut symbolica = STATE.write().unwrap();
     let symbolica: &mut LocalState = symbolica.borrow_mut();
 
+    let mut render = Render::new(PrintOptions {
+        explicit_rational_polynomial,
+        ..PrintOptions::mathematica()
+    });
+
     macro_rules! to_rational {
         ($in_field: expr, $exp_size: ty) => {
             if prime == 0 {
@@ -75,13 +80,7 @@ fn simplify(input: String, prime: i64, explicit_rational_polynomial: bool) -> St
                     )
                     .unwrap();
 
-                r.format_string(
-                    &PrintOptions {
-                        explicit_rational_polynomial,
-                        ..PrintOptions::mathematica()
-                    },
-                    PrintState::default(),
-                )
+                render.format(&r).unwrap()
             } else {
                 if prime >= 0 && prime <= u32::MAX as i64 {
                     let field = Zp::new(prime as u32);
@@ -95,13 +94,7 @@ fn simplify(input: String, prime: i64, explicit_rational_polynomial: bool) -> St
                         .unwrap();
 
                     symbolica.buffer.clear();
-                    rf.format_string(
-                        &PrintOptions {
-                            explicit_rational_polynomial,
-                            ..PrintOptions::mathematica()
-                        },
-                        PrintState::default(),
-                    )
+                    render.format(&rf).unwrap()
                 } else {
                     let field = Zp64::new(prime as u64);
                     let rf: RationalPolynomial<_, $exp_size> = token
@@ -114,13 +107,7 @@ fn simplify(input: String, prime: i64, explicit_rational_polynomial: bool) -> St
                         .unwrap();
 
                     symbolica.buffer.clear();
-                    rf.format_string(
-                        &PrintOptions {
-                            explicit_rational_polynomial,
-                            ..PrintOptions::mathematica()
-                        },
-                        PrintState::default(),
-                    )
+                    render.format(&rf).unwrap()
                 }
             }
         };

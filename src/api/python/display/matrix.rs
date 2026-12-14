@@ -1,6 +1,5 @@
 //! Keep matrix geometry in HTML and retain native, independently paged cells.
 use super::*;
-use crate::printer::mathml::AlgebraicMathMl;
 use std::ops::Deref;
 
 const HTML_BUDGET: usize = 32 * 1024;
@@ -24,7 +23,7 @@ impl Deref for Snapshot<'_> {
 struct Source<'a> {
     matrix: Snapshot<'a>,
     /// Print options for the entries.
-    options: PrintOptions,
+    options: RenderOptions,
     cell_size: usize,
 }
 
@@ -92,8 +91,7 @@ impl Source<'_> {
                     .max(compact_size);
                 let page = self
                     .entry(index)?
-                    .page(&self.options, &[], &options.limit(size))
-                    .unwrap();
+                    .display_page(&self.options, &options.limit(size));
                 let page_html = page.html();
                 // Small, complete values should not become omission buttons
                 // just because earlier rows used the detailed-expression budget.
@@ -169,36 +167,13 @@ impl MathMLPageSource for Source<'static> {
             return self.matrix_page(&request, false);
         };
         let value = self.entry(entry)?;
-        let size = if path.is_empty() && !value.denominator.is_one() {
-            (request.size >> request.layout).max(1)
-        } else {
-            request.size
-        };
-        let expansions = native_expansions(request.expansions);
-        let page = value
-            .page(
-                &self.options,
-                path,
-                &MathMlPageOptions::new()
-                    .start(request.start)
-                    .limit(size)
-                    .expansions(&expansions),
-            )
-            .ok_or_else(|| exceptions::PyValueError::new_err("Unknown matrix subexpression"))?;
-        let mut result = MathMLPage::new(page.html(), page.start, page.end, page.total);
         let cols = self.matrix.matrix.ncols();
-        result.kind = format!("Entry ({}, {})", entry / cols + 1, entry % cols + 1);
-        result.unit = "terms".into();
-        result.markers = page
-            .markers
-            .into_iter()
-            .map(|marker| {
-                let mut path = request.path.to_vec();
-                path.extend(marker.path);
-                MathMLMarker::new(path, marker.label, marker.start)
-            })
-            .collect();
-        Ok(result)
+        request.terms(
+            value,
+            &self.options,
+            path,
+            format!("Entry ({}, {})", entry / cols + 1, entry % cols + 1),
+        )
     }
 }
 
@@ -214,7 +189,7 @@ pub(in crate::api::python) fn viewer(
 fn shared_viewer(
     py: Python<'_>,
     matrix: Arc<PythonMatrix>,
-    options: PrintOptions,
+    options: RenderOptions,
     size: usize,
     font_size: Option<f64>,
 ) -> PyResult<Py<PyAny>> {
@@ -235,7 +210,7 @@ pub(in crate::api::python) fn static_html(matrix: &PythonMatrix) -> PyResult<Str
 }
 
 /// The first `size` rows, with omitted entries and terms shown as an ellipsis.
-fn static_page(matrix: &PythonMatrix, options: PrintOptions, size: usize) -> PyResult<String> {
+fn static_page(matrix: &PythonMatrix, options: RenderOptions, size: usize) -> PyResult<String> {
     let source = Source {
         matrix: Snapshot::Borrowed(matrix),
         options,
@@ -262,7 +237,7 @@ fn static_page(matrix: &PythonMatrix, options: PrintOptions, size: usize) -> PyR
 /// selects the default of 25 rows and 25 terms per entry.
 pub(in crate::api::python) fn formatted(
     matrix: PythonMatrix,
-    options: PrintOptions,
+    options: RenderOptions,
     size: Option<usize>,
     font_size: Option<f64>,
 ) -> PyResult<PythonFormattedOutput> {

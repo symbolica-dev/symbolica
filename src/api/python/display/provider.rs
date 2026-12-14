@@ -1,4 +1,5 @@
 //! Typed Rust adapters for the shared notebook viewer.
+use crate::printer::Frame;
 use pyo3::prelude::*;
 use {pyo3::exceptions::PyRuntimeError, std::sync::Mutex};
 
@@ -132,40 +133,27 @@ pub trait MathMLPageSource: Send {
     fn page(&mut self, py: Python<'_>, request: MathMLPageRequest<'_>) -> PyResult<MathMLPage>;
 }
 
-#[pyclass]
-struct NativePageSource {
-    source: Mutex<Box<dyn MathMLPageSource>>,
+type NativeRenderer = dyn FnMut(Python<'_>, MathMLPageRequest<'_>, &Frame) -> PyResult<(MathMLPage, Vec<Frame>)>
+    + Send;
+
+#[pyclass(frozen)]
+pub(super) struct NativePageSource {
+    source: Mutex<Box<NativeRenderer>>,
 }
 
-#[pymethods]
 impl NativePageSource {
-    #[pyo3(signature = (path, start, size, layout=0, expansions=None))]
-    fn page(
+    pub(super) fn render(
         &self,
         py: Python<'_>,
-        path: Vec<usize>,
-        start: usize,
-        size: usize,
-        layout: usize,
-        expansions: Option<Vec<(Vec<usize>, usize)>>,
-    ) -> PyResult<Py<PyAny>> {
+        request: MathMLPageRequest<'_>,
+        frame: &Frame,
+    ) -> PyResult<(MathMLPage, Vec<Frame>)> {
         // Never block with the GIL held: a compiler may temporarily release it.
         let mut source = self
             .source
             .try_lock()
             .map_err(|_| PyRuntimeError::new_err("MathML page source is busy or unavailable"))?;
-        source
-            .page(
-                py,
-                MathMLPageRequest {
-                    path: &path,
-                    start,
-                    size,
-                    layout,
-                    expansions: &expansions.unwrap_or_default(),
-                },
-            )?
-            .into_python(py)
+        source(py, request, frame)
     }
 }
 
@@ -173,7 +161,7 @@ impl NativePageSource {
 /// is lazy: no pages or optional notebook dependencies are loaded until display.
 /// The resulting Python viewer owns the source until `close()` or collection.
 pub struct MathMLViewer {
-    source: Box<dyn MathMLPageSource>,
+    source: Box<NativeRenderer>,
     page_size: usize,
     automatic_product_preview: bool,
     layout_count: usize,
@@ -182,9 +170,21 @@ pub struct MathMLViewer {
 }
 
 impl MathMLViewer {
-    pub fn new(source: impl MathMLPageSource + 'static) -> Self {
+    pub fn new(mut source: impl MathMLPageSource + 'static) -> Self {
+        Self::from_source(Box::new(move |py, request, _| {
+            Ok((source.page(py, request)?, Vec::new()))
+        }))
+    }
+
+    pub(super) fn with_context(mut source: super::PageSource) -> Self {
+        Self::from_source(Box::new(move |py, request, frame| {
+            source.page(py, request, frame)
+        }))
+    }
+
+    fn from_source(source: Box<NativeRenderer>) -> Self {
         Self {
-            source: Box::new(source),
+            source,
             page_size: 25,
             automatic_product_preview: false,
             layout_count: 1,

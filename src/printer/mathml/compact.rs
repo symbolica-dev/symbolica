@@ -89,6 +89,8 @@ impl<'a> Parser<'a> {
                 "math"
                     | "mrow"
                     | "mstyle"
+                    | "mover"
+                    | "munder"
                     | "msub"
                     | "msup"
                     | "msubsup"
@@ -124,11 +126,14 @@ impl<'a> Parser<'a> {
             match (attribute, value) {
                 ("width", _) if name == "mspace" => space = Self::space(value)?,
                 ("lspace" | "rspace", "0" | "0em") if name == "mo" => (),
-                ("stretchy", "false") if name == "mo" => (),
+                ("stretchy", "false" | "true") if name == "mo" => (),
+                ("accent", "true") if name == "mover" => (),
+                ("accentunder", "true") if name == "munder" => (),
                 ("form", "prefix" | "infix" | "postfix") if name == "mo" => (),
                 ("mathvariant", "normal" | "italic" | "bold" | "bold-italic") if token => (),
                 ("displaystyle", "true" | "false") => (),
                 ("xmlns", "http://www.w3.org/1998/Math/MathML") if name == "math" => (),
+                ("data-symbolica-infix", _) if name == "mrow" => (),
                 ("data-symbolica-path", _) => (),
                 _ => return None,
             }
@@ -172,6 +177,7 @@ impl<'a> Parser<'a> {
             ("none", []) => Some(0),
             ("mspace", []) => Some(space),
             ("math" | "mrow" | "mstyle", _) => Some(children.iter().sum()),
+            ("mover" | "munder", [base, mark]) => Some(*base.max(mark)),
             ("msub" | "msup", [base, script]) => Some(base + Self::script(*script)),
             ("msubsup", [base, sub, sup]) => Some(base + Self::script((*sub).max(*sup))),
             ("mmultiscripts", [base, scripts @ ..]) if scripts.len() % 2 == 0 => Some(
@@ -256,6 +262,13 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accents_share_the_width_of_the_base() {
+        let input = r#"<mover accent="true"><mi>pq</mi><mo stretchy="true">ˆ</mo></mover>"#;
+        assert!(fits(input, 2));
+        assert!(!fits(input, 1));
+    }
 
     #[test]
     fn indexed_metric_fits_without_counting_serialized_metadata() {

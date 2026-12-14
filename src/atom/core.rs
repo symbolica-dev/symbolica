@@ -39,7 +39,10 @@ use crate::{
         polynomial::MultivariatePolynomial,
         series::{Series, SeriesDepth},
     },
-    printer::{AtomPrinter, CanonicalOrderingSettings, PrintOptions, PrintState},
+    printer::{
+        AtomPrinter, CanonicalOrderingSettings,
+        legacy::{PrintOptions, PrintState},
+    },
     solve::SolveError,
     state::Workspace,
     tensors::{CanonicalTensor, matrix::Matrix},
@@ -1721,7 +1724,7 @@ pub trait AtomCore: private::Sealed + Sized {
         )
     }
 
-    /// Format the atom. See [AtomCore::printer] for more convenient printing.
+    /// Format the atom. For use with `println!`, see [`crate::printer::RenderExt`].
     ///
     /// # Example
     ///
@@ -1741,21 +1744,9 @@ pub trait AtomCore: private::Sealed + Sized {
         self.as_atom_view().format(fmt, opts, print_state)
     }
 
-    /// Construct a printer for the atom with special options.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use symbolica::prelude::*;
-    /// let expr = parse!("x^2");
-    /// let opts = PrintOptions {
-    ///     double_star_for_exponentiation: true,
-    ///     hide_all_namespaces: true,
-    ///    ..Default::default()
-    /// };
-    /// let printer = expr.printer(opts);
-    /// assert_eq!(printer.to_string(), "x**2");
-    /// ```
+    /// Format the atom using [`PrintOptions`]. Use [`crate::printer::RenderExt`]
+    /// to choose a preset or reuse a set of [`crate::printer::RenderOptions`].
+    #[deprecated(note = "use `value.render()` or `value.render().with(&options)` instead")]
     fn printer(&self, opts: PrintOptions) -> AtomPrinter<'_> {
         AtomPrinter::new_with_options(self.as_atom_view(), opts)
     }
@@ -2179,7 +2170,7 @@ pub trait AtomCore: private::Sealed + Sized {
     ///             m.get(x_)
     ///                 .unwrap()
     ///                 .to_atom()
-    ///                 .printer(PrintOptions::file()),
+    ///                 .render().file(),
     ///         ))
     ///     )
     /// });

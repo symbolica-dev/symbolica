@@ -45,11 +45,11 @@ impl PythonIntegrationStep {
             .unwrap_or_else(|| "Transformation".to_owned())
     }
 
-    fn format_equation(&self, options: &PrintOptions) -> String {
+    fn format_equation(&self, options: &RenderOptions) -> String {
         format!(
             "{} = {}",
-            self.input.format_string(options, PrintState::new()),
-            self.output.format_string(options, PrintState::new())
+            self.input.display_text(options),
+            self.output.display_text(options)
         )
     }
 
@@ -137,10 +137,8 @@ impl PythonIntegrationStep {
         format!(
             "IntegrationStep(rule={rule}, depth={}, input={}, output={})",
             self.depth,
-            self.input
-                .format_string(&PLAIN_PRINT_OPTIONS, PrintState::new()),
-            self.output
-                .format_string(&PLAIN_PRINT_OPTIONS, PrintState::new())
+            self.input.display_text(&PLAIN_PRINT_OPTIONS),
+            self.output.display_text(&PLAIN_PRINT_OPTIONS)
         )
     }
 
@@ -158,7 +156,7 @@ impl PythonIntegrationStep {
         };
         let heading = crate::printer::AnsiHtmlFormatter::escape_html(&heading);
         let equation = self.format_equation(
-            &PrintOptions::new()
+            &RenderOptions::new()
                 .max_line_length(Some(80))
                 .multiplication_operator('·')
                 .num_exp_as_superscript(true)
@@ -189,10 +187,8 @@ impl PythonIntegrationStep {
     pub fn _repr_latex_(&self) -> String {
         format!(
             "$$\\begin{{aligned}} {} & = {} \\end{{aligned}}$$",
-            self.input
-                .format_string(&LATEX_PRINT_OPTIONS, PrintState::new()),
-            self.output
-                .format_string(&LATEX_PRINT_OPTIONS, PrintState::new())
+            self.input.display_text(&LATEX_PRINT_OPTIONS),
+            self.output.display_text(&LATEX_PRINT_OPTIONS)
         )
     }
 

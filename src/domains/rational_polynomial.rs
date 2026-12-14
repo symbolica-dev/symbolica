@@ -24,7 +24,7 @@ use crate::{
         polynomial::{MultivariatePolynomial, PolynomialRing},
         univariate::UnivariatePolynomial,
     },
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
     utils::{group_by_hash, thread_local_hash_state},
 };
 
@@ -306,75 +306,10 @@ impl<R: Ring, E: PositiveExponent> SelfRing for RationalPolynomial<R, E> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.mode.is_mathml() {
-            return crate::printer::mathml::rational_polynomial(self, opts, state, f);
-        }
-
-        if opts.explicit_rational_polynomial {
-            if state.in_sum {
-                f.write_char('+')?;
-            }
-
-            if self.denominator.is_one() {
-                if self.numerator.is_zero() {
-                    f.write_char('0')?;
-                } else {
-                    f.write_char('[')?;
-                    self.numerator.format(opts, PrintState::new(), f)?;
-                    f.write_char(']')?;
-                }
-            } else {
-                f.write_char('[')?;
-                self.numerator.format(opts, PrintState::new(), f)?;
-                f.write_char(',')?;
-                self.denominator.format(opts, PrintState::new(), f)?;
-                f.write_char(']')?;
-            }
-
-            return Ok(false);
-        }
-
-        if self.denominator.is_one() {
-            self.numerator.format(opts, state, f)
-        } else {
-            let write_par = state.in_exp || state.in_exp_base;
-            if write_par {
-                if state.in_sum {
-                    state.in_sum = false;
-                    f.write_char('+')?;
-                }
-
-                f.write_char('(')?;
-                state.in_exp = false;
-                state.in_exp_base = false;
-            }
-
-            if opts.mode.is_latex() {
-                if state.in_sum {
-                    f.write_char('+')?;
-                }
-                f.write_str("\\frac{")?;
-                self.numerator.format(opts, PrintState::new(), f)?;
-                f.write_str("}{")?;
-                self.denominator.format(opts, PrintState::new(), f)?;
-                f.write_str("}")?;
-            } else {
-                state.suppress_one = false;
-                self.numerator
-                    .format(opts, state.step(state.in_sum, true, false, false), f)?;
-                f.write_char('/')?;
-                self.denominator
-                    .format(opts, state.step(false, false, false, true), f)?;
-            }
-
-            if write_par {
-                f.write_char(')')?;
-            }
-            Ok(false)
-        }
+        crate::printer::AlgebraicSource::legacy_format(self, opts, state, f)
     }
 }
 
@@ -831,8 +766,7 @@ impl<R: Ring, E: PositiveExponent> RationalPolynomial<R, E> {
 
 impl<R: Ring, E: PositiveExponent> Display for RationalPolynomial<R, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
-            .map(|_| ())
+        crate::printer::AlgebraicSource::fmt_display(self, f)
     }
 }
 
@@ -1016,12 +950,7 @@ where
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        self.format(
-            element,
-            &opts.clone().mode(crate::printer::PrintMode::MathML),
-            state,
-            f,
-        )
+        opts.write_in_mathml(self, element, state, f)
     }
 
     fn format<W: std::fmt::Write>(
@@ -1031,7 +960,7 @@ where
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        element.format(opts, state, f)
+        crate::printer::AlgebraicSource::legacy_format(element, opts, state, f)
     }
 
     fn has_independent_elements(&self) -> bool {

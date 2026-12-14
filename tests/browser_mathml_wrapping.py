@@ -217,6 +217,77 @@ class MathMLWrappingTests(unittest.IsolatedAsyncioTestCase):
                     finally:
                         await browser.close()
 
+    @unittest.skipUnless(STATIC_PREVIEWS, 'Set SYMBOLICA_TEST_STATIC=1 for custom notation')
+    async def test_custom_operators_and_ordered_factors_wrap_without_reordering(self):
+        from functools import reduce
+        from symbolica import Associativity, Precedence, Print, S
+
+        add = S('wrap::add', print=Print.infix('⊕', precedence=Precedence.Sum,
+                                                associativity=Associativity.Both))
+        pair = S('wrap::pair', print=Print.infix('⊗', precedence=Precedence.Product,
+                                                  associativity=Associativity.Both))
+        trace = S('wrap::trace', print=Print.fenced('[', Print.factors(), ']'))
+        args = [S(f'vec{i}') for i in range(16)]
+        pairs = [pair(a, b) for a, b in zip(args[::2], args[1::2])]
+        cases = [
+            (reduce(add, pairs), 'infix'),
+            (add(*pairs), 'infix'),
+            (add(*pairs[:4], add(*pairs[4:])), 'infix'),
+            (trace(*args), 'product'),
+        ]
+        async with async_playwright() as playwright:
+            for engine in BROWSERS:
+                browser = await getattr(playwright, engine).launch(
+                    executable_path=os.environ.get(f'{engine.upper()}_EXECUTABLE'))
+                try:
+                    for expr, kind in cases:
+                        with self.subTest(engine=engine, kind=kind, arity=len(expr)):
+                            viewer = expr.formatted(page_size=16).mathml_viewer()
+                            try:
+                                await self.check_custom_rows(browser, viewer.page(), kind)
+                            finally:
+                                viewer.close()
+                finally:
+                    await browser.close()
+
+    async def check_custom_rows(self, browser, fixture, kind):
+        page = await browser.new_page(viewport={'width': 1800, 'height': 900})
+        font = os.environ.get('SYMBOLICA_TEST_FONT')
+        await page.route('https://cdn.jsdelivr.net/**', lambda route:
+                         route.fulfill(path=font, content_type='font/woff2') if font else route.abort())
+        await page.set_content('<div id="host" style="width:1600px"></div>')
+        await page.evaluate("""async ({source,fixture}) => {
+          const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+          const {mount} = await import(url);
+          URL.revokeObjectURL(url);
+          window.viewer = mount({el:host,page:fixture,send:()=>{}});
+        }""", {'source': JAVASCRIPT, 'fixture': fixture})
+        await page.evaluate('document.fonts.ready')
+        paths = None
+        for width in (1600, 360, 1600):
+            await page.locator('#host').evaluate('(el,w)=>el.style.width=w+"px"', width)
+            await self.settle(page)
+            state = await page.locator('.math-content').evaluate("""(el, kind) => ({
+              rows: [...el.querySelectorAll(`mtable[data-symbolica-${kind}] > mtr`)].map(r=>r.textContent),
+              names: [...el.querySelectorAll('mi')].map(n=>n.textContent),
+              paths: [...el.querySelectorAll('[data-symbolica-path]')].map(n=>n.dataset.symbolicaPath).sort(),
+              overflow: el.scrollWidth - el.parentElement.clientWidth
+            })""", kind)
+            self.assertLessEqual(state['overflow'], 2, state)
+            self.assertEqual(state['names'], [f'vec{i}' for i in range(16)])
+            if paths is None:
+                paths = state['paths']
+            self.assertEqual(state['paths'], paths)
+            if width == 1600:
+                self.assertLessEqual(len(state['rows']), 1)
+            else:
+                self.assertGreater(len(state['rows']), 1)
+                if kind == 'infix':
+                    self.assertTrue(all(row.startswith('⊕') for row in state['rows'][1:]))
+                    self.assertEqual(''.join(state['rows']), '⊕'.join(
+                        f'vec{i}⊗vec{i + 1}' for i in range(0, 16, 2)))
+        await page.close()
+
     async def test_product_fraction_layout_responds_to_available_width(self):
         async with async_playwright() as playwright:
             for engine in BROWSERS:

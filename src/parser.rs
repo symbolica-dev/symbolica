@@ -2162,10 +2162,10 @@ mod test {
 
     use crate::{
         atom::{AtomCore, SymbolAttribute},
-        domains::{SelfRing, finite_field::Zp, integer::Z},
+        domains::{finite_field::Zp, integer::Z},
         parse,
         parser::{ParseSettings, Token},
-        printer::{PrintOptions, PrintState},
+        printer::{RenderExt, RenderOptions},
         symbol,
     };
 
@@ -2194,23 +2194,20 @@ mod test {
     #[test]
     fn mathematica() {
         let a = parse!("cos(x+2i + 3)+sqrt(conj(x)) + test::y + exp(test::test2::x) + log(α)");
-        let s = a.format_string(&PrintOptions::mathematica(), PrintState::default());
+        let s = a.render().mathematica().to_string();
         let b = parse!(s, Mathematica);
         assert_eq!(a, b);
 
         let input = "a\\[Alpha]b+\\[Beta]";
         let b = parse!(input, Mathematica);
         assert_eq!(b, parse!("a‖Alpha‖b+‖Beta‖"));
-        let s = b.format_string(&PrintOptions::mathematica(), PrintState::default());
+        let s = b.render().mathematica().to_string();
         // Sum order depends on the registered symbol IDs. Check the round trip
         // and each escaped name without depending on other tests' registrations.
         assert_eq!(parse!(s, Mathematica), b);
         for name in ["a\\[Alpha]b", "\\[Beta]"] {
             let symbol = parse!(name, Mathematica);
-            assert_eq!(
-                symbol.format_string(&PrintOptions::mathematica(), PrintState::default()),
-                name
-            );
+            assert_eq!(symbol.render().mathematica().to_string(), name);
         }
 
         let input =
@@ -2299,11 +2296,11 @@ mod test {
         ] {
             let atom = Atom::parse(input, "complex_roundtrip", ParseSettings::default()).unwrap();
             for explicit in [false, true] {
-                let mut options = PrintOptions::mathematica();
+                let mut options = RenderOptions::mathematica();
                 if explicit {
-                    options.multiplication_operator = '*';
+                    options = options.multiplication_operator('*');
                 }
-                let text = atom.format_string(&options, PrintState::default());
+                let text = atom.render().with(&options).to_string();
                 for eager in [true, false] {
                     let parsed = Atom::parse(
                         &text,
@@ -2379,40 +2376,25 @@ mod test {
     #[test]
     fn infinity() {
         let input = parse!("∞ + 5 - ¿ + 3*⧞ - ∞");
-        assert_eq!(
-            format!("{}", input.printer(PrintOptions::file_no_namespace())),
-            "¿"
-        );
+        assert_eq!(input.render().file_no_namespace().to_string(), "¿");
     }
 
     #[test]
     fn pow() {
         let input = parse!("v1^v2^v3^3");
-        assert_eq!(
-            format!("{}", input.printer(PrintOptions::file_no_namespace())),
-            "v1^v2^v3^3"
-        );
+        assert_eq!(input.render().file_no_namespace().to_string(), "v1^v2^v3^3");
 
         let input = parse!("(v1^v2)^v3");
-        assert_eq!(
-            format!("{}", input.printer(PrintOptions::file_no_namespace())),
-            "(v1^v2)^v3"
-        );
+        assert_eq!(input.render().file_no_namespace().to_string(), "(v1^v2)^v3");
     }
 
     #[test]
     fn unary() {
         let input = parse!("-x^z");
-        assert_eq!(
-            format!("{}", input.printer(PrintOptions::file_no_namespace())),
-            "-x^z"
-        );
+        assert_eq!(input.render().file_no_namespace().to_string(), "-x^z");
 
         let input = parse!("(-x)^z");
-        assert_eq!(
-            format!("{}", input.printer(PrintOptions::file_no_namespace())),
-            "(-x)^z"
-        );
+        assert_eq!(input.render().file_no_namespace().to_string(), "(-x)^z");
     }
 
     #[test]
@@ -2441,7 +2423,7 @@ mod test {
     fn float() {
         let input = parse!("1.2`20x+1e-5`20+1e+5 * 1.1234e23 +2exp(5)");
 
-        let r = format!("{}", input.printer(PrintOptions::file_no_namespace()));
+        let r = input.render().file_no_namespace().to_string();
         assert_eq!(r, "1.123400000000000e28+1.2000000000000000000*x+2*𝑒^5");
     }
 

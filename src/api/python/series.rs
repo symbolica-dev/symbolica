@@ -34,7 +34,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -47,13 +47,13 @@ impl PythonSeries {
         color_mode: ColorMode,
     ) -> String {
         self.series
-            .format_string(
-                &PrintOptions {
+            .display_text(
+                &display::print_options(
+                    mode,
                     max_line_length,
                     indentation,
                     fill_indented_lines,
                     terms_on_new_line,
-                    color_mode,
                     color_top_level_sum,
                     color_builtin_symbols,
                     bracket_level_colors,
@@ -65,25 +65,14 @@ impl PythonSeries {
                     double_star_for_exponentiation,
                     function_brackets,
                     num_exp_as_superscript,
-                    mode: mode.into(),
                     precision,
-                    print_precision: false,
-                    lossless_floats: false,
-                    pretty_matrix: false,
-                    hide_all_namespaces: !show_namespaces,
-                    color_namespace: true,
-                    hide_namespace: if show_namespaces {
-                        hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                    } else {
-                        None
-                    },
+                    show_namespaces,
+                    hide_namespace,
                     include_attributes,
                     max_terms,
-                    custom_print_mode: custom_print_mode
-                        .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                        .unwrap_or_default(),
-                },
-                PrintState::new(),
+                    custom_print_mode,
+                )
+                .color_mode(color_mode),
             )
             .to_string()
     }
@@ -280,15 +269,11 @@ impl PythonSeries {
 
     /// Convert the series into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .series
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.series.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .series
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.series.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the series into an HTML representation.
@@ -353,7 +338,7 @@ impl PythonSeries {
                 false,
                 false,
                 None,
-                '·',
+                None,
                 false,
                 ('(', ')'),
                 true,
@@ -375,8 +360,7 @@ impl PythonSeries {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.series
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.series.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -408,8 +392,8 @@ impl PythonSeries {
     ///     Whether rational polynomials should be printed explicitly as numerator and denominator.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -443,7 +427,7 @@ impl PythonSeries {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -468,7 +452,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -529,7 +513,7 @@ impl PythonSeries {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -554,7 +538,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -570,7 +554,7 @@ impl PythonSeries {
         display::algebraic::formatted_with_options(
             self.series.clone(),
             display::print_options(
-                mode,
+                mode.for_display(mathml),
                 max_line_length,
                 indentation,
                 fill_indented_lines,
@@ -593,7 +577,6 @@ impl PythonSeries {
                 max_terms,
                 custom_print_mode,
             ),
-            mathml,
             page_size,
             font_size,
         )

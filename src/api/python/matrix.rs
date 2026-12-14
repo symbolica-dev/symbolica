@@ -584,8 +584,8 @@ impl PythonMatrix {
     ///     Whether matrices should be printed in the pretty multi-line layout.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -611,7 +611,7 @@ impl PythonMatrix {
             fill_indented_lines = true,
             pretty_matrix = true,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -630,7 +630,7 @@ impl PythonMatrix {
         fill_indented_lines: bool,
         pretty_matrix: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -643,97 +643,8 @@ impl PythonMatrix {
     ) -> PyResult<String> {
         // do not hold a borrow while printing, as print functions of symbols may change
         // this matrix
-        Ok(Self::snapshot(slf)?.matrix.format_string(
-            &PrintOptions {
-                max_line_length,
-                indentation,
-                fill_indented_lines,
-                terms_on_new_line: false,
-                color_mode: ColorMode::Auto,
-                color_top_level_sum: false,
-                color_builtin_symbols: false,
-                bracket_level_colors: None,
-                print_ring: false,
-                symmetric_representation_for_finite_field: false,
-                explicit_rational_polynomial: false,
-                number_thousands_separator,
-                multiplication_operator,
-                double_star_for_exponentiation,
-                function_brackets,
-                num_exp_as_superscript,
-                mode: mode.into(),
-                precision,
-                print_precision: false,
-                lossless_floats: false,
-                pretty_matrix,
-                hide_all_namespaces: !show_namespaces,
-                color_namespace: true,
-                hide_namespace: if show_namespaces {
-                    hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                } else {
-                    None
-                },
-                include_attributes,
-                max_terms,
-                custom_print_mode: custom_print_mode
-                    .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                    .unwrap_or_default(),
-            },
-            PrintState::default(),
-        ))
-    }
-
-    /// Convert the matrix into a rich display object, with tunable settings.
-    ///
-    /// In notebooks, the returned object displays as native MathML with paging,
-    /// while `str(...)` returns a short summary. Set `mathml=False` for highlighted
-    /// text with the settings of `format`. `page_size` (1–500) sets the number of
-    /// rows and the number of terms per entry in the preview, and `font_size` the
-    /// MathML font size in CSS pixels. Use `.mathml_viewer()` on the result for a
-    /// pager without notebook packages.
-    #[pyo3(signature =
-        (mode = PythonPrintMode::Symbolica,
-            max_line_length = Some(80),
-            indentation = 4,
-            fill_indented_lines = true,
-            pretty_matrix = true,
-            number_thousands_separator = None,
-            multiplication_operator = '·',
-            double_star_for_exponentiation = false,
-            function_brackets = ('(',')'),
-            num_exp_as_superscript = true,
-            precision = None,
-            show_namespaces = false,
-            hide_namespace = None,
-            include_attributes = false,
-            max_terms = None,
-            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None)
-        )]
-    pub fn formatted(
-        slf: &Bound<'_, Self>,
-        mode: PythonPrintMode,
-        max_line_length: Option<usize>,
-        indentation: usize,
-        fill_indented_lines: bool,
-        pretty_matrix: bool,
-        number_thousands_separator: Option<char>,
-        multiplication_operator: char,
-        double_star_for_exponentiation: bool,
-        function_brackets: (char, char),
-        num_exp_as_superscript: bool,
-        precision: Option<usize>,
-        show_namespaces: bool,
-        hide_namespace: Option<&str>,
-        include_attributes: bool,
-        max_terms: Option<usize>,
-        custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
-        mathml: bool,
-        page_size: Option<usize>,
-        font_size: Option<f64>,
-    ) -> PyResult<PythonFormattedOutput> {
-        let options = PrintOptions {
-            pretty_matrix,
-            ..display::print_options(
+        Ok(Self::snapshot(slf)?.matrix.display_text(
+            &display::print_options(
                 mode,
                 max_line_length,
                 indentation,
@@ -757,19 +668,92 @@ impl PythonMatrix {
                 max_terms,
                 custom_print_mode,
             )
-        };
+            .pretty_matrix(pretty_matrix)
+            .color_mode(ColorMode::Auto),
+        ))
+    }
+
+    /// Convert the matrix into a rich display object, with tunable settings.
+    ///
+    /// In notebooks, the returned object displays as native MathML with paging,
+    /// while `str(...)` returns a short summary. Set `mathml=False` for highlighted
+    /// text with the settings of `format`. `page_size` (1–500) sets the number of
+    /// rows and the number of terms per entry in the preview, and `font_size` the
+    /// MathML font size in CSS pixels. Use `.mathml_viewer()` on the result for a
+    /// pager without notebook packages.
+    #[pyo3(signature =
+        (mode = PythonPrintMode::Symbolica,
+            max_line_length = Some(80),
+            indentation = 4,
+            fill_indented_lines = true,
+            pretty_matrix = true,
+            number_thousands_separator = None,
+            multiplication_operator = None,
+            double_star_for_exponentiation = false,
+            function_brackets = ('(',')'),
+            num_exp_as_superscript = true,
+            precision = None,
+            show_namespaces = false,
+            hide_namespace = None,
+            include_attributes = false,
+            max_terms = None,
+            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None)
+        )]
+    pub fn formatted(
+        slf: &Bound<'_, Self>,
+        mode: PythonPrintMode,
+        max_line_length: Option<usize>,
+        indentation: usize,
+        fill_indented_lines: bool,
+        pretty_matrix: bool,
+        number_thousands_separator: Option<char>,
+        multiplication_operator: Option<char>,
+        double_star_for_exponentiation: bool,
+        function_brackets: (char, char),
+        num_exp_as_superscript: bool,
+        precision: Option<usize>,
+        show_namespaces: bool,
+        hide_namespace: Option<&str>,
+        include_attributes: bool,
+        max_terms: Option<usize>,
+        custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
+        mathml: bool,
+        page_size: Option<usize>,
+        font_size: Option<f64>,
+    ) -> PyResult<PythonFormattedOutput> {
+        let options = display::print_options(
+            mode.for_display(mathml),
+            max_line_length,
+            indentation,
+            fill_indented_lines,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            number_thousands_separator,
+            multiplication_operator,
+            double_star_for_exponentiation,
+            function_brackets,
+            num_exp_as_superscript,
+            precision,
+            show_namespaces,
+            hide_namespace,
+            include_attributes,
+            max_terms,
+            custom_print_mode,
+        )
+        .pretty_matrix(pretty_matrix);
         let this = Self::snapshot(slf)?;
-        if display::uses_mathml(&options, mathml) {
-            let options = PrintOptions {
-                mode: PrintMode::MathML,
-                ..options
-            };
+        if options.mode.is_mathml() {
             return display::matrix::formatted(this, options, page_size, font_size);
         }
         display::page_size(page_size)?;
         display::font_size(font_size)?;
         Ok(display::text_output(&options, |options| {
-            this.matrix.format_string(options, PrintState::new())
+            this.matrix.display_text(options)
         }))
     }
 
@@ -779,7 +763,7 @@ impl PythonMatrix {
             "$${}$$",
             Self::snapshot(slf)?
                 .matrix
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+                .display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -810,21 +794,21 @@ impl PythonMatrix {
     pub fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the matrix into a human-readable string.
     pub fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the matrix into a plain string, useful for importing and exporting.
     pub fn format_plain(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Render bounded native MathML cells in a matrix layout.
@@ -878,15 +862,14 @@ impl PythonMatrix {
         let text = if cycle {
             "...".to_string()
         } else {
-            Self::snapshot(slf)?.matrix.format_string(
-                &PrintOptions::new()
+            Self::snapshot(slf)?.matrix.display_text(
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always)
                     .pretty_matrix(true),
-                PrintState::new(),
             )
         };
 

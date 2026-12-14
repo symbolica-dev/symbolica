@@ -40,7 +40,7 @@ use crate::{
 
 use super::{
     EuclideanDomain, Field, InternalOrdering, OrderedRing, RealEmbedding, Ring, SampleableRing,
-    SelfRing, UniformlySampleableRing,
+    UniformlySampleableRing,
     finite_field::{FiniteField, FiniteFieldCore, FiniteFieldWorkspace, ToFiniteField},
     integer::{Integer, IntegerRing, Z},
     rational::Rational,
@@ -2298,6 +2298,15 @@ impl<R: Ring> std::fmt::Debug for AlgebraicNumber<R> {
     }
 }
 
+impl<P: crate::printer::Printer, R: Ring> crate::printer::Printable<P> for AlgebraicNumber<R>
+where
+    MultivariatePolynomial<R, u16>: crate::printer::Printable<P>,
+{
+    fn print_to(&self, p: &mut P) -> crate::printer::PrintResult<P> {
+        algebraic_polynomial_for_display(&self.poly).print_to(p)
+    }
+}
+
 impl<R: Ring> std::fmt::Display for AlgebraicNumber<R> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&algebraic_polynomial_for_display(&self.poly), f)
@@ -2440,6 +2449,16 @@ impl<R: EuclideanDomain> RingOps<&AlgebraicNumber<R>> for AlgebraicExtension<R> 
     }
 }
 
+impl<P: crate::printer::Printer, R: EuclideanDomain> crate::printer::PrintableRing<P>
+    for AlgebraicExtension<R>
+where
+    AlgebraicNumber<R>: crate::printer::Printable<P>,
+{
+    fn print_element(&self, element: &Self::Element, p: &mut P) -> crate::printer::PrintResult<P> {
+        crate::printer::Printable::print_to(element, p)
+    }
+}
+
 impl<R: EuclideanDomain> Ring for AlgebraicExtension<R> {
     fn kernels(&self) -> crate::kernels::RingKernels<'_, Self::Element> {
         crate::kernels::RingKernels::empty().with_checked_polynomial_division(self)
@@ -2536,26 +2555,26 @@ impl<R: EuclideanDomain> Ring for AlgebraicExtension<R> {
     fn format_mathml<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        self.format(
-            element,
-            &opts.clone().mode(crate::printer::PrintMode::MathML),
-            state,
-            f,
-        )
+        opts.write_in_mathml(self, element, state, f)
     }
 
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        algebraic_polynomial_for_display(&element.poly).format(opts, state, f)
+        crate::printer::AlgebraicSource::legacy_format(
+            algebraic_polynomial_for_display(&element.poly).as_ref(),
+            opts,
+            state,
+            f,
+        )
     }
 }
 
@@ -2802,6 +2821,16 @@ impl<R: EuclideanDomain> RingOps<&AlgebraicNumber<R>> for AlgebraicQuotient<R> {
     }
 }
 
+impl<P: crate::printer::Printer, R: EuclideanDomain> crate::printer::PrintableRing<P>
+    for AlgebraicQuotient<R>
+where
+    AlgebraicNumber<R>: crate::printer::Printable<P>,
+{
+    fn print_element(&self, element: &Self::Element, p: &mut P) -> crate::printer::PrintResult<P> {
+        crate::printer::Printable::print_to(element, p)
+    }
+}
+
 impl<R: EuclideanDomain> Ring for AlgebraicQuotient<R> {
     fn zero(&self) -> Self::Element {
         self.as_extension().zero()
@@ -2846,11 +2875,16 @@ impl<R: EuclideanDomain> Ring for AlgebraicQuotient<R> {
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        algebraic_polynomial_for_display(&element.poly).format(opts, state, f)
+        crate::printer::AlgebraicSource::legacy_format(
+            algebraic_polynomial_for_display(&element.poly).as_ref(),
+            opts,
+            state,
+            f,
+        )
     }
 }
 

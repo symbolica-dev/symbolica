@@ -22,12 +22,10 @@ use crate::{
     atom::{Atom, AtomCore, AtomView, FunctionBuilder, Symbol},
     coefficient::CoefficientView,
     domains::{
-        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, SelfRing,
-        atom::AtomField,
-        integer::Integer,
-        rational::{Q, Rational},
+        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, SelfRing, atom::AtomField,
+        integer::Integer, rational::Rational,
     },
-    printer::{AtomPrinter, PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
 };
 
 use super::{
@@ -332,8 +330,7 @@ impl<F: Ring + std::fmt::Debug> std::fmt::Debug for Series<F> {
 
 impl<F: Ring + std::fmt::Display> std::fmt::Display for Series<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
-            .map(|_| ())
+        crate::printer::AlgebraicSource::fmt_display(self, f)
     }
 }
 
@@ -608,12 +605,19 @@ impl<F: Ring> Series<F> {
 
     // Map an index in the coefficient array to its power.
     #[inline]
-    fn get_exponent(&self, index: usize) -> Rational {
+    pub(crate) fn get_exponent(&self, index: usize) -> Rational {
         Self::get_exponent_from_shift_ram(index, self.shift, self.ramification)
     }
 
     /// Map an index in the coefficient array to its power, given a shift and ramification.
     fn get_exponent_from_shift_ram(index: usize, shift: isize, ram: usize) -> Rational {
+        // The ordinary (unramified) case only needs one integer conversion.
+        // Keep the arbitrary-precision path for sums outside the small range.
+        if ram == 1
+            && let Some(power) = (index as i64).checked_add(shift as i64)
+        {
+            return Rational::from(power);
+        }
         (Rational::from(index as i64) + Rational::from(shift as i64)) / Rational::from(ram as i64)
     }
 
@@ -786,11 +790,13 @@ impl<F: Ring> Series<F> {
         self.ramification
     }
 
-    pub(crate) fn terms_for_display(&self) -> impl Iterator<Item = (Rational, &F::Element)> {
-        self.coefficients
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (self.get_exponent(i), c))
+    // Form the signed shift at most once, even for a large symbolic point.
+    pub(crate) fn display_offset(&self) -> Option<F::Element> {
+        (!self.field.is_zero(&self.expansion_point)).then(|| self.field.neg(&self.expansion_point))
+    }
+
+    pub(crate) fn coefficients(&self) -> &[F::Element] {
+        &self.coefficients
     }
 
     /// Get a copy of the variable/
@@ -1041,142 +1047,10 @@ impl<F: Ring> SelfRing for Series<F> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if opts.mode.is_mathml() {
-            return crate::printer::mathml::series(self, opts, state, f);
-        }
-
-        fn format_exponent<W: std::fmt::Write>(
-            exponent: &Rational,
-            opts: &PrintOptions,
-            state: PrintState,
-            f: &mut W,
-        ) -> std::fmt::Result {
-            let superscript =
-                opts.mode.is_symbolica() && opts.num_exp_as_superscript && exponent.is_integer();
-            if !superscript {
-                f.write_char('^')?;
-            }
-            if opts.mode.is_latex() {
-                f.write_char('{')?;
-            }
-
-            if superscript {
-                if exponent.is_negative() {
-                    f.write_char('⁻')?;
-                }
-
-                let mut exponent_state = state.step(false, false, true, false);
-                exponent_state.superscript = true;
-                AtomPrinter::format_digits(
-                    exponent.numerator_ref().abs().to_string(),
-                    opts,
-                    &exponent_state,
-                    f,
-                )?;
-            } else {
-                Q.format(exponent, opts, state.step(false, false, true, false), f)?;
-            }
-
-            if opts.mode.is_latex() {
-                f.write_char('}')?;
-            }
-            Ok(())
-        }
-
-        let v = if self.field.is_zero(&self.expansion_point) {
-            self.variable.format_string(
-                opts,
-                PrintState {
-                    in_exp_base: true,
-                    ..state
-                },
-            )
-        } else {
-            let v = self.variable.format_string(
-                opts,
-                PrintState {
-                    in_sum: true,
-                    ..state
-                },
-            );
-            format!("({}-{})", v, self.field.printer(&self.expansion_point))
-        };
-
-        if self.coefficients.is_empty() {
-            let o = self.absolute_order();
-            if opts.mode.is_latex() {
-                write!(f, "\\mathcal{{O}}\\left({v}^{{{o}}}\\right)")?;
-            } else {
-                write!(f, "𝒪({v}")?;
-                format_exponent(&o, opts, state, f)?;
-                f.write_char(')')?;
-            }
-            return Ok(false);
-        }
-
-        let add_paren = state.in_product || state.in_exp || state.in_exp_base;
-        if add_paren {
-            if state.in_sum {
-                f.write_str("+")?;
-                state.in_sum = false;
-            }
-
-            state.in_product = false;
-            state.in_exp = false;
-            state.in_exp_base = false;
-            f.write_str("(")?;
-        }
-        let in_product = state.in_product;
-
-        for (e, c) in self.coefficients.iter().enumerate() {
-            if self.field.is_zero(c) {
-                continue;
-            }
-
-            let e = self.get_exponent(e);
-
-            state.in_product = in_product || !e.is_zero();
-            state.suppress_one = !e.is_zero();
-            let suppressed_one = self.field.format(
-                c,
-                opts,
-                state.step(state.in_sum, state.in_product, false, false),
-                f,
-            )?;
-
-            if !suppressed_one && !e.is_zero() {
-                f.write_char(opts.multiplication_operator)?;
-            }
-
-            if e.is_one() {
-                write!(f, "{v}")?;
-            } else if !e.is_zero() {
-                write!(f, "{v}")?;
-                state.suppress_one = false;
-                format_exponent(&e, opts, state, f)?;
-            }
-
-            state.in_sum = true;
-        }
-
-        let o = self.absolute_order();
-
-        if opts.mode.is_latex() {
-            write!(f, "+\\mathcal{{O}}\\left({v}^{{{o}}}\\right)")?;
-        } else {
-            write!(f, "+𝒪({v}")?;
-            format_exponent(&o, opts, state, f)?;
-            f.write_char(')')?;
-        }
-
-        if add_paren {
-            f.write_str(")")?;
-        }
-
-        Ok(false)
+        crate::printer::AlgebraicSource::legacy_format(self, opts, state, f)
     }
 }
 

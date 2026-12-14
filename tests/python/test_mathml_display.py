@@ -9,8 +9,8 @@ from unittest.mock import patch
 from xml.etree import ElementTree
 
 from symbolica import (
-    E, P, S, Expression, FiniteFieldRationalPolynomial, FormattedOutput, MathMLPage,
-    MathMLViewer, Matrix, PrintMode, RationalPolynomial,
+    E, N, P, S, ComplexFloat, Expression, FiniteFieldRationalPolynomial, Float,
+    FormattedOutput, MathMLPage, MathMLViewer, Matrix, PrintMode, RationalPolynomial,
     get_mathml_font_size, set_mathml_font_size,
 )
 
@@ -106,6 +106,24 @@ class MathDisplay(HTMLParser):
 
 
 class MathMLDisplayTests(unittest.TestCase):
+    def test_scalar_mathml_preserves_extreme_exponents_and_component_signs(self):
+        real = Float("-1.234567890123456789e1000", decimal_digits=80)
+        imag = Float("-2.345678901234567891e-1000", decimal_digits=60)
+        self.assertEqual(mathml_value(real._repr_html_(), {}), Fraction(str(real)))
+        html = ComplexFloat(real, imag)._repr_html_()
+        self.assertEqual(html.count("<msup>"), 2)
+        self.assertEqual(mathml_value(html, {"𝑖": 3}), Fraction(str(real)) + 3 * Fraction(str(imag)))
+
+    def test_nonfinite_scalar_and_expression_use_matching_mathml(self):
+        for text, expected in [("Infinity", "∞"), ("-Infinity", "−∞"), ("NaN", "NaN")]:
+            value = Float(text)
+            for item in [value, N(value)]:
+                with self.subTest(text=text, kind=type(item).__name__):
+                    root = ElementTree.fromstring(item._repr_html_())
+                    math = next(node for node in root.iter() if node.tag.endswith("}math"))
+                    self.assertEqual("".join(math.itertext()), expected)
+                    self.assertEqual(math.find(".//{*}mi").text, expected.lstrip("−"))
+
     def test_scientific_floats_preserve_displayed_digits_and_value(self):
         for text in ["4.21359549995700e+1", "-4.21359549995700e+1",
                      "1.2300e-7", "-1.2300e-7", "1.25e100", "1.25e-100"]:
@@ -171,6 +189,15 @@ class MathMLDisplayTests(unittest.TestCase):
         finally:
             viewer.close()
 
+    def test_explicit_product_in_previews(self):
+        for value in (E("2*x"), P("2*x"), E("2*x").series(S("x"), 0, 3)):
+            with self.subTest(value=value):
+                viewer = value.formatted(multiplication_operator="·").mathml_viewer()
+                try:
+                    self.assertIn("<mo>·</mo>", viewer.page()["html"])
+                finally:
+                    viewer.close()
+
     def test_adjacent_numeric_custom_fragments_keep_a_separator(self):
         expression = E("1")
         for index in range(10):
@@ -186,6 +213,7 @@ class MathMLDisplayTests(unittest.TestCase):
                 node.text for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "mo"
             ]
             self.assertEqual(operators.count("·"), 9)
+            self.assertEqual(expression.to_mathml().count("<mo>·</mo>"), 9)
             self.assertEqual(bytes(expression.__getstate__()), original)
         finally:
             viewer.close()
@@ -222,6 +250,26 @@ class MathMLDisplayTests(unittest.TestCase):
                             self.assertEqual(E(str(displayed)), expected)
             finally:
                 viewer.close()
+
+    def test_sum_signs_stay_with_the_first_factor_of_wide_terms(self):
+        products = ["*".join(f"factor{i}{j}" for j in range(6)) for i in range(3)]
+        expr = E(f"{products[0]} - {products[1]} + {products[2]}")
+        viewer = expr.formatted().mathml_viewer()
+        try:
+            math = ElementTree.fromstring(viewer.page()["html"])
+            terms = math.findall(".//*[@data-symbolica-term]")
+            self.assertEqual(len(terms), 3)
+            for index, term in enumerate(terms):
+                factors = term.findall(".//*[@data-symbolica-factor]")
+                self.assertEqual(len(factors), 6)
+                first = "".join(factors[0].itertext())
+                self.assertTrue("".join(term.itertext()).startswith(first))
+                if "factor1" in first:
+                    self.assertTrue(first.startswith("−"))
+                elif index:
+                    self.assertTrue(first.startswith("+"))
+        finally:
+            viewer.close()
 
     def test_two_large_factors_retain_all_terms_and_reflow_boundaries(self):
         left = E("+".join(f"product_left_{i}" for i in range(12)))
@@ -358,6 +406,7 @@ class MathMLDisplayTests(unittest.TestCase):
             self.assertEqual(get_mathml_font_size(), 16)
             for html in [E("z")._repr_html_(), E("z").formatted()._repr_html_(),
                          P("x+1")._repr_html_(), Matrix.from_nested([[1, 2]])._repr_html_(),
+                         Float(1)._repr_html_(), ComplexFloat(1, 2)._repr_html_(),
                          MathMLViewer(Source())._repr_html_()]:
                 self.assertIn("--symbolica-math-font-size:16px;", html)
             self.assertEqual(E("z").formatted().mathml_viewer().page()["font_size"], 16)
