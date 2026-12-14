@@ -194,11 +194,6 @@ harness = false
 required-features = ["symbolica_benchmarks"]
 
 [[bench]]
-name = "printing"
-harness = false
-required-features = ["symbolica_benchmarks"]
-
-[[bench]]
 name = "partial_fraction"
 harness = false
 required-features = ["symbolica_benchmarks"]
