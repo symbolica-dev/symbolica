@@ -2217,6 +2217,8 @@ _Accent = Literal["hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cance
 class Print:
     """An immutable display template with zero-based argument references.
 
+    Select the arguments to show, at most once each. A missing argument
+    makes the whole template fall back to ordinary printing.
     Strings inside a composition are escaped literal text. A callback can reuse
     a Print object without copying its layout. Cache the layout by index
     positions, for example, and let each call supply its children.
@@ -2252,7 +2254,11 @@ class Print:
     @staticmethod
     def raw(source: str) -> Print: ...
     @staticmethod
-    def arg(index: int) -> Print: ...
+    def arg(index: int) -> Print:
+        """Render one argument using its own notation. Unselected arguments are hidden.
+
+        Print.arg(1) selects b from f(a, b, c) and falls back to ordinary printing for f(a).
+        """
     @staticmethod
     def at(index: int, layout: Print) -> Print:
         """Render a child using a layout relative to its own arguments.

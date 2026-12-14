@@ -102,8 +102,9 @@ fn script_columns(columns: Option<Vec<ScriptColumn>>) -> PyResult<Vec<ScriptPair
 }
 
 /// An immutable display template. Strings in a composition are literal text.
-/// Use each zero-based top-level argument once, or use
-/// `Print.arguments()` to preserve paging for any number of arguments.
+/// Select the arguments to show, at most once each. A missing argument
+/// makes the whole template fall back to ordinary printing. Use
+/// `Print.arguments()` to show all arguments with paging.
 /// A callback can reuse a Print object without copying its layout. Cache the
 /// layout by index positions, for example, and let each call supply its children.
 ///
@@ -260,6 +261,8 @@ impl PythonPrint {
     }
 
     /// Render the child at this zero-based index using its own notation.
+    /// Unselected arguments are hidden. For example, `Print.arg(1)` selects
+    /// `b` from `f(a, b, c)` and falls back to ordinary printing for `f(a)`.
     #[staticmethod]
     fn arg(index: usize) -> PyResult<Self> {
         Self::checked(PrintFragment::arg(index))

@@ -12,10 +12,10 @@ pub use output::PrintOutput;
 const MAX_TEMPLATE_NODES: usize = 128;
 
 /// A display template for a variable or function. Child indices are zero-based.
-/// Use each top-level argument exactly once, or use [`Self::arguments`] for any arity.
-/// [`Self::args`] and [`Self::factors`] select a range. Other arguments
-/// may be shown separately or omitted. [`Self::at`] selects a child's layout.
-/// A mismatched arity falls back to ordinary printing. A template without
+/// Select the arguments to show, at most once each. Unselected arguments are
+/// hidden. A missing argument makes the whole template fall back to ordinary
+/// printing. [`Self::args`] and [`Self::factors`] select a range, while
+/// [`Self::at`] applies a layout inside a child. A template without
 /// arguments replaces the entire expression. Templates support up to 32
 /// levels and 128 nodes. Use [`Self::arguments`] for arbitrarily long lists.
 /// In MathML the fixed markup must fit the leaf budget. The children use the
@@ -262,7 +262,9 @@ impl PrintFragment {
     pub fn raw(source: impl Into<String>) -> Self {
         Self::Raw(source.into())
     }
-    /// Reference the argument at a zero-based index.
+    /// Reference the argument at a zero-based index. For example,
+    /// `Self::arg(1)` selects `b` from `f(a,b,c)` and falls back to ordinary
+    /// printing for `f(a)`.
     pub fn arg(index: usize) -> Self {
         Self::Argument(index)
     }
@@ -624,14 +626,10 @@ impl PrintFragment {
                         };
                         let mut inner = Slots::default();
                         visit(layout, depth + 1, nodes, &mut inner, child)?;
-                        if let Some(child) = child {
-                            // Unreferenced slots in this scope are intentionally hidden.
-                            let required = inner.required();
-                            if (inner.all.is_some() || inner.range.is_some() || required > 0)
-                                && !matches!(child, AtomView::Fun(f) if f.get_nargs() >= required)
-                            {
-                                return Err("missing display argument");
-                            }
+                        if let Some(child) = child
+                            && !inner.arity().fits(child)
+                        {
+                            return Err("missing display argument");
                         }
                     }
                 }
@@ -705,21 +703,7 @@ impl PrintFragment {
     }
 
     fn arity(&self) -> Result<Arity, &'static str> {
-        let slots = self.check()?;
-        if slots.all.is_some() || slots.range.is_some() {
-            return Ok(Arity::Range(slots.required(), slots.scoped));
-        }
-        let count = slots.indices.count_ones();
-        if slots.indices.trailing_ones() != count {
-            return Err("display argument indices must start at zero and have no gaps");
-        }
-        Ok(if count == 0 {
-            Arity::Label
-        } else if slots.scoped {
-            Arity::Scoped(count as u8)
-        } else {
-            Arity::Fixed(count as u8)
-        })
+        Ok(self.check()?.arity())
     }
 
     /// Format a fragment after the caller has checked applicability.
@@ -980,37 +964,47 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    fn required(&self) -> usize {
+    // The same minimum applies at the root and inside each at() scope.
+    // An empty argument list still requires a call, unlike a literal label.
+    fn arity(&self) -> Arity {
         if let Some(minimum) = self.all {
-            return minimum;
+            return Arity::AtLeast(minimum);
+        }
+        if self.indices == 0 && self.range.is_none() {
+            return Arity::Label;
         }
         let fixed = (u128::BITS - self.indices.leading_zeros()) as usize;
-        self.range
-            .map_or(fixed, |(start, end)| fixed.max(end.unwrap_or(start)))
+        let minimum = self
+            .range
+            .map_or(fixed, |(start, end)| fixed.max(end.unwrap_or(start)));
+        if self.scoped {
+            Arity::Scoped(minimum)
+        } else {
+            Arity::AtLeast(minimum)
+        }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Arity {
     Label,
-    Fixed(u8),
-    Scoped(u8),
-    Range(usize, bool),
+    AtLeast(usize),
+    Scoped(usize),
 }
 
 impl Arity {
-    fn accepts(&self, atom: AtomView<'_>, layout: &PrintFragment) -> bool {
+    fn fits(self, atom: AtomView<'_>) -> bool {
         match self {
             Self::Label => true,
-            Self::Range(required, scoped) => {
-                matches!(atom, AtomView::Fun(f) if f.get_nargs() >= *required)
-                    && (!scoped || layout.check_for(Some(atom)).is_ok())
-            }
-            Self::Fixed(n) | Self::Scoped(n) => {
-                matches!(atom, AtomView::Fun(f) if f.get_nargs() == *n as usize)
-                    && (!matches!(self, Self::Scoped(_)) || layout.check_for(Some(atom)).is_ok())
+            Self::AtLeast(n) | Self::Scoped(n) => {
+                matches!(atom, AtomView::Fun(f) if f.get_nargs() >= n)
             }
         }
+    }
+
+    fn accepts(self, atom: AtomView<'_>, layout: &PrintFragment) -> bool {
+        self.fits(atom)
+            && (!matches!(self, Self::Scoped(_)) || layout.check_for(Some(atom)).is_ok())
     }
 }
 

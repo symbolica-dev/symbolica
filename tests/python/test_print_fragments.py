@@ -32,7 +32,7 @@ def test_late_registration_and_conflicts():
     assert hash(expr) == original_hash
     assert expr == E(f"{n}(x+y)")
     assert expr.format() == "[x+y]"
-    assert S(n)(1, 2).format() == f"{n}(1,2)"
+    assert S(n)(1, 2).format() == "[1]"
     assert S(n).format() == n
     with pytest.raises(ValueError, match="different display"):
         expr.register_display(Print.text("other"))
@@ -114,8 +114,34 @@ def test_invalid_templates():
         Print.sequence([Print.arg(0), Print.arg(0)])
     with pytest.raises(ValueError, match="only argument"):
         Print.sequence([Print.arguments(), Print.arg(0)])
-    with pytest.raises(ValueError, match="start at zero"):
-        S(name()).register_display(Print.arg(1))
+
+
+def test_fixed_references_select_only_the_requested_arguments():
+    letter = Print.text("p", style=("bold", "italic"))
+    p = S(name(), print=letter.subscript(Print.arg(0)))
+    assert p(4, 6).format() == p(4).format() == "𝒑_(4)"
+    assert p(4, 6) != p(4)
+    assert p(4, 6).format(mode=PrintMode.Latex) == p(4).format(mode=PrintMode.Latex)
+    second = S(name())
+    second.register_display(Print.arg(1))
+    assert second(4, 6, 8).format() == "6"
+    assert second(4).format() == f"{second}(4)"
+    label = S(name(), print=Print.index(2))
+    assert label(4, 6, 0, 8).format() == "i"
+    assert label(4, 6).format().endswith("(4,6)")
+
+
+def test_sparse_references_keep_the_selected_argument_path():
+    large = E("(a+b+c+d)^32").expand()
+    f = S(name(), print=Print.arg(1))
+    viewer = f(large, large, large).formatted().mathml_viewer()
+    assert viewer is not None
+    try:
+        page = viewer.page()
+        assert [m[0] for m in page["markers"]] == [[1]]
+        assert request(viewer, "open", value=[1])["total"] == 6545
+    finally:
+        viewer.close()
 
 
 def test_static_labels_follow_polynomial_variables():
@@ -183,7 +209,7 @@ def test_variadic_infix_and_explicit_binary_operands():
     assert concat(a, concat(b, c)).format() == "a++(b++c)"
     binary = S(name(), print=Print.infix("++", Print.arg(0)))
     assert binary(a, b).format() == "a++b"
-    assert binary(a, b, c).format().endswith("(a,b,c)")
+    assert binary(a, b, c).format() == "a++b"
 
 
 @pytest.mark.parametrize(("assoc", "expected"), [
@@ -631,7 +657,7 @@ def test_at_checks_each_scope_before_rendering():
     assert f(child(1, 2, 3)).format() == "2"
     assert f(child(1)).format(max_line_length=None) == f"{n}([1])"
     assert f(7).format(max_line_length=None) == f"{n}(7)"
-    assert f(child(1, 2), 3).format(max_line_length=None) == f"{n}([1,2],3)"
+    assert f(child(1, 2), 3).format() == "2"
     with pytest.raises(ValueError, match="duplicate"):
         Print.sequence([Print.at(0, Print.arg(1)), Print.arg(0)])
     with pytest.raises(ValueError, match="only argument"):

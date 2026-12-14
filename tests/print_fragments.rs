@@ -29,7 +29,8 @@ fn registration_after_parsing_is_display_only() {
     assert_eq!(expr.printer(PrintOptions::file()).to_string(), file);
     assert_eq!(expr.to_string(), "[x+y]");
     assert_eq!(expr, parse!("display_tests::coef(x+y)"));
-    assert!(!parse!("display_tests::coef(x,y)").to_string().contains('['));
+    assert_eq!(parse!("display_tests::coef(x,y)").to_string(), "[x]");
+    assert_eq!(parse!("display_tests::coef()").to_string(), "coef()");
     assert!(Symbol::SIN.register_display(P::text("bad")).is_err());
 }
 
@@ -97,7 +98,7 @@ fn borrowed_callbacks_choose_a_layout_for_each_render() {
     let two = function!(f, 2, 3);
     assert_eq!(one.to_string(), "[1]");
     assert_eq!(function!(f, &one).to_string(), "[[1]]");
-    assert!(two.to_string().contains("borrowed"));
+    assert_eq!(two.to_string(), "[2]");
     assert_eq!(
         two.printer(PrintOptions::latex()).to_string(),
         r"\frac{2}{3}"
@@ -112,7 +113,10 @@ fn borrowed_callbacks_choose_a_layout_for_each_render() {
         flat(one.as_view(), &PrintOptions::new(), &PrintState::new()).as_deref(),
         Some("[1]")
     );
-    assert!(flat(two.as_view(), &PrintOptions::new(), &PrintState::new()).is_none());
+    assert_eq!(
+        flat(two.as_view(), &PrintOptions::new(), &PrintState::new()).as_deref(),
+        Some("[2]")
+    );
 }
 
 #[test]
@@ -127,7 +131,7 @@ fn shared_templates_can_be_replaced_without_stale_validation() {
     let two = function!(f, 2, 3);
     assert_eq!(one.to_string(), "[1]");
     assert_eq!(function!(f, 2).to_string(), "[2]");
-    assert!(two.to_string().contains("shared"));
+    assert_eq!(two.to_string(), "[2]");
     {
         let mut entry = current.lock().unwrap();
         assert_eq!(Arc::strong_count(&entry), 1);
@@ -135,12 +139,13 @@ fn shared_templates_can_be_replaced_without_stale_validation() {
     }
     assert_eq!(two.to_string(), "[2,3]");
     *current.lock().unwrap() = Arc::new(P::arg(1));
-    assert!(two.to_string().contains("shared"));
+    assert_eq!(two.to_string(), "3");
     assert!(
         two.printer(PrintOptions::mathml())
             .to_string()
-            .contains("shared")
+            .contains("<mn>3</mn>")
     );
+    assert_eq!(one.to_string(), "shared(1)");
 }
 
 #[test]
@@ -227,7 +232,7 @@ fn large_nested_children_keep_their_original_paths() {
 #[test]
 fn invalid_or_oversized_templates_never_hide_arguments() {
     let s = symbol!("display_tests::invalid");
-    assert!(s.register_display(P::arg(1)).is_err());
+    assert!(s.register_display(P::arg(128)).is_err());
     assert!(
         s.register_display(P::sequence([P::arg(0), P::arg(0)]))
             .is_err()
@@ -432,7 +437,8 @@ fn infix_joins_all_operands_and_preserves_explicit_layouts() {
         print = P::infix_between(P::arg(1), "++", P::arg(0))
     );
     assert_eq!(function!(swap, 1, 2).to_string(), "2++1");
-    assert_eq!(function!(swap, 1, 2, 3).to_string(), "swap(1,2,3)");
+    assert_eq!(function!(swap, 1, 2, 3).to_string(), "2++1");
+    assert_eq!(function!(swap, 1).to_string(), "swap(1)");
 
     let plus = symbol!(
         "infix_tests::oplus",
@@ -927,6 +933,34 @@ fn tensor_indices_preserve_original_slots_and_validate_composition() {
 }
 
 #[test]
+fn at_selects_momentum_labels_for_a_gram_entry() {
+    let gram = P::text("G").subscript(P::sequence([P::at(0, P::arg(0)), P::at(1, P::arg(0))]));
+    let dot = symbol!("at_tests::gram", print = gram);
+    let p = symbol!(
+        "at_tests::momentum",
+        print = P::text("p").subscript(P::arg(0))
+    );
+    let rep = parse!("mink(4)");
+    let a = function!(p, 2, &rep);
+    let b = function!(p, 3, &rep);
+    assert_eq!(a.to_string(), "p_(2)");
+    let expr = function!(dot, &a, &b);
+    assert_eq!(expr.printer(PrintOptions::latex()).to_string(), "G_{23}");
+    let html = expr.printer(PrintOptions::mathml()).to_string();
+    assert!(
+        html.contains("<msub><mi>G</mi>") && !html.contains("mink"),
+        "{html}"
+    );
+
+    let label = symbol!("at_tests::second_label", print = P::at(1, P::arg(0)));
+    assert_eq!(function!(label, &a, &b, 99).to_string(), "3");
+    assert_eq!(
+        function!(label, &a, 7, 99).to_string(),
+        "second_label(p_(2),7,99)"
+    );
+}
+
+#[test]
 fn at_reuses_a_layout_and_keeps_original_descendant_paths() {
     let p = symbol!("at_tests::p", print = P::text("standalone"));
     let vector = Arc::new(P::text("p").subscript(P::arg(0)));
@@ -1034,7 +1068,6 @@ fn at_preflights_nested_shapes_even_for_cached_callbacks() {
         P::sequence([P::at(0, P::arg(1)), P::arg(0)]),
         P::at(0, P::sequence([P::index(1), P::arg(1)])),
         P::at(0, P::sequence([P::arguments(), P::arg(0)])),
-        P::at(1, P::arg(0)),
         P::at(0, P::arg(128)),
         (0..32).fold(P::arg(0), |p, _| P::at(0, p)),
     ] {

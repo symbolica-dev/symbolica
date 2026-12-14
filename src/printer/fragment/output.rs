@@ -93,11 +93,11 @@ mod tests {
         for p in &entries {
             assert!(matches!(
                 cached_arity(p, || Key::Shared(Arc::downgrade(p))),
-                Some(Arity::Fixed(1))
+                Some(Arity::AtLeast(1))
             ));
             assert!(matches!(
                 cached_arity(p, || panic!("revalidated a cached layout")),
-                Some(Arity::Fixed(1))
+                Some(Arity::AtLeast(1))
             ));
         }
         assert_eq!(Arc::weak_count(&entries[0]), 0);
