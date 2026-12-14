@@ -455,11 +455,6 @@ impl Context<'_> {
             return Ok(row);
         }
         let f = self.field.clone();
-        let dense = UnivariatePolynomial::new(
-            &f,
-            None,
-            Arc::new(self.template.variables()[variable].clone()),
-        );
         let mut newton = NewtonInterpolator::with_capacity(&f, plan.dense_samples);
         // A monomial factor seen in the first generic row predicts zero low
         // coefficients in later rows. Remove it from the interpolation problem;
@@ -469,7 +464,11 @@ impl Context<'_> {
             let cs = (min_degrees.1..=p.degree(variable))
                 .map(|d| univariate_coefficient(p, variable, d))
                 .collect();
-            UnivariatePolynomial::from_coefficients(&f, cs, dense.variable.clone())
+            UnivariatePolynomial::from_coefficients(
+                &f,
+                cs,
+                Arc::new(self.template.variables()[variable].clone()),
+            )
         });
         let count = plan.dense_samples;
         let mut line = LineSamples::new(self, along(point, variable));
@@ -535,18 +534,21 @@ impl Context<'_> {
         }
         let (coefficients, master) = newton.into_parts();
         if let Some(denominator) = denominator {
-            let interpolant =
-                UnivariatePolynomial::from_coefficients(&f, coefficients, dense.variable.clone());
             return Ok(Fraction {
-                numerator: embed_times_power(&self.template, variable, interpolant, min_degrees.0),
+                numerator: embed_times_power(&self.template, variable, coefficients, min_degrees.0),
                 denominator: denominator.clone(),
             });
         }
         // Congruence modulo the master polynomial enforces every sample.
         // Coprimality excludes a denominator vanishing at any sampled node.
-        let row = dense
-            .reconstruct_residue(coefficients, master, degrees.0.into(), degrees.1.into())
-            .ok_or(Error::Unlucky)?;
+        let row = UnivariatePolynomial::reconstruct_residue(
+            &f,
+            coefficients,
+            master.into(),
+            degrees.0.into(),
+            degrees.1.into(),
+        )
+        .ok_or(Error::Unlucky)?;
         Ok(Fraction::from_num_den(
             embed_times_power(&self.template, variable, row.numerator, min_degrees.0),
             embed_times_power(&self.template, variable, row.denominator, min_degrees.1),
@@ -1324,19 +1326,19 @@ pub(super) fn along(point: &[Element], variable: usize) -> impl Fn(Element) -> V
 
 /// `dense` as a polynomial in `variable` of the template.
 fn embed(template: &Polynomial, variable: usize, dense: UnivariatePolynomial<Zp64>) -> Polynomial {
-    embed_times_power(template, variable, dense, 0)
+    embed_times_power(template, variable, dense.coefficients, 0)
 }
 
 /// `dense * variable^power` as a polynomial of the template.
 fn embed_times_power(
     template: &Polynomial,
     variable: usize,
-    dense: UnivariatePolynomial<Zp64>,
+    dense: Vec<Element>,
     power: u16,
 ) -> Polynomial {
     let mut p = template.zero();
     let mut ex = vec![0; p.nvars()];
-    for (d, c) in dense.coefficients.into_iter().enumerate() {
+    for (d, c) in dense.into_iter().enumerate() {
         ex[variable] = d as u16 + power;
         p.append_monomial(c, &ex);
     }

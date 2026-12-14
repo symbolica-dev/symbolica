@@ -1,15 +1,18 @@
 //! Rational reconstruction from polynomial residues and Taylor coefficients.
 
-use super::{Dense, Field, Ring, UnivariatePolynomial};
+use std::{borrow::Cow, sync::Arc};
 
-/// Result of Cauchy rational reconstruction modulo an arbitrary univariate polynomial.
+use super::{Dense, Field, PolyVariable, UnivariatePolynomial};
+
+/// A reduced rational function reconstructed modulo a univariate polynomial.
+/// `P` is a [`UnivariatePolynomial`] or a vector of coefficients in ascending degree.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CauchyApproximant<F: Ring> {
+pub struct CauchyApproximant<P> {
     /// Reconstructed numerator polynomial `n(x)` with `deg(n) <= deg_n`.
-    pub numerator: UnivariatePolynomial<F>,
+    pub numerator: P,
     /// Monic reconstructed denominator polynomial `d(x)` with `deg(d) <= deg_d`
     /// and `gcd(n, d) = 1`.
-    pub denominator: UnivariatePolynomial<F>,
+    pub denominator: P,
     /// Degree surplus beyond the minimal uniqueness bound:
     /// `modulus.degree() - (deg(n) + deg(d) + 1)`.
     pub surplus: usize,
@@ -19,42 +22,17 @@ pub struct CauchyApproximant<F: Ring> {
     pub kernel_dim: usize,
 }
 
-/// Surplus and ambiguity diagnostics for a Padé approximant reconstructed modulo `x^order`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PadeInfo {
-    /// Known orders beyond the sum of the two degrees plus one.
-    pub surplus: usize,
-    /// Best surplus among the other convergents with `denominator(0) != 0`.
-    pub runner_up_surplus: Option<usize>,
-    /// `(surplus, denominator valuation)` of the highest-scoring rejected
-    /// convergent with `denominator(0) == 0`, if it matched or beat the winner.
-    /// Equal scores keep the first such convergent.
-    pub pole_at_origin: Option<(usize, usize)>,
-}
-
-impl PadeInfo {
-    /// Whether another admissible convergent tied the winning surplus.
-    #[inline]
-    pub fn has_tie(&self) -> bool {
-        self.runner_up_surplus == Some(self.surplus)
-    }
-
-    /// Whether a rejected denominator vanishing at zero matched or beat the winner.
-    #[inline]
-    pub fn has_pole_at_origin(&self) -> bool {
-        self.pole_at_origin.is_some()
-    }
-}
-
-/// A reduced Padé approximant and the number of unused reconstruction orders.
+/// A reduced Padé approximant and its reconstruction diagnostics.
+/// `P` is a [`UnivariatePolynomial`] or a vector of coefficients in ascending degree.
+/// For series, diagnostics refer to the local Taylor expansion before the
+/// Laurent shift and the original variable are restored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PadeApproximant<F: Ring> {
+pub struct PadeApproximant<P> {
     /// Numerator in the input variable.
-    pub numerator: UnivariatePolynomial<F>,
+    pub numerator: P,
     /// Denominator in the input variable, normalized at the expansion point.
-    pub denominator: UnivariatePolynomial<F>,
-    /// Known orders beyond the sum of the two degrees plus one. For series,
-    /// this is measured before restoring the Laurent shift. Zero is tight.
+    pub denominator: P,
+    /// Known orders beyond the sum of the two degrees plus one. Zero is tight.
     /// Even a large surplus can arise by chance in a finite prefix.
     pub surplus: usize,
     /// Best surplus among the other convergents with `denominator(0) != 0`.
@@ -65,27 +43,17 @@ pub struct PadeApproximant<F: Ring> {
     pub pole_at_origin: Option<(usize, usize)>,
 }
 
-impl<F: Ring> PadeApproximant<F> {
-    /// Return the surplus and ambiguity metadata as a [`PadeInfo`].
-    #[inline]
-    pub fn info(&self) -> PadeInfo {
-        PadeInfo {
-            surplus: self.surplus,
-            runner_up_surplus: self.runner_up_surplus,
-            pole_at_origin: self.pole_at_origin,
-        }
-    }
-
+impl<P> PadeApproximant<P> {
     /// Whether another admissible convergent tied the winning surplus.
     #[inline]
     pub fn has_tie(&self) -> bool {
-        self.info().has_tie()
+        self.runner_up_surplus == Some(self.surplus)
     }
 
     /// Whether a rejected denominator vanishing at zero matched or beat the winner.
     #[inline]
     pub fn has_pole_at_origin(&self) -> bool {
-        self.info().has_pole_at_origin()
+        self.pole_at_origin.is_some()
     }
 }
 
@@ -113,7 +81,7 @@ impl<F: Field> UnivariatePolynomial<F> {
     /// assert_eq!(p.numerator.coefficients(), &[Rational::from(1), Rational::from(1)]);
     /// assert_eq!(p.denominator.coefficients(), &[Rational::from(1), Rational::from(-1)]);
     /// ```
-    pub fn rational_reconstruct_mod_pow(&self, order: usize) -> Option<PadeApproximant<F>> {
+    pub fn rational_reconstruct_mod_pow(&self, order: usize) -> Option<PadeApproximant<Self>> {
         self.pade_approximant(order, None)
     }
 
@@ -123,7 +91,11 @@ impl<F: Field> UnivariatePolynomial<F> {
     /// Returns `None` if no such pair exists or the order overflows.
     /// There is at most one admissible convergent within these bounds, so
     /// both the runner-up and pole diagnostics are `None` on success.
-    pub fn rational_approximant(&self, deg_n: usize, deg_d: usize) -> Option<PadeApproximant<F>> {
+    pub fn rational_approximant(
+        &self,
+        deg_n: usize,
+        deg_d: usize,
+    ) -> Option<PadeApproximant<Self>> {
         let order = deg_n.checked_add(deg_d)?.checked_add(1)?;
         self.pade_approximant(order, Some(deg_n))
     }
@@ -168,44 +140,103 @@ impl<F: Field> UnivariatePolynomial<F> {
         modulus: &Self,
         deg_n: usize,
         deg_d: usize,
-    ) -> Option<CauchyApproximant<F>> {
+    ) -> Option<CauchyApproximant<Self>> {
         assert_eq!(self.ring, modulus.ring, "incompatible coefficient fields");
         assert_eq!(self.variable, modulus.variable, "incompatible variables");
-        if deg_n.checked_add(deg_d)? >= modulus.degree() {
+        let result = Self::rational_reconstruct_mod_coefficients(
+            &self.ring,
+            &self.coefficients,
+            &modulus.coefficients,
+            deg_n,
+            deg_d,
+        )?;
+        let poly = |c| Self::from_coefficients(&self.ring, c, self.variable.clone());
+        Some(CauchyApproximant {
+            numerator: poly(result.numerator),
+            denominator: poly(result.denominator),
+            surplus: result.surplus,
+            kernel_dim: result.kernel_dim,
+        })
+    }
+
+    /// Cauchy reconstruction on ascending coefficient slices, with the same
+    /// bounds and normalization as [`Self::rational_reconstruct_mod`].
+    /// Trailing zeros in either slice are ignored.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let mut p = NewtonInterpolator::new(&Q);
+    /// for x in 0..3 {
+    ///     p.push(x.into(), Rational::from((1, x + 1))).unwrap();
+    /// }
+    /// let r = UnivariatePolynomial::rational_reconstruct_mod_coefficients(
+    ///     &Q, p.coefficients(), p.master_polynomial(), 0, 1,
+    /// ).unwrap();
+    /// assert_eq!(r.numerator, [1]);
+    /// assert_eq!(r.denominator, [1, 1]);
+    /// ```
+    pub fn rational_reconstruct_mod_coefficients(
+        field: &F,
+        coefficients: &[F::Element],
+        modulus: &[F::Element],
+        deg_n: usize,
+        deg_d: usize,
+    ) -> Option<CauchyApproximant<Vec<F::Element>>> {
+        let order = modulus.iter().rposition(|c| !field.is_zero(c))?;
+        if deg_n.checked_add(deg_d)? >= order {
             return None;
         }
-        self.reconstruct_residue(
-            self.coefficients.clone(),
-            modulus.coefficients.clone(),
+        let len = coefficients
+            .iter()
+            .rposition(|c| !field.is_zero(c))
+            .map_or(0, |i| i + 1);
+        Self::reconstruct_residue(
+            field,
+            coefficients[..len].to_vec(),
+            Cow::Borrowed(&modulus[..=order]),
             deg_n,
             deg_d,
         )
     }
 
-    // Take ownership of the two Newton buffers when reconstructing a sampled row.
+    // Reuse both Newton buffers for a sampled row. Borrowed moduli only
+    // need copying if the Euclidean algorithm takes at least one step.
     pub(in crate::poly) fn reconstruct_residue(
-        &self,
+        field: &F,
         mut residue: Vec<F::Element>,
-        modulus: Vec<F::Element>,
+        modulus: Cow<'_, [F::Element]>,
         deg_n: usize,
         deg_d: usize,
-    ) -> Option<CauchyApproximant<F>> {
+    ) -> Option<CauchyApproximant<Vec<F::Element>>> {
         let order = modulus.len() - 1;
         debug_assert!(deg_n + deg_d < order);
-        let dense = Dense { field: &self.ring };
-        if residue.len() >= modulus.len() {
-            dense.remainder(&mut residue, &modulus);
+        let dense = Dense { field };
+        let power = modulus[..order].iter().all(|c| field.is_zero(c));
+        if residue.len() > order {
+            if power {
+                residue.truncate(order);
+                dense.truncate(&mut residue);
+            } else {
+                dense.remainder(&mut residue, &modulus);
+            }
         }
         let mut row = dense.bounded(modulus, residue, deg_n, deg_d)?;
-        // The determinant of successive rows is a unit times the modulus.
-        // Thus any common factor divides the modulus. Cancelling it could
-        // destroy the congruence, e.g. at one of the interpolation nodes.
-        if row.b.len() > 1 && dense.gcd_monic(row.r.clone(), row.b.clone()).len() != 1 {
-            return None;
-        }
-
         let n = row.r.len().saturating_sub(1);
         let d = row.b.len() - 1;
+        // The determinant of successive rows is a unit times the modulus.
+        // Thus any common factor divides the modulus. For x^order the only
+        // possible factor is x, detected by the denominator's constant term.
+        if d > 0 && n > 0 {
+            let coprime = if power {
+                !field.is_zero(&row.b[0])
+            } else {
+                dense.gcd_monic(row.r.clone(), row.b.clone()).len() == 1
+            };
+            if !coprime {
+                return None;
+            }
+        }
         dense.normalize(&mut row.b, d, &mut row.r);
         // Cross products have degree < order, so every solution is a
         // polynomial multiple of this reduced pair. Zero only limits d.
@@ -215,40 +246,68 @@ impl<F: Field> UnivariatePolynomial<F> {
             (deg_n - n).min(deg_d - d)
         };
         Some(CauchyApproximant {
-            numerator: Self::from_coefficients(&self.ring, row.r, self.variable.clone()),
-            denominator: Self::from_coefficients(&self.ring, row.b, self.variable.clone()),
+            numerator: row.r,
+            denominator: row.b,
             surplus: order - n - d - 1,
             kernel_dim: slack + 1,
         })
     }
 
-    /// Reconstruct directly from ascending coefficients, without a variable.
-    /// Returns the numerator, denominator and diagnostics with the same
-    /// truncation and zero padding as [`Self::rational_reconstruct_mod_pow`].
+    /// Reconstruct from ascending Taylor coefficients without a variable.
+    /// Truncation and zero padding follow [`Self::rational_reconstruct_mod_pow`].
     /// The zero numerator is represented by an empty vector.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let coefficients = [1, 2, 2, 2, 2].map(Rational::from);
+    /// let p = UnivariatePolynomial::rational_reconstruct_coefficients(
+    ///     &Q, &coefficients, 5,
+    /// ).unwrap();
+    /// assert_eq!(p.numerator, [1, 1]);
+    /// assert_eq!(p.denominator, [1, -1]);
+    /// assert_eq!(p.surplus, 2);
+    /// assert!(!p.has_tie());
+    /// ```
     pub fn rational_reconstruct_coefficients(
         field: &F,
         coefficients: &[F::Element],
         order: usize,
-    ) -> Option<(Vec<F::Element>, Vec<F::Element>, PadeInfo)> {
-        let (row, info) = Dense { field }.pade(coefficients, order, None)?;
-        Some((row.r, row.b, info))
+    ) -> Option<PadeApproximant<Vec<F::Element>>> {
+        let prefix = coefficients[..order.min(coefficients.len())].to_vec();
+        Dense { field }.pade(prefix, order, None)
     }
 
-    fn pade_approximant(&self, order: usize, bound: Option<usize>) -> Option<PadeApproximant<F>> {
-        let (row, info) = Dense { field: &self.ring }.pade(&self.coefficients, order, bound)?;
+    fn pade_approximant(
+        &self,
+        order: usize,
+        bound: Option<usize>,
+    ) -> Option<PadeApproximant<Self>> {
+        let prefix = self.coefficients[..order.min(self.coefficients.len())].to_vec();
+        Self::pade_from_prefix(&self.ring, &self.variable, prefix, order, bound)
+    }
+
+    // A series can pass its normalized prefix without another allocation.
+    pub(in crate::poly) fn pade_from_prefix(
+        field: &F,
+        variable: &Arc<PolyVariable>,
+        prefix: Vec<F::Element>,
+        order: usize,
+        bound: Option<usize>,
+    ) -> Option<PadeApproximant<Self>> {
+        let p = Dense { field }.pade(prefix, order, bound)?;
+        let poly = |c| Self::from_coefficients(field, c, variable.clone());
         Some(PadeApproximant {
-            numerator: Self::from_coefficients(&self.ring, row.r, self.variable.clone()),
-            denominator: Self::from_coefficients(&self.ring, row.b, self.variable.clone()),
-            surplus: info.surplus,
-            runner_up_surplus: info.runner_up_surplus,
-            pole_at_origin: info.pole_at_origin,
+            numerator: poly(p.numerator),
+            denominator: poly(p.denominator),
+            surplus: p.surplus,
+            runner_up_surplus: p.runner_up_surplus,
+            pole_at_origin: p.pole_at_origin,
         })
     }
 }
 
 // One extended Euclidean row: r = b * input (mod modulus).
-#[derive(Clone)]
 struct Row<E> {
     r: Vec<E>,
     b: Vec<E>,
@@ -274,7 +333,7 @@ impl<F: Field> Dense<'_, F> {
 
     fn bounded(
         &self,
-        modulus: Vec<F::Element>,
+        modulus: Cow<'_, [F::Element]>,
         residue: Vec<F::Element>,
         deg_n: usize,
         deg_d: usize,
@@ -283,8 +342,11 @@ impl<F: Field> Dense<'_, F> {
             r: residue,
             b: vec![self.field.one()],
         };
+        if cur.r.len() <= deg_n + 1 {
+            return Some(cur);
+        }
         let mut prev = Row {
-            r: modulus,
+            r: modulus.into_owned(),
             b: Vec::new(),
         };
         while cur.r.len() > deg_n + 1 {
@@ -303,15 +365,42 @@ impl<F: Field> Dense<'_, F> {
 
     fn pade(
         &self,
-        coefficients: &[F::Element],
+        mut input: Vec<F::Element>,
         order: usize,
         bound: Option<usize>,
-    ) -> Option<(Row<F::Element>, PadeInfo)> {
-        let last = order.checked_sub(1)?;
-        let mut input = coefficients[..order.min(coefficients.len())].to_vec();
+    ) -> Option<PadeApproximant<Vec<F::Element>>> {
+        debug_assert!(input.len() <= order);
         self.truncate(&mut input);
+        // Divide both starting remainders by x^v. Every quotient, denominator
+        // and degree gap stays the same. Restore the factor only on the winner.
+        let v = input.iter().take_while(|c| self.field.is_zero(c)).count();
+        let bound = match bound {
+            Some(n) => Some(n.checked_sub(v)?),
+            None => None,
+        };
+        if v == 0 {
+            return self.pade_reduced(input, order, bound);
+        }
+        input.drain(..v);
+        let mut result = self.pade_reduced(input, order - v, bound)?;
+        result
+            .numerator
+            .resize(result.numerator.len() + v, self.field.zero());
+        result.numerator.rotate_right(v);
+        Some(result)
+    }
+
+    fn pade_reduced(
+        &self,
+        input: Vec<F::Element>,
+        order: usize,
+        bound: Option<usize>,
+    ) -> Option<PadeApproximant<Vec<F::Element>>> {
+        let last = order.checked_sub(1)?;
         let degree = input.len().saturating_sub(1);
-        let mut info = PadeInfo {
+        let mut best = PadeApproximant {
+            numerator: input,
+            denominator: vec![self.field.one()],
             surplus: last - degree,
             runner_up_surplus: None,
             pole_at_origin: None,
@@ -321,28 +410,24 @@ impl<F: Field> Dense<'_, F> {
         // a short polynomial can be supplied with arbitrarily many implicit zeros.
         if bound.map_or(order - degree > degree, |n| degree <= n) {
             if bound.is_none() && degree > 0 {
-                info.runner_up_surplus = self.polynomial_runner_up(&input, order);
+                best.runner_up_surplus = self.polynomial_runner_up(&best.numerator, order);
             }
-            return Some((
-                Row {
-                    r: input,
-                    b: vec![self.field.one()],
-                },
-                info,
-            ));
+            return Some(best);
         }
         let mut modulus = Vec::new();
         modulus.try_reserve_exact(order.checked_add(1)?).ok()?;
         modulus.resize(order, self.field.zero());
         modulus.push(self.field.one());
         if let Some(n) = bound {
-            let mut row = self.bounded(modulus, input, n, last - n)?;
+            let mut row = self.bounded(Cow::Owned(modulus), best.numerator, n, last - n)?;
             if self.field.is_zero(&row.b[0]) {
                 return None;
             }
-            info.surplus = last - (row.r.len() - 1) - (row.b.len() - 1);
+            best.surplus = last - (row.r.len() - 1) - (row.b.len() - 1);
             self.normalize(&mut row.b, 0, &mut row.r);
-            return Some((row, info));
+            best.numerator = row.r;
+            best.denominator = row.b;
+            return Some(best);
         }
 
         let mut prev = Row {
@@ -350,10 +435,9 @@ impl<F: Field> Dense<'_, F> {
             b: Vec::new(),
         };
         let mut cur = Row {
-            r: input,
-            b: vec![self.field.one()],
+            r: best.numerator.clone(),
+            b: best.denominator.clone(),
         };
-        let mut best = cur.clone();
         loop {
             self.advance(&mut prev, &mut cur);
             if cur.r.is_empty() {
@@ -363,54 +447,64 @@ impl<F: Field> Dense<'_, F> {
             // one plus the surplus. Earlier rows have smaller denominators.
             let surplus = prev.r.len() - cur.r.len() - 1;
             if self.field.is_zero(&cur.b[0]) {
-                if surplus >= info.surplus && info.pole_at_origin.is_none_or(|(s, _)| surplus > s) {
+                if surplus >= best.surplus && best.pole_at_origin.is_none_or(|(s, _)| surplus > s) {
                     let valuation = cur.b.iter().take_while(|c| self.field.is_zero(c)).count();
-                    info.pole_at_origin = Some((surplus, valuation));
+                    best.pole_at_origin = Some((surplus, valuation));
                 }
-            } else if surplus > info.surplus {
-                info.runner_up_surplus = Some(info.surplus);
-                info.surplus = surplus;
-                best.clone_from(&cur);
+            } else if surplus > best.surplus {
+                best.runner_up_surplus = Some(best.surplus);
+                best.surplus = surplus;
+                best.numerator.clone_from(&cur.r);
+                best.denominator.clone_from(&cur.b);
             } else {
-                info.runner_up_surplus = Some(surplus.max(info.runner_up_surplus.unwrap_or(0)));
+                best.runner_up_surplus = Some(surplus.max(best.runner_up_surplus.unwrap_or(0)));
             }
 
-            // All remaining gaps sum to at most the current degree. Stop
-            // only when neither the runner-up nor a tying pole can change.
+            // All remaining gaps sum to at most deg(cur.r). Once no later
+            // row can even tie, only the runner-up can change. Finish with
+            // remainders alone, avoiding potentially large denominator rows.
             let remaining = cur.r.len() - 1;
-            if info.surplus >= remaining && info.runner_up_surplus.map_or(0, |s| s + 1) >= remaining
-            {
+            if best.surplus >= remaining {
+                let gap = best.runner_up_surplus.map_or(0, |s| s + 1);
+                if gap < remaining {
+                    self.make_monic(&mut cur.r);
+                    self.remainder(&mut prev.r, &cur.r);
+                    best.runner_up_surplus = self.runner_up(cur.r, prev.r, gap);
+                }
                 break;
             }
         }
-        info.pole_at_origin = info.pole_at_origin.filter(|&(s, _)| s >= info.surplus);
-        self.normalize(&mut best.b, 0, &mut best.r);
-        Some((best, info))
+        best.pole_at_origin = best.pole_at_origin.filter(|&(s, _)| s >= best.surplus);
+        self.normalize(&mut best.denominator, 0, &mut best.numerator);
+        Some(best)
     }
 
-    // For f = x^v g, cancel x^v from both starting remainders. Since
-    // g(0) != 0, each subsequent b(0) is nonzero iff its remainder at 0
-    // is nonzero. Only the remainder sequence is needed for the runner-up.
     fn polynomial_runner_up(&self, input: &[F::Element], order: usize) -> Option<usize> {
-        let v = input.iter().position(|c| !self.field.is_zero(c))?;
-        let mut g = input[v..].to_vec();
-        if g.len() == 1 {
-            return None;
-        }
+        let mut g = input.to_vec();
         self.make_monic(&mut g);
-        // Compute x^(order-v) mod g by binary powering in O(deg g) space.
+        // Compute x^order mod g by binary powering in O(deg g) space.
         // Unit factors do not affect quotient degrees or valuations.
-        let exponent = order - v;
         let mut r = vec![self.field.one()];
-        for bit in (0..exponent.ilog2() + 1).rev() {
+        for bit in (0..=order.ilog2()).rev() {
             r = self.square_mod(&r, &g);
-            if (exponent >> bit) & 1 != 0 {
+            if (order >> bit) & 1 != 0 {
                 r.insert(0, self.field.zero());
                 self.remainder(&mut r, &g);
             }
             self.make_monic(&mut r);
         }
-        let mut gap = 0;
+        self.runner_up(g, r, 0)
+    }
+
+    // After removing x^v the input has nonzero constant term. Hence b(0)
+    // is nonzero iff its remainder at 0 is nonzero. Start at the first
+    // unscored remainder r, with gap = 0 if no runner-up has been found.
+    fn runner_up(
+        &self,
+        mut g: Vec<F::Element>,
+        mut r: Vec<F::Element>,
+        mut gap: usize,
+    ) -> Option<usize> {
         while !r.is_empty() {
             if !self.field.is_zero(&r[0]) {
                 gap = gap.max(g.len() - r.len());
@@ -418,9 +512,11 @@ impl<F: Field> Dense<'_, F> {
             if gap >= r.len() - 1 {
                 break;
             }
+            if self.field.size().is_none() {
+                self.make_monic(&mut r);
+            }
             self.remainder(&mut g, &r);
             std::mem::swap(&mut g, &mut r);
-            self.make_monic(&mut r);
         }
         gap.checked_sub(1)
     }

@@ -1271,7 +1271,7 @@ mod roots;
 mod tests;
 
 pub(in crate::poly) use reconstruction::visit_convergents;
-pub use reconstruction::{CauchyApproximant, PadeApproximant, PadeInfo};
+pub use reconstruction::{CauchyApproximant, PadeApproximant};
 pub use roots::{ComplexDisk, ExactComplexPolynomial, IsolatedRoot, RootLocation};
 
 impl UnivariatePolynomial<IntegerRing> {

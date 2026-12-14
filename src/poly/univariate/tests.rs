@@ -302,7 +302,7 @@ fn check_pade_recovery<F: crate::domains::Field>(field: F, degrees: &[(usize, us
                 .into(),
         );
         assert!(!field.is_zero(&den.evaluate(&point)));
-        let agrees = |p: &super::PadeApproximant<F>| {
+        let agrees = |p: &super::PadeApproximant<UnivariatePolynomial<F>>| {
             field.mul(&p.numerator.evaluate(&point), &den.evaluate(&point))
                 == field.mul(&p.denominator.evaluate(&point), &num.evaluate(&point))
         };
@@ -655,15 +655,87 @@ fn cauchy_agrees_with_pade_mod_x_pow_n() {
     assert!(!pade.has_tie());
     assert!(!pade.has_pole_at_origin());
 
-    let (num_c, den_c, info) = UnivariatePolynomial::rational_reconstruct_coefficients(
+    let raw = UnivariatePolynomial::rational_reconstruct_coefficients(
         &field,
         series.coefficients(),
         order,
     )
     .unwrap();
-    assert_eq!(num_c, pade.numerator.coefficients());
-    assert_eq!(den_c, pade.denominator.coefficients());
-    assert_eq!(info, pade.info());
+    assert_eq!(raw.numerator, pade.numerator.coefficients());
+    assert_eq!(raw.denominator, pade.denominator.coefficients());
+    assert_eq!(raw.surplus, pade.surplus);
+    assert!(!raw.has_tie());
+    assert!(!raw.has_pole_at_origin());
+}
+
+#[test]
+fn cauchy_slices_trim_padding_and_reduce_modulo_a_scaled_power() {
+    let reconstruct = |input: &[i64], modulus: &[i64]| {
+        let coefficients = |s: &[i64]| s.iter().copied().map(Rational::from).collect::<Vec<_>>();
+        UnivariatePolynomial::rational_reconstruct_mod_coefficients(
+            &Q,
+            &coefficients(input),
+            &coefficients(modulus),
+            1,
+            1,
+        )
+    };
+    let m = [0, 0, 0, 0, 3, 0, 0];
+    // (1+x)/(1-x) through x^3. Higher coefficients are outside the modulus.
+    let p = reconstruct(&[1, 2, 2, 2, 9, 4, 0], &m).unwrap();
+    assert_eq!(p.numerator, [-1, -1]);
+    assert_eq!(p.denominator, [-1, 1]);
+    assert_eq!((p.surplus, p.kernel_dim), (1, 1));
+    let zero = reconstruct(&[0, 0, 0, 0, 3, 0], &m).unwrap();
+    assert!(zero.numerator.is_empty());
+    assert_eq!(zero.denominator, [1]);
+    assert_eq!((zero.surplus, zero.kernel_dim), (3, 2));
+    assert!(reconstruct(&[1], &[0, 0]).is_none());
+    assert!(reconstruct(&[1], &[0, 0, 1, 0]).is_none());
+    // Only the singular row x/x fits the bounds.
+    assert!(reconstruct(&[1, 0, 0, 1], &m).is_none());
+}
+
+#[test]
+fn fixed_pade_and_cauchy_agree_for_every_small_prefix_and_degree_split() {
+    let field = Zp64::new(3);
+    let var = crate::poly::PolyVariable::Temporary(0).into();
+    let order = 5;
+    for k in 0..3u64.pow(order as u32) {
+        let coefficients: Vec<_> = (0..order).map(|i| k / 3u64.pow(i as u32) % 3).collect();
+        let input = poly_zp64(&field, &var, &coefficients);
+        let modulus = input.monomial(field.one(), order);
+        for n in 0..order {
+            let d = order - n - 1;
+            let pade = input.rational_approximant(n, d);
+            let cauchy = input.rational_reconstruct_mod(&modulus, n, d);
+            // Independent existence check: enumerate all d(x) with d(0)=1.
+            // The high coefficients of f*d must vanish up to the given order.
+            let exists = (0..3u64.pow(d as u32)).any(|digits| {
+                (n + 1..order).all(|i| {
+                    let mut c = coefficients[i];
+                    for j in 1..=i.min(d) {
+                        c += coefficients[i - j] * (digits / 3u64.pow((j - 1) as u32) % 3);
+                    }
+                    c % 3 == 0
+                })
+            });
+            assert_eq!(pade.is_some(), exists, "prefix {k}, degrees ({n}, {d})");
+            assert_eq!(cauchy.is_some(), exists, "prefix {k}, degrees ({n}, {d})");
+            if let (Some(p), Some(c)) = (pade, cauchy) {
+                assert_eq!(p.surplus, c.surplus);
+                assert_eq!(&p.numerator * &c.denominator, &c.numerator * &p.denominator);
+                assert!(field.is_one(&p.denominator.get_constant()));
+                assert!(field.is_one(&c.denominator.lcoeff()));
+                assert!(p.numerator.degree() <= n && p.denominator.degree() <= d);
+                assert!(
+                    (&input * &p.denominator - p.numerator)
+                        .rem(&modulus)
+                        .is_zero()
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -796,15 +868,17 @@ fn pade_diagnostics_match_full_euclidean_sequences() {
                 got.pole_at_origin,
                 poles.first().copied().filter(|x| x.0 >= *score)
             );
-            let (num, den, info) = UnivariatePolynomial::rational_reconstruct_coefficients(
+            let raw = UnivariatePolynomial::rational_reconstruct_coefficients(
                 &field,
                 f.coefficients(),
                 order,
             )
             .unwrap();
-            assert_eq!(num, got.numerator.coefficients());
-            assert_eq!(den, got.denominator.coefficients());
-            assert_eq!(info, got.info());
+            assert_eq!(raw.numerator, got.numerator.coefficients());
+            assert_eq!(raw.denominator, got.denominator.coefficients());
+            assert_eq!(raw.surplus, got.surplus);
+            assert_eq!(raw.runner_up_surplus, got.runner_up_surplus);
+            assert_eq!(raw.pole_at_origin, got.pole_at_origin);
         }
     }
 }
@@ -815,11 +889,11 @@ fn pade_slice_handles_extreme_orders_and_truncation() {
     let reconstruct =
         |order| UnivariatePolynomial::rational_reconstruct_coefficients(&Q, &coeffs[..2], order);
     assert!(reconstruct(0).is_none());
-    let (n, d, info) = reconstruct(usize::MAX).unwrap();
-    assert_eq!(n, [1, 1]);
-    assert_eq!(d, [1]);
-    assert_eq!(info.surplus, usize::MAX - 2);
-    assert_eq!(info.runner_up_surplus, Some(0));
+    let p = reconstruct(usize::MAX).unwrap();
+    assert_eq!(p.numerator, [1, 1]);
+    assert_eq!(p.denominator, [1]);
+    assert_eq!(p.surplus, usize::MAX - 2);
+    assert_eq!(p.runner_up_surplus, Some(0));
     assert_eq!(
         UnivariatePolynomial::rational_reconstruct_coefficients(&Q, &coeffs, 3),
         reconstruct(3)

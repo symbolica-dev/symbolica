@@ -1425,7 +1425,9 @@ impl<F: Field> Series<F> {
     /// The denominator's lowest nonzero Taylor coefficient at the expansion
     /// point is one, including when there is a pole there. An empty prefix
     /// with no known orders or a ramification other than one gives an error.
-    pub fn rational_reconstruct(&self) -> Result<PadeApproximant<F>, SeriesError> {
+    pub fn rational_reconstruct(
+        &self,
+    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesError> {
         self.rational_reconstruct_with(&self.field, Clone::clone)
     }
 
@@ -1435,7 +1437,7 @@ impl<F: Field> Series<F> {
         &self,
         field: &F,
         normalize: impl Fn(&F::Element) -> F::Element,
-    ) -> Result<PadeApproximant<F>, SeriesError> {
+    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesError> {
         if self.ramification != 1 {
             return Err(SeriesError::RamifiedPadeReconstruction {
                 ramification: self.ramification,
@@ -1448,16 +1450,17 @@ impl<F: Field> Series<F> {
         } else {
             self.order
         };
-        let local = UnivariatePolynomial::from_coefficients(
-            field,
-            self.coefficients.iter().map(&normalize).collect(),
-            self.variable.clone(),
-        );
-        let mut result = local.rational_reconstruct_mod_pow(order).ok_or_else(|| {
-            SeriesError::NonPositiveRelativeDepth {
-                depth: SeriesDepth::relative(0),
-            }
-        })?;
+        let prefix = self
+            .coefficients
+            .iter()
+            .take(order)
+            .map(&normalize)
+            .collect();
+        let mut result =
+            UnivariatePolynomial::pade_from_prefix(field, &self.variable, prefix, order, None)
+                .ok_or_else(|| SeriesError::NonPositiveRelativeDepth {
+                    depth: SeriesDepth::relative(0),
+                })?;
         if result.numerator.is_zero() {
             return Ok(result);
         }
