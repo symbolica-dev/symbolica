@@ -1887,17 +1887,31 @@ impl Symbol {
         state: PrintState,
         parent: Parent,
         out: &mut W,
+        scope: &mut crate::printer::FlatScope<'_>,
     ) -> Result<bool, std::fmt::Error> {
+        if !opts.lossless_floats
+            && let Some(printer) = &mut scope.printer
+            && let Some(output) = printer(atom, opts, &state)?
+        {
+            match output.resolve(atom) {
+                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
+                Err(reason) => scope.declined(atom, reason)?,
+            }
+        }
         let data = self.get_global_data();
         if let Some(print) = &data.custom_print {
             if let Some(structured) = &print.structured {
                 let Some(part) = structured(atom, opts, &state) else {
                     return Ok(false);
                 };
-                let Some(part) = part.applicable(atom) else {
-                    return Ok(false);
+                let part = match part.resolve(atom) {
+                    Ok(part) => part,
+                    Err(reason) => {
+                        scope.declined(atom, reason)?;
+                        return Ok(false);
+                    }
                 };
-                return part.write_to(atom, opts, state, parent, out);
+                return part.write_to(atom, opts, state, parent, out, scope);
             }
             let Some(raw) = (print.flat)(atom, opts, &state) else {
                 return Ok(false);
@@ -1911,9 +1925,12 @@ impl Symbol {
         }
         // File and full output use lossless literals and must retain symbol names.
         if !opts.lossless_floats
-            && let Some(part) = data.display.get().and_then(|d| d.applicable(atom))
+            && let Some(display) = data.display.get()
         {
-            return part.write_to(atom, opts, state, parent, out);
+            match display.resolve(atom) {
+                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
+                Err(reason) => scope.declined(atom, reason)?,
+            }
         }
         Ok(false)
     }
@@ -2315,6 +2332,7 @@ impl Symbol {
                 state,
                 Parent::native(state),
                 f,
+                &mut crate::printer::FlatScope::default(),
             )?
         {
             return Ok(());

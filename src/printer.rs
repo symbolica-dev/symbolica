@@ -31,6 +31,9 @@ pub use fragment::{
     ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, ScriptPair, TensorIndex,
 };
 pub(crate) use fragment::{CustomPrint, RegisteredDisplay};
+mod scoped;
+pub(crate) use scoped::FlatScope;
+pub use scoped::{PrintError, PrintRejection};
 mod layout;
 pub use layout::Accent;
 pub mod mathml;
@@ -39,11 +42,16 @@ mod view;
 use layout::{Delimiters, Script};
 use view::{Backend, PrintFragmentView};
 
+/// Default human-readable output uses Unicode exponents at a terminal.
+/// Explicit options and portable output retain their own exponent policy.
+pub(crate) static TERMINAL_OUTPUT: LazyLock<bool> =
+    LazyLock::new(|| std::io::stdout().is_terminal());
+
 /// Track if Symbolica should colorize output, based on the `SYMBOLICA_COLOR` environment variable or if stdout is a terminal.
 static SHOULD_COLORIZE: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("SYMBOLICA_COLOR")
         .map(|v| v != "0")
-        .unwrap_or_else(|_| std::io::stdout().is_terminal())
+        .unwrap_or_else(|_| *TERMINAL_OUTPUT)
 });
 
 /// Wrap a printable object with ANSI escape codes for coloring and styling in terminal output.
@@ -428,6 +436,7 @@ macro_rules! define_formatters {
                 f: &mut W,
                 print_opts: &PrintOptions,
                 print_state: PrintState,
+                scope: &mut FlatScope<'_>,
             ) -> Result<bool, Error>;
         })+
     };
@@ -463,7 +472,7 @@ impl<'a> AtomPrinter<'a> {
     pub fn new(atom: AtomView<'a>) -> AtomPrinter<'a> {
         AtomPrinter {
             atom,
-            print_opts: PrintOptions::default(),
+            print_opts: PrintOptions::default().num_exp_as_superscript(*TERMINAL_OUTPUT),
         }
     }
 
@@ -626,13 +635,23 @@ impl AtomView<'_> {
         if opts.mode.is_mathml() {
             return self.format_mathml(fmt, opts, print_state);
         }
+        self.format_scoped(fmt, opts, print_state, &mut FlatScope::default())
+    }
+
+    fn format_scoped<W: fmt::Write>(
+        &self,
+        fmt: &mut W,
+        opts: &PrintOptions,
+        print_state: PrintState,
+        scope: &mut FlatScope<'_>,
+    ) -> Result<bool, Error> {
         match self {
-            AtomView::Num(n) => n.fmt_output(fmt, opts, print_state),
-            AtomView::Var(v) => v.fmt_output(fmt, opts, print_state),
-            AtomView::Fun(f) => f.fmt_output(fmt, opts, print_state),
-            AtomView::Pow(p) => p.fmt_output(fmt, opts, print_state),
-            AtomView::Mul(t) => t.fmt_output(fmt, opts, print_state),
-            AtomView::Add(e) => e.fmt_output(fmt, opts, print_state),
+            AtomView::Num(n) => n.fmt_output(fmt, opts, print_state, scope),
+            AtomView::Var(v) => v.fmt_output(fmt, opts, print_state, scope),
+            AtomView::Fun(f) => f.fmt_output(fmt, opts, print_state, scope),
+            AtomView::Pow(p) => p.fmt_output(fmt, opts, print_state, scope),
+            AtomView::Mul(t) => t.fmt_output(fmt, opts, print_state, scope),
+            AtomView::Add(e) => e.fmt_output(fmt, opts, print_state, scope),
         }
     }
 
@@ -644,21 +663,26 @@ impl AtomView<'_> {
         opts: &PrintOptions,
         state: PrintState,
         parent: Parent,
+        scope: &mut FlatScope<'_>,
     ) -> fmt::Result {
         match self {
             AtomView::Fun(f) => {
-                f.format_in(None, out, opts, state, parent)?;
+                f.format_in(None, out, opts, state, parent, scope)?;
             }
             AtomView::Var(v) => {
-                v.format_in(out, opts, state, parent)?;
+                v.format_in(out, opts, state, parent, scope)?;
             }
             _ => {
                 let wrap = parent.groups_native(self, opts.mode);
-                if wrap {
+                if wrap && opts.mode.is_symbolica() {
+                    AtomPrinter::format_bracket('(', out, opts, state)?;
+                } else if wrap {
                     out.write_char('(')?;
                 }
-                self.format(out, opts, state)?;
-                if wrap {
+                self.format_scoped(out, opts, state, scope)?;
+                if wrap && opts.mode.is_symbolica() {
+                    AtomPrinter::format_bracket(')', out, opts, state)?;
+                } else if wrap {
                     out.write_char(')')?;
                 }
             }
@@ -1111,8 +1135,9 @@ impl FormattedPrintVar for VarView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         print_state: PrintState,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        self.format_in(f, opts, print_state, Parent::native(print_state))
+        self.format_in(f, opts, print_state, Parent::native(print_state), scope)
     }
 
     fn fmt_debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1127,6 +1152,7 @@ impl VarView<'_> {
         opts: &PrintOptions,
         print_state: PrintState,
         parent: Parent,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         if print_state.in_sum {
             if print_state.top_level_add_child
@@ -1143,7 +1169,7 @@ impl VarView<'_> {
         }
 
         let id = self.get_symbol();
-        if !id.write_display(self.as_view(), opts, print_state, parent, f)? {
+        if !id.write_display(self.as_view(), opts, print_state, parent, f, scope)? {
             id.format_with_custom(opts, print_state, false, f)?;
         }
         Ok(false)
@@ -1160,6 +1186,7 @@ impl FormattedPrintNum for NumView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         mut print_state: PrintState,
+        _scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         let d = self.get_coeff_view();
 
@@ -1209,7 +1236,10 @@ impl FormattedPrintNum for NumView<'_> {
             print_state.in_sum = false;
         }
 
-        let i_str = if opts.mode.is_symbolica() && opts.color_builtin_symbols {
+        let i_str = if opts.mode.is_symbolica()
+            && opts.color_builtin_symbols
+            && AnsiWrap::<&str>::should_colorize_with_mode(opts.color_mode)
+        {
             "\u{1b}\u{5b}\u{33}\u{35}\u{6d}\u{1d456}\u{1b}\u{5b}\u{30}\u{6d}"
         } else if opts.mode.is_mathematica() {
             "I"
@@ -1259,7 +1289,7 @@ impl FormattedPrintNum for NumView<'_> {
             if !opts.mode.is_latex()
                 && (opts.number_thousands_separator.is_some() || print_state.superscript)
             {
-                if !real.is_zero() {
+                if !real.is_zero() || imag.is_zero() {
                     if !global_negative && real.is_negative() {
                         if print_state.superscript {
                             f.write_char('⁻')?;
@@ -1481,6 +1511,7 @@ impl FormattedPrintMul for MulView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         mut print_state: PrintState,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         let add_paren = print_state.in_exp || print_state.in_exp_base;
         if add_paren {
@@ -1555,7 +1586,7 @@ impl FormattedPrintMul for MulView<'_> {
                 }
                 true
             });
-            first = n.fmt_output(f, opts, print_state)?;
+            first = n.fmt_output(f, opts, print_state, scope)?;
             print_state.suppress_one = false;
             skip_num = true;
             num_count += 1;
@@ -1657,7 +1688,7 @@ impl FormattedPrintMul for MulView<'_> {
                 AtomPrinter::format_multiplication(f, opts)?;
             }
 
-            x.format(f, opts, print_state)?;
+            x.format_scoped(f, opts, print_state, scope)?;
 
             first = false;
             count += 1;
@@ -1776,7 +1807,7 @@ impl FormattedPrintMul for MulView<'_> {
 
                         let mut new_print_state = print_state;
                         new_print_state.in_exp_base = !exp.is_one();
-                        b.format(f, opts, new_print_state)?;
+                        b.format_scoped(f, opts, new_print_state, scope)?;
 
                         if exp.is_one() {
                             continue;
@@ -1785,7 +1816,8 @@ impl FormattedPrintMul for MulView<'_> {
                         new_print_state.in_exp = true;
                         new_print_state.in_exp_base = false;
 
-                        let superscript_exponent = opts.num_exp_as_superscript && den == 1;
+                        let superscript_exponent =
+                            opts.mode.is_symbolica() && opts.num_exp_as_superscript && den == 1;
 
                         if !superscript_exponent {
                             if opts.mode.is_sympy()
@@ -1861,6 +1893,7 @@ impl FunView<'_> {
             opts,
             print_state,
             Parent::native(print_state),
+            &mut FlatScope::default(),
         )
     }
 
@@ -1871,6 +1904,7 @@ impl FunView<'_> {
         opts: &PrintOptions,
         mut print_state: PrintState,
         parent: Parent,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         if print_state.in_sum {
             if print_state.top_level_add_child
@@ -1891,7 +1925,7 @@ impl FunView<'_> {
         let id = self.get_symbol();
 
         if custom_head.is_none()
-            && id.write_display(self.as_view(), opts, print_state, parent, f)?
+            && id.write_display(self.as_view(), opts, print_state, parent, f, scope)?
         {
             return Ok(false);
         }
@@ -1947,7 +1981,7 @@ impl FunView<'_> {
                     f.write_char(',')?;
                 }
                 first = false;
-                arg.format(f, opts, print_state)?;
+                arg.format_scoped(f, opts, print_state, scope)?;
             }
 
             print_state.bracket_level -= 1;
@@ -1962,7 +1996,7 @@ impl FunView<'_> {
         {
             let mut state = print_state;
             state.bracket_level = state.bracket_level.max(1);
-            let mut output = fragment::Flat::new(self.as_view(), opts, state, f);
+            let mut output = fragment::Flat::new(self.as_view(), opts, state, f, scope);
             if let Some(result) = output.builtin(notation, *self, parent) {
                 result?;
                 return Ok(false);
@@ -2052,7 +2086,7 @@ impl FunView<'_> {
                     && arg_index == (self.get_nargs() - 1) / 2
                 {
                     f.write_str("][")?;
-                    x.format(f, opts, print_state)?;
+                    x.format_scoped(f, opts, print_state, scope)?;
                     f.write_str("][")?;
                     first = true;
                     continue;
@@ -2073,7 +2107,7 @@ impl FunView<'_> {
                             first = false;
                         }
 
-                        x2.format(f, opts, print_state)?;
+                        x2.format_scoped(f, opts, print_state, scope)?;
                     }
                     continue;
                 }
@@ -2123,7 +2157,7 @@ impl FunView<'_> {
 
             first = false;
 
-            x.format(f, opts, print_state)?;
+            x.format_scoped(f, opts, print_state, scope)?;
         }
 
         if was_split {
@@ -2153,8 +2187,16 @@ impl FormattedPrintFn for FunView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         print_state: PrintState,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        self.format(None, f, opts, print_state)
+        self.format_in(
+            None,
+            f,
+            opts,
+            print_state,
+            Parent::native(print_state),
+            scope,
+        )
     }
 
     fn fmt_debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -2168,6 +2210,7 @@ impl FormattedPrintPow for PowView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         mut print_state: PrintState,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         if print_state.in_sum {
             if opts.mode.is_symbolica()
@@ -2239,7 +2282,7 @@ impl FormattedPrintPow for PowView<'_> {
                 r.denominator_ref().format(opts, print_state, f)?;
                 f.write_str(root.between)?;
             }
-            b.format(f, opts, print_state)?;
+            b.format_scoped(f, opts, print_state, scope)?;
             f.write_str(root.close)?;
 
             if has_pow {
@@ -2279,14 +2322,15 @@ impl FormattedPrintPow for PowView<'_> {
                 f.write_char('1')?;
                 f.write_str(fraction.between)?;
 
-                b.format(f, opts, print_state)?;
+                b.format_scoped(f, opts, print_state, scope)?;
 
                 print_state.in_exp_base = false;
 
                 if !exp.is_one() {
                     print_state.in_exp = true;
 
-                    let superscript_exponent = opts.num_exp_as_superscript && den == 1;
+                    let superscript_exponent =
+                        opts.mode.is_symbolica() && opts.num_exp_as_superscript && den == 1;
 
                     if !superscript_exponent {
                         if opts.mode.is_sympy()
@@ -2321,7 +2365,7 @@ impl FormattedPrintPow for PowView<'_> {
                     f.write_str(fraction.close)?;
                 }
             } else {
-                b.format(f, opts, print_state)?;
+                b.format_scoped(f, opts, print_state, scope)?;
 
                 print_state.in_exp_base = false;
                 print_state.in_exp = true;
@@ -2339,7 +2383,7 @@ impl FormattedPrintPow for PowView<'_> {
                 if opts.mode.is_latex() {
                     f.write_char('{')?;
                     print_state.in_exp = false;
-                    e.format(f, opts, print_state)?;
+                    e.format_scoped(f, opts, print_state, scope)?;
                     f.write_char('}')?;
                 } else {
                     if superscript_exponent {
@@ -2347,7 +2391,7 @@ impl FormattedPrintPow for PowView<'_> {
                         print_state.superscript = true;
                     }
 
-                    e.format(f, opts, print_state)?;
+                    e.format_scoped(f, opts, print_state, scope)?;
                 }
             }
         }
@@ -2371,6 +2415,7 @@ impl FormattedPrintAdd for AddView<'_> {
         f: &mut W,
         opts: &PrintOptions,
         mut print_state: PrintState,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         print_state.top_level_add_child = print_state.level == 0;
         print_state.level += 1;
@@ -2473,9 +2518,9 @@ impl FormattedPrintAdd for AddView<'_> {
             }
 
             if matches!(x, AtomView::Fun(_) | AtomView::Var(_)) {
-                x.format_operand(f, opts, print_state, Parent::Sum)?;
+                x.format_operand(f, opts, print_state, Parent::Sum, scope)?;
             } else {
-                x.format(f, opts, print_state)?;
+                x.format_scoped(f, opts, print_state, scope)?;
             }
 
             last_arg_splits_with_brackets = arg_splits_with_brackets;

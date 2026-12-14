@@ -444,7 +444,8 @@ def test_root_children_and_backend_order():
 def test_ordered_tensor_indices_and_powers():
     curvature = S(name(), print=Print.tensor("R", "^___"))
     expr = curvature(0, 1, 2, 3)
-    assert expr.format() == "R^(0)_(1,2,3)"
+    assert expr.format() == "R⁰_(1,2,3)"
+    assert expr.format(num_exp_as_superscript=False) == "R^(0)_(1,2,3)"
     assert expr.format(mode=PrintMode.Latex) == r"R^{0}{}_{1\,2\,3}"
     assert expr.format(mode=PrintMode.Typst) == 'R^(0)""_(1 thin 2 thin 3)'
     assert (expr**2).format(mode=PrintMode.Latex) == r"(R^{0}{}_{1\,2\,3})^{2}"
@@ -544,7 +545,8 @@ def test_multiscripts_preserve_left_and_right_paths():
         left=[(Print.arg(0), Print.arg(1))], right=[(None, Print.arg(2))],
     ))
     expr = carbon(6, 14, 2)
-    assert expr.format() == "_(6)^(14)C^(2)"
+    assert expr.format() == "_(6)¹⁴C²"
+    assert expr.format(num_exp_as_superscript=False) == "_(6)^(14)C^(2)"
     assert expr.format(mode=PrintMode.Latex) == r"{}_{6}^{14}C^{2}"
     assert expr.format(mode=PrintMode.Typst) == "attach(C, bl: 6, tl: 14)^(2)"
     element = ElementTree.fromstring(expr.format(mode=PrintMode.MathML)).find(".//mmultiscripts")
@@ -784,8 +786,7 @@ def test_scoped_printer_errors_are_local_and_retryable():
         viewer.close()
     with pytest.raises(TypeError, match="callable"):
         expr.formatted(print=4)
-    with pytest.raises(ValueError, match="MathML"):
-        expr.formatted(mathml=False, print=printer)
+    assert str(expr.formatted(mathml=False, print=printer)) == "ok"
 
 
 def test_range_inside_at_uses_original_offsets_for_open_and_expand():
@@ -887,3 +888,82 @@ def test_accents_protect_compound_operands():
     run = S(name(), print=Print.args().overline())(1, 2, 3)
     assert run.format(mode=PrintMode.Typst) == r"overline(1\,2\,3)"
     assert run.format(mode=PrintMode.Latex) == r"\overline{1,2,3}"
+
+
+def test_local_printer_all_formats_and_errors():
+    x = S(name(), print=Print.text("old"))
+    f = S(name(), print=Print.fenced("[", Print.arg(0), "]"))
+    expr = f(x)
+    seen = []
+
+    def alias(atom, mode, **kwargs):
+        seen.append((atom, mode))
+        return Print.text("k") if atom == x else None
+
+    assert expr.format(print=alias) == "[k]"
+    assert seen == [(expr, PrintMode.Symbolica), (x, PrintMode.Symbolica)]
+    assert expr.to_latex(print=alias) == "$$[k]$$"
+    assert expr.to_typst(print=alias) == "[k]"
+    assert expr.format(mode=PrintMode.Latex, print=alias) == "[k]"
+    assert expr.format(mode=PrintMode.Typst, print=alias) == "[k]"
+    assert "<mi>k</mi>" in expr.format(mode=PrintMode.MathML, print=alias)
+    assert "<mi>k</mi>" in expr.to_mathml(print=alias)
+    assert str(expr.formatted(mathml=False, print=alias)) == "[k]"
+    assert expr.format() == "[old]"
+
+    def fail(*args, **kwargs):
+        raise LookupError("missing label")
+
+    for render in [expr.format, expr.to_latex, expr.to_typst, expr.to_mathml]:
+        with pytest.raises(LookupError, match="missing label"):
+            render(print=fail)
+        with pytest.raises(TypeError, match="callable"):
+            render(print=1)
+
+
+def test_validation_and_strict_printing():
+    layout = Print.at(0, Print.arg(1))
+    layout.validate()
+    layout.validate_for(E("f(g(1,2))"))
+    with pytest.raises(ValueError, match="missing"):
+        layout.validate_for(E("f(g(1))"))
+
+    expr = E("f(x,g(y))")
+    def invalid(atom, **kw):
+        return Print.arg(1) if atom == E("g(y)") else None
+
+    for render in [expr.format, expr.to_latex, expr.to_typst, expr.to_mathml]:
+        assert render(print=invalid) == render()
+        with pytest.raises(ValueError, match=r"\[1\].*missing"):
+            render(print=invalid, strict=True)
+    output = expr.formatted(print=invalid, strict=True)
+    with pytest.raises(ValueError, match="missing"):
+        output._repr_html_()
+    viewer = output.mathml_viewer()
+    try:
+        with pytest.raises(ValueError, match="missing"):
+            viewer.page()
+    finally:
+        viewer.close()
+
+
+def test_complete_mathml_and_terminal_styles():
+    f = S(name(), print=Print.fenced("[", Print.arguments(), "]"))
+    expr = f(*range(750))
+    html = expr.to_mathml()
+    assert ElementTree.fromstring(html).tag.endswith("}math")
+    assert "⋯" not in html and "data-symbolica-marker" not in html
+    assert html.count("<mn>") == 750
+    assert "⋯" in expr.format(mode=PrintMode.MathML)
+    with pytest.raises(ValueError, match="byte"):
+        expr.to_mathml(max_bytes=len(html.encode()) - 1)
+    with pytest.raises(ValueError, match="node"):
+        expr.to_mathml(max_nodes=750)
+    with pytest.raises(ValueError, match="depth"):
+        expr.to_mathml(max_depth=1)
+    power = S(name(), print=Print.text("T").superscript(Print.arg(0)))
+    assert f(power(-12)).format(color=False) == "[T⁻¹²]"
+    assert "\x1b[" in f(power(3)).format(color=True)
+    assert "\x1b[" not in f(power(3)).format(mode=PrintMode.Typst, color=True)
+    assert power(3).format(num_exp_as_superscript=False) == "T^(3)"
+    assert power(E("x+1")).format() == "T^(1+x)"

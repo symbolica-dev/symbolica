@@ -4,7 +4,7 @@ use symbolica::{
     atom::SymbolBuilder,
     prelude::*,
     printer::{
-        PrintFragment as P,
+        ColorMode, PrintFragment as P,
         mathml::{MathMlCursorCache, MathMlLayout, MathMlPageOptions},
     },
     wrap_symbol,
@@ -1418,4 +1418,194 @@ fn accented_argument_ranges_retain_page_boundaries() {
         assert!(page.html().contains(&format!("<mn>{}</mn>", start + 2)));
         assert!(!page.html().contains(&format!("<mn>{}</mn>", start + 3)));
     }
+}
+
+#[test]
+fn scoped_flat_overrides_descend_through_native_and_registered_layouts() {
+    let f = symbol!(
+        "scope_flat::f",
+        print = P::fenced("[", P::at(0, P::arg(1)), "]")
+    );
+    let x = symbol!("scope_flat::x", print = P::text("old"));
+    let expr = parse!("scope_flat::f(g(unused,scope_flat::x))^2");
+    let alias = Arc::new(P::text("k"));
+    let mut seen = Vec::new();
+    for (opts, expected) in [
+        (PrintOptions::new(), "[k]^2"),
+        (PrintOptions::latex(), "[k]^{2}"),
+        (PrintOptions::typst(), "[k]^2"),
+    ] {
+        seen.clear();
+        let result = expr.as_view().format_with_printer(&opts, |a, _, _| {
+            seen.push(a.get_symbol().unwrap());
+            (a.get_symbol() == Some(x)).then(|| alias.clone())
+        });
+        assert_eq!(result, expected);
+        assert_eq!(seen, [f, x]);
+    }
+    assert_eq!(expr.to_string(), "[old]^2");
+    assert_eq!(
+        expr.as_view()
+            .try_format_with_printer(&PrintOptions::new(), true, |a, _, _| {
+                if a.get_symbol() == Some(x) {
+                    Err("stop")
+                } else {
+                    Ok(None::<P>)
+                }
+            }),
+        Err(PrintError::Callback("stop"))
+    );
+    let err = expr
+        .as_view()
+        .try_format_with_printer(&PrintOptions::new(), true, |a, _, _| {
+            Ok::<_, ()>((a.get_symbol() == Some(x)).then(|| P::arg(0)))
+        })
+        .unwrap_err();
+    let PrintError::Rejected(rejection) = err else {
+        panic!()
+    };
+    assert_eq!(rejection.path, [0, 0, 1]);
+}
+
+#[test]
+fn validation_and_rejections_are_distinct_from_paging() {
+    let template = P::at(0, P::arg(1));
+    template.validate().unwrap();
+    template
+        .validate_for(parse!("f(g(a,b),extra)").as_view())
+        .unwrap();
+    assert!(template.validate_for(parse!("f(g(a))").as_view()).is_err());
+    assert!(P::arg(1).validate_for(parse!("f(a)").as_view()).is_err());
+    assert!(P::sequence([P::arg(0), P::arg(0)]).validate().is_err());
+    let bad = symbol!("scope_bad::bad", print = P::arg(2));
+    let expr = function!(symbol!("scope_bad::root"), 1, function!(bad, 2));
+    let opts = PrintOptions::mathml();
+    let page = expr
+        .as_view()
+        .render_mathml_page(&opts, &MathMlPageOptions::new());
+    assert!(!page.is_partial());
+    assert_eq!(page.check_prints().unwrap_err().path, [1]);
+    let page = expr
+        .as_view()
+        .render_mathml_page(&opts, &MathMlPageOptions::new().limit(1));
+    assert!(page.is_partial());
+    assert!(page.check_prints().is_ok());
+    let limits = symbolica::printer::mathml::MathMlLimits::new();
+    assert!(matches!(
+        expr.as_view().render_mathml(&opts, &limits.strict(true)),
+        Err(PrintError::Rejected(_))
+    ));
+}
+
+#[test]
+fn complete_mathml_has_explicit_limits_and_no_page_boundaries() {
+    use symbolica::printer::mathml::MathMlLimits;
+    let opts = PrintOptions::mathml().max_terms(Some(1));
+    let limits = MathMlLimits::new();
+    let f = symbol!("scope_export::f", print = P::infix("⊗"));
+    let g = symbol!("scope_export::g");
+    let expr = function!(g, f.call_args((0..700).map(Atom::num)));
+    let view = expr.as_view();
+    let html = view.render_mathml(&opts, &limits).unwrap();
+    assert!(html.starts_with("<math ") && html.ends_with("</math>"));
+    assert!(
+        !html.contains('⋯')
+            && !html.contains("data-symbolica-path")
+            && !html.contains("data-symbolica-marker")
+    );
+    assert_eq!(html.matches("<mo>⊗</mo>").count(), 699);
+    assert!(html.contains("<mn>699</mn>"));
+    assert_eq!(
+        view.render_mathml(&opts, &limits.max_bytes(html.len()))
+            .unwrap(),
+        html
+    );
+    assert_eq!(
+        view.render_mathml(&opts, &limits.max_bytes(html.len() - 1)),
+        Err(PrintError::ByteLimit)
+    );
+    assert_eq!(
+        view.render_mathml(&opts, &limits.max_nodes(701)),
+        Err(PrintError::NodeLimit)
+    );
+    assert_eq!(
+        view.render_mathml(&opts, &limits.max_depth(2)),
+        Err(PrintError::DepthLimit)
+    );
+    assert_eq!(
+        view.render_mathml_with_printer(&opts, &limits, |_, _, _| Err::<Option<P>, _>("abort")),
+        Err(PrintError::Callback("abort"))
+    );
+    let long = Arc::new(P::text("λ".repeat(3000)));
+    let html = view
+        .render_mathml_with_printer(&opts, &limits, |a, _, _| {
+            Ok::<_, ()>((a.get_symbol() == Some(f)).then(|| long.clone()))
+        })
+        .unwrap();
+    assert_eq!(html.matches('λ').count(), 3000);
+    let page = view
+        .render_mathml_page_with_printer(
+            &opts,
+            &MathMlPageOptions::new(),
+            &MathMlCursorCache::new(view),
+            &mut |a, _, _| Ok((a.get_symbol() == Some(f)).then(|| long.clone())),
+        )
+        .unwrap();
+    assert_eq!(page.check_prints().unwrap_err().path, [0]);
+}
+
+#[test]
+fn structured_plain_output_honors_color_and_script_settings() {
+    let f = symbol!(
+        "scope_flat::styled",
+        print = P::fenced("[", P::text("T").superscript(P::arg(0)), "]")
+    );
+    let plain = PrintOptions::new()
+        .num_exp_as_superscript(true)
+        .color_mode(ColorMode::Never);
+    for (n, expected) in [(0, "[T⁰]"), (-12, "[T⁻¹²]")] {
+        let expr = function!(f, n);
+        assert_eq!(expr.printer(plain.clone()).to_string(), expected);
+        let colored = expr
+            .printer(plain.clone().color_mode(ColorMode::Always))
+            .to_string();
+        assert!(colored.contains("\x1b[") && colored.contains(&expected[1..expected.len() - 1]));
+    }
+    assert_eq!(
+        function!(f, 2)
+            .printer(plain.num_exp_as_superscript(false))
+            .to_string(),
+        "[T^(2)]"
+    );
+}
+
+#[test]
+fn complete_mathml_charges_inline_slots_and_preserves_arithmetic() {
+    use symbolica::printer::mathml::MathMlLimits;
+    let opts = PrintOptions::mathml();
+    let limits = MathMlLimits::new();
+    let f = symbol!("scope_export::indexed", print = P::at(0, P::index(0)));
+    let expr = function!(f, parse!("g(2)"));
+    assert_eq!(
+        expr.as_view().render_mathml(&opts, &limits.max_depth(2)),
+        Err(PrintError::DepthLimit)
+    );
+    assert_eq!(
+        expr.as_view().render_mathml(&opts, &limits.max_nodes(2)),
+        Err(PrintError::NodeLimit)
+    );
+    let body = expr
+        .as_view()
+        .render_mathml(&opts, &limits.max_nodes(3))
+        .unwrap();
+    assert!(body.contains("<mi>k</mi>") && !body.contains("data-symbolica-path"));
+    let expr = parse!("(1+x)/(y+z)");
+    let html = expr.as_view().render_mathml(&opts, &limits).unwrap();
+    assert!(html.contains("<mfrac") && html.contains("<mi>z</mi>"));
+    assert_eq!(
+        expr.as_view()
+            .render_mathml(&opts, &limits.max_bytes(html.len()))
+            .unwrap(),
+        html
+    );
 }

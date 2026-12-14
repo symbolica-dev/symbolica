@@ -23,6 +23,9 @@ struct MathMl<'a, 'b, 'p, 'r> {
     path: &'b mut Vec<usize>,
     direct: Option<(&'b mut Renderer<'p, 'r>, usize)>,
     markup: String,
+    // Staged at() and named-index children bypass render_factor.
+    // Account for these visits before dispatching the deferred slots.
+    export: Option<&'b mut ExportBudget>,
     base_depth: usize,
     slots: Vec<Pending>,
 }
@@ -42,6 +45,23 @@ enum Target {
 }
 
 impl MathMl<'_, '_, '_, '_> {
+    fn markup_limit(&self) -> usize {
+        self.export.as_ref().map_or(MAX_LEAF_BYTES, |b| b.bytes)
+    }
+
+    fn visit_inline_child(&mut self) -> fmt::Result {
+        let depth = self.path.len() + 1;
+        if let Some(budget) = &mut self.export {
+            if let Err(limit) = budget.visit(depth) {
+                budget.error = Some(limit);
+                return Err(fmt::Error);
+            }
+        } else if depth >= 64 {
+            return Err(fmt::Error);
+        }
+        Ok(())
+    }
+
     fn defer(&mut self, target: Target, parent: Parent) {
         self.slots.push(Pending {
             offset: self.markup.len(),
@@ -70,7 +90,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
             if self.markup.is_empty() {
                 self.markup.reserve(128);
             }
-        } else if self.markup.len() + s.len() > MAX_LEAF_BYTES {
+        } else if self.markup.len() + s.len() > self.markup_limit() {
             return Err(fmt::Error);
         }
         self.markup.push_str(s);
@@ -78,7 +98,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
     }
 
     fn text(&mut self, text: &str, style: Option<MathStyle>) -> fmt::Result {
-        if text.len() > MAX_LEAF_BYTES {
+        if text.len() > self.markup_limit() {
             return Err(fmt::Error);
         }
         if let Some(style) = style {
@@ -95,7 +115,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
     }
 
     fn operator(&mut self, text: &str) -> fmt::Result {
-        if text.len() > MAX_LEAF_BYTES {
+        if text.len() > self.markup_limit() {
             return Err(fmt::Error);
         }
         self.write(&Renderer::token("mo", text))
@@ -131,8 +151,14 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         } else if matches!(slot, view::Slot::Named)
             && let Some(name) = alphabet::index_name(arg)
         {
+            self.visit_inline_child()?;
             self.path.push(i);
-            let tag = Renderer::tagged(Renderer::token("mi", &name), self.path);
+            let token = Renderer::token("mi", &name);
+            let tag = if self.export.is_some() {
+                token
+            } else {
+                Renderer::tagged(token, self.path)
+            };
             self.path.pop();
             self.write(&tag)?;
         } else {
@@ -151,14 +177,16 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         let AtomView::Fun(f) = self.atom else {
             unreachable!()
         };
-        if self.path.len() + 1 >= 64 {
-            return Err(fmt::Error);
-        }
+        self.visit_inline_child()?;
         let outer = self.atom;
         self.atom = f.get(index);
         self.path.push(index);
-        let result = self
-            .write(&Renderer::open_tagged(self.path, 0))
+        let open = if self.export.is_some() {
+            self.write("<mrow>")
+        } else {
+            self.write(&Renderer::open_tagged(self.path, 0))
+        };
+        let result = open
             .and_then(|()| self.fragment(layout, parent))
             .and_then(|()| self.write("</mrow>"));
         // A failed staging pass must leave the path intact for native fallback.
@@ -168,7 +196,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
     }
 
     fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result {
-        if op.symbol.len() > MAX_LEAF_BYTES {
+        if op.symbol.len() > self.markup_limit() {
             return Err(fmt::Error);
         }
         // Defer one list, even for thousands of operands.
@@ -219,6 +247,7 @@ impl Renderer<'_, '_> {
         let mut output = MathMl {
             atom,
             path,
+            export: None,
             direct: Some((self, depth)),
             markup: String::new(),
             base_depth: depth,
@@ -245,7 +274,10 @@ impl Renderer<'_, '_> {
         let fragment = if let Some(callback) = &data.custom_print {
             if let Some(structured) = &callback.structured {
                 output = structured(atom, self.opts, &state)?;
-                output.applicable(atom)?
+                output
+                    .resolve(atom)
+                    .map_err(|reason| self.reject(path, reason))
+                    .ok()?
             } else {
                 let raw = (callback.flat)(atom, self.opts, &state)?;
                 let raw = if parent.groups_raw() {
@@ -258,7 +290,11 @@ impl Renderer<'_, '_> {
                     .map(Custom::single);
             }
         } else {
-            data.display.get()?.applicable(atom)?
+            data.display
+                .get()?
+                .resolve(atom)
+                .map_err(|reason| self.reject(path, reason))
+                .ok()?
         };
         if let PrintFragment::Raw(raw) = fragment {
             let raw = if parent.groups_raw() {
@@ -286,26 +322,41 @@ impl Renderer<'_, '_> {
         let depth = path.len();
         let mut template = MathMl {
             atom,
-            markup: if depth == 0 {
+            markup: if depth == 0 || self.export.is_some() {
                 String::new()
             } else {
                 Self::open_tagged(path, 0)
             },
             path,
+            export: self.export.as_mut(),
             direct: None,
             base_depth: depth,
             slots: Vec::new(),
         };
         template.markup.push_str("<mrow>");
-        template.fragment(fragment, parent).ok()?;
+        if template.fragment(fragment, parent).is_err() {
+            if self.export.is_some() {
+                self.exceed(Limit::Bytes);
+                return Some(Custom::single(String::new()));
+            }
+            self.reject(path, "custom MathML exceeds the fixed markup budget");
+            return None;
+        }
         template.markup.push_str("</mrow>");
-        if depth != 0 {
+        if depth != 0 && template.export.is_none() {
             template.markup.push_str("</mrow>");
         }
         let MathMl { markup, slots, .. } = template;
         let bytes = markup.len();
         let nodes = markup.bytes().filter(|&b| b == b'<').count();
-        if bytes > MAX_LEAF_BYTES || nodes > MAX_NODES {
+        if let Some(b) = &mut self.export {
+            let Some(remaining) = b.bytes.checked_sub(bytes) else {
+                self.exceed(Limit::Bytes);
+                return Some(Custom::single(String::new()));
+            };
+            b.bytes = remaining;
+        } else if bytes > MAX_LEAF_BYTES || nodes > MAX_NODES {
+            self.reject(path, "custom MathML exceeds the fixed markup budget");
             return None;
         }
         if bytes > self.bytes || nodes > self.nodes {
@@ -323,6 +374,9 @@ impl Renderer<'_, '_> {
         let mut page = None;
         let mut slots_left = slots.into_iter();
         while let Some(slot) = slots_left.next() {
+            if self.failed {
+                break;
+            }
             body.push_str(&markup[offset..slot.offset]);
             offset = slot.offset;
             let mut local = atom;

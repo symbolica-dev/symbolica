@@ -200,8 +200,8 @@ pub mod prelude {
 
     pub use crate::printer::{
         Accent, ArgumentSeparator, Associativity, AtomPrinter, CanonicalOrderingSettings,
-        IndexPosition, InfixOperator, MathStyle, Precedence, PrintFragment, PrintMode,
-        PrintOptions, PrintOutput, PrintState, ScriptPair, TensorIndex,
+        IndexPosition, InfixOperator, MathStyle, Precedence, PrintError, PrintFragment, PrintMode,
+        PrintOptions, PrintOutput, PrintRejection, PrintState, ScriptPair, TensorIndex,
     };
 
     pub use crate::solve::{

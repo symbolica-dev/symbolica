@@ -2,6 +2,9 @@
 //! never substitutions in the underlying expression.
 use super::*;
 mod compact;
+mod export;
+pub use export::MathMlLimits;
+use export::{ExportBudget, Limit};
 mod cursor;
 mod fragment;
 use fragment::Custom;
@@ -198,6 +201,9 @@ pub struct MathMlPage {
     /// Whether a custom printer, or a built-in notation such as `|z|`, rendered
     /// the root as a single item, so that its children are not paged.
     pub opaque: bool,
+    /// First layout that fell back to ordinary notation on this page.
+    /// Delegation (`None`) and paging omissions are not rejections.
+    pub rejection: Option<PrintRejection>,
 }
 
 /// A reference to an omitted expression in a [`MathMlPage`].
@@ -243,6 +249,7 @@ impl MathMlPage {
             total,
             markers: vec![],
             opaque: false,
+            rejection: None,
         }
     }
 
@@ -275,6 +282,16 @@ impl MathMlPage {
         // A plain formatter has no live page metadata. Keep omissions visible,
         // without creating marker links that cannot be resolved by its caller.
         std::borrow::Cow::Owned(without_markers(self.body.clone(), self.markers.len()))
+    }
+
+    /// Whether a requested layout fell back on the visible portion of the page.
+    pub fn has_rejected_prints(&self) -> bool {
+        self.rejection.is_some()
+    }
+
+    /// Require all supplied layouts on the rendered page to have been accepted.
+    pub fn check_prints(&self) -> Result<(), PrintRejection> {
+        self.rejection.clone().map_or(Ok(()), Err)
     }
 
     /// Whether anything was omitted from this page.
@@ -311,6 +328,18 @@ impl std::error::Error for MathMlAborted {}
 /// error information in the printer's captured state.
 pub type SemanticPrinter<'a, R = String> =
     dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<R>, MathMlAborted> + 'a;
+
+fn mathml_options(options: &PrintOptions) -> PrintOptions {
+    PrintOptions {
+        mode: PrintMode::MathML,
+        color_mode: ColorMode::Never,
+        color_builtin_symbols: false,
+        num_exp_as_superscript: false,
+        max_line_length: None,
+        max_terms: None,
+        ..options.clone()
+    }
+}
 
 enum Scoped<'r> {
     Legacy(&'r mut SemanticPrinter<'r>),
@@ -349,6 +378,8 @@ struct Renderer<'a, 'r> {
     probing_compact_tail: bool,
     compact_probe_remaining: usize,
     failed: bool,
+    rejection: Option<PrintRejection>,
+    export: Option<ExportBudget>,
 }
 
 struct ProductFactor {
@@ -450,6 +481,8 @@ impl<'a, 'r> Renderer<'a, 'r> {
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
+            rejection: None,
+            export: None,
         }
     }
 }
@@ -600,22 +633,26 @@ impl Renderer<'_, '_> {
         fragment
     }
 
-    fn checkpoint(&self) -> (usize, usize, usize, bool, usize) {
+    fn checkpoint(&self) -> (usize, usize, usize, bool, usize, bool) {
         (
             self.nodes,
             self.bytes,
             self.markers.len(),
             self.budget_exhausted,
             self.budget_holes,
+            self.rejection.is_some(),
         )
     }
 
-    fn restore(&mut self, state: (usize, usize, usize, bool, usize)) {
+    fn restore(&mut self, state: (usize, usize, usize, bool, usize, bool)) {
         self.nodes = state.0;
         self.bytes = state.1;
         self.markers.truncate(state.2);
         self.budget_exhausted = state.3;
         self.budget_holes = state.4;
+        if !state.5 {
+            self.rejection = None;
+        }
     }
 
     // Write the path directly into the row. Most paths need only one
@@ -804,6 +841,10 @@ impl Renderer<'_, '_> {
     }
 
     fn hole_at(&mut self, atom: AtomView<'_>, path: &[usize], start: usize) -> String {
+        if self.export.is_some() {
+            self.exceed(Limit::Bytes);
+            return String::new();
+        }
         // Every omission retains a path, including an oversized indivisible leaf.
         let label = match atom {
             AtomView::Add(_) => "sum",
@@ -850,7 +891,15 @@ impl Renderer<'_, '_> {
     }
 
     fn name(&mut self, symbol: Symbol) -> String {
-        let name = symbol_html(symbol, self.opts);
+        let name = if let Some(b) = &self.export {
+            if symbol.get_stripped_name().len() > b.bytes {
+                self.exceed(Limit::Bytes);
+                return String::new();
+            }
+            symbol_markup(symbol, self.opts)
+        } else {
+            symbol_html(symbol, self.opts)
+        };
         self.bytes = self.bytes.saturating_sub(name.len());
         name
     }
@@ -878,6 +927,16 @@ impl Renderer<'_, '_> {
             bracket_level: self.state.bracket_level,
             top_level_add_child: depth == 1,
             ..PrintState::new()
+        }
+    }
+
+    fn reject(&mut self, path: &[usize], reason: &'static str) {
+        self.rejection.get_or_insert_with(|| PrintRejection {
+            path: path.to_vec(),
+            reason,
+        });
+        if self.export.as_ref().is_some_and(|b| b.strict) {
+            self.failed = true;
         }
     }
 
@@ -911,7 +970,10 @@ impl Renderer<'_, '_> {
                 return Some(Custom::single(String::new()));
             }
         };
-        let fragment = output.applicable(atom)?;
+        let fragment = output
+            .resolve(atom)
+            .map_err(|reason| self.reject(path, reason))
+            .ok()?;
         if let PrintFragment::Raw(raw) = fragment {
             return self
                 .custom_fragment(atom, path, raw.clone(), true)
@@ -930,7 +992,7 @@ impl Renderer<'_, '_> {
         // Custom callbacks are responsible for bounded work. Their returned
         // fragment is an atomic presentation. Charge the generated grouping and
         // path too, including UTF-8 bytes and every opening/closing delimiter.
-        let fragment = if semantic {
+        let fragment = if semantic && self.export.is_none() {
             Self::tagged(fragment, path)
         } else {
             Self::row(fragment)
@@ -939,7 +1001,14 @@ impl Renderer<'_, '_> {
         // The per-leaf ceiling applies even when a page has a larger allowance.
         // Decline an oversized scoped fragment so its native arguments remain
         // navigable instead of replacing it with a marker for itself.
+        if let Some(b) = &self.export {
+            if fragment.len() > b.bytes {
+                self.exceed(Limit::Bytes);
+            }
+            return Some(fragment);
+        }
         if semantic && (fragment.len() > MAX_LEAF_BYTES || nodes > MAX_NODES) {
+            self.reject(path, "custom MathML exceeds the fixed markup budget");
             return None;
         }
         if fragment.len() > MAX_LEAF_BYTES || fragment.len() > self.bytes || nodes > self.nodes {
@@ -960,6 +1029,9 @@ impl Renderer<'_, '_> {
     }
 
     fn hard_semantic_limit(&self, atom: AtomView<'_>, depth: usize) -> bool {
+        if self.export.is_some() {
+            return false;
+        }
         depth >= 64
             || self.nodes == 0
             || self.bytes == 0
@@ -970,6 +1042,38 @@ impl Renderer<'_, '_> {
     }
 
     fn render_factor(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        depth: usize,
+        parts: &mut Option<FractionParts>,
+        state: PrintState,
+        parent: Parent,
+    ) -> String {
+        let Some(budget) = &mut self.export else {
+            return self.render_node(atom, path, depth, parts, state, parent);
+        };
+        if self.failed {
+            return String::new();
+        }
+        if let Err(limit) = budget.visit(depth) {
+            self.exceed(limit);
+            return String::new();
+        }
+        let available = budget.bytes;
+        let body = self.render_node(atom, path, depth, parts, state, parent);
+        // Children temporarily borrow this subtree's allowance. Charge the
+        // assembled result once, including native wrappers and escaped text.
+        if let Some(remaining) = available.checked_sub(body.len()) {
+            self.export.as_mut().unwrap().bytes = remaining;
+            body
+        } else {
+            self.exceed(Limit::Bytes);
+            String::new()
+        }
+    }
+
+    fn render_node(
         &mut self,
         atom: AtomView<'_>,
         path: &mut Vec<usize>,
@@ -1007,6 +1111,9 @@ impl Renderer<'_, '_> {
         if let Some(custom) = self.semantic(atom, path, state, parent, (0, self.nested_limit)) {
             return custom.body;
         }
+        if self.failed {
+            return String::new();
+        }
         // The native formatter reserves enough room for its largest leaf.
         // Scoped notation already has an exact byte/node check, so a small
         // tensor or scalar product can still use the remaining space.
@@ -1040,8 +1147,11 @@ impl Renderer<'_, '_> {
         if let Some(custom) = self.custom(atom, path, state, parent, (0, self.nested_limit)) {
             return custom.body;
         }
+        if self.failed {
+            return String::new();
+        }
         if let Some(builtin) = self.builtin(atom, path, depth) {
-            return if depth > 0 {
+            return if depth > 0 && self.export.is_none() {
                 Self::tagged(builtin, path)
             } else {
                 builtin
@@ -1049,7 +1159,11 @@ impl Renderer<'_, '_> {
         }
         match atom {
             AtomView::Num(_) => {
-                if self.opts.precision.is_some_and(|p| p > MAX_LEAF_BYTES) {
+                if self
+                    .opts
+                    .precision
+                    .is_some_and(|p| p > self.export.as_ref().map_or(MAX_LEAF_BYTES, |b| b.bytes))
+                {
                     return self.hole(atom, path);
                 }
                 let text = atom
@@ -1058,7 +1172,7 @@ impl Renderer<'_, '_> {
                         ..self.opts.clone()
                     })
                     .to_string();
-                if text.len() > MAX_LEAF_BYTES {
+                if self.export.is_none() && text.len() > MAX_LEAF_BYTES {
                     return self.hole(atom, path);
                 }
                 self.bytes = self.bytes.saturating_sub(text.len());
@@ -1199,7 +1313,7 @@ impl Renderer<'_, '_> {
         chained: bool,
         render: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        if siblings == 0 {
+        if self.export.is_some() || siblings == 0 {
             return render(self);
         }
         // A left-associated chain should not halve the remaining budget
@@ -1234,7 +1348,7 @@ impl Renderer<'_, '_> {
     ) -> (String, usize) {
         let (body, end) = self.sequence_inner(atom, path, depth, start, limit, parent, None);
         (
-            if depth > 0 {
+            if depth > 0 && self.export.is_none() {
                 Self::tagged(body, path)
             } else {
                 body
@@ -1286,7 +1400,9 @@ impl Renderer<'_, '_> {
         }
         // Responsive abbreviation should not replace a short trailing argument
         // or factor with a wider marker. Explicit root page sizes stay exact.
-        let limit = if probe_tail && depth > 0 && atom.mathml_derivative_head().is_none() {
+        let limit = if self.export.is_some() {
+            total - start
+        } else if probe_tail && depth > 0 && atom.mathml_derivative_head().is_none() {
             self.compact_tail_limit(atom, start, limit.min(500))
         } else {
             limit.min(500)
@@ -1295,7 +1411,7 @@ impl Renderer<'_, '_> {
             return self.product(atom, path, depth, start, limit, parent);
         }
         if !bare_arguments && let Some((count, symbol)) = atom.mathml_derivative_head() {
-            if symbol.get_name().len() > MAX_LEAF_BYTES {
+            if self.export.is_none() && symbol.get_name().len() > MAX_LEAF_BYTES {
                 return (self.hole(atom, path), count);
             }
             let AtomView::Fun(f) = atom else {
@@ -1306,6 +1422,9 @@ impl Renderer<'_, '_> {
             let mut arguments = String::new();
             let mut end = start;
             for i in start..count.min(start.saturating_add(limit)) {
+                if self.failed {
+                    break;
+                }
                 if end > start && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES) {
                     self.budget_exhausted = true;
                     break;
@@ -1366,7 +1485,8 @@ impl Renderer<'_, '_> {
             && (operand || self.multiline_sums || self.expansions.iter().any(|e| e.path == *path));
         let previous_nested_limit = self.nested_limit;
         let previous_depth_limit = self.depth_limit;
-        if matches!(atom, AtomView::Add(_)) && (depth == 0 || expanded_sum) {
+        if self.export.is_none() && matches!(atom, AtomView::Add(_)) && (depth == 0 || expanded_sum)
+        {
             // Wrapped sums vary the number of complete terms, rather than
             // paying for additional rows by folding each term's factors.
             // Keep the ordinary node/text/depth bounds: if a term exhausts
@@ -1432,6 +1552,13 @@ impl Renderer<'_, '_> {
             // Reserve the escaped operator before visiting the child. It
             // will precede either the next operand or an omission marker.
             if infix && i + 1 < total {
+                if let Some(b) = &mut self.export {
+                    let Some(remaining) = b.bytes.checked_sub(join.len()) else {
+                        self.exceed(Limit::Bytes);
+                        break;
+                    };
+                    b.bytes = remaining;
+                }
                 if i > start && self.bytes < MAX_LEAF_BYTES + join.len() {
                     self.budget_exhausted = true;
                     break;
@@ -1547,7 +1674,7 @@ impl Renderer<'_, '_> {
             } else {
                 body.push_str(&fragment);
             }
-            if !ordered && !infix && (bare_arguments || head.is_some()) {
+            if self.export.is_none() && !ordered && !infix && (bare_arguments || head.is_some()) {
                 arguments.push(fragment);
             }
             if wrap || ordered {
@@ -1746,7 +1873,11 @@ impl Renderer<'_, '_> {
             // an otherwise compact scalar, such as C_A^4. Defer its formatting
             // until after the prefix so scoped aliases retain visitation order.
             let remaining = requested_end.saturating_sub(i + 1);
-            let reserve = if depth == 0 && preview.is_none() && (1..=4).contains(&remaining) {
+            let reserve = if self.export.is_none()
+                && depth == 0
+                && preview.is_none()
+                && (1..=4).contains(&remaining)
+            {
                 (
                     (64 * remaining).min(self.nodes / 4),
                     (MAX_LEAF_BYTES + 512 * remaining)
@@ -2111,15 +2242,7 @@ impl<'a> AtomView<'a> {
             expansions,
         } = page;
         let atom = self;
-        let opts = PrintOptions {
-            mode: PrintMode::MathML,
-            color_mode: ColorMode::Never,
-            color_builtin_symbols: false,
-            num_exp_as_superscript: false,
-            max_line_length: None,
-            max_terms: None,
-            ..options.clone()
-        };
+        let opts = mathml_options(options);
         let mut renderer =
             Renderer::new(&opts, state, layout, limit, expansions, cursors, semantic);
         let sequence = matches!(atom, AtomView::Add(_) | AtomView::Mul(_) | AtomView::Fun(_));
@@ -2200,6 +2323,7 @@ impl<'a> AtomView<'a> {
             total,
             markers: renderer.markers,
             opaque: has_custom,
+            rejection: renderer.rejection,
         })
     }
 }
@@ -2475,6 +2599,8 @@ mod tests {
             probing_compact_tail: false,
             compact_probe_remaining: 2,
             failed: false,
+            rejection: None,
+            export: None,
         };
         let before = renderer.checkpoint();
         for _ in 0..3 {
@@ -2522,6 +2648,8 @@ mod tests {
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
+            rejection: None,
+            export: None,
         };
         let before = renderer.checkpoint();
         assert!(
@@ -2590,6 +2718,8 @@ mod tests {
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
+                rejection: None,
+                export: None,
             };
             let html = renderer.render(expression.as_view(), &mut vec![0, 1], 3);
             assert!(html.contains(fragment), "{html}");
@@ -2650,6 +2780,8 @@ mod tests {
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
+                rejection: None,
+                export: None,
             };
             let (html, end) =
                 renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25, Parent::Free);
@@ -2699,6 +2831,8 @@ mod tests {
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
+                rejection: None,
+                export: None,
             };
             let (html, end) =
                 renderer.sequence(expression.as_view(), &mut vec![0], 1, 0, 25, Parent::Free);
@@ -2752,6 +2886,8 @@ mod tests {
                     probing_compact_tail: false,
                     compact_probe_remaining: MAX_NODES,
                     failed: false,
+                    rejection: None,
+                    export: None,
                 };
                 let (html, end) =
                     renderer.product(expression.as_view(), &mut vec![], 0, 0, 25, Parent::Free);
@@ -2990,6 +3126,8 @@ mod tests {
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
+            rejection: None,
+            export: None,
         };
         let before = renderer.checkpoint();
         let utf8 = format!("<mi>{}</mi>", "μ".repeat(2040));
@@ -2999,12 +3137,14 @@ mod tests {
                 .custom_fragment(atom.as_view(), &[], utf8, true)
                 .is_none()
         );
+        assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
         assert!(
             renderer
                 .custom_fragment(atom.as_view(), &[], "<m/>".repeat(999), true)
                 .is_none()
         );
+        assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
         let raw = format!("<mi>{}</mi>", "x".repeat(4000));
         assert!(
@@ -3012,6 +3152,7 @@ mod tests {
                 .custom_fragment(atom.as_view(), &vec![usize::MAX; 64], raw.clone(), true)
                 .is_none()
         );
+        assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
         let accepted = renderer
             .custom_fragment(atom.as_view(), &[1, 2], raw, true)
@@ -3804,6 +3945,10 @@ pub(crate) fn symbol_html(symbol: Symbol, opts: &PrintOptions) -> String {
     if symbol.get_name().len() > MAX_LEAF_BYTES {
         return Renderer::token("mtext", "⋯");
     }
+    symbol_markup(symbol, opts)
+}
+
+fn symbol_markup(symbol: Symbol, opts: &PrintOptions) -> String {
     let mut plain = opts.clone();
     plain.mode = PrintMode::Symbolica;
     plain.color_mode = ColorMode::Never;

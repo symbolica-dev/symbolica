@@ -79,6 +79,9 @@ pub(super) trait Backend {
     fn text(&mut self, s: &str, style: Option<MathStyle>) -> fmt::Result;
     fn operator(&mut self, s: &str) -> fmt::Result;
     fn delimiter(&mut self, s: &str) -> fmt::Result;
+    fn numeric_super(&mut self, _script: &PrintFragment) -> Result<bool, fmt::Error> {
+        Ok(false)
+    }
     fn argument(&mut self, index: usize, slot: Slot, parent: Parent) -> fmt::Result;
     fn arguments(&mut self, list: Arguments, parent: Parent) -> fmt::Result;
     fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result;
@@ -115,11 +118,31 @@ pub(super) trait Backend {
         }
     }
 
+    // The same terminal convention applies to bare, paired and tensor scripts.
+    fn plain_script(&mut self, kind: Script, part: &PrintFragment) -> fmt::Result {
+        if matches!(kind, Script::Super) && self.numeric_super(part)? {
+            return Ok(());
+        }
+        self.write(if matches!(kind, Script::Super) {
+            "^"
+        } else {
+            "_"
+        })?;
+        self.delimiter("(")?;
+        self.fragment(part, Parent::Free)?;
+        self.delimiter(")")
+    }
+
     #[inline(always)]
     fn script(&mut self, base: Child<'_>, kind: Script, script: Child<'_>) -> fmt::Result {
         let d = kind.delimiters(self.mode());
         self.token(d.open)?;
         self.child(base, Parent::Script)?;
+        if self.mode().is_symbolica()
+            && let Child::Template(part) = script
+        {
+            return self.plain_script(kind, part);
+        }
         self.token(d.between)?;
         self.child(script, Parent::Free)?;
         self.token(d.close)
@@ -221,7 +244,11 @@ pub(super) trait Backend {
             (_, PrintMode::Latex, View::Script(_, Script::Conjugate, _)) => ("\\left(", "\\right)"),
             _ => ("(", ")"),
         };
-        self.token(open)?;
+        if wrap && mode.is_symbolica() {
+            self.delimiter(open)?;
+        } else {
+            self.token(open)?;
+        }
         match view {
             View::Text(s, style) => self.text(s, style)?,
             View::Raw(s) => self.row(|out| out.write(s))?,
@@ -345,6 +372,11 @@ pub(super) trait Backend {
                 }
             })?,
             View::Script(base, kind, script) => self.script(base, kind, script)?,
+            View::Scripts(base, lower, upper) if mode.is_symbolica() => {
+                self.fragment(base, Parent::Script)?;
+                self.plain_script(Script::Sub, lower)?;
+                self.plain_script(Script::Super, upper)?;
+            }
             View::Scripts(base, lower, upper) => {
                 let (start, sub, sup, end) = match mode {
                     PrintMode::MathML => ("<msubsup>", "", "", "</msubsup>"),
@@ -379,7 +411,11 @@ pub(super) trait Backend {
                 self.write(d.close)?;
             }
         }
-        self.token(close)
+        if wrap && mode.is_symbolica() {
+            self.delimiter(close)
+        } else {
+            self.token(close)
+        }
     }
 
     fn multiscripts(
@@ -473,8 +509,20 @@ pub(super) trait Backend {
         let context = Self::index_context(run.len(), mode);
         let upper = matches!(run[0], ScriptPair::Upper(_));
         let kind = if upper { Script::Super } else { Script::Sub };
+        if mode.is_symbolica()
+            && let [pair] = run
+        {
+            self.plain_script(kind, pair.first())?;
+            if let ScriptPair::Both { upper, .. } = pair {
+                self.plain_script(Script::Super, upper)?;
+            }
+            return Ok(());
+        }
         let d = kind.delimiters(mode);
-        if typst_left {
+        if mode.is_symbolica() {
+            self.write(if upper { "^" } else { "_" })?;
+            self.delimiter("(")?;
+        } else if typst_left {
             self.write(if upper { ", tl: " } else { ", bl: " })?;
         } else {
             self.write(d.between)?;
@@ -494,7 +542,9 @@ pub(super) trait Backend {
             })?;
             self.fragment(upper, Parent::Free)?;
         }
-        if !typst_left {
+        if mode.is_symbolica() {
+            self.delimiter(")")?;
+        } else if !typst_left {
             self.write(d.close)?;
         }
         Ok(())

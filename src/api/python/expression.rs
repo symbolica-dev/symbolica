@@ -3392,43 +3392,8 @@ impl PythonExpression {
         }
     }
 
-    fn format_latex_with_options(
-        &self,
-        max_line_length: Option<usize>,
-        max_terms: Option<usize>,
-        precision: Option<usize>,
-        show_namespaces: bool,
-        hide_namespace: Option<&str>,
-        include_attributes: bool,
-        custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
-    ) -> String {
-        Self::wrap_latex_body(format!(
-            "{}",
-            AtomPrinter::new_with_options(
-                self.expr.as_view(),
-                PrintOptions {
-                    max_line_length,
-                    precision,
-                    hide_all_namespaces: !show_namespaces,
-                    hide_namespace: if show_namespaces {
-                        hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                    } else {
-                        None
-                    },
-                    include_attributes,
-                    max_terms,
-                    custom_print_mode: custom_print_mode
-                        .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                        .unwrap_or_default(),
-                    ..(*LATEX_PRINT_OPTIONS).clone()
-                },
-            )
-        ))
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn format_with_color_mode(
-        &self,
+    fn print_options(
         mode: PythonPrintMode,
         max_line_length: Option<usize>,
         indentation: usize,
@@ -3452,48 +3417,71 @@ impl PythonExpression {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
         color_mode: ColorMode,
-    ) -> String {
-        format!(
-            "{}",
-            AtomPrinter::new_with_options(
-                self.expr.as_view(),
-                PrintOptions {
-                    max_line_length,
-                    indentation,
-                    fill_indented_lines,
-                    terms_on_new_line,
-                    color_mode,
-                    color_top_level_sum,
-                    color_builtin_symbols,
-                    bracket_level_colors,
-                    print_ring,
-                    symmetric_representation_for_finite_field,
-                    explicit_rational_polynomial,
-                    number_thousands_separator,
-                    multiplication_operator,
-                    double_star_for_exponentiation,
-                    function_brackets,
-                    num_exp_as_superscript,
-                    mode: mode.into(),
-                    precision,
-                    print_precision: false,
-                    lossless_floats: false,
-                    pretty_matrix: false,
-                    hide_all_namespaces: !show_namespaces,
-                    color_namespace: true,
-                    hide_namespace: if show_namespaces {
-                        hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                    } else {
-                        None
-                    },
-                    include_attributes,
-                    max_terms,
-                    custom_print_mode: custom_print_mode
-                        .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                        .unwrap_or_default(),
-                },
-            )
-        )
+    ) -> PrintOptions {
+        PrintOptions {
+            max_line_length,
+            indentation,
+            fill_indented_lines,
+            terms_on_new_line,
+            color_mode,
+            color_top_level_sum,
+            color_builtin_symbols,
+            bracket_level_colors,
+            print_ring,
+            symmetric_representation_for_finite_field,
+            explicit_rational_polynomial,
+            number_thousands_separator,
+            multiplication_operator,
+            double_star_for_exponentiation,
+            function_brackets,
+            num_exp_as_superscript,
+            mode: mode.into(),
+            precision,
+            print_precision: false,
+            lossless_floats: false,
+            pretty_matrix: false,
+            hide_all_namespaces: !show_namespaces,
+            color_namespace: true,
+            hide_namespace: if show_namespaces {
+                hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
+            } else {
+                None
+            },
+            include_attributes,
+            max_terms,
+            custom_print_mode: custom_print_mode
+                .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn render_text(
+        &self,
+        py: Python<'_>,
+        options: &PrintOptions,
+        print: Option<&Py<PyAny>>,
+        strict: bool,
+    ) -> PyResult<String> {
+        if print.is_none() && !strict {
+            return Ok(self.expr.format_string(options, PrintState::new()));
+        }
+        if print.is_some_and(|f| !f.bind(py).is_callable()) {
+            return Err(exceptions::PyTypeError::new_err("print must be callable"));
+        }
+        self.expr
+            .as_view()
+            .try_format_with_printer(options, strict, |a, o, s| match print {
+                Some(function) => call_print_function(py, function, a, o, s),
+                None => Ok(None),
+            })
+            .map_err(Self::print_error)
+    }
+
+    fn print_error(error: crate::printer::PrintError<PyErr>) -> PyErr {
+        match error {
+            crate::printer::PrintError::Callback(err) => err,
+            other => exceptions::PyValueError::new_err(other.to_string()),
+        }
     }
 }
 
@@ -4666,6 +4654,7 @@ impl PythonExpression {
         Ok(self.expr.format_string(
             &PrintOptions {
                 max_terms: Some(100),
+                num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
                 ..(*DEFAULT_PRINT_OPTIONS).clone()
             },
             PrintState::new(),
@@ -4704,7 +4693,15 @@ impl PythonExpression {
         py: Python<'_>,
         page_size: Option<usize>,
     ) -> PyResult<Py<PyAny>> {
-        display::viewer(py, slf, display::default_options(), page_size, None, None)
+        display::viewer(
+            py,
+            slf,
+            display::default_options(),
+            page_size,
+            None,
+            None,
+            false,
+        )
     }
 
     /// Return native MathML or a live pager in marimo notebooks.
@@ -4725,7 +4722,7 @@ impl PythonExpression {
         {
             return Ok(r"$$\text{Large expression: use the MathML viewer}$$".to_owned());
         }
-        self.to_latex(Some(80))
+        Python::attach(|py| self.to_latex(py, Some(80), None, false))
     }
 
     /// Convert the expression into a pretty string representation.
@@ -4830,6 +4827,12 @@ impl PythonExpression {
     ///     Whether symbol attributes should be included in the printed output.
     /// custom_print_mode: dict[str, int | str | dict[str | int, Any]] | None
     ///     Custom print data passed through to custom print callbacks.
+    /// print: Callable | None
+    ///     Override notation for this render. Return Print, trusted source text or None to delegate.
+    /// strict: bool
+    ///     Raise ValueError when a supplied layout would fall back to ordinary notation.
+    /// color: bool | None
+    ///     Enable or disable ANSI colors in Symbolica mode. None detects a terminal.
     #[pyo3(signature =
         (max_terms = Some(100),
             mode = PythonPrintMode::Symbolica,
@@ -4854,7 +4857,7 @@ impl PythonExpression {
             show_namespaces = false,
             hide_namespace = None,
             include_attributes = false,
-            custom_print_mode = None)
+            custom_print_mode = None, *, print = None, strict = false, color = None)
         )]
     // inspect.signature tokenizes extension signatures as ASCII. Escape the
     // middle-dot default so notebook completion can read all parameters.
@@ -4867,10 +4870,11 @@ impl PythonExpression {
         explicit_rational_polynomial=False, number_thousands_separator=None, \
         multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
-        show_namespaces=False, hide_namespace=None, include_attributes=False, custom_print_mode=None)"
+        show_namespaces=False, hide_namespace=None, include_attributes=False, custom_print_mode=None, *, print=None, strict=False, color=None)"
     )]
     pub fn format(
         &self,
+        py: Python<'_>,
         max_terms: Option<usize>,
         mode: PythonPrintMode,
         max_line_length: Option<usize>,
@@ -4893,8 +4897,12 @@ impl PythonExpression {
         hide_namespace: Option<&str>,
         include_attributes: bool,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
+        #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
+        print: Option<Py<PyAny>>,
+        strict: bool,
+        color: Option<bool>,
     ) -> PyResult<String> {
-        Ok(self.format_with_color_mode(
+        let options = Self::print_options(
             mode,
             max_line_length,
             indentation,
@@ -4917,8 +4925,13 @@ impl PythonExpression {
             include_attributes,
             max_terms,
             custom_print_mode,
-            ColorMode::Auto,
-        ))
+            match (mode, color) {
+                (PythonPrintMode::Symbolica, Some(true)) => ColorMode::Always,
+                (PythonPrintMode::Symbolica, None) => ColorMode::Auto,
+                _ => ColorMode::Never,
+            },
+        );
+        self.render_text(py, &options, print.as_ref(), strict)
     }
 
     /// Convert the expression into a rich display object, with tunable settings.
@@ -4935,11 +4948,10 @@ impl PythonExpression {
     /// print modes retain their original text notation; `mode=PrintMode.MathML`
     /// explicitly selects MathML. Text-layout options
     /// apply to the text view; MathML uses native fractions, powers and fences.
-    /// The optional `print` callback is local to this MathML display. Return a
-    /// Print layout, trusted MathML text, or None to delegate to the symbol.
-    /// Custom printers receive `PrintMode.MathML` and return MathML fragments,
-    /// or `None` for the default rendering. Their output must fit the rendering
-    /// budget; callback implementations are responsible for bounding their work.
+    /// The local `print` callback can return a Print layout, trusted source
+    /// for the requested mode, or None to delegate. Each representation is
+    /// rendered separately. With strict=True, rendering raises ValueError for
+    /// rejected layouts. Page omissions remain navigable.
     #[pyo3(signature =
         (max_terms = Some(100),
             mode = PythonPrintMode::Symbolica,
@@ -4964,7 +4976,7 @@ impl PythonExpression {
             show_namespaces = false,
             hide_namespace = None,
             include_attributes = false,
-            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None, print = None)
+            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None, print = None, strict = false)
         )]
     #[pyo3(
         text_signature = "($self, max_terms=100, mode=..., max_line_length=80, \
@@ -4976,7 +4988,7 @@ impl PythonExpression {
         multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
         show_namespaces=False, hide_namespace=None, include_attributes=False, \
-        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None)"
+        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None, strict=False)"
     )]
     pub fn formatted(
         slf: Py<Self>,
@@ -5008,59 +5020,12 @@ impl PythonExpression {
         font_size: Option<f64>,
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
+        strict: bool,
     ) -> PyResult<PythonFormattedOutput> {
         if print.as_ref().is_some_and(|f| !f.bind(py).is_callable()) {
             return Err(exceptions::PyTypeError::new_err("print must be callable"));
         }
-        if matches!(mode, PythonPrintMode::MathML)
-            || (mathml && matches!(mode, PythonPrintMode::Symbolica))
-        {
-            return display::formatted(
-                py,
-                slf,
-                PrintOptions {
-                    max_line_length,
-                    indentation,
-                    fill_indented_lines,
-                    terms_on_new_line,
-                    color_top_level_sum,
-                    color_builtin_symbols,
-                    bracket_level_colors,
-                    print_ring,
-                    symmetric_representation_for_finite_field,
-                    explicit_rational_polynomial,
-                    number_thousands_separator,
-                    multiplication_operator,
-                    double_star_for_exponentiation,
-                    function_brackets,
-                    num_exp_as_superscript,
-                    precision,
-                    hide_all_namespaces: !show_namespaces,
-                    hide_namespace: if show_namespaces {
-                        hide_namespace.map(|s| std::borrow::Cow::Owned(s.to_owned()))
-                    } else {
-                        None
-                    },
-                    include_attributes,
-                    max_terms,
-                    custom_print_mode: custom_print_mode
-                        .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                        .unwrap_or_default(),
-                    ..PrintOptions::new()
-                },
-                page_size,
-                font_size,
-                print,
-            );
-        }
-        if print.is_some() {
-            return Err(exceptions::PyValueError::new_err(
-                "scoped printing requires a MathML display",
-            ));
-        }
-
-        let expression = slf.get();
-        let text = expression.format_with_color_mode(
+        let options = Self::print_options(
             mode,
             max_line_length,
             indentation,
@@ -5082,50 +5047,48 @@ impl PythonExpression {
             hide_namespace,
             include_attributes,
             max_terms,
-            custom_print_mode.clone(),
+            custom_print_mode,
             ColorMode::Never,
         );
 
-        let formatted = expression.format_with_color_mode(
-            mode,
-            max_line_length,
-            indentation,
-            fill_indented_lines,
-            terms_on_new_line,
-            color_top_level_sum,
-            color_builtin_symbols,
-            bracket_level_colors,
-            print_ring,
-            symmetric_representation_for_finite_field,
-            explicit_rational_polynomial,
-            number_thousands_separator,
-            multiplication_operator,
-            double_star_for_exponentiation,
-            function_brackets,
-            num_exp_as_superscript,
-            precision,
-            show_namespaces,
-            hide_namespace,
-            include_attributes,
-            max_terms,
-            custom_print_mode.clone(),
-            ColorMode::Always,
-        );
-        let latex = expression.format_latex_with_options(
-            max_line_length,
-            max_terms,
-            precision,
-            show_namespaces,
-            hide_namespace,
-            include_attributes,
-            custom_print_mode,
-        );
-
-        Ok(PythonFormattedOutput::new(
-            text,
-            Some(crate::printer::AnsiHtmlFormatter::new(&formatted).to_string()),
-            Some(latex),
-        ))
+        if matches!(mode, PythonPrintMode::MathML)
+            || (mathml && matches!(mode, PythonPrintMode::Symbolica))
+        {
+            return display::formatted(py, slf, options, page_size, font_size, print, strict);
+        }
+        Ok(PythonFormattedOutput::lazy(move |py, backend| {
+            let expr = slf.get();
+            let mut opts = options.clone();
+            match backend {
+                FormattedOutputBackend::Text => expr
+                    .render_text(py, &opts, print.as_ref(), strict)
+                    .map(Some),
+                FormattedOutputBackend::Html => {
+                    if opts.mode.is_symbolica() {
+                        opts.color_mode = ColorMode::Always;
+                    }
+                    let text = expr.render_text(py, &opts, print.as_ref(), strict)?;
+                    Ok(Some(
+                        crate::printer::AnsiHtmlFormatter::new(&text).to_string(),
+                    ))
+                }
+                FormattedOutputBackend::Latex => {
+                    let latex = PrintOptions {
+                        max_line_length,
+                        max_terms,
+                        precision,
+                        include_attributes,
+                        hide_all_namespaces: opts.hide_all_namespaces,
+                        hide_namespace: opts.hide_namespace,
+                        custom_print_mode: opts.custom_print_mode,
+                        ..(*LATEX_PRINT_OPTIONS).clone()
+                    };
+                    expr.render_text(py, &latex, print.as_ref(), strict)
+                        .map(Self::wrap_latex_body)
+                        .map(Some)
+                }
+            }
+        }))
     }
 
     /// Convert the expression into a plain string, useful for importing and exporting.
@@ -5155,17 +5118,28 @@ impl PythonExpression {
     /// ----------
     /// max_line_length: int | None
     ///     The preferred maximum line length before wrapping top-level sums.
-    #[pyo3(signature = (max_line_length = None))]
-    pub fn to_latex(&self, max_line_length: Option<usize>) -> PyResult<String> {
-        Ok(self.format_latex_with_options(
+    /// print: Callable | None
+    ///     Override notation for this render.
+    /// strict: bool
+    ///     Raise ValueError on a rejected layout.
+    #[pyo3(signature = (max_line_length = None, *, print=None, strict=false))]
+    pub fn to_latex(
+        &self,
+        py: Python<'_>,
+        max_line_length: Option<usize>,
+        #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
+        print: Option<Py<PyAny>>,
+        strict: bool,
+    ) -> PyResult<String> {
+        let options = PrintOptions {
             max_line_length,
-            Some(100),
-            None,
-            false,
-            None,
-            false,
-            None,
-        ))
+            max_terms: Some(100),
+            hide_all_namespaces: true,
+            hide_namespace: None,
+            ..(*LATEX_PRINT_OPTIONS).clone()
+        };
+        self.render_text(py, &options, print.as_ref(), strict)
+            .map(Self::wrap_latex_body)
     }
 
     /// Convert the expression into a Typst string.
@@ -5181,16 +5155,68 @@ impl PythonExpression {
     /// ----------
     /// show_namespaces: bool
     ///     Whether namespaces should be included in the formatted output.
-    #[pyo3(signature = (show_namespaces = false))]
-    pub fn to_typst(&self, show_namespaces: bool) -> PyResult<String> {
-        Ok(format!(
-            "{}",
-            self.expr.printer(PrintOptions {
-                hide_all_namespaces: !show_namespaces,
-                hide_namespace: None,
-                ..PrintOptions::typst()
+    /// print: Callable | None
+    ///     Override notation for this render.
+    /// strict: bool
+    ///     Raise ValueError on a rejected layout.
+    #[pyo3(signature = (show_namespaces = false, *, print=None, strict=false))]
+    pub fn to_typst(
+        &self,
+        py: Python<'_>,
+        show_namespaces: bool,
+        #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
+        print: Option<Py<PyAny>>,
+        strict: bool,
+    ) -> PyResult<String> {
+        let options = PrintOptions {
+            hide_all_namespaces: !show_namespaces,
+            hide_namespace: None,
+            ..PrintOptions::typst()
+        };
+        self.render_text(py, &options, print.as_ref(), strict)
+    }
+
+    /// Export a complete MathML element. Limits count rendered expression
+    /// visits, UTF-8 bytes including the math element, and nesting levels
+    /// (up to 64). Exceeding any limit raises ValueError. Use formatted()
+    /// for a bounded, interactive preview. A print callback may return a
+    /// Print layout, trusted MathML source or None to delegate. With strict=True,
+    /// a rejected template raises ValueError instead of falling back.
+    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, print=None, strict=false))]
+    pub fn to_mathml(
+        &self,
+        py: Python<'_>,
+        max_nodes: usize,
+        max_bytes: usize,
+        max_depth: usize,
+        show_namespaces: bool,
+        #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
+        print: Option<Py<PyAny>>,
+        strict: bool,
+    ) -> PyResult<String> {
+        use crate::printer::mathml::MathMlLimits;
+        let limits = MathMlLimits::new()
+            .max_nodes(max_nodes)
+            .max_bytes(max_bytes)
+            .max_depth(max_depth)
+            .strict(strict);
+        let opts = PrintOptions {
+            hide_all_namespaces: !show_namespaces,
+            ..PrintOptions::mathml()
+        };
+        let atom = self.expr.as_view();
+        if let Some(function) = print {
+            if !function.bind(py).is_callable() {
+                return Err(exceptions::PyTypeError::new_err("print must be callable"));
+            }
+            atom.render_mathml_with_printer(&opts, &limits, |a, o, s| {
+                call_print_function(py, &function, a, o, s)
             })
-        ))
+            .map_err(Self::print_error)
+        } else {
+            atom.render_mathml(&opts, &limits)
+                .map_err(|err| exceptions::PyValueError::new_err(err.to_string()))
+        }
     }
 
     /// Convert the expression into a Sympy-parsable string.

@@ -2229,6 +2229,10 @@ class Print:
     '𝐩_(i)·𝐩_(j)'
     """
 
+    def validate(self) -> None:
+        """Raise ValueError for an invalid template."""
+    def validate_for(self, expression: Expression) -> None:
+        """Validate argument references, including nested at() scopes."""
     @staticmethod
     def text(
         text: str,
@@ -4185,10 +4189,17 @@ class Expression:
         hide_namespace: str | None = None,
         include_attributes: bool = False,
         custom_print_mode: dict[str, int | str | dict[str | int, Any]] | None = None,
+        *,
+        print: Callable[..., str | Print | None] | None = None,
+        strict: bool = False,
+        color: bool | None = None,
     ) -> str:
         """
         Convert the expression into a human-readable string, with tunable settings.
-        Use `formatted` instead if you need rich output for interactive notebooks.
+        Use `formatted` for interactive notebooks and `to_mathml` for complete export.
+        The local print callback may return Print, trusted source or None to delegate.
+        strict raises ValueError for a rejected layout. color overrides automatic
+        ANSI terminal detection in Symbolica mode.
 
         Examples
         --------
@@ -4302,6 +4313,7 @@ class Expression:
         page_size: int | None = None,
         font_size: float | None = None,
         print: Callable[..., str | Print | None] | None = None,
+        strict: bool = False,
     ) -> FormattedOutput:
         """
         Display native MathML with bounded pagination. Use mathml=False for the
@@ -4313,13 +4325,10 @@ class Expression:
         .mathml_viewer() on the result for a pager without notebook packages, for
         example to connect a custom frontend. Nested detail adapts to the available width. Paged output uses a short text
         summary; max_terms controls the legacy text view and small expressions.
-        The print callback applies only to this MathML display and viewer. It
-        receives the expression and the same keyword options as S(print=...).
-        Return a Print layout, trusted MathML string or None to delegate.
-        Custom printers receive PrintMode.MathML and return bounded MathML fragments,
-        or None for the standard renderer. Fragments are atomic for paging;
-        callback implementations must bound their own work. Text-layout options
-        apply to the text view. Explicit mode=PrintMode.MathML also selects MathML.
+        The callback is local to this output. Return a Print layout, trusted
+        source for the requested mode, or None to delegate. Structured layouts
+        keep visible children pageable. With strict=True, a rejected layout
+        raises ValueError when its representation or page is rendered.
 
         Parameters
         ----------
@@ -4381,7 +4390,12 @@ class Expression:
         Yields `5 + x^2`, without any coloring.
         """
 
-    def to_latex(self, max_line_length: int | None = None) -> str:
+    def to_latex(
+        self, max_line_length: int | None = None,
+        *,
+        print: Callable[..., str | Print | None] | None = None,
+        strict: bool = False,
+    ) -> str:
         """
         Convert the expression into a LaTeX string.
 
@@ -4398,7 +4412,12 @@ class Expression:
             The preferred maximum line length before wrapping top-level sums.
         """
 
-    def to_typst(self, show_namespaces: bool = False) -> str:
+    def to_typst(
+        self, show_namespaces: bool = False,
+        *,
+        print: Callable[..., str | Print | None] | None = None,
+        strict: bool = False,
+    ) -> str:
         """
         Convert the expression into a Typst string.
 
@@ -4413,6 +4432,22 @@ class Expression:
         ----------
         show_namespaces: bool
             Whether namespaces should be included in the formatted output.
+        """
+
+    def to_mathml(
+        self,
+        *,
+        max_nodes: int = 1_000_000,
+        max_bytes: int = 16_777_216,
+        max_depth: int = 64,
+        show_namespaces: bool = False,
+        print: Callable[..., str | Print | None] | None = None,
+        strict: bool = False,
+    ) -> str:
+        """Export a complete math element or raise ValueError on a limit.
+
+        Limits count rendered expression visits, UTF-8 bytes, and nesting
+        levels (up to 64). With strict=True a rejected layout raises ValueError.
         """
 
     def to_sympy(self) -> str:

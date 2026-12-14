@@ -164,6 +164,20 @@ impl PythonPrint {
 #[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
 #[pymethods]
 impl PythonPrint {
+    /// Raise ValueError if this layout is structurally invalid.
+    fn validate(&self) -> PyResult<()> {
+        self.fragment()
+            .validate()
+            .map_err(exceptions::PyValueError::new_err)
+    }
+
+    /// Check every argument reference against this expression, including nested at() scopes.
+    fn validate_for(&self, expression: &PythonExpression) -> PyResult<()> {
+        self.fragment()
+            .validate_for(expression.expr.as_view())
+            .map_err(exceptions::PyValueError::new_err)
+    }
+
     /// A literal identifier, escaped for the output format. Supply a single
     /// style or combine styles, e.g. Print.text("p", style=("bold", "italic")).
     /// Choose at most one of upright and italic, and one of calligraphic,

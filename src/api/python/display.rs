@@ -148,6 +148,7 @@ struct PageSource {
     cursors: CachedExpression,
     options: PrintOptions,
     renderer: Option<Box<ExpressionRenderer>>,
+    strict: bool,
 }
 
 fn scoped_page(
@@ -209,6 +210,10 @@ impl MathMLPageSource for PageSource {
             atom.render_mathml_page_cached(&self.options, &request, cursors, None)
                 .expect("no scoped printer to abort rendering")
         };
+        if self.strict {
+            page.check_prints()
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+        }
         let (kind, unit) = match atom {
             AtomView::Fun(_) if page.opaque => ("Function", "expressions"),
             AtomView::Add(_) => ("Sum", "terms"),
@@ -243,6 +248,7 @@ impl MathMLPageSource for PageSource {
     }
 }
 
+#[cfg_attr(not(any(feature = "python_export", test)), allow(dead_code))]
 impl MathMLViewer {
     /// Retain an immutable Python expression and its bounded cursor cache.
     ///
@@ -281,7 +287,7 @@ impl MathMLViewer {
                     Ok(render(py, a, o, s)?.map(PrintFragment::raw))
                 })
             }
-            None => Self::from_expression(expression, options, None),
+            None => Self::from_expression(expression, options, None, false),
         }
     }
 
@@ -305,6 +311,7 @@ impl MathMLViewer {
             Some(Box::new(move |py, a, o, s| {
                 Ok(printer(py, a, o, s)?.map(Into::into))
             })),
+            false,
         )
     }
 
@@ -312,6 +319,7 @@ impl MathMLViewer {
         expression: Py<PythonExpression>,
         options: PrintOptions,
         renderer: Option<Box<ExpressionRenderer>>,
+        strict: bool,
     ) -> Self {
         Self::new(PageSource {
             cursors: CachedExpression::new(expression, |owner| {
@@ -319,6 +327,7 @@ impl MathMLViewer {
             }),
             options,
             renderer,
+            strict,
         })
         .layout_count(MathMlLayout::COUNT)
         .supports_expansion(true)
@@ -334,15 +343,12 @@ pub(super) fn viewer(
     size: Option<usize>,
     font_size: Option<f64>,
     print: Option<Py<PyAny>>,
+    strict: bool,
 ) -> PyResult<Py<PyAny>> {
-    let viewer = match print {
-        Some(function) => {
-            MathMLViewer::expression_with_printer(expression, options, move |py, a, o, s| {
-                call_print_function(py, &function, a, o, s)
-            })
-        }
-        None => MathMLViewer::expression(expression, options, None),
-    };
+    let renderer = print.map(|function| -> Box<ExpressionRenderer> {
+        Box::new(move |py, a, o, s| call_print_function(py, &function, a, o, s))
+    });
+    let viewer = MathMLViewer::from_expression(expression, options, renderer, strict);
     match size {
         Some(size) => viewer.page_size(size),
         None => viewer.automatic_product_preview(),
@@ -541,6 +547,7 @@ pub(super) fn formatted(
     size: Option<usize>,
     font_size: Option<f64>,
     print: Option<Py<PyAny>>,
+    strict: bool,
 ) -> PyResult<PythonFormattedOutput> {
     let size = page_size(size)?;
     let font_size = self::font_size(font_size)?;
@@ -551,9 +558,9 @@ pub(super) fn formatted(
         if backend == FormattedOutputBackend::Latex {
             return Ok(None);
         }
-        let expression = &expression.get().expr;
+        let expression = expression.get();
         let request = MathMlPageOptions::new().limit(size.unwrap_or(mathml::DEFAULT_PAGE_SIZE));
-        let atom = expression.as_view();
+        let atom = expression.expr.as_view();
         let page = if let Some(function) = &print {
             scoped_page(atom, &options, &request, &MathMlCursorCache::new(atom), |a, o, s| {
                 call_print_function(py, function, a, o, s)
@@ -561,20 +568,23 @@ pub(super) fn formatted(
         } else {
             atom.render_mathml_page(&options, &request)
         };
+        if strict {
+            page.check_prints().map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+        }
         Ok(Some(match backend {
             FormattedOutputBackend::Html => preview(&page, font_size),
             FormattedOutputBackend::Text if page.is_partial() => format!(
                 "Symbolica expression preview (items 1–{} of {}; use .formatted(page_size=25) to navigate)",
                 page.end, page.total
             ),
-            FormattedOutputBackend::Text => expression.format_string(
+            FormattedOutputBackend::Text => expression.render_text(py,
                 &PrintOptions {
                     mode: PrintMode::Symbolica,
                     color_mode: ColorMode::Never,
                     ..options.clone()
                 },
-                PrintState::new(),
-            ),
+                print.as_ref(), strict,
+            )?,
             FormattedOutputBackend::Latex => unreachable!(),
         }))
     })
@@ -587,7 +597,7 @@ pub(super) fn formatted(
             notebook_options.clone(),
             size,
             font_size,
-            notebook_print.as_ref().map(|f| f.clone_ref(py)),
+            notebook_print.as_ref().map(|f| f.clone_ref(py)), strict,
         )
     }))
 }
@@ -598,7 +608,7 @@ pub(super) fn formatted_preview(
     expression: Py<PythonExpression>,
     options: PrintOptions,
 ) -> PyResult<PythonFormattedOutput> {
-    formatted(py, expression, options, None, None, None)
+    formatted(py, expression, options, None, None, None, false)
 }
 
 fn paging_module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {

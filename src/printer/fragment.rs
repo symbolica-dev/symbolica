@@ -18,8 +18,8 @@ const MAX_TEMPLATE_NODES: usize = 128;
 /// [`Self::at`] applies a layout inside a child. A template without
 /// arguments replaces the entire expression. Templates support up to 32
 /// levels and 128 nodes. Use [`Self::arguments`] for arbitrarily long lists.
-/// In MathML the fixed markup must fit the leaf budget. The children use the
-/// page's shared rendering budget.
+/// Interactive MathML limits fixed markup separately from pageable children.
+/// Complete MathML export uses the caller's export limits instead.
 ///
 /// ```
 /// use symbolica::prelude::*;
@@ -573,6 +573,20 @@ impl PrintFragment {
             .checked_multiscripts(Box::default(), slots.into_boxed_slice())
     }
 
+    /// Check the template structure independently of any expression.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.check().map(|_| ())
+    }
+
+    /// Check the template and all argument references, including nested
+    /// `at` scopes. Extra arguments may intentionally be hidden.
+    pub fn validate_for(&self, atom: AtomView<'_>) -> Result<(), &'static str> {
+        if !self.check_for(Some(atom))?.arity().fits(atom) {
+            return Err("missing display argument");
+        }
+        Ok(())
+    }
+
     // Bound the template independently of the size of its arguments. In
     // particular, repeated references could multiply work at each nested call.
     pub(crate) fn check(&self) -> Result<Slots, &'static str> {
@@ -714,9 +728,16 @@ impl PrintFragment {
         state: PrintState,
     ) -> Option<String> {
         let mut out = String::new();
-        self.write_to(atom, opts, state, Parent::native(state), &mut out)
-            .ok()?
-            .then_some(out)
+        self.write_to(
+            atom,
+            opts,
+            state,
+            Parent::native(state),
+            &mut out,
+            &mut FlatScope::default(),
+        )
+        .ok()?
+        .then_some(out)
     }
 
     /// The caller checks applicability before the first write. A writer
@@ -728,6 +749,7 @@ impl PrintFragment {
         state: PrintState,
         parent: Parent,
         out: &mut W,
+        scope: &mut FlatScope<'_>,
     ) -> Result<bool, fmt::Error> {
         if opts.mode.is_mathml() && !matches!(self, Self::Raw(_)) {
             let Some(html) = mathml::format_fragment(self, atom, opts, state) else {
@@ -736,24 +758,26 @@ impl PrintFragment {
             out.write_str(&html)?;
             return Ok(true);
         }
-        Flat::new(atom, opts, state, out).fragment(self, parent)?;
+        Flat::new(atom, opts, state, out, scope).fragment(self, parent)?;
         Ok(true)
     }
 }
 
-pub(super) struct Flat<'a, 'w, W> {
+pub(super) struct Flat<'a, 'w, 's, W> {
     atom: AtomView<'a>,
     opts: &'w PrintOptions,
     child: PrintState,
     out: &'w mut W,
+    scope: &'w mut FlatScope<'s>,
 }
 
-impl<'a, 'w, W: fmt::Write> Flat<'a, 'w, W> {
+impl<'a, 'w, 's, W: fmt::Write> Flat<'a, 'w, 's, W> {
     pub(super) fn new(
         atom: AtomView<'a>,
         opts: &'w PrintOptions,
         state: PrintState,
         out: &'w mut W,
+        scope: &'w mut FlatScope<'s>,
     ) -> Self {
         let child = PrintState {
             level: state.level.saturating_add(1),
@@ -767,6 +791,7 @@ impl<'a, 'w, W: fmt::Write> Flat<'a, 'w, W> {
             opts,
             child,
             out,
+            scope,
         }
     }
 
@@ -805,7 +830,7 @@ impl<'a, 'w, W: fmt::Write> Flat<'a, 'w, W> {
     }
 }
 
-impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
+impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
     const MATHML: bool = false;
 
     fn mode(&self) -> PrintMode {
@@ -839,7 +864,9 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
     }
 
     fn delimiter(&mut self, s: &str) -> fmt::Result {
-        if matches!(s, "(" | ")" | "[" | "]" | "|") {
+        if self.opts.mode.is_symbolica() && matches!(s, "(" | ")" | "[" | "]" | "{" | "}" | "|") {
+            AtomPrinter::format_bracket(s.chars().next().unwrap(), self.out, self.opts, self.child)
+        } else if matches!(s, "(" | ")" | "[" | "]" | "|") {
             self.out.write_str(s)
         } else {
             self.literal(s, false)
@@ -867,11 +894,58 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
                 "+" | "-" | "−" | "±" | "∓" | "×" | "⊗" | "⊕" => out.write_str(op)?,
                 _ => self.literal(op, false)?,
             }
+        } else if opts.mode.is_symbolica()
+            && opts.color_top_level_sum
+            && self.child.level == 1
+            && matches!(op, "+" | "-" | "−")
+        {
+            write!(out, "{}", AnsiWrap::yellow(op).color_mode(opts.color_mode))?;
         } else {
             out.write_str(op)?;
         }
 
         Ok(())
+    }
+
+    fn numeric_super(&mut self, script: &PrintFragment) -> Result<bool, fmt::Error> {
+        if !self.opts.mode.is_symbolica() || !self.opts.num_exp_as_superscript {
+            return Ok(false);
+        }
+        let mut state = self.child;
+        state.superscript = true;
+        match script {
+            PrintFragment::Argument(i) => {
+                let AtomView::Fun(f) = self.atom else {
+                    return Ok(false);
+                };
+                let AtomView::Num(n) = f.get(*i) else {
+                    return Ok(false);
+                };
+                if !n.get_coeff_view().is_integer() {
+                    return Ok(false);
+                }
+                n.fmt_output(self.out, self.opts, state, self.scope)?;
+            }
+            PrintFragment::At(i, layout) => {
+                let AtomView::Fun(f) = self.atom else {
+                    return Ok(false);
+                };
+                return Flat::new(f.get(*i), self.opts, self.child, self.out, self.scope)
+                    .numeric_super(layout);
+            }
+            PrintFragment::Text(s) => {
+                let digits = s.strip_prefix('-').unwrap_or(s);
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(false);
+                }
+                if digits.len() < s.len() {
+                    self.out.write_char('⁻')?;
+                }
+                AtomPrinter::format_digits(digits.to_owned(), self.opts, &state, self.out)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     #[inline(always)]
@@ -886,9 +960,10 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
             return self.literal(&name, false);
         }
         if matches!(parent, Parent::Free) {
-            arg.format(self.out, self.opts, self.child).map(|_| ())
+            arg.format_scoped(self.out, self.opts, self.child, self.scope)
+                .map(|_| ())
         } else {
-            arg.format_operand(self.out, self.opts, self.child, parent)
+            arg.format_operand(self.out, self.opts, self.child, parent, self.scope)
         }
     }
 
@@ -896,7 +971,8 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
         let AtomView::Fun(f) = self.atom else {
             unreachable!()
         };
-        Flat::new(f.get(index), self.opts, self.child, self.out).fragment(layout, parent)
+        Flat::new(f.get(index), self.opts, self.child, self.out, self.scope)
+            .fragment(layout, parent)
     }
 
     fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result {
@@ -907,7 +983,13 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
             if i != 0 {
                 self.operator(&op.symbol)?;
             }
-            arg.format_operand(self.out, self.opts, self.child, op.operand(i, len))?;
+            arg.format_operand(
+                self.out,
+                self.opts,
+                self.child,
+                op.operand(i, len),
+                self.scope,
+            )?;
         }
         Ok(())
     }
@@ -948,7 +1030,7 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, W> {
             // the callbacks themselves need the surrounding product flag.
             let mut state = self.child;
             state.in_product = product && arg.get_symbol().is_some();
-            arg.format_operand(self.out, self.opts, state, parent)?;
+            arg.format_operand(self.out, self.opts, state, parent, self.scope)?;
         }
         Ok(())
     }
@@ -1002,9 +1084,14 @@ impl Arity {
         }
     }
 
-    fn accepts(self, atom: AtomView<'_>, layout: &PrintFragment) -> bool {
-        self.fits(atom)
-            && (!matches!(self, Self::Scoped(_)) || layout.check_for(Some(atom)).is_ok())
+    fn check(self, atom: AtomView<'_>, layout: &PrintFragment) -> Result<(), &'static str> {
+        if !self.fits(atom) {
+            return Err("missing display argument");
+        }
+        if matches!(self, Self::Scoped(_)) {
+            layout.check_for(Some(atom))?;
+        }
+        Ok(())
     }
 }
 
@@ -1025,9 +1112,12 @@ impl RegisteredDisplay {
     }
 
     pub(crate) fn applicable(&self, atom: AtomView<'_>) -> Option<&PrintFragment> {
-        self.arity
-            .accepts(atom, &self.fragment)
-            .then_some(&self.fragment)
+        self.resolve(atom).ok()
+    }
+
+    pub(crate) fn resolve(&self, atom: AtomView<'_>) -> Result<&PrintFragment, &'static str> {
+        self.arity.check(atom, &self.fragment)?;
+        Ok(&self.fragment)
     }
 }
 
@@ -1061,7 +1151,7 @@ impl CustomPrint {
         let structured = Some(callback.clone() as Arc<StructuredPrint>);
         Self {
             flat: Box::new(move |a, o, s| {
-                callback(a, o, s)?.applicable(a)?.format_checked(a, o, *s)
+                callback(a, o, s)?.resolve(a).ok()?.format_checked(a, o, *s)
             }),
             structured,
         }
