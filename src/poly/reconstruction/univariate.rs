@@ -302,10 +302,7 @@ impl Context<'_> {
             if let (Some(race), Some(inv)) = (&mut reciprocal_race, reciprocal) {
                 race.finish(t, RaceValue::Reciprocal(y), inv);
             }
-            if thiele
-                .candidate()
-                .is_some_and(|(p, q)| p.len().max(q.len()) > max_degree + 1)
-            {
+            if thiele.degrees().is_some_and(|(p, q)| p.max(q) > max_degree) {
                 // A transformed oracle can exceed the bound because a
                 // hypothesized factor is wrong; only the function's own
                 // slices show that the bound is too small.

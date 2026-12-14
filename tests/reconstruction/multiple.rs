@@ -253,6 +253,47 @@ fn assert_isolated<T: ReconstructionOutput + PartialEq + std::fmt::Debug>(
 }
 
 #[test]
+fn thiele_batch_matches_shared_univariate_probes() {
+    let f = field();
+    let x = vars(&["x"]);
+    let functions = [("5", "1"), ("x^3+1", "1"), ("x^4+2*x+1", "3*x^3+x+7")]
+        .map(|(p, q)| fraction(&poly(&f, &x, p), &poly(&f, &x, q)));
+    let mut batch = ThieleInterpolator::with_width(&f, functions.len());
+    let mut reconstructor = settings()
+        .method(CuytLee)
+        .degree_race(false)
+        .seed(42)
+        .reconstructor::<Fraction>(&f, x);
+    let results = reconstructor
+        .reconstruct_multiple(shared(|field, point| {
+            let values = values_of(&functions, field, point);
+            batch.push_optional_row(point[0], &values).unwrap();
+            values
+        }))
+        .unwrap();
+    assert_eq!(results, functions.map(Ok));
+    assert!(batch.is_done());
+    for (i, result) in results.iter().enumerate() {
+        let result = result.as_ref().unwrap();
+        let (p, q) = batch.result(i).unwrap();
+        assert_eq!(
+            p,
+            result
+                .numerator
+                .to_univariate_from_univariate(0)
+                .coefficients()
+        );
+        assert_eq!(
+            q,
+            result
+                .denominator
+                .to_univariate_from_univariate(0)
+                .coefficients()
+        );
+    }
+}
+
+#[test]
 fn functions_with_common_factors_share_probes_over_a_prime_field() {
     let field = field();
     let xyz = vars(&["x", "y", "z"]);

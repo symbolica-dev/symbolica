@@ -5,6 +5,32 @@ use std::collections::{HashMap, hash_map::Entry};
 use super::evaluate;
 use crate::domains::Field;
 
+mod batch;
+pub use batch::ThieleBatch;
+
+/// Reason for an unlucky sample, returned by [`ThieleInterpolator::try_push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThieleError {
+    /// The node was already accepted. The stream is unchanged.
+    RepeatedNode,
+    /// The update was singular. The node can be retried after another update.
+    SingularUpdate,
+    /// The candidate failed a check against an earlier accepted sample.
+    FailedVerification,
+}
+
+impl std::fmt::Display for ThieleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RepeatedNode => "node already accepted",
+            Self::SingularUpdate => "singular Thiele update",
+            Self::FailedVerification => "candidate failed verification against earlier samples",
+        })
+    }
+}
+
+impl std::error::Error for ThieleError {}
+
 /// Outcome of [`ThieleInterpolator::push`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
@@ -27,6 +53,9 @@ pub enum ThieleStatus {
 /// the candidate must also fit every earlier accepted sample without a pole.
 /// Use independent random nodes in a sufficiently large exact field. Agreement
 /// at finitely many points does not prove that two functions are identical.
+///
+/// Use [`Self::with_width`] to sample multiple functions at the same nodes,
+/// or [`Self::evaluate_many`] to evaluate one candidate at several nodes.
 ///
 /// With n accepted samples, storage and a continued fraction update take O(n)
 /// space and O(n) field operations respectively. The final check takes O(n²)
@@ -73,6 +102,27 @@ impl<F: Field> ThieleInterpolator<F> {
         Self::with_verification_points(field, 3)
     }
 
+    /// Start an interpolator with space for `capacity` samples.
+    pub fn with_capacity(field: &F, capacity: usize) -> Self {
+        let mut t = Self::new(field);
+        t.reserve(capacity);
+        t
+    }
+
+    /// Reserve space for `additional` more samples and their convergents.
+    pub fn reserve(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        self.samples.reserve(additional);
+        // Each pair of updates raises the maximum degree by at most one.
+        let terms = (self.len() + additional) / 2 + 1;
+        for c in [&mut self.previous, &mut self.current] {
+            c.p.reserve(terms.saturating_sub(c.p.len()));
+            c.q.reserve(terms.saturating_sub(c.q.len()));
+        }
+    }
+
     /// Start an empty interpolator requiring `points` consecutive agreements.
     ///
     /// # Panics
@@ -112,6 +162,23 @@ impl<F: Field> ThieleInterpolator<F> {
         self.last.is_none()
     }
 
+    /// Number of consecutive agreements required for verification.
+    pub fn verification_points(&self) -> usize {
+        self.required
+    }
+
+    /// Whether a verified [result](Self::result) is available.
+    pub fn is_done(&self) -> bool {
+        self.checks == self.required
+    }
+
+    /// Degrees of the current numerator and denominator, or `None` before
+    /// the first sample. The zero numerator is assigned degree zero.
+    pub fn degrees(&self) -> Option<(usize, usize)> {
+        let (p, q) = self.candidate()?;
+        Some((p.len().saturating_sub(1), q.len().saturating_sub(1)))
+    }
+
     /// Minimum number of further samples needed to reach [`ThieleStatus::Done`].
     pub fn samples_needed(&self) -> usize {
         (self.required - self.checks).saturating_add(usize::from(self.is_empty()))
@@ -128,13 +195,13 @@ impl<F: Field> ThieleInterpolator<F> {
     /// Verified numerator and denominator in ascending degree. They are coprime
     /// and the denominator is monic. An empty numerator represents zero.
     pub fn result(&self) -> Option<(&[F::Element], &[F::Element])> {
-        (self.checks == self.required)
+        self.is_done()
             .then_some((self.current.p.as_slice(), self.current.q.as_slice()))
     }
 
     /// Take the verified numerator and denominator without copying them.
     pub fn into_result(self) -> Option<(Vec<F::Element>, Vec<F::Element>)> {
-        (self.checks == self.required).then_some((self.current.p, self.current.q))
+        self.is_done().then_some((self.current.p, self.current.q))
     }
 
     /// Evaluate the current candidate, returning `None` before the first sample
@@ -143,6 +210,16 @@ impl<F: Field> ThieleInterpolator<F> {
         let (p, q) = self.candidate()?;
         let inv = self.field.try_inv(&evaluate(&self.field, q, x))?;
         Some(self.field.mul(&evaluate(&self.field, p, x), &inv))
+    }
+
+    /// Check a sample without division or a change to verification progress.
+    /// Returns false before the first sample and at a pole.
+    pub fn check(&self, x: &F::Element, y: &F::Element) -> bool {
+        let Some((p, q)) = self.candidate() else {
+            return false;
+        };
+        let d = evaluate(&self.field, q, x);
+        !self.field.is_zero(&d) && self.field.mul(y, &d) == evaluate(&self.field, p, x)
     }
 
     /// Forget all samples, retaining allocated storage and the required check count.
@@ -176,9 +253,15 @@ impl<F: Field> ThieleInterpolator<F> {
     ///
     /// Further samples after `Done` can still invalidate the result.
     pub fn push(&mut self, x: F::Element, y: F::Element) -> ThieleStatus {
+        self.try_push(x, y).unwrap_or(ThieleStatus::Unlucky)
+    }
+
+    /// Like [`Self::push`], returning the reason for `Unlucky` as an error.
+    /// Successful pushes return `NeedMore` or `Done`.
+    pub fn try_push(&mut self, x: F::Element, y: F::Element) -> Result<ThieleStatus, ThieleError> {
         let interleave = self.can_interleave();
         let Entry::Vacant(slot) = self.samples.entry(x) else {
-            return ThieleStatus::Unlucky;
+            return Err(ThieleError::RepeatedNode);
         };
         let x = slot.key();
         let f = &self.field;
@@ -197,12 +280,12 @@ impl<F: Field> ThieleInterpolator<F> {
             f.sub_mul_assign(&mut a, &y, &q);
             if f.is_zero(&a) && !f.is_zero(&q) {
                 slot.insert(Some(y));
-                if self.checks == self.required {
-                    return ThieleStatus::Done;
+                if self.is_done() {
+                    return Ok(ThieleStatus::Done);
                 }
                 self.checks += 1;
                 if self.checks < self.required {
-                    return ThieleStatus::NeedMore;
+                    return Ok(ThieleStatus::NeedMore);
                 }
                 return self.verify();
             }
@@ -223,13 +306,11 @@ impl<F: Field> ThieleInterpolator<F> {
             f.sub_assign(&mut b, &r);
             f.mul_assign(&mut b, &f.sub(x, last));
             if f.is_zero(&a) || f.is_zero(&b) {
-                return ThieleStatus::Unlucky;
+                return Err(ThieleError::SingularUpdate);
             }
             if !self.finite {
                 // Avoid accumulating large common factors over the rationals.
-                let Some(inv) = f.try_inv(&a) else {
-                    return ThieleStatus::Unlucky;
-                };
+                let inv = f.try_inv(&a).ok_or(ThieleError::SingularUpdate)?;
                 f.mul_assign(&mut b, &inv);
                 a = f.one();
             }
@@ -245,7 +326,7 @@ impl<F: Field> ThieleInterpolator<F> {
         // can invalidate the sample in exact arithmetic. Retain y for all
         // infinite fields, which include floating-point implementations.
         slot.insert((!self.finite).then_some(y));
-        ThieleStatus::NeedMore
+        Ok(ThieleStatus::NeedMore)
     }
 
     fn matches_samples(&self) -> bool {
@@ -270,10 +351,10 @@ impl<F: Field> ThieleInterpolator<F> {
         samples.all(|(x, y)| valid(x, y, &evaluate(f, q, x)))
     }
 
-    fn verify(&mut self) -> ThieleStatus {
+    fn verify(&mut self) -> Result<ThieleStatus, ThieleError> {
         if !self.matches_samples() {
             self.checks = 0;
-            return ThieleStatus::Unlucky;
+            return Err(ThieleError::FailedVerification);
         }
         let f = &self.field;
         let Convergent { p, q } = &mut self.current;
@@ -284,7 +365,7 @@ impl<F: Field> ThieleInterpolator<F> {
         for c in p.iter_mut().chain(q) {
             f.mul_assign(c, &inv);
         }
-        ThieleStatus::Done
+        Ok(ThieleStatus::Done)
     }
 }
 
