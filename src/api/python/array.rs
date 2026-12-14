@@ -1,7 +1,7 @@
 //! Optional runtime NumPy integration for evaluation inputs and outputs.
 
 use numpy::{
-    AllowTypeChange, Element, IntoPyArray, PyArrayLike,
+    AllowTypeChange, Element, IntoPyArray, PyArrayLike, PyUntypedArrayMethods,
     ndarray::{Array, ArrayD, ArrayView, Axis, Dimension, IxDyn},
 };
 use pyo3::{
@@ -27,7 +27,16 @@ where
         // rust-numpy initializes its C API on first use and panics if NumPy is
         // missing. Import it through Python before touching any NumPy types.
         match PyModule::import(ob.py(), "numpy") {
-            Ok(_) => return ob.extract().map(Self::Numpy),
+            Ok(_) => {
+                let array: PyArrayLike<'py, T, D, AllowTypeChange> = ob.extract()?;
+                // NumPy arrays may be unaligned (for example `np.frombuffer` at an odd
+                // offset), but Rust slices of their elements must be aligned, and the
+                // WebAssembly JIT passes them on as addresses: copy such arrays.
+                if array.is_aligned() {
+                    return Ok(Self::Numpy(array));
+                }
+                return array.call_method0("copy")?.extract().map(Self::Numpy);
+            }
             Err(error)
                 if error.is_instance_of::<PyModuleNotFoundError>(ob.py())
                     && error.value(ob.py()).getattr("name")?.extract::<String>()? == "numpy" => {}

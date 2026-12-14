@@ -60,10 +60,24 @@ integer-malachite = ["numerica/integer-malachite"]
 float-mpfr = ["numerica/float-mpfr"]
 # Use Astro for floating-point arithmetic.
 float-astro = ["numerica/float-astro"]
-# Select features that compile on WebAssembly. Disable default features.
+# Select features that compile on WebAssembly. Disable default features. Add `wasm_jit` for
+# JIT compilation of evaluators.
 wasm = ["integer-malachite", "float-astro", "binary_size", "dep:getrandom"]
-# Compile native code generation support.
+# Compile native code generation support: C++ export, loading of compiled libraries and the
+# SymJIT JIT compiler. Not available on WebAssembly targets.
 native_code_generation = ["dep:libloading", "dep:symjit"]
+# Translate evaluators to WebAssembly modules with symjit-wasm. On WebAssembly targets this is
+# the JIT backend (`jit_compile`): on wasm32-unknown-emscripten (Pyodide) the modules run
+# through Symbolica's emscripten host, on wasm32-unknown-unknown through the wasm-bindgen host
+# of `wasm_jit_bindgen`. Without a host (WASI, Typst plugins), `jit_compile` returns an error
+# and the build has no extra imports. Emscripten programs linked with -sDYNAMIC_EXECUTION=0
+# or running where JavaScript may not `eval` (a CSP without unsafe-eval) must set the
+# environment variable SYMBOLICA_DISABLE_WASM_JIT_HOST (Symbolica's Python module checks the
+# latter itself). On other targets it only provides the translation (for tests and tooling).
+wasm_jit = ["dep:symjit-wasm"]
+# Run WebAssembly JIT modules through a wasm-bindgen host (wasm32-unknown-unknown). The
+# application must be processed by the wasm-bindgen CLI, which adds the JavaScript glue.
+wasm_jit_bindgen = ["wasm_jit", "dep:wasm-bindgen"]
 # Sort functions based on an argument-by-argument comparison
 full_fn_cmp = []
 # Export the C API symbols for C/C++ consumers.
@@ -133,7 +147,6 @@ dyn-clone = "1.0"
 ed25519-compact = { version = "2.3", default-features = false, features = ["std"] }
 getrandom = { version = "0.3", optional = true }
 inventory = "0.3"
-libloading = { version = "0.9", optional = true }
 once_cell = "1.19"
 rand = "0.9"
 pyo3-stub-gen = { version = "0.17", default-features = false, features = [
@@ -156,7 +169,7 @@ xmlparser = { version = "0.13.6", optional = true }
 wolfram-library-link = { version = "0.2.9", optional = true }
 bincode-trait-derive = { version = "0.1.0", optional = true }
 pyo3-log = { version = "0.13", optional = true }
-symjit = { version = "2.27.3", optional = true }
+symjit-wasm = { version = "=0.4.0", optional = true }
 divan = { version = "0.1.21", optional = true }
 flint3-sys = { version = "3.6.1", optional = true, features = ["gmp-mpfr-sys"] }
 
@@ -193,6 +206,14 @@ required-features = ["symbolica_benchmarks"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 directories = "6.0"
+
+# Native code generation does not build for WebAssembly (see the compile_error! in lib.rs).
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+libloading = { version = "0.9", optional = true }
+symjit = { version = "2.30.0", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
 
 [dev-dependencies]
 serde_json = "1.0"

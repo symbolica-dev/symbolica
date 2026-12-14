@@ -43,3 +43,18 @@ jobs:
         run: rustup update stable
       - name: Test the AVX2 backend of the finite field lanes
         run: cargo test -p numerica --lib finite_field::lanes
+
+  # The WebAssembly builds (with and without the WebAssembly JIT and its hosts) and the
+  # WebAssembly examples, which the coverage job above does not compile.
+  wasm:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Rust
+        run: |
+          rustup update stable
+          rustup target add wasm32-unknown-unknown wasm32-unknown-emscripten
+      - name: Check the WebAssembly builds
+        run: tools/check_wasm.sh

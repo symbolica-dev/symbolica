@@ -37,7 +37,8 @@ read the [documentation](https://symbolica.io/docs/), or see
 - Pattern matching and rewrites for domain-specific algebra
 - Mixed exact and numerical computation with error propagation
 - Streaming tools for expressions too large to keep in memory
-- Run symbolic computations directly in the browser with WebAssembly
+- Run symbolic computations directly in the browser with WebAssembly, with JIT-compiled
+  evaluators in Pyodide and wasm-bindgen applications
 
 # Installation
 

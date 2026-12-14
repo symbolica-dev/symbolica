@@ -1834,7 +1834,7 @@ mod test {
         evaluator.evaluate(&[3., 1., 0., 4., 0., 1.], &mut out);
         assert_eq!(out, [21., 10., 4., 21., 10., 3.]);
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         for direct in [false, true] {
             // JIT call names and registered body names must use the same tags,
             // including after merging vectorizations with different shapes.

@@ -1,6 +1,7 @@
 //! Minimal browser-facing WASM example.
 //!
-//! From this example's directory, run: `wasm-pack build --target web`.
+//! From this example's directory, run: `wasm-pack build --target web`. With the feature
+//! `jit`, evaluators are JIT-compiled to WebAssembly (see `src/jit.rs` and `tests/jit.mjs`).
 
 use std::collections::HashMap;
 
@@ -11,6 +12,9 @@ use symbolica::{
 };
 use tinyjson::JsonValue;
 use wasm_bindgen::prelude::*;
+
+#[cfg(feature = "jit")]
+mod jit;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[unsafe(no_mangle)]

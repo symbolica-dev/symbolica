@@ -11,19 +11,107 @@ use crate::state::StateMap;
 #[cfg(feature = "native_code_generation")]
 use pyo3::sync::MutexExt;
 
-// A saved evaluator starts with the magic, a version byte, and a native code generation flag.
+// A saved evaluator starts with the magic, a version byte, and a JIT layout flag.
 // Version 1 is followed by the state. Version 2 is followed by a flag that says whether the
 // state follows, so evaluators without symbolic data do not store it.
+//
+// The JIT layout flag says what follows the state:
+// - [NO_JIT_LAYOUT]: the evaluator. Builds without JIT compilation write it.
+// - [JIT_LAYOUT]: [SavedJITLayout], the evaluator with its JIT configuration and the JIT
+//   payloads of native builds. Builds with JIT compilation write it. WebAssembly builds do not
+//   store their JIT payloads: they are rebuilt quickly, and a payload is only trusted by the
+//   kind of build that wrote it.
+//
+// Every build loads both layouts, so that evaluators saved by native and WebAssembly (Pyodide)
+// builds load in each other. Only native builds load stored JIT payloads. Other builds skip
+// them and JIT-compile the evaluator again when it is first evaluated.
 const SAVED_EVALUATOR_MAGIC: &[u8] = b"\xffSYMEVAL";
 const SAVED_EVALUATOR_VERSION: u8 = 2;
+/// The JIT layout flag of a saved evaluator without JIT data.
+const NO_JIT_LAYOUT: u8 = 0;
+/// The JIT layout flag of a saved evaluator with JIT data, see [SavedJITLayout].
+const JIT_LAYOUT: u8 = 1;
+/// The JIT layout that this build writes.
+#[cfg_attr(symbolica_jit_wasm, allow(dead_code))] // See `encode_saved_evaluator_without_jit_payloads`.
+const SAVED_JIT_LAYOUT: u8 = if cfg!(symbolica_jit) {
+    JIT_LAYOUT
+} else {
+    NO_JIT_LAYOUT
+};
+
+/// The JIT settings of a saved evaluator, which builds without JIT compilation skip.
+#[cfg(symbolica_jit)]
+type SavedJITSettings = JITCompilationSettings;
+#[cfg(not(symbolica_jit))]
+type SavedJITSettings = SkippedJITSettings;
+
+/// A stored JIT payload, which only native builds load.
+#[cfg(symbolica_jit_native)]
+type SavedJITPayload<T> = JITCompiledEvaluator<T>;
+#[cfg(not(symbolica_jit_native))]
+type SavedJITPayload<T> = SkippedJITPayload<T>;
+
+/// The payload of a saved evaluator with the JIT layout flag [JIT_LAYOUT]: whether JIT
+/// compilation is enabled, the JIT settings, the evaluator, and the JIT-compiled evaluators
+/// for real and complex numbers, if they were compiled and stored.
+type SavedJITLayout = (
+    bool,
+    SavedJITSettings,
+    ExpressionEvaluator<Complex<Rational>>,
+    Option<SavedJITPayload<f64>>,
+    Option<SavedJITPayload<Complex<f64>>>,
+);
+
+/// The bincode layout of `JITCompilationSettings`, for builds without JIT compilation. It
+/// is decoded and dropped.
+#[cfg(any(not(symbolica_jit), test))]
+#[derive(bincode::Decode)]
+#[allow(dead_code)] // The fields are only decoded.
+struct SkippedJITSettings {
+    direct_translation: bool,
+    optimization_level: u8,
+    options: HashMap<String, String>,
+}
+
+/// A stored JIT payload that is decoded and dropped. It has the bincode layout of a
+/// `JITCompiledEvaluator`: the external functions, the SymJIT application and the JIT
+/// settings. The application is a native SymJIT application that can only be loaded by a
+/// native build: in other builds, the evaluator is JIT-compiled again.
+#[cfg(any(not(symbolica_jit_native), test))]
+struct SkippedJITPayload<T>(std::marker::PhantomData<T>);
+
+#[cfg(any(not(symbolica_jit_native), test))]
+impl<Context, T: crate::evaluate::EvaluationDomain> bincode::Decode<Context>
+    for SkippedJITPayload<T>
+{
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        decoder: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        let _: Vec<crate::evaluate::ExternalFunctionContainer<T>> =
+            bincode::Decode::decode(decoder)?;
+        let _: Vec<u8> = bincode::Decode::decode(decoder)?;
+        let _: SavedJITSettings = bincode::Decode::decode(decoder)?;
+        Ok(Self(std::marker::PhantomData))
+    }
+}
+
+/// A decoded saved evaluator.
+#[allow(clippy::large_enum_variant)] // Only returned by `decode_saved_evaluator`.
+enum SavedEvaluator {
+    /// A save with the JIT layout flag [NO_JIT_LAYOUT].
+    Evaluator(ExpressionEvaluator<Complex<Rational>>),
+    /// A save with the JIT layout flag [JIT_LAYOUT].
+    WithJIT(SavedJITLayout),
+}
 
 fn encode_saved_evaluator<T: bincode::Encode>(
     evaluator: T,
+    jit_layout: u8,
     include_state: bool,
 ) -> PyResult<Vec<u8>> {
     let mut bytes = SAVED_EVALUATOR_MAGIC.to_vec();
     bytes.push(SAVED_EVALUATOR_VERSION);
-    bytes.push(u8::from(cfg!(feature = "native_code_generation")));
+    bytes.push(jit_layout);
     bytes.push(u8::from(include_state));
     if include_state {
         State::export(&mut bytes)
@@ -34,10 +122,19 @@ fn encode_saved_evaluator<T: bincode::Encode>(
     Ok(bytes)
 }
 
-fn decode_saved_evaluator<T: bincode::Decode<StateMap>>(bytes: &[u8]) -> PyResult<T> {
-    let Some([version, native_code_generation, bytes @ ..]) =
-        bytes.strip_prefix(SAVED_EVALUATOR_MAGIC)
-    else {
+fn decode_saved_evaluator(bytes: &[u8]) -> PyResult<SavedEvaluator> {
+    let (jit_layout, state_map, bytes) = split_saved_evaluator(bytes)?;
+    if jit_layout == JIT_LAYOUT {
+        decode_saved_payload(bytes, state_map).map(SavedEvaluator::WithJIT)
+    } else {
+        decode_saved_payload(bytes, state_map).map(SavedEvaluator::Evaluator)
+    }
+}
+
+/// Return the JIT layout flag ([NO_JIT_LAYOUT] or [JIT_LAYOUT]), the imported state, and the
+/// payload of a saved evaluator.
+fn split_saved_evaluator(bytes: &[u8]) -> PyResult<(u8, StateMap, &[u8])> {
+    let Some([version, jit_layout, bytes @ ..]) = bytes.strip_prefix(SAVED_EVALUATOR_MAGIC) else {
         return Err(exceptions::PyIOError::new_err(
             "Evaluator serialization format changed; recreate and save the evaluator again.",
         ));
@@ -58,10 +155,10 @@ fn decode_saved_evaluator<T: bincode::Decode<StateMap>>(bytes: &[u8]) -> PyResul
             )));
         }
     };
-    if *native_code_generation != u8::from(cfg!(feature = "native_code_generation")) {
-        return Err(exceptions::PyIOError::new_err(
-            "The saved evaluator requires a build with matching native code generation support.",
-        ));
+    if !matches!(*jit_layout, NO_JIT_LAYOUT | JIT_LAYOUT) {
+        return Err(exceptions::PyIOError::new_err(format!(
+            "Unsupported JIT layout {jit_layout} in the saved evaluator; it may have been saved by a newer version of Symbolica.",
+        )));
     }
     let state_map = if include_state {
         State::import(&mut bytes, None)
@@ -69,6 +166,14 @@ fn decode_saved_evaluator<T: bincode::Decode<StateMap>>(bytes: &[u8]) -> PyResul
     } else {
         StateMap::default()
     };
+    Ok((*jit_layout, state_map, bytes))
+}
+
+/// Decode the payload of a saved evaluator, which must use all bytes.
+fn decode_saved_payload<T: bincode::Decode<StateMap>>(
+    bytes: &[u8],
+    state_map: StateMap,
+) -> PyResult<T> {
     let (evaluator, consumed) =
         bincode::decode_from_slice_with_context(bytes, bincode::config::standard(), state_map)
             .map_err(|error| exceptions::PyIOError::new_err(error.to_string()))?;
@@ -275,7 +380,7 @@ mod tests {
         PythonExpressionEvaluator::new(evaluator.clone(), false)
     }
 
-    /// Return the version, native code generation flag, and state flag of a saved evaluator.
+    /// Return the version, JIT layout flag, and state flag of a saved evaluator.
     fn saved_evaluator_header(bytes: &[u8]) -> &[u8] {
         let header = bytes.strip_prefix(SAVED_EVALUATOR_MAGIC).unwrap();
         &header[..3]
@@ -304,11 +409,7 @@ mod tests {
             let bytes = original.save(py)?;
             assert_eq!(
                 saved_evaluator_header(bytes.as_bytes()),
-                [
-                    SAVED_EVALUATOR_VERSION,
-                    u8::from(cfg!(feature = "native_code_generation")),
-                    1
-                ]
+                [SAVED_EVALUATOR_VERSION, SAVED_JIT_LAYOUT, 1]
             );
             let mut loaded = PythonExpressionEvaluator::load(
                 &py.get_type::<PythonExpressionEvaluator>(),
@@ -365,11 +466,7 @@ mod tests {
             let bytes = original.save(py)?;
             assert_eq!(
                 saved_evaluator_header(bytes.as_bytes()),
-                [
-                    SAVED_EVALUATOR_VERSION,
-                    u8::from(cfg!(feature = "native_code_generation")),
-                    0
-                ]
+                [SAVED_EVALUATOR_VERSION, SAVED_JIT_LAYOUT, 0]
             );
             let mut loaded = PythonExpressionEvaluator::load(
                 &py.get_type::<PythonExpressionEvaluator>(),
@@ -403,17 +500,459 @@ mod tests {
 
         // Version 1 always stored the state without a flag.
         let mut bytes = SAVED_EVALUATOR_MAGIC.to_vec();
-        bytes.extend([1, u8::from(cfg!(feature = "native_code_generation"))]);
+        bytes.extend([1, NO_JIT_LAYOUT]);
         State::export(&mut bytes).unwrap();
         bytes.extend(&payload);
 
         Python::initialize();
         Python::attach(|_py| {
-            let decoded: ExpressionEvaluator<Complex<Rational>> =
-                decode_saved_evaluator(&bytes).unwrap();
+            let Ok(SavedEvaluator::Evaluator(decoded)) = decode_saved_evaluator(&bytes) else {
+                panic!("Expected an evaluator without JIT data");
+            };
             assert_eq!(
                 bincode::encode_to_vec(&decoded, bincode::config::standard()).unwrap(),
                 payload
+            );
+        });
+    }
+
+    /// Save `evaluator` with the given JIT layout.
+    fn saved_evaluator_bytes<T: bincode::Encode>(payload: T, jit_layout: u8) -> Vec<u8> {
+        Python::initialize();
+        Python::attach(|_py| encode_saved_evaluator(payload, jit_layout, false).unwrap())
+    }
+
+    fn load_saved_evaluator(bytes: &[u8]) -> PyResult<PythonExpressionEvaluator> {
+        Python::initialize();
+        Python::attach(|py| {
+            PythonExpressionEvaluator::load(
+                &py.get_type::<PythonExpressionEvaluator>(),
+                PyBytes::new(py, bytes),
+            )
+        })
+    }
+
+    fn evaluate_real(evaluator: &PythonExpressionEvaluator, x: f64) -> f64 {
+        Python::attach(|py| {
+            let input = ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![x]).unwrap();
+            let output = evaluator
+                .evaluate(EvaluationInput::Sequence(input), py)
+                .unwrap();
+            output.extract::<Vec<Vec<f64>>>().unwrap()[0][0]
+        })
+    }
+
+    #[cfg(symbolica_jit_native)]
+    fn evaluate_complex(evaluator: &PythonExpressionEvaluator, x: Complex64) -> Complex64 {
+        Python::attach(|py| {
+            let input = ArrayD::from_shape_vec(IxDyn(&[1, 1]), vec![x]).unwrap();
+            let output = evaluator
+                .evaluate_complex(py, EvaluationInput::Sequence(input))
+                .unwrap();
+            output.extract::<Vec<Vec<Complex64>>>().unwrap()[0][0]
+        })
+    }
+
+    /// JIT settings that differ from the default.
+    #[cfg(symbolica_jit)]
+    fn test_jit_settings(
+        direct_translation: bool,
+        optimization_level: u8,
+    ) -> JITCompilationSettings {
+        JITCompilationSettings::new()
+            .direct_translation(direct_translation)
+            .optimization_level(optimization_level)
+            .with_option("cse", "true")
+    }
+
+    #[test]
+    fn saved_evaluator_without_jit_data_enables_jit() {
+        let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+        let bytes = saved_evaluator_bytes(&evaluator, NO_JIT_LAYOUT);
+        let loaded = load_saved_evaluator(&bytes).unwrap();
+        // Builds without JIT compilation always interpret.
+        assert_eq!(loaded.jit_compile, cfg!(symbolica_jit));
+        assert_eq!(evaluate_real(&loaded, 3.), 10.);
+    }
+
+    #[cfg(symbolica_jit)]
+    #[test]
+    fn saved_evaluator_with_jit_settings_but_no_payload_loads() {
+        // The layout that WebAssembly builds write: JIT settings, but no JIT payloads.
+        let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+        let settings = test_jit_settings(false, 2);
+        for jit_compile in [false, true] {
+            Python::initialize();
+            let bytes = Python::attach(|_py| {
+                encode_saved_evaluator_without_jit_payloads(
+                    jit_compile,
+                    &settings,
+                    evaluator.clone(),
+                    false,
+                )
+                .unwrap()
+            });
+            assert_eq!(
+                bytes,
+                saved_evaluator_bytes(
+                    (jit_compile, &settings, &evaluator, None::<()>, None::<()>),
+                    JIT_LAYOUT,
+                )
+            );
+            let loaded = load_saved_evaluator(&bytes).unwrap();
+            assert_eq!(loaded.jit_compile, jit_compile);
+            assert_eq!(
+                bincode::encode_to_vec(&loaded.jit_settings, bincode::config::standard()).unwrap(),
+                bincode::encode_to_vec(&settings, bincode::config::standard()).unwrap(),
+            );
+            Python::attach(|py| {
+                assert!(loaded.jit_real.get(py).is_none());
+                assert!(loaded.jit_complex.get(py).is_none());
+            });
+            // The JIT-compiled evaluator is built again on first use.
+            assert_eq!(evaluate_real(&loaded, 3.), 10.);
+            Python::attach(|py| {
+                assert_eq!(
+                    loaded.jit_real.get(py).is_some_and(Option::is_some),
+                    jit_compile
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn jit_fallback_warns_once_until_reset() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        Python::initialize();
+        Python::attach(|py| {
+            let warnings = py.import("warnings").unwrap();
+            let reported = AtomicBool::new(false);
+            let options = pyo3::types::PyDict::new(py);
+            options.set_item("record", true).unwrap();
+            let caught = warnings
+                .call_method("catch_warnings", (), Some(&options))
+                .unwrap();
+            let log = caught.call_method0("__enter__").unwrap();
+            warnings.call_method1("simplefilter", ("always",)).unwrap();
+            warn_jit_fallback(py, &reported, "no host").unwrap();
+            warn_jit_fallback(py, &reported, "no host").unwrap();
+            assert!(reported.load(Ordering::Relaxed));
+            assert_eq!(log.len().unwrap(), 1);
+            let warning = log.get_item(0).unwrap();
+            assert!(
+                warning
+                    .getattr("category")
+                    .unwrap()
+                    .is(py.get_type::<exceptions::PyRuntimeWarning>())
+            );
+            assert!(
+                warning
+                    .getattr("message")
+                    .unwrap()
+                    .str()
+                    .unwrap()
+                    .to_string()
+                    .ends_with("so it is interpreted instead: no host")
+            );
+
+            // Reset, as by `jit_compile(...)`: the next failure warns again.
+            reported.store(false, Ordering::Relaxed);
+            warn_jit_fallback(py, &reported, "again").unwrap();
+            assert_eq!(log.len().unwrap(), 2);
+
+            // A warning that is an error is raised every time.
+            reported.store(false, Ordering::Relaxed);
+            warnings.call_method1("simplefilter", ("error",)).unwrap();
+            for _ in 0..2 {
+                let error = warn_jit_fallback(py, &reported, "error").unwrap_err();
+                assert!(error.is_instance_of::<exceptions::PyRuntimeWarning>(py));
+                assert!(!reported.load(Ordering::Relaxed));
+            }
+            caught
+                .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                .unwrap();
+        });
+    }
+
+    /// JIT settings with the bincode layout of `JITCompilationSettings`, in every build.
+    fn jit_settings_layout() -> (bool, u8, HashMap<String, String>) {
+        let mut options = HashMap::default();
+        options.insert("cse".to_string(), "true".to_string());
+        (false, 2, options)
+    }
+
+    #[test]
+    fn saved_evaluator_with_jit_layout_loads_in_every_build() {
+        let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+        let bytes = saved_evaluator_bytes(
+            &(
+                true,
+                jit_settings_layout(),
+                &evaluator,
+                None::<()>,
+                None::<()>,
+            ),
+            JIT_LAYOUT,
+        );
+        let loaded = load_saved_evaluator(&bytes).unwrap();
+        assert_eq!(loaded.jit_compile, cfg!(symbolica_jit));
+        assert_eq!(evaluate_real(&loaded, 3.), 10.);
+    }
+
+    /// Builds without the native JIT skip stored JIT payloads, which they cannot trust.
+    #[cfg(not(symbolica_jit_native))]
+    #[test]
+    fn stored_jit_payloads_are_skipped_without_native_jit() {
+        let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+        // The layout of a `JITCompiledEvaluator`, with an application that is not valid.
+        let payload = (
+            Vec::<crate::evaluate::ExternalFunctionContainer<f64>>::new(),
+            vec![0xffu8; 16],
+            jit_settings_layout(),
+        );
+        let bytes = saved_evaluator_bytes(
+            &(
+                true,
+                jit_settings_layout(),
+                &evaluator,
+                Some(&payload),
+                Some(&payload),
+            ),
+            JIT_LAYOUT,
+        );
+        let loaded = load_saved_evaluator(&bytes).unwrap();
+        assert_eq!(evaluate_real(&loaded, 3.), 10.);
+    }
+
+    #[test]
+    fn interpreter_evaluates_inputs_without_standard_layout() {
+        let evaluator = parse!("x + 2*y")
+            .evaluator(&[parse!("x"), parse!("y")])
+            .build()
+            .unwrap();
+        let evaluator = PythonExpressionEvaluator::new(evaluator, false);
+        // The rows (1, 2) and (3, 4), in column-major order.
+        let input = ArrayD::from_shape_vec(IxDyn(&[2, 2]), vec![1., 3., 2., 4.])
+            .unwrap()
+            .reversed_axes();
+        assert!(!input.is_standard_layout());
+        Python::initialize();
+        Python::attach(|py| {
+            let output = evaluator
+                .evaluate(EvaluationInput::Sequence(input.clone()), py)
+                .unwrap();
+            assert_eq!(output.extract::<Vec<Vec<f64>>>().unwrap(), [[5.], [11.]]);
+            let input = input.mapv(|x| Complex64::new(x, 1.));
+            let output = evaluator
+                .evaluate_complex(py, EvaluationInput::Sequence(input))
+                .unwrap();
+            assert_eq!(
+                output.extract::<Vec<Vec<Complex64>>>().unwrap(),
+                [[Complex64::new(5., 3.)], [Complex64::new(11., 3.)]]
+            );
+        });
+    }
+
+    /// A single row whose values are not contiguous, through the JIT (if any) and the
+    /// interpreter.
+    #[test]
+    fn single_rows_without_standard_layout_are_evaluated() {
+        use numpy::ndarray::Slice;
+
+        let exact = parse!("x + 2*y")
+            .evaluator(&[parse!("x"), parse!("y")])
+            .build()
+            .unwrap();
+        // The row (1, 2), with a stride of 2.
+        let mut input = ArrayD::from_shape_vec(IxDyn(&[1, 3]), vec![1., 0., 2.]).unwrap();
+        input.slice_axis_inplace(Axis(1), Slice::new(0, None, 2));
+        assert_eq!(input.shape(), [1, 2]);
+        assert!(!input.is_standard_layout());
+        Python::initialize();
+        for jit_compile in [true, false] {
+            let evaluator = PythonExpressionEvaluator::new(exact.clone(), jit_compile);
+            Python::attach(|py| {
+                let output = evaluator
+                    .evaluate(EvaluationInput::Sequence(input.clone()), py)
+                    .unwrap();
+                assert_eq!(output.extract::<Vec<Vec<f64>>>().unwrap(), [[5.]]);
+                let input = input.mapv(|x| Complex64::new(x, 1.));
+                let output = evaluator
+                    .evaluate_complex(py, EvaluationInput::Sequence(input))
+                    .unwrap();
+                assert_eq!(
+                    output.extract::<Vec<Vec<Complex64>>>().unwrap(),
+                    [[Complex64::new(5., 3.)]]
+                );
+            });
+        }
+    }
+
+    /// Unaligned NumPy arrays (here at an odd offset of a buffer) are copied when they are
+    /// extracted: rows are passed on as slices, and the WebAssembly JIT passes their address
+    /// on to JavaScript.
+    #[test]
+    fn unaligned_numpy_inputs_are_evaluated() {
+        Python::initialize();
+        Python::attach(|py| {
+            if py.import("numpy").is_err() {
+                eprintln!("numpy is not installed: skipped");
+                return;
+            }
+            let locals = pyo3::types::PyDict::new(py);
+            py.run(
+                c"import numpy as np
+real = np.frombuffer(bytearray(8 * 4 + 1), dtype=np.float64, count=4, offset=1)
+real[:] = [1., 2., 3., 4.]
+real = real.reshape(4, 1)
+complex_ = np.frombuffer(bytearray(16 * 2 + 1), dtype=np.complex128, count=2, offset=1)
+complex_[:] = [1. + 1j, 2. - 1j]
+complex_ = complex_.reshape(2, 1)
+assert not real.flags.aligned and not complex_.flags.aligned",
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let real = locals.get_item("real").unwrap().unwrap();
+            let complex = locals.get_item("complex_").unwrap().unwrap();
+            let exact = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+            for jit_compile in [true, false] {
+                let evaluator = PythonExpressionEvaluator::new(exact.clone(), jit_compile);
+                let input: EvaluationInput<'_, f64, IxDyn> = real.extract().unwrap();
+                assert!(input.as_array().as_ptr().is_aligned());
+                let output = evaluator.evaluate(input, py).unwrap();
+                assert_eq!(
+                    output.extract::<Vec<Vec<f64>>>().unwrap(),
+                    [[2.], [5.], [10.], [17.]]
+                );
+                let input: EvaluationInput<'_, Complex64, IxDyn> = complex.extract().unwrap();
+                assert!(input.as_array().as_ptr().is_aligned());
+                let output = evaluator.evaluate_complex(py, input).unwrap();
+                assert_eq!(
+                    output.extract::<Vec<Vec<Complex64>>>().unwrap(),
+                    [[Complex64::new(1., 2.)], [Complex64::new(4., -4.)]]
+                );
+            }
+        });
+    }
+
+    /// The check of emscripten builds whether JavaScript may evaluate code from strings, with
+    /// a stand-in for Pyodide's `js` module.
+    #[test]
+    fn javascript_eval_refusal_is_detected() {
+        Python::initialize();
+        Python::attach(|py| {
+            let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            let previous = modules.get_item("js").ok();
+            let check = |eval: &str| {
+                let js = PyModule::from_code(
+                    py,
+                    &std::ffi::CString::new(eval).unwrap(),
+                    c"js.py",
+                    c"js",
+                )
+                .unwrap();
+                modules.set_item("js", js).unwrap();
+                javascript_eval_refusal(py)
+            };
+            let refusal = check(
+                "def eval(code):\n    raise RuntimeError('EvalError: Code generation from strings disallowed')",
+            )
+            .unwrap();
+            assert!(refusal.contains("Code generation from strings disallowed"));
+            assert!(check("def eval(code):\n    return 0").is_none());
+            assert!(check("").is_none());
+            match previous {
+                Some(js) => modules.set_item("js", js).unwrap(),
+                None => modules.del_item("js").unwrap(),
+            }
+        });
+    }
+
+    #[test]
+    fn saved_evaluator_with_unknown_jit_layout_is_rejected() {
+        let evaluator = parse!("x^2 + 1").evaluator(&[parse!("x")]).build().unwrap();
+        let bytes = saved_evaluator_bytes(&evaluator, 2);
+        let error = load_saved_evaluator(&bytes).err().unwrap();
+        assert!(error.to_string().contains("Unsupported JIT layout 2"));
+    }
+
+    #[cfg(symbolica_jit)]
+    #[test]
+    fn skipped_jit_settings_have_the_layout_of_jit_settings() {
+        let settings = test_jit_settings(true, 1);
+        let bytes = bincode::encode_to_vec(&settings, bincode::config::standard()).unwrap();
+        let (skipped, consumed): (SkippedJITSettings, usize) =
+            bincode::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert!(skipped.direct_translation);
+        assert_eq!(skipped.optimization_level, 1);
+        assert_eq!(skipped.options.get("cse").map(String::as_str), Some("true"));
+    }
+
+    /// Native JIT payloads are reused by native builds, and skipped by the decoding of
+    /// WebAssembly builds and builds without JIT compilation.
+    #[cfg(symbolica_jit_native)]
+    #[test]
+    fn native_jit_payloads_are_reused_natively_and_skipped_elsewhere() {
+        // A retained function body is stored as an external function of the JIT payloads.
+        let definition = PythonFunctionDefinition::new(
+            PolyVariable::try_from(parse!("symbolica::python::saved_jit_body(2)")).unwrap(),
+            vec![symbol!("y").into()],
+            parse!("y^2 + 1").into(),
+            "never",
+        )
+        .unwrap();
+        let mut function_map = FunctionMap::new();
+        definition.register(&mut function_map).unwrap();
+        let evaluator = parse!("symbolica::python::saved_jit_body(2, x) + x")
+            .evaluator(&[parse!("x")])
+            .function_map(function_map)
+            .build()
+            .unwrap();
+        let expected = bincode::encode_to_vec(&evaluator, bincode::config::standard()).unwrap();
+
+        let mut original = PythonExpressionEvaluator::new(evaluator, true);
+        original.jit_settings = test_jit_settings(false, 3);
+        Python::initialize();
+        assert_eq!(evaluate_real(&original, 3.), 13.);
+        assert_eq!(
+            evaluate_complex(&original, Complex64::new(0., 1.)),
+            Complex64::new(0., 1.)
+        );
+        let bytes = Python::attach(|py| original.save(py).unwrap().as_bytes().to_vec());
+        assert_eq!(
+            saved_evaluator_header(&bytes),
+            [SAVED_EVALUATOR_VERSION, JIT_LAYOUT, 1]
+        );
+
+        let loaded = load_saved_evaluator(&bytes).unwrap();
+        Python::attach(|py| {
+            assert!(loaded.jit_real.get(py).is_some_and(Option::is_some));
+            assert!(loaded.jit_complex.get(py).is_some_and(Option::is_some));
+        });
+        assert_eq!(evaluate_real(&loaded, 3.), 13.);
+
+        // The decoding of other builds, see `SavedJITLayout`.
+        Python::attach(|_py| {
+            let (jit_layout, state_map, payload) = split_saved_evaluator(&bytes).unwrap();
+            assert_eq!(jit_layout, JIT_LAYOUT);
+            type SkippedJITLayout = (
+                bool,
+                SkippedJITSettings,
+                ExpressionEvaluator<Complex<Rational>>,
+                Option<SkippedJITPayload<f64>>,
+                Option<SkippedJITPayload<Complex<f64>>>,
+            );
+            let (jit_compile, settings, eval, jit_real, jit_complex): SkippedJITLayout =
+                decode_saved_payload(payload, state_map).unwrap();
+            assert!(jit_compile);
+            assert_eq!(settings.optimization_level, 3);
+            assert!(jit_real.is_some() && jit_complex.is_some());
+            assert_eq!(
+                bincode::encode_to_vec(&eval, bincode::config::standard()).unwrap(),
+                expected
             );
         });
     }
@@ -981,6 +1520,13 @@ fn clone_once_lock<T: Clone>(py: Python<'_>, cell: &PyOnceLock<T>) -> PyOnceLock
 /// `jit_compile`, raise a `RuntimeError` saying that the evaluator is already borrowed
 /// when another thread is evaluating it at that moment.
 ///
+/// In WebAssembly builds, such as Pyodide, the JIT compiles the evaluator to a WebAssembly
+/// module. Registered `eval` functions are supported, as are retained function bodies with
+/// one output. If the evaluator cannot be compiled, a
+/// `RuntimeWarning` is issued once and the evaluator is interpreted. An evaluation that the
+/// JavaScript host refuses, such as evaluating the evaluator again from one of its own
+/// `eval` functions, is interpreted as well.
+///
 /// Do not modify a NumPy input array while it is being evaluated.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(from_py_object, name = "Evaluator", module = "symbolica.core")]
@@ -991,17 +1537,22 @@ pub struct PythonExpressionEvaluator {
     // Evaluators derived from `eval_complex` on first use. They are not modified after
     // they are built, so that threads (and copies) can share them.
     eval_real: PyOnceLock<Arc<PooledEvaluator<f64>>>,
-    #[cfg(feature = "native_code_generation")]
-    jit_real: PyOnceLock<Arc<JITCompiledEvaluator<f64>>>,
-    #[cfg(feature = "native_code_generation")]
-    jit_complex: PyOnceLock<Arc<JITCompiledEvaluator<Complex<f64>>>>,
+    // `None` if the JIT compilation failed and the interpreter is used instead, which only
+    // happens in WebAssembly builds, see [Self::jit_or_fallback].
+    #[cfg(symbolica_jit)]
+    jit_real: PyOnceLock<Option<Arc<JITCompiledEvaluator<f64>>>>,
+    #[cfg(symbolica_jit)]
+    jit_complex: PyOnceLock<Option<Arc<JITCompiledEvaluator<Complex<f64>>>>>,
     eval_double_float: PyOnceLock<Arc<PooledEvaluator<DoubleFloat>>>,
     eval_double_float_complex: PyOnceLock<Arc<PooledEvaluator<Complex<DoubleFloat>>>>,
     eval_arb_prec: PrecisionCache<Float>,
     eval_arb_prec_complex: PrecisionCache<Complex<Float>>,
     pub jit_compile: bool,
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     pub jit_settings: JITCompilationSettings,
+    /// Whether a failed JIT compilation was reported with a warning.
+    #[cfg(symbolica_jit_wasm)]
+    jit_failure_reported: std::sync::atomic::AtomicBool,
 }
 
 impl Clone for PythonExpressionEvaluator {
@@ -1013,17 +1564,22 @@ impl Clone for PythonExpressionEvaluator {
             eval_complex: self.eval_complex.clone(),
             complex_scratches: ScratchPool::new(),
             eval_real: clone_once_lock(py, &self.eval_real),
-            #[cfg(feature = "native_code_generation")]
+            #[cfg(symbolica_jit)]
             jit_real: clone_once_lock(py, &self.jit_real),
-            #[cfg(feature = "native_code_generation")]
+            #[cfg(symbolica_jit)]
             jit_complex: clone_once_lock(py, &self.jit_complex),
             eval_double_float: clone_once_lock(py, &self.eval_double_float),
             eval_double_float_complex: clone_once_lock(py, &self.eval_double_float_complex),
             eval_arb_prec: self.eval_arb_prec.clone(),
             eval_arb_prec_complex: self.eval_arb_prec_complex.clone(),
             jit_compile: self.jit_compile,
-            #[cfg(feature = "native_code_generation")]
+            #[cfg(symbolica_jit)]
             jit_settings: self.jit_settings.clone(),
+            #[cfg(symbolica_jit_wasm)]
+            jit_failure_reported: self
+                .jit_failure_reported
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .into(),
         })
     }
 }
@@ -1037,27 +1593,29 @@ impl PythonExpressionEvaluator {
             eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
             complex_scratches: ScratchPool::new(),
             eval_real: PyOnceLock::new(),
-            #[cfg(feature = "native_code_generation")]
+            #[cfg(symbolica_jit)]
             jit_real: PyOnceLock::new(),
-            #[cfg(feature = "native_code_generation")]
+            #[cfg(symbolica_jit)]
             jit_complex: PyOnceLock::new(),
             eval_double_float: PyOnceLock::new(),
             eval_double_float_complex: PyOnceLock::new(),
             eval_arb_prec: PrecisionCache::new(),
             eval_arb_prec_complex: PrecisionCache::new(),
-            jit_compile: jit_compile && cfg!(feature = "native_code_generation"),
-            #[cfg(feature = "native_code_generation")]
+            jit_compile: jit_compile && cfg!(symbolica_jit),
+            #[cfg(symbolica_jit)]
             jit_settings: JITCompilationSettings::default(),
+            #[cfg(symbolica_jit_wasm)]
+            jit_failure_reported: false.into(),
         }
     }
 
     /// Replace the evaluator and drop everything that was derived from the old one.
     fn replace_evaluator(&mut self, eval: ExpressionEvaluator<Complex<Rational>>) {
         let jit_compile = self.jit_compile;
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         let jit_settings = std::mem::take(&mut self.jit_settings);
         *self = Self::new(eval, jit_compile);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             self.jit_settings = jit_settings;
         }
@@ -1142,41 +1700,76 @@ impl PythonExpressionEvaluator {
     }
 
     /// Return the real JIT evaluator, compiling it on first use, or `None` if JIT
-    /// compilation is disabled.
+    /// compilation is disabled or failed in a WebAssembly build.
     ///
     /// The compilation runs with the GIL held, as mapping the coefficients clones the
     /// external functions, which may hold Python callbacks. Threads that need the
     /// evaluator in the meantime wait without the GIL.
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     fn jit_real(&self, py: Python<'_>) -> PyResult<Option<&JITCompiledEvaluator<f64>>> {
         if !self.jit_compile {
             return Ok(None);
         }
         let eval = self.jit_real.get_or_try_init(py, || {
-            self.eval_complex
+            #[cfg(symbolica_jit_wasm_emscripten)]
+            check_javascript_eval(py);
+            let compiled = self
+                .eval_complex
                 .clone()
                 .map_coeff(&|x| x.re)
-                .jit_compile(self.jit_settings.clone())
-                .map(Arc::new)
-                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))
+                .jit_compile(self.jit_settings.clone());
+            self.jit_or_fallback(py, compiled)
         })?;
-        Ok(Some(eval))
+        Ok(eval.as_deref())
     }
 
     /// Return the complex JIT evaluator, compiling it on first use, or `None` if JIT
-    /// compilation is disabled. See [Self::jit_real].
-    #[cfg(feature = "native_code_generation")]
+    /// compilation is disabled or failed in a WebAssembly build. See [Self::jit_real].
+    #[cfg(symbolica_jit)]
     fn jit_complex(&self, py: Python<'_>) -> PyResult<Option<&JITCompiledEvaluator<Complex<f64>>>> {
         if !self.jit_compile {
             return Ok(None);
         }
         let eval = self.jit_complex.get_or_try_init(py, || {
-            self.eval_complex
-                .jit_compile(self.jit_settings.clone())
-                .map(Arc::new)
-                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))
+            #[cfg(symbolica_jit_wasm_emscripten)]
+            check_javascript_eval(py);
+            let compiled = self.eval_complex.jit_compile(self.jit_settings.clone());
+            self.jit_or_fallback(py, compiled)
         })?;
-        Ok(Some(eval))
+        Ok(eval.as_deref())
+    }
+
+    /// Handle the result of a JIT compilation. In native builds, a failed compilation is an
+    /// error.
+    #[cfg(symbolica_jit_native)]
+    fn jit_or_fallback<T>(
+        &self,
+        _py: Python<'_>,
+        compiled: Result<JITCompiledEvaluator<T>, String>,
+    ) -> PyResult<Option<Arc<JITCompiledEvaluator<T>>>> {
+        compiled
+            .map(|eval| Some(Arc::new(eval)))
+            .map_err(exceptions::PyValueError::new_err)
+    }
+
+    /// Handle the result of a JIT compilation. In WebAssembly builds, the JIT cannot compile
+    /// every evaluator (for example retained function bodies with several outputs) and may
+    /// be unavailable in the JavaScript host. A failed compilation is reported with a
+    /// `RuntimeWarning`, once per evaluator, and `None` is returned so that the interpreter is
+    /// used instead.
+    #[cfg(symbolica_jit_wasm)]
+    fn jit_or_fallback<T>(
+        &self,
+        py: Python<'_>,
+        compiled: Result<JITCompiledEvaluator<T>, String>,
+    ) -> PyResult<Option<Arc<JITCompiledEvaluator<T>>>> {
+        match compiled {
+            Ok(eval) => Ok(Some(Arc::new(eval))),
+            Err(error) => {
+                warn_jit_fallback(py, &self.jit_failure_reported, &error)?;
+                Ok(None)
+            }
+        }
     }
 
     /// The number of scratches that the evaluator keeps for reuse.
@@ -1197,6 +1790,88 @@ impl PythonExpressionEvaluator {
             + self.eval_arb_prec.pooled_scratch_count()
             + self.eval_arb_prec_complex.pooled_scratch_count()
     }
+}
+
+/// Report with a `RuntimeWarning` that the JIT compilation of an evaluator failed with
+/// `error`, so that it is interpreted instead, unless `reported` says that this was already
+/// reported. If the warning is an error (for example with `-W error`), return it and keep
+/// `reported` unset, so that every evaluation raises it.
+///
+/// Only WebAssembly builds fall back to the interpreter; the function is also compiled in
+/// native tests.
+#[cfg(any(symbolica_jit_wasm, test))]
+fn warn_jit_fallback(
+    py: Python<'_>,
+    reported: &std::sync::atomic::AtomicBool,
+    error: &str,
+) -> PyResult<()> {
+    use std::sync::atomic::Ordering;
+
+    if reported.swap(true, Ordering::Relaxed) {
+        return Ok(());
+    }
+    let message =
+        format!("JIT compilation of the evaluator failed, so it is interpreted instead: {error}")
+            .replace('\0', " ");
+    let message = std::ffi::CString::new(message).unwrap_or_default();
+    let category = py.get_type::<exceptions::PyRuntimeWarning>();
+    PyErr::warn(py, &category, &message, 1).inspect_err(|_| {
+        reported.store(false, Ordering::Relaxed);
+    })
+}
+
+/// Before the first JIT compilation in an emscripten build, disable the WebAssembly JIT host
+/// if JavaScript may not evaluate code from strings: installing the host would then abort the
+/// program (see `evaluate/jit/wasm/host/emscripten.rs`), and JIT compilation returns an error
+/// instead, so that the evaluator is interpreted.
+#[cfg(symbolica_jit_wasm_emscripten)]
+fn check_javascript_eval(py: Python<'_>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    if CHECKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if let Some(reason) = javascript_eval_refusal(py) {
+        crate::evaluate::disable_wasm_jit_host(&reason);
+    }
+}
+
+/// Return why JavaScript may not evaluate code from strings, if Pyodide's `js` module (the
+/// JavaScript global scope) shows it: `js.eval` then raises, for example under a Content
+/// Security Policy without `unsafe-eval`. Return `None` if `eval` works, or if there is no
+/// `js` module.
+///
+/// Only emscripten builds check this; the function is also compiled in native tests.
+#[cfg(any(symbolica_jit_wasm_emscripten, test))]
+fn javascript_eval_refusal(py: Python<'_>) -> Option<String> {
+    let eval = py.import("js").and_then(|js| js.getattr("eval")).ok()?;
+    let error = eval.call1(("0",)).err()?;
+    Some(format!(
+        "JavaScript may not evaluate code from strings, which the host needs to install its \
+         glue (for example a Content Security Policy without 'unsafe-eval'): {error}"
+    ))
+}
+
+/// Encode a saved evaluator in the layout that WebAssembly builds write: the JIT layout
+/// [JIT_LAYOUT] with whether JIT compilation is enabled and the JIT settings, but without JIT
+/// payloads, which other builds could not load (see [SavedJITLayout]). Old native builds load
+/// these saves as well.
+///
+/// Only WebAssembly builds save evaluators this way; the function is also compiled in native
+/// tests.
+#[cfg(any(symbolica_jit_wasm, all(test, symbolica_jit)))]
+fn encode_saved_evaluator_without_jit_payloads(
+    jit_compile: bool,
+    settings: &JITCompilationSettings,
+    evaluator: ExpressionEvaluator<Complex<Rational>>,
+    include_state: bool,
+) -> PyResult<Vec<u8>> {
+    encode_saved_evaluator(
+        &(jit_compile, settings, evaluator, None::<()>, None::<()>),
+        JIT_LAYOUT,
+        include_state,
+    )
 }
 
 /// Run `f` without the GIL if there is more than one input row. For a single
@@ -1221,9 +1896,40 @@ fn detach_for_batch<T: Send>(
 /// Whether a batch evaluation with `eval` should keep the GIL, see [detach_for_batch].
 /// SymJIT evaluates a batch on worker threads if it is configured to use threads. The
 /// callbacks on those threads then need the GIL, so the batch must not hold it.
-#[cfg(feature = "native_code_generation")]
+#[cfg(symbolica_jit)]
 fn jit_batch_keeps_gil<T>(eval: &JITCompiledEvaluator<T>) -> bool {
     eval.calls_external_implementations() && !eval.batch_uses_threads()
+}
+
+/// Evaluate `rows` rows of inputs with a JIT-compiled evaluator. Return whether the
+/// evaluation succeeded: native evaluations always do.
+#[cfg(symbolica_jit_native)]
+fn jit_evaluate_rows<T: JITCompiledNumber>(
+    eval: &JITCompiledEvaluator<T>,
+    args: &[T],
+    out: &mut [T],
+    rows: usize,
+) -> bool {
+    if rows == 1 {
+        eval.evaluate(args, out);
+    } else {
+        eval.batch_evaluate(args, out, rows);
+    }
+    true
+}
+
+/// Evaluate `rows` rows of inputs with a JIT-compiled evaluator. Return whether the
+/// evaluation succeeded. In WebAssembly builds, the JavaScript host refuses for example to
+/// evaluate an evaluator again from one of its own callbacks; the caller then uses the
+/// interpreter for this evaluation.
+#[cfg(symbolica_jit_wasm)]
+fn jit_evaluate_rows<T: JITCompiledNumber>(
+    eval: &JITCompiledEvaluator<T>,
+    args: &[T],
+    out: &mut [T],
+    rows: usize,
+) -> bool {
+    eval.try_batch_evaluate(args, out, rows).is_ok()
 }
 
 /// Compile exported code and load the library without the GIL, as compilers can
@@ -1346,6 +2052,11 @@ impl PythonExpressionEvaluator {
     }
 
     /// Set whether to use JIT compilation, optionally updating the JIT settings.
+    ///
+    /// The evaluator is compiled when it is first evaluated. In WebAssembly builds, such as
+    /// Pyodide, the JIT compiles to WebAssembly modules: if it cannot compile the evaluator,
+    /// for example because it uses a retained function body with several outputs, a
+    /// `RuntimeWarning` is issued and the evaluator is interpreted instead.
     #[pyo3(signature = (jit_compile, direct_translation = None, optimization_level = None, options = None))]
     fn jit_compile(
         &mut self,
@@ -1354,7 +2065,7 @@ impl PythonExpressionEvaluator {
         optimization_level: Option<u8>,
         options: Option<HashMap<String, String>>,
     ) -> PyResult<()> {
-        #[cfg(not(feature = "native_code_generation"))]
+        #[cfg(not(symbolica_jit))]
         {
             let _ = (direct_translation, optimization_level, options);
             self.jit_compile = false;
@@ -1366,11 +2077,15 @@ impl PythonExpressionEvaluator {
             return Ok(());
         }
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             self.jit_compile = jit_compile;
             self.jit_real = PyOnceLock::new();
             self.jit_complex = PyOnceLock::new();
+            #[cfg(symbolica_jit_wasm)]
+            {
+                self.jit_failure_reported = false.into();
+            }
 
             let mut jit_settings = self.jit_settings.clone();
 
@@ -1395,43 +2110,42 @@ impl PythonExpressionEvaluator {
 
     /// Load the evaluator into memory, preparing it for evaluation.
     ///
+    /// Evaluators saved by native and WebAssembly (Pyodide) builds can be loaded in both. A
+    /// JIT-compiled evaluator stored by a native build is only reused by native builds;
+    /// other builds JIT-compile the evaluator again when it is first evaluated.
+    ///
     /// Parameters
     /// ----------
     /// evaluator: bytes
     ///     The serialized evaluator state.
     #[classmethod]
     fn load(_cls: &Bound<'_, PyType>, evaluator: Bound<'_, PyBytes>) -> PyResult<Self> {
-        #[cfg(not(feature = "native_code_generation"))]
-        {
-            let bytes: &[u8] = evaluator.extract()?;
-            let eval: ExpressionEvaluator<Complex<Rational>> = decode_saved_evaluator(bytes)?;
-
-            return Ok(PythonExpressionEvaluator::new(eval, false));
-        }
-
-        #[cfg(feature = "native_code_generation")]
-        {
-            type SavedEvaluator = (
-                bool,
-                JITCompilationSettings,
-                ExpressionEvaluator<Complex<Rational>>,
-                Option<JITCompiledEvaluator<f64>>,
-                Option<JITCompiledEvaluator<Complex<f64>>>,
-            );
-            let bytes: &[u8] = evaluator.extract()?;
-            let (jit_compile, jit_settings, eval, jit_real, jit_complex): SavedEvaluator =
-                decode_saved_evaluator(bytes)?;
-
-            let py = _cls.py();
-            let mut loaded = PythonExpressionEvaluator::new(eval, jit_compile);
-            loaded.jit_settings = jit_settings;
-            if let Some(jit_real) = jit_real {
-                let _ = loaded.jit_real.set(py, Arc::new(jit_real));
+        let bytes: &[u8] = evaluator.extract()?;
+        match decode_saved_evaluator(bytes)? {
+            // Saved without JIT data: enable JIT compilation, as `Expression.evaluator` does.
+            SavedEvaluator::Evaluator(eval) => Ok(PythonExpressionEvaluator::new(eval, true)),
+            #[cfg(not(symbolica_jit))]
+            SavedEvaluator::WithJIT((_, _, eval, _, _)) => {
+                Ok(PythonExpressionEvaluator::new(eval, false))
             }
-            if let Some(jit_complex) = jit_complex {
-                let _ = loaded.jit_complex.set(py, Arc::new(jit_complex));
+            #[cfg(symbolica_jit)]
+            SavedEvaluator::WithJIT((jit_compile, jit_settings, eval, jit_real, jit_complex)) => {
+                let mut loaded = PythonExpressionEvaluator::new(eval, jit_compile);
+                loaded.jit_settings = jit_settings;
+                #[cfg(symbolica_jit_native)]
+                {
+                    let py = _cls.py();
+                    if let Some(jit_real) = jit_real {
+                        let _ = loaded.jit_real.set(py, Some(Arc::new(jit_real)));
+                    }
+                    if let Some(jit_complex) = jit_complex {
+                        let _ = loaded.jit_complex.set(py, Some(Arc::new(jit_complex)));
+                    }
+                }
+                #[cfg(not(symbolica_jit_native))]
+                let _ = (jit_real, jit_complex);
+                Ok(loaded)
             }
-            Ok(loaded)
         }
     }
 
@@ -1439,29 +2153,39 @@ impl PythonExpressionEvaluator {
     /// The external functions are not exported, so they need to be provided separately when importing.
     /// If the evaluator refers to functions or tags that are not built-in, Symbolica's symbolic
     /// state is included and restored automatically by `load`.
+    ///
+    /// Native builds also store the JIT-compiled code; WebAssembly (Pyodide) builds store
+    /// only the JIT settings.
     fn save<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyBytes>> {
         let evaluator = self.eval_complex.set_coeff(&self.rational_constants);
         let include_state = evaluator.uses_symbolic_state();
-        #[cfg(not(feature = "native_code_generation"))]
-        let bytes = encode_saved_evaluator(evaluator, include_state)?;
-        #[cfg(feature = "native_code_generation")]
-        let bytes = encode_saved_evaluator(
-            &(
-                self.jit_compile,
-                &self.jit_settings,
-                evaluator,
-                self.jit_real.get(py),
-                self.jit_complex.get(py),
-            ),
-            include_state
-                || self
-                    .jit_real
-                    .get(py)
-                    .is_some_and(|jit| jit.uses_symbolic_state())
-                || self
-                    .jit_complex
-                    .get(py)
-                    .is_some_and(|jit| jit.uses_symbolic_state()),
+        #[cfg(not(symbolica_jit))]
+        let bytes = encode_saved_evaluator(evaluator, SAVED_JIT_LAYOUT, include_state)?;
+        #[cfg(symbolica_jit_native)]
+        let bytes = {
+            let jit_real = self.jit_real.get(py).and_then(Option::as_ref);
+            let jit_complex = self.jit_complex.get(py).and_then(Option::as_ref);
+            encode_saved_evaluator(
+                &(
+                    self.jit_compile,
+                    &self.jit_settings,
+                    evaluator,
+                    jit_real,
+                    jit_complex,
+                ),
+                SAVED_JIT_LAYOUT,
+                include_state
+                    || jit_real.is_some_and(|jit| jit.uses_symbolic_state())
+                    || jit_complex.is_some_and(|jit| jit.uses_symbolic_state()),
+            )?
+        };
+        // The JIT payloads are not stored, see `SAVED_EVALUATOR_MAGIC`.
+        #[cfg(symbolica_jit_wasm)]
+        let bytes = encode_saved_evaluator_without_jit_payloads(
+            self.jit_compile,
+            &self.jit_settings,
+            evaluator,
+            include_state,
         )?;
         Ok(PyBytes::new(py, &bytes))
     }
@@ -1472,9 +2196,19 @@ impl PythonExpressionEvaluator {
     /// The evaluator must be configured for JIT compilation and materialized by
     /// calling `evaluate_complex` once. Evaluators with external functions are
     /// rejected because those definitions are not self-contained.
-    #[cfg(feature = "native_code_generation")]
+    ///
+    /// Only native builds can export a SymJIT application: in WebAssembly (Pyodide)
+    /// builds, this raises a `RuntimeError`, as their JIT compiles to WebAssembly modules,
+    /// which the `symjit` module cannot import.
+    #[cfg(symbolica_jit)]
     #[pyo3(signature = (complex = false))]
     fn export_symjit<'py>(&self, py: Python<'py>, complex: bool) -> PyResult<Bound<'py, PyBytes>> {
+        if cfg!(symbolica_jit_wasm) {
+            return Err(exceptions::PyRuntimeError::new_err(
+                "Cannot export a SymJIT application in a WebAssembly build: its JIT compiles to WebAssembly modules, which the symjit module cannot import.",
+            ));
+        }
+
         if !self.jit_compile {
             return Err(exceptions::PyRuntimeError::new_err(
                 "Cannot export a SymJIT application because this evaluator is not configured for JIT compilation.",
@@ -1482,7 +2216,7 @@ impl PythonExpressionEvaluator {
         }
 
         if complex {
-            let evaluator = self.jit_complex.get(py).ok_or_else(|| {
+            let evaluator = self.jit_complex.get(py).and_then(Option::as_ref).ok_or_else(|| {
                 exceptions::PyRuntimeError::new_err(
                     "Cannot export a SymJIT application because the JIT payload has not been compiled. Call evaluate_complex() once before exporting it.",
                 )
@@ -1494,7 +2228,7 @@ impl PythonExpressionEvaluator {
             }
             Ok(PyBytes::new(py, evaluator.as_bytes()))
         } else {
-            let evaluator = self.jit_real.get(py).ok_or_else(|| {
+            let evaluator = self.jit_real.get(py).and_then(Option::as_ref).ok_or_else(|| {
                 exceptions::PyRuntimeError::new_err(
                     "Cannot export a SymJIT application because the JIT payload has not been compiled. Call evaluate_double() once before exporting it.",
                 )
@@ -1646,18 +2380,21 @@ impl PythonExpressionEvaluator {
         let input_len = self.eval_complex.get_input_len();
         let output_len = self.eval_complex.get_output_len();
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         if let Some(eval) = self.jit_real(py)? {
             let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
             let n_inputs = arr.shape()[0];
-            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
-                CowArray::from(arr.as_standard_layout().into_owned())
-            } else {
+            // The rows are evaluated as slices, also a single row, which requires the
+            // standard layout.
+            let arr = if arr.is_standard_layout() {
                 arr
+            } else {
+                CowArray::from(arr.as_standard_layout().into_owned())
             };
             let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
+            let mut evaluated = true;
             if n_inputs > 1 {
                 let args = arr.as_slice().ok_or_else(|| {
                     exceptions::PyValueError::new_err("Failed to convert input to slice")
@@ -1666,26 +2403,38 @@ impl PythonExpressionEvaluator {
                     exceptions::PyValueError::new_err("Failed to convert output to slice")
                 })?;
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
-                    eval.batch_evaluate(args, out_slice, n_inputs)
+                evaluated = detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    jit_evaluate_rows(eval, args, out_slice, n_inputs)
                 });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
-                    eval.evaluate(
+                    evaluated &= jit_evaluate_rows(
+                        eval,
                         i.as_slice().ok_or_else(|| {
                             exceptions::PyValueError::new_err("Failed to convert input to slice")
                         })?,
                         o.as_slice_mut().ok_or_else(|| {
                             exceptions::PyValueError::new_err("Failed to convert output to slice")
                         })?,
+                        1,
                     );
                 }
             }
-            return inputs.output(out, py);
+            // Otherwise, the interpreter evaluates the inputs below.
+            if evaluated {
+                return inputs.output(out, py);
+            }
         }
 
         let eval = self.real_evaluator(py);
         let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
+        // Rows are evaluated as slices, which requires the standard layout. This interpreter
+        // is also the fallback of a failed JIT compilation in WebAssembly builds.
+        let arr = if arr.is_standard_layout() {
+            arr
+        } else {
+            CowArray::from(arr.as_standard_layout().into_owned())
+        };
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
@@ -1807,18 +2556,21 @@ impl PythonExpressionEvaluator {
         let input_len = self.eval_complex.get_input_len();
         let output_len = self.eval_complex.get_output_len();
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         if let Some(eval) = self.jit_complex(py)? {
             let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
 
             let n_inputs = arr.shape()[0];
-            let arr = if n_inputs > 1 && !arr.is_standard_layout() {
-                CowArray::from(arr.as_standard_layout().into_owned())
-            } else {
+            // The rows are evaluated as slices, also a single row, which requires the
+            // standard layout.
+            let arr = if arr.is_standard_layout() {
                 arr
+            } else {
+                CowArray::from(arr.as_standard_layout().into_owned())
             };
             let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
 
+            let mut evaluated = true;
             if n_inputs > 1 {
                 let sc = unsafe {
                     std::mem::transmute::<&[Complex64], &[Complex<f64>]>(
@@ -1836,8 +2588,8 @@ impl PythonExpressionEvaluator {
                 };
 
                 // Python eval callbacks attach again, also from SymJIT worker threads.
-                detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
-                    eval.batch_evaluate(sc, os, n_inputs)
+                evaluated = detach_unless_callbacks(py, jit_batch_keeps_gil(eval), || {
+                    jit_evaluate_rows(eval, sc, os, n_inputs)
                 });
             } else {
                 for (i, mut o) in arr.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
@@ -1860,15 +2612,25 @@ impl PythonExpressionEvaluator {
                         )
                     };
 
-                    eval.evaluate(sc, os);
+                    evaluated &= jit_evaluate_rows(eval, sc, os, 1);
                 }
             }
-            return inputs.output(out, py);
+            // Otherwise, the interpreter evaluates the inputs below.
+            if evaluated {
+                return inputs.output(out, py);
+            }
         }
 
         let eval = &self.eval_complex;
         let scratches = &self.complex_scratches;
         let arr = reshape_evaluator_inputs(CowArray::from(inputs.as_array()), input_len)?;
+        // Rows are evaluated as slices, which requires the standard layout. This interpreter
+        // is also the fallback of a failed JIT compilation in WebAssembly builds.
+        let arr = if arr.is_standard_layout() {
+            arr
+        } else {
+            CowArray::from(arr.as_standard_layout().into_owned())
+        };
 
         let n_inputs = arr.shape()[0];
         let mut out = ArrayD::zeros(&[n_inputs, output_len][..]);
@@ -2056,7 +2818,7 @@ impl PythonExpressionEvaluator {
         real_if_args_real: bool,
         verbose: bool,
     ) -> PyResult<()> {
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             self.jit_complex = PyOnceLock::new(); // force a recompilation
         }

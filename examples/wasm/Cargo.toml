@@ -8,6 +8,10 @@ publish = false
 name = "symbolica_wasm"
 crate-type = ["cdylib"]
 
+[features]
+# JIT-compile evaluators to WebAssembly modules, run through the wasm-bindgen host.
+jit = ["symbolica/wasm_jit_bindgen"]
+
 [dependencies]
 getrandom = "0.3"
 symbolica = { path = "../..", default-features = false, features = ["wasm"] }

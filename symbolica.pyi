@@ -6616,7 +6616,10 @@ class Expression:
             Print the progress of the optimization.
         jit_compile: bool, optional
             Just-in-time compile the evaluator upon first use with SymJIT. This can provide
-            significant performance improvements.
+            significant performance improvements. In WebAssembly builds, such as Pyodide, the
+            evaluator is compiled to WebAssembly; if that is not possible, for example because
+            it uses a retained function body with several outputs, a `RuntimeWarning` is
+            issued and the evaluator is interpreted.
         direct_translation: bool, optional
             If set to `True`, the optimized expression will be directly constructed from atoms without building a tree.
         jit_direct_translation: bool, optional
@@ -6688,7 +6691,8 @@ class Expression:
         verbose: bool, optional
             Whether verbose output should be enabled.
         jit_compile: bool, optional
-            Whether JIT compilation should be enabled.
+            Whether JIT compilation should be enabled. In WebAssembly builds, such as Pyodide, an
+            evaluator that cannot be compiled to WebAssembly is interpreted, with a `RuntimeWarning`.
         direct_translation: bool, optional
             Whether to prefer direct translation when compiling the evaluator.
         jit_direct_translation: bool, optional
@@ -18142,6 +18146,13 @@ class Evaluator:
     `jit_compile`, raise a `RuntimeError` saying that the evaluator is already borrowed
     when another thread is evaluating it at that moment.
 
+    In WebAssembly builds, such as Pyodide, the JIT compiles the evaluator to a WebAssembly
+    module. Registered `eval` functions are supported, as are retained function bodies with
+    one output. If the evaluator cannot be compiled, a
+    `RuntimeWarning` is issued once and the evaluator is interpreted. An evaluation that the
+    JavaScript host refuses, such as evaluating the evaluator again from one of its own
+    `eval` functions, is interpreted as well.
+
     Do not modify a NumPy input array while it is being evaluated.
     """
 
@@ -18173,6 +18184,10 @@ class Evaluator:
         """
         Load the evaluator into memory, preparing it for evaluation.
 
+        Evaluators saved by native and WebAssembly (Pyodide) builds can be loaded in both.
+        JIT-compiled code stored by a native build is only reused by native builds; other
+        builds JIT-compile the evaluator again when it is first evaluated.
+
         Parameters
         ----------
         evaluator: bytes
@@ -18184,9 +18199,15 @@ class Evaluator:
         jit_compile: bool,
         direct_translation: bool | None = None,
         optimization_level: int | None = None,
+        options: dict[str, str] | None = None,
     ) -> None:
         """
         JIT compile the evaluator for faster evaluation. This may take some time, but will speed up subsequent evaluations.
+        The evaluator is compiled when it is first evaluated.
+
+        In WebAssembly builds, such as Pyodide, the evaluator is compiled to WebAssembly. If
+        that is not possible, for example because it uses a retained function body with several
+        outputs, a `RuntimeWarning` is issued and the evaluator is interpreted instead.
 
         Parameters
         ----------
@@ -18196,6 +18217,8 @@ class Evaluator:
             If set, controls direct translation from Symbolica instructions to SymJIT IR.
         optimization_level: int | None
             If set, controls the JIT optimization level.
+        options: dict[str, str] | None
+            If set, options to pass to the JIT compiler, in addition to the current ones.
         """
 
     def save(self) -> bytes:
@@ -18204,12 +18227,18 @@ class Evaluator:
         The external functions are not exported, so they need to be provided separately when importing.
         If the evaluator refers to functions or tags that are not built-in, Symbolica's symbolic
         state is included and restored automatically by `load`.
+
+        Native builds also store the JIT-compiled code; WebAssembly (Pyodide) builds store
+        only the JIT settings.
         """
 
     def export_symjit(self, complex: bool = False) -> bytes:
         """
         Export the serialized SymJIT application used for double or complex evaluation, which
         can be loaded by the `symjit` module.
+
+        Only native builds can export a SymJIT application. WebAssembly (Pyodide) builds raise
+        a `RuntimeError`, as their JIT compiles to WebAssembly modules.
 
         Parameters
         ----------
