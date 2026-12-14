@@ -32,10 +32,27 @@
 //!
 //! For linear algebra, use [Matrix](tensors::matrix::Matrix) or [Vector](tensors::matrix::Vector).
 //!
+//! Numerical evaluators ([ExpressionEvaluator](evaluate::ExpressionEvaluator)) can be compiled
+//! just in time with `jit_compile`:
+//! - on native targets with SymJIT, which emits machine code (feature `native_code_generation`,
+//!   enabled by default);
+//! - on WebAssembly targets with symjit-wasm (feature `wasm_jit`), which emits WebAssembly
+//!   modules that a JavaScript host instantiates: the emscripten host on
+//!   `wasm32-unknown-emscripten`, for example in Pyodide, or the wasm-bindgen host of the
+//!   feature `wasm_jit_bindgen` on `wasm32-unknown-unknown`. In a build without host, such as
+//!   WASI or a Typst plugin, `jit_compile` returns an error. The WebAssembly JIT supports `f64`
+//!   and `Complex<f64>` and has further limits; see its `JITCompiledEvaluator`.
+//!
 //! Check out the [guide](https://symbolica.io/docs/get_started.html) for more information, examples,
 //! and additional documentation.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+#[cfg(all(feature = "native_code_generation", target_family = "wasm"))]
+compile_error!(
+    "The `native_code_generation` feature is not available on WebAssembly targets. \
+     Disable the default features and enable `wasm` (and `wasm_jit` for the WebAssembly JIT)."
+);
 
 use std::sync::atomic::AtomicBool;
 
@@ -126,12 +143,15 @@ pub mod prelude {
         },
     };
 
+    #[cfg(any(feature = "native_code_generation", symbolica_jit))]
+    pub use crate::evaluate::BatchEvaluator;
+    #[cfg(any(symbolica_jit, feature = "wasm_jit"))]
+    pub use crate::evaluate::JITCompilationSettings;
     #[cfg(feature = "native_code_generation")]
     pub use crate::evaluate::{
-        BatchEvaluator, CompileOptions, CompiledCode, CompiledComplexEvaluator, CompiledNumber,
+        CompileOptions, CompiledCode, CompiledComplexEvaluator, CompiledNumber,
         CompiledRealEvaluator, CompiledSimdComplexEvaluator, CompiledSimdRealEvaluator,
         EvaluatorLoader, ExportNumber, ExportSettings, ExportedCode, InlineASM,
-        JITCompilationSettings,
     };
     pub use crate::evaluate::{
         ComposeError, ComposerSlot, Dualizer, EvaluationDomain, EvaluationFn, EvaluatorBuilder,

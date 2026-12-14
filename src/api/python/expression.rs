@@ -9210,7 +9210,9 @@ impl PythonExpression {
     /// verbose: bool, optional
     ///     Print the progress of the optimization.
     /// jit_compile: bool, optional
-    ///    If set to `True`, the optimized expression will be compiled using JIT compilation
+    ///    If set to `True`, the optimized expression will be compiled using JIT compilation.
+    ///    In WebAssembly builds, such as Pyodide, an evaluator that cannot be compiled to
+    ///    WebAssembly is interpreted, with a `RuntimeWarning`.
     /// direct_translation: bool, optional
     ///    If set to `True`, the optimized expression will be directly constructed from atom manipulations without building a tree.
     /// jit_direct_translation: bool, optional
@@ -9266,7 +9268,7 @@ impl PythonExpression {
         horner_use_cpe: bool,
         py: Python,
     ) -> PyResult<PythonExpressionEvaluator> {
-        #[cfg(not(feature = "native_code_generation"))]
+        #[cfg(not(symbolica_jit))]
         let _ = (jit_direct_translation, jit_optimization_level, &jit_options);
 
         let mut fn_map = FunctionMap::new();
@@ -9322,18 +9324,18 @@ impl PythonExpression {
             exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
         })?;
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         let mut jit_settings = JITCompilationSettings::new()
             .direct_translation(jit_direct_translation)
             .optimization_level(jit_optimization_level);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         for (k, v) in jit_options {
             jit_settings = jit_settings.with_option(k, v);
         }
 
         #[allow(unused_mut)]
         let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             evaluator.jit_settings = jit_settings;
         }
@@ -9370,7 +9372,8 @@ impl PythonExpression {
     /// verbose: bool
     ///     Whether verbose output should be enabled.
     /// jit_compile: bool
-    ///     Whether JIT compilation should be enabled.
+    ///     Whether JIT compilation should be enabled. In WebAssembly builds, such as Pyodide, an
+    ///     evaluator that cannot be compiled to WebAssembly is interpreted, with a `RuntimeWarning`.
     /// direct_translation: bool
     ///     Whether to prefer direct translation when compiling the evaluator.
     /// jit_direct_translation: bool
@@ -9428,7 +9431,7 @@ impl PythonExpression {
         horner_use_cpe: bool,
         py: Python,
     ) -> PyResult<PythonExpressionEvaluator> {
-        #[cfg(not(feature = "native_code_generation"))]
+        #[cfg(not(symbolica_jit))]
         let _ = (jit_direct_translation, jit_optimization_level, &jit_options);
 
         let mut fn_map = FunctionMap::new();
@@ -9484,18 +9487,18 @@ impl PythonExpression {
             exceptions::PyValueError::new_err(format!("Could not create evaluator: {e}"))
         })?;
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         let mut jit_settings = JITCompilationSettings::new()
             .direct_translation(jit_direct_translation)
             .optimization_level(jit_optimization_level);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         for (k, v) in jit_options {
             jit_settings = jit_settings.with_option(k, v);
         }
 
         #[allow(unused_mut)]
         let mut evaluator = PythonExpressionEvaluator::new(eval, jit_compile);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             evaluator.jit_settings = jit_settings;
         }

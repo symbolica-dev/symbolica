@@ -128,8 +128,10 @@ use crate::evaluate::{
     CompileOptions, CompiledComplexEvaluator, CompiledCudaComplexEvaluator,
     CompiledCudaRealEvaluator, CompiledNumber, CompiledRealEvaluator, CompiledSimdComplexEvaluator,
     CompiledSimdRealEvaluator, CudaComplexf64, CudaLoadSettings, CudaRealf64, EvaluatorLoader,
-    ExportSettings, InlineASM, JITCompilationSettings, JITCompiledEvaluator,
+    ExportSettings, InlineASM,
 };
+#[cfg(symbolica_jit)]
+use crate::evaluate::{JITCompilationSettings, JITCompiledEvaluator, JITCompiledNumber};
 
 #[cfg(feature = "python_stubgen")]
 static NONE_ARG: fn() -> String = || "None".into();

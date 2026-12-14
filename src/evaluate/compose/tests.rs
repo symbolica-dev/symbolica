@@ -77,8 +77,8 @@ fn composition_preserves_native_control_flow_callbacks_and_admission() {
     let mut fixed = constant.map_coeff(&|q| q.re.to_f64());
     let mut fixed_out = [0.; 2];
     fixed.evaluate(&[], &mut fixed_out);
-    #[cfg(feature = "native_code_generation")]
-    let mut jit = exact
+    #[cfg(symbolica_jit)]
+    let jit = exact
         .jit_compile::<f64>(
             JITCompilationSettings::default()
                 .optimization_level(2)
@@ -114,9 +114,9 @@ fn composition_preserves_native_control_flow_callbacks_and_admission() {
         let mut actual = [0.; 11];
         let mut j = [0.; 11];
         e.evaluate(&[x, y], &mut actual);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         jit.evaluate(&[x, y], &mut j);
-        #[cfg(not(feature = "native_code_generation"))]
+        #[cfg(not(symbolica_jit))]
         j.copy_from_slice(&actual);
         for (i, ((a, b), v)) in actual.into_iter().zip(j).zip(expected).enumerate() {
             assert!(
@@ -319,8 +319,8 @@ fn pruning_removes_dead_branches_beside_live_nested_branches() {
         3
     );
     let mut e = e.map_coeff(&|q| q.re.to_f64());
-    #[cfg(feature = "native_code_generation")]
-    let mut jit = e
+    #[cfg(symbolica_jit)]
+    let jit = e
         .clone()
         .jit_compile(
             JITCompilationSettings::default()
@@ -336,7 +336,7 @@ fn pruning_removes_dead_branches_beside_live_nested_branches() {
         (0., 0., 7.),
     ] {
         assert_eq!(e.evaluate_single(&[x, y]), expected);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             let mut actual = [0.];
             jit.evaluate(&[x, y], &mut actual);
@@ -419,8 +419,8 @@ fn composition_preserves_vectorized_nested_branches() {
                 } else {
                     assert!(joins < all_joins, "unused vector components must be pruned");
                 }
-                #[cfg(feature = "native_code_generation")]
-                let mut jit = exact
+                #[cfg(symbolica_jit)]
+                let jit = exact
                     .jit_compile::<f64>(
                         JITCompilationSettings::default()
                             .optimization_level(2)
@@ -478,11 +478,15 @@ fn composition_preserves_vectorized_nested_branches() {
                     for (actual, selected) in actual.iter().zip(&selected) {
                         assert_eq!(*actual, expected[*selected], "x={x}, y={y}, z={z}");
                     }
-                    #[cfg(feature = "native_code_generation")]
+                    #[cfg(symbolica_jit)]
                     {
                         let mut compiled = vec![0.; selected.len()];
                         jit.evaluate(&[x, y, z], &mut compiled);
                         assert_eq!(compiled, actual, "JIT: x={x}, y={y}, z={z}");
+                    }
+                    #[cfg(feature = "native_code_generation")]
+                    {
+                        let mut compiled = vec![0.; selected.len()];
                         cpp.evaluate(&[x, y, z], &mut compiled);
                         assert_eq!(compiled, actual, "C++: x={x}, y={y}, z={z}");
                     }
@@ -574,8 +578,8 @@ fn shared_functions_remap_transitive_calls_and_reject_conflicts_atomically() {
     );
     let mut independent = original.map_coeff(&|q| q.re.to_f64());
     let mut e = exact.clone().map_coeff(&|q| q.re.to_f64());
-    #[cfg(feature = "native_code_generation")]
-    let mut jit = exact
+    #[cfg(symbolica_jit)]
+    let jit = exact
         .jit_compile::<f64>(
             JITCompilationSettings::default()
                 .optimization_level(2)
@@ -587,7 +591,7 @@ fn shared_functions_remap_transitive_calls_and_reject_conflicts_atomically() {
         let mut out = [0.; 2];
         e.evaluate(&inputs, &mut out);
         assert_eq!(out, [expected, expected]);
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
             let mut out = [0.; 2];
             jit.evaluate(&inputs, &mut out);

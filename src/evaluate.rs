@@ -21,8 +21,6 @@ use std::{
     os::raw::{c_ulong, c_void},
     path::{Path, PathBuf},
 };
-#[cfg(feature = "native_code_generation")]
-use symjit::{Applet, Composer, Config, Defuns, Storage, Translator};
 
 #[cfg(feature = "native_code_generation")]
 mod backend;
@@ -35,6 +33,8 @@ mod export;
 mod external;
 mod function_map;
 mod instruction;
+#[cfg(any(symbolica_jit, feature = "wasm_jit"))]
+mod jit;
 mod optimize;
 mod tracked;
 mod tree;
@@ -53,6 +53,8 @@ pub use instruction::{
     ComplexPhase, ExportedConstantFunction, ExportedInstructions, ExportedSubEvaluator,
     Instruction, InstructionList, Label, Slot, VectorInstruction,
 };
+#[cfg(any(symbolica_jit, feature = "wasm_jit"))]
+pub use jit::*;
 pub use optimize::*;
 pub use tracked::evaluate_tracked;
 pub use tree::*;
@@ -79,6 +81,20 @@ use crate::{
     numerical_integration::MonteCarloRng,
     utils::AbortCheck,
 };
+
+/// Batch-evaluate compiled code, such as a loaded C++ library or a JIT-compiled evaluator, with
+/// basic types such as [f64] or [`Complex<f64>`], automatically reorganizing the batches if
+/// necessary.
+#[cfg(any(feature = "native_code_generation", symbolica_jit))]
+pub trait BatchEvaluator<T> {
+    /// Evaluate the compiled code with batched input with the given input parameters, writing the results to `out`.
+    fn evaluate_batch(
+        &mut self,
+        batch_size: usize,
+        params: &[T],
+        out: &mut [T],
+    ) -> Result<(), String>;
+}
 
 /// The number of operations needed by an evaluator or expression tree.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -164,8 +180,10 @@ mod test {
     use ahash::HashMap;
     use numerica::domains::{dual::HyperDual, float::ElementaryFunctions};
 
+    #[cfg(symbolica_jit)]
+    use crate::evaluate::JITCompilationSettings;
     #[cfg(feature = "native_code_generation")]
-    use crate::evaluate::{CompileOptions, ExportSettings, InlineASM, JITCompilationSettings};
+    use crate::evaluate::{CompileOptions, ExportSettings, InlineASM};
     use crate::{
         atom::{Atom, AtomCore, EvaluationInfo},
         create_hyperdual_from_components,
@@ -235,9 +253,9 @@ mod test {
         r_f64.evaluate(&[0.1], &mut res);
         assert_eq!(res[0], 0.2727397524895022);
 
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
-            let mut jit_compiled = r_f64
+            let jit_compiled = r_f64
                 .jit_compile(JITCompilationSettings::default())
                 .unwrap();
 
@@ -406,9 +424,9 @@ mod test {
             let mut decoded = decoded.map_coeff(&|c| c.re.to_f64());
             assert!((decoded.evaluate_single(&inputs[0]) - expected[0]).abs() < 1e-12);
         }
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
-            let mut jit = scalar
+            let jit = scalar
                 .jit_compile(JITCompilationSettings::default())
                 .unwrap();
             for (input, expected) in inputs.iter().zip(expected) {
@@ -924,9 +942,9 @@ mod test {
             assert!(result.is_finite());
             assert!((result - expected).abs() < 1e-12);
         }
-        #[cfg(feature = "native_code_generation")]
+        #[cfg(symbolica_jit)]
         {
-            let mut jit = shared
+            let jit = shared
                 .jit_compile(JITCompilationSettings::default())
                 .unwrap();
             for args in inputs.as_chunks::<3>().0 {
@@ -1095,9 +1113,9 @@ mod test {
                 let mut output = [0.; 2];
                 evaluator.evaluate(&[3.], &mut output);
                 assert_eq!(output, expected);
-                #[cfg(feature = "native_code_generation")]
+                #[cfg(symbolica_jit)]
                 {
-                    let mut compiled = evaluator
+                    let compiled = evaluator
                         .jit_compile(JITCompilationSettings::default())
                         .unwrap();
                     compiled.evaluate(&[3.], &mut output);
@@ -1369,7 +1387,7 @@ mod test {
         assert_eq!(decoded, options);
     }
 
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     #[test]
     fn jit_compiles_non_inlined_function_registered_with_options() {
         let function = symbol!("symbolica::sub_eval::jit_options");
@@ -1387,7 +1405,7 @@ mod test {
                 .unwrap()
                 .map_coeff(&|coefficient| coefficient.re.to_f64());
 
-        let mut compiled = evaluator
+        let compiled = evaluator
             .jit_compile(JITCompilationSettings::default())
             .unwrap();
         let mut out = [0.];
@@ -1397,7 +1415,7 @@ mod test {
         assert_eq!(out, [65.]);
     }
 
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     #[test]
     fn jit_compiles_nested_sub_evaluators() {
         let evaluator = parse!("symbolica::sub_eval::jit_f(x) + 1")
@@ -1426,7 +1444,7 @@ mod test {
                 .all(|external| { external.body.is_some() && external.imp.is_none() })
         );
 
-        let mut compiled = evaluator
+        let compiled = evaluator
             .jit_compile::<f64>(JITCompilationSettings::default())
             .unwrap();
         let mut out = [0.];
@@ -1436,7 +1454,7 @@ mod test {
         #[cfg(feature = "bincode")]
         {
             let bytes = bincode::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
-            let (mut decoded, _) = bincode::decode_from_slice::<
+            let (decoded, _) = bincode::decode_from_slice::<
                 crate::evaluate::JITCompiledEvaluator<f64>,
                 _,
             >(&bytes, bincode::config::standard())
@@ -1445,7 +1463,7 @@ mod test {
             assert_eq!(out, [78.]);
         }
 
-        let mut compiled = evaluator
+        let compiled = evaluator
             .jit_compile::<Complex<f64>>(JITCompilationSettings::default())
             .unwrap();
         let mut out = [Complex::new(0., 0.)];
@@ -1453,7 +1471,7 @@ mod test {
         assert_eq!(out, [Complex::new(30., 28.)]);
     }
 
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     #[test]
     fn jit_compiles_repeated_nested_sub_evaluator_calls() {
         let mut fn_map = FunctionMap::new();
@@ -1485,7 +1503,7 @@ mod test {
         evaluator.evaluate(&[5.], &mut out);
         assert_eq!(out, [42.]);
 
-        let mut compiled = evaluator
+        let compiled = evaluator
             .jit_compile(JITCompilationSettings::default())
             .unwrap();
         compiled.evaluate(&[5.], &mut out);
@@ -1494,7 +1512,7 @@ mod test {
         #[cfg(feature = "bincode")]
         {
             let bytes = bincode::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
-            let (mut decoded, _) = bincode::decode_from_slice::<
+            let (decoded, _) = bincode::decode_from_slice::<
                 crate::evaluate::JITCompiledEvaluator<f64>,
                 _,
             >(&bytes, bincode::config::standard())
@@ -1763,7 +1781,7 @@ mod test {
         assert!(code.contains("cpp_external(params[0])"));
     }
 
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit)]
     #[test]
     fn jit_compile() {
         use crate::parse;
@@ -1776,7 +1794,7 @@ mod test {
         let mut eval_re = eval.clone().map_coeff(&|x| x.re.to_f64());
         eval_re.evaluate(&[0.5], &mut res);
 
-        let mut jit_eval_re = eval_re
+        let jit_eval_re = eval_re
             .jit_compile(
                 JITCompilationSettings::new()
                     .direct_translation(true)
@@ -1794,7 +1812,7 @@ mod test {
             .map_coeff(&|x| Complex::new(x.re.to_f64(), x.im.to_f64()));
         eval_c.evaluate(&[Complex::new(0.5, 1.2)], &mut res);
 
-        let mut jit_eval_c = eval
+        let jit_eval_c = eval
             .jit_compile::<Complex<f64>>(JITCompilationSettings::default())
             .unwrap();
         let mut jit_res = [Complex::new(0., 0.); 1];

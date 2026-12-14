@@ -303,7 +303,7 @@ impl<T> ExternalFunctionContainer<T> {
         }
     }
 
-    #[cfg(feature = "native_code_generation")]
+    #[cfg(symbolica_jit_native)]
     pub(super) fn callable(&self) -> Option<Box<dyn ExternalFunction<T>>> {
         self.imp.clone()
     }
