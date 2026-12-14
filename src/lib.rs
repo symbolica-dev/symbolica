@@ -147,7 +147,7 @@ pub mod prelude {
         WildcardRestriction,
     };
 
-    pub use crate::interpolation::NewtonInterpolator;
+    pub use crate::interpolation::{NewtonInterpolator, ThieleInterpolator, ThieleStatus};
 
     pub use crate::numerical_integration::{
         ContinuousGrid, DiscreteGrid, Grid, MonteCarloRng, Sample,

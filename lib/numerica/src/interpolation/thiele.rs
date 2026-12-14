@@ -1,0 +1,412 @@
+//! Streaming rational interpolation by Thiele's continued fraction.
+
+use std::collections::HashMap;
+
+use super::evaluate;
+use crate::domains::Field;
+
+/// Outcome of [`ThieleInterpolator::push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum ThieleStatus {
+    /// The candidate changed or still needs more verification points.
+    NeedMore,
+    /// The candidate passed verification. See [`ThieleInterpolator::result`].
+    Done,
+    /// A repeated node, a singular update or a failed consistency check.
+    /// See [`ThieleInterpolator::push`] for recovery.
+    Unlucky,
+}
+
+/// Interpolate a rational function over a field without knowing its degrees.
+///
+/// Push samples at distinct nodes, skipping poles of the function being sampled.
+/// The first sample gives a constant candidate. A disagreement normally extends
+/// the continued fraction and resets verification. After three consecutive
+/// agreements at fresh nodes (configurable with [`Self::with_verification_points`]),
+/// the candidate must also fit every earlier accepted sample without a pole.
+/// Use independent random nodes in a sufficiently large exact field. Agreement
+/// at finitely many points does not prove that two functions are identical.
+///
+/// With n accepted samples, storage and a continued fraction update take O(n)
+/// space and O(n) field operations respectively. The final check takes O(n²)
+/// field operations at most.
+///
+/// ```
+/// use numerica::{domains::rational::{Q, Rational}, interpolation::{ThieleInterpolator, ThieleStatus}};
+///
+/// // Recover (2x + 1)/(x + 1).
+/// let mut t = ThieleInterpolator::new(&Q);
+/// for x in 0..10 {
+///     let y = Rational::from((2 * x + 1, x + 1));
+///     if t.push(x.into(), y) == ThieleStatus::Done {
+///         break;
+///     }
+/// }
+/// let (num, den) = t.result().unwrap();
+/// assert_eq!(num, [1, 2]);
+/// assert_eq!(den, [1, 1]);
+/// assert_eq!(t.evaluate(&(-1).into()), None);
+/// ```
+#[derive(Clone, Debug)]
+pub struct ThieleInterpolator<F: Field> {
+    field: F,
+    samples: HashMap<F::Element, F::Element>,
+    last: Option<F::Element>,
+    previous: Convergent<F::Element>,
+    current: Convergent<F::Element>,
+    required: usize,
+    checks: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Convergent<E> {
+    p: Vec<E>,
+    q: Vec<E>,
+}
+
+impl<F: Field> ThieleInterpolator<F> {
+    /// Start an empty interpolator requiring three fresh verification points.
+    pub fn new(field: &F) -> Self {
+        Self::with_verification_points(field, 3)
+    }
+
+    /// Start an empty interpolator requiring `points` consecutive agreements.
+    ///
+    /// # Panics
+    /// Panics if `points` is zero.
+    pub fn with_verification_points(field: &F, points: usize) -> Self {
+        assert!(points > 0, "at least one verification point is required");
+        Self {
+            field: field.clone(),
+            samples: HashMap::new(),
+            last: None,
+            previous: Convergent {
+                p: vec![field.one()],
+                q: Vec::new(),
+            },
+            current: Convergent {
+                p: Vec::new(),
+                q: vec![field.one()],
+            },
+            required: points,
+            checks: 0,
+        }
+    }
+
+    /// The field used for interpolation.
+    pub fn field(&self) -> &F {
+        &self.field
+    }
+
+    /// Number of distinct accepted nodes, including verification points.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Whether no samples have been incorporated.
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Minimum number of further samples needed to reach [`ThieleStatus::Done`].
+    pub fn samples_needed(&self) -> usize {
+        (self.required - self.checks).saturating_add(usize::from(self.is_empty()))
+    }
+
+    /// Current numerator and denominator in ascending degree, if started.
+    /// Before verification their scale is arbitrary and they can share factors
+    /// that vanish at earlier nodes.
+    pub fn candidate(&self) -> Option<(&[F::Element], &[F::Element])> {
+        self.last.as_ref()?;
+        Some((&self.current.p, &self.current.q))
+    }
+
+    /// Verified numerator and denominator in ascending degree. They are coprime
+    /// and the denominator is monic. An empty numerator represents zero.
+    pub fn result(&self) -> Option<(&[F::Element], &[F::Element])> {
+        (self.checks == self.required)
+            .then_some((self.current.p.as_slice(), self.current.q.as_slice()))
+    }
+
+    /// Take the verified numerator and denominator without copying them.
+    pub fn into_result(self) -> Option<(Vec<F::Element>, Vec<F::Element>)> {
+        (self.checks == self.required).then_some((self.current.p, self.current.q))
+    }
+
+    /// Evaluate the current candidate, returning `None` before the first sample
+    /// or when the denominator vanishes.
+    pub fn evaluate(&self, x: &F::Element) -> Option<F::Element> {
+        let (p, q) = self.candidate()?;
+        let inv = self.field.try_inv(&evaluate(&self.field, q, x))?;
+        Some(self.field.mul(&evaluate(&self.field, p, x), &inv))
+    }
+
+    /// Forget all samples, retaining allocated storage and the required check count.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.last = None;
+        self.previous.p.clear();
+        self.previous.p.push(self.field.one());
+        self.previous.q.clear();
+        self.current.p.clear();
+        self.current.q.clear();
+        self.current.q.push(self.field.one());
+        self.checks = 0;
+    }
+
+    /// Incorporate a sample or check it against the current candidate.
+    ///
+    /// A repeated node returns [`ThieleStatus::Unlucky`] without changing state.
+    /// A singular update also returns `Unlucky` and discards the new point,
+    /// resetting the consecutive checks. Try a different node. If the final
+    /// check against earlier samples fails, `Unlucky` resets verification.
+    /// Continue sampling or [clear](Self::clear) and retry in a different order.
+    ///
+    /// Further samples after `Done` can still invalidate the result.
+    pub fn push(&mut self, x: F::Element, y: F::Element) -> ThieleStatus {
+        if self.samples.contains_key(&x) {
+            return ThieleStatus::Unlucky;
+        }
+        let f = &self.field;
+        if let Some(last) = &self.last {
+            let q = evaluate(f, &self.current.q, &x);
+            let mut a = evaluate(f, &self.current.p, &x);
+            f.sub_mul_assign(&mut a, &y, &q);
+            if f.is_zero(&a) && !f.is_zero(&q) {
+                self.samples.insert(x, y);
+                if self.checks == self.required {
+                    return ThieleStatus::Done;
+                }
+                self.checks += 1;
+                if self.checks < self.required {
+                    return ThieleStatus::NeedMore;
+                }
+                return self.verify();
+            }
+
+            self.checks = 0;
+            // For consecutive convergents C=(P,Q) and D=(R,S), solve
+            //     B C + A (X - last) D
+            // at x using A=P(x)-y Q(x), B=(x-last)(y S(x)-R(x)).
+            // This is Thiele's next partial quotient B/A. Keep both
+            // factors over finite fields to avoid any inversion.
+            let mut b = f.mul(&y, &evaluate(f, &self.previous.q, &x));
+            f.sub_assign(&mut b, &evaluate(f, &self.previous.p, &x));
+            f.mul_assign(&mut b, &f.sub(&x, last));
+            if f.is_zero(&a) || f.is_zero(&b) {
+                return ThieleStatus::Unlucky;
+            }
+            if f.size().is_none() {
+                // Avoid accumulating large common factors over the rationals.
+                let Some(inv) = f.try_inv(&a) else {
+                    return ThieleStatus::Unlucky;
+                };
+                f.mul_assign(&mut b, &inv);
+                a = f.one();
+            }
+            advance(f, &mut self.previous.p, &self.current.p, last, &a, &b);
+            advance(f, &mut self.previous.q, &self.current.q, last, &a, &b);
+            std::mem::swap(&mut self.previous, &mut self.current);
+        } else if !f.is_zero(&y) {
+            self.current.p.push(y.clone());
+        }
+        self.last = Some(x.clone());
+        self.samples.insert(x, y);
+        ThieleStatus::NeedMore
+    }
+
+    fn verify(&mut self) -> ThieleStatus {
+        let f = &self.field;
+        let Convergent { p, q } = &mut self.current;
+        // An update can introduce 0/0 at an older node, or invalidate a
+        // sample which only verified an earlier candidate. Check both.
+        for (x, y) in &self.samples {
+            let d = evaluate(f, q, x);
+            if f.is_zero(&d) || f.mul(y, &d) != evaluate(f, p, x) {
+                self.checks = 0;
+                return ThieleStatus::Unlucky;
+            }
+        }
+        // The determinant of adjacent convergents only gains factors
+        // X - last (and nonzero scalars). Any common factor of p and q
+        // would therefore vanish at a checked node. No gcd is needed.
+        let inv = f.inv(q.last().unwrap());
+        for c in p.iter_mut().chain(q) {
+            f.mul_assign(c, &inv);
+        }
+        ThieleStatus::Done
+    }
+}
+
+// Replace previous by a (X - last) previous + b current, in place.
+fn advance<F: Field>(
+    f: &F,
+    previous: &mut Vec<F::Element>,
+    current: &[F::Element],
+    last: &F::Element,
+    a: &F::Element,
+    b: &F::Element,
+) {
+    previous.resize((previous.len() + 1).max(current.len()), f.zero());
+    for i in (0..previous.len()).rev() {
+        let mut c = if i == 0 {
+            f.zero()
+        } else {
+            previous[i - 1].clone()
+        };
+        f.sub_mul_assign(&mut c, last, &previous[i]);
+        f.mul_assign(&mut c, a);
+        if let Some(v) = current.get(i) {
+            f.add_mul_assign(&mut c, b, v);
+        }
+        previous[i] = c;
+    }
+    while previous.last().is_some_and(|c| f.is_zero(c)) {
+        previous.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThieleInterpolator, ThieleStatus::*};
+    use crate::domains::{
+        Field, Ring,
+        finite_field::{FiniteFieldCore, Zp64},
+        rational::{Q, Rational},
+    };
+
+    #[test]
+    fn only_distinct_nodes_verify_and_clear_allows_reuse() {
+        let mut t = ThieleInterpolator::new(&Q);
+        assert!(t.is_empty());
+        assert_eq!(t.samples_needed(), 4);
+        assert!(t.candidate().is_none());
+        assert!(t.result().is_none());
+        assert!(t.evaluate(&Q.zero()).is_none());
+        assert_eq!(t.push(0.into(), 0.into()), NeedMore);
+        assert_eq!(t.push(1.into(), 0.into()), NeedMore);
+        assert_eq!(t.push(1.into(), 0.into()), Unlucky);
+        assert_eq!(t.push(0.into(), 1.into()), Unlucky);
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.samples_needed(), 2);
+        assert_eq!(t.push(2.into(), 0.into()), NeedMore);
+        assert_eq!(t.push(3.into(), 0.into()), Done);
+        assert_eq!(t.samples_needed(), 0);
+        assert!(t.result().unwrap().0.is_empty());
+        assert_eq!(t.result().unwrap().1, [1]);
+        t.clear();
+        assert!(t.is_empty());
+        for x in 0..4 {
+            assert_eq!(
+                t.push(x.into(), 5.into()),
+                if x == 3 { Done } else { NeedMore }
+            );
+        }
+        let (p, q) = t.into_result().unwrap();
+        assert_eq!(p, [5]);
+        assert_eq!(q, [1]);
+    }
+
+    #[test]
+    fn a_later_disagreement_reopens_verification() {
+        // x(x-1) agrees with zero at 0 and 1. At 4 the intermediate
+        // candidate has a pole, but the actual sample is finite.
+        let mut t = ThieleInterpolator::with_verification_points(&Q, 1);
+        for (x, status) in [NeedMore, Done, NeedMore, NeedMore, NeedMore, Done]
+            .into_iter()
+            .enumerate()
+        {
+            let x = x as i64;
+            if x == 4 {
+                assert_eq!(t.evaluate(&x.into()), None);
+            }
+            assert_eq!(t.push(x.into(), (x * (x - 1)).into()), status);
+            assert_eq!(t.result().is_some(), status == Done);
+        }
+        let (p, q) = t.result().unwrap();
+        assert_eq!(p, [0, -1, 1]);
+        assert_eq!(q, [1]);
+        assert_eq!(t.push(6.into(), 30.into()), Done);
+    }
+
+    #[test]
+    fn singular_update_can_be_retried_after_another_node() {
+        let mut t = ThieleInterpolator::with_verification_points(&Q, 2);
+        // x² at -1, 0, 1: the third sample matches the first convergent.
+        assert_eq!(t.push((-1).into(), 1.into()), NeedMore);
+        assert_eq!(t.push(0.into(), 0.into()), NeedMore);
+        assert_eq!(t.push(1.into(), 1.into()), Unlucky);
+        assert_eq!(t.evaluate(&1.into()), Some((-1).into()));
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.push(2.into(), 4.into()), NeedMore);
+        assert_eq!(t.push(1.into(), 1.into()), NeedMore);
+        assert_eq!(t.push(3.into(), 9.into()), NeedMore);
+        assert_eq!(t.push(4.into(), 16.into()), Done);
+        assert_eq!(t.result().unwrap().0, [0, 0, 1]);
+    }
+
+    #[test]
+    fn verification_detects_old_poles_and_discarded_agreements() {
+        let mut t = ThieleInterpolator::with_verification_points(&Q, 2);
+        // The third sample produces x/x. Later values of 1 cannot
+        // certify it because it has become undefined at the first node.
+        for (x, y) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            assert_eq!(t.push(x.into(), y.into()), NeedMore);
+        }
+        assert_eq!(t.evaluate(&0.into()), None);
+        assert_eq!(t.push(4.into(), 1.into()), Unlucky);
+        assert_eq!(t.samples_needed(), 2);
+        assert!(t.result().is_none());
+
+        // y=x fits the new points, but violates the early check at x=1.
+        t.clear();
+        for (x, y) in [(0, 0), (1, 0), (2, 2), (3, 3)] {
+            assert_eq!(t.push(x.into(), y.into()), NeedMore);
+        }
+        assert_eq!(t.push(4.into(), 4.into()), Unlucky);
+        assert!(t.into_result().is_none());
+    }
+
+    #[test]
+    fn recovers_balanced_and_unbalanced_degrees_over_a_prime_field() {
+        let f = Zp64::new(2_305_843_009_213_693_951);
+        let mut t = ThieleInterpolator::new(&f);
+        for (n, d) in [(0, 12), (12, 0), (1, 1), (18, 18), (3, 23), (23, 3)] {
+            t.clear();
+            let value = |x| {
+                let num = f.pow(&f.to_element(x + 2), n);
+                let den = f.pow(&f.to_element(x + 3), d);
+                f.div(&num, &den)
+            };
+            for i in 0..100 {
+                if t.push(f.to_element(i), value(i)) == Done {
+                    break;
+                }
+            }
+            let (p, q) = t.result().unwrap();
+            assert_eq!((p.len() - 1, q.len() - 1), (n as usize, d as usize));
+            assert_eq!(q.last(), Some(&f.one()));
+            for i in 100..150 {
+                assert_eq!(t.evaluate(&f.to_element(i)), Some(value(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn rational_coefficients_and_poles() {
+        let mut t = ThieleInterpolator::new(&Q);
+        for x in 0i64..16 {
+            if t.push(x.into(), Rational::from((x * x + 5, 2 * x + 2))) == Done {
+                break;
+            }
+        }
+        let (p, q) = t.result().unwrap();
+        assert_eq!(
+            p,
+            [Rational::from((5, 2)), Q.zero(), Rational::from((1, 2))]
+        );
+        assert_eq!(q, [1, 1]);
+        assert_eq!(t.evaluate(&(-1).into()), None);
+    }
+}

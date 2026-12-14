@@ -1,6 +1,9 @@
-//! Incremental polynomial interpolation over a field.
+//! Incremental polynomial and rational interpolation over a field.
 
 use crate::domains::Field;
+
+mod thiele;
+pub use thiele::{ThieleInterpolator, ThieleStatus};
 
 // Multiply a monic polynomial by T - x, in place.
 pub(crate) fn multiply_linear<F: Field>(f: &F, master: &mut Vec<F::Element>, x: &F::Element) {

@@ -40,6 +40,51 @@ const FUNCTIONS: &[(&[&str], &str, &str)] = &[
 ];
 
 #[test]
+fn streaming_thiele_replays_univariate_probes() {
+    let field = field();
+    let vars = vars(&["x"]);
+    let settings = settings().method(CuytLee).degree_race(false).seed(42);
+    for (num, den) in [("x^5+3*x+1", "1"), ("x^4+2*x+1", "3*x^3+x+7")] {
+        let n = poly(&field, &vars, num);
+        let d = poly(&field, &vars, den);
+        let expected = fraction(&n, &d);
+        let oracle = ratio(&n, &d);
+        let mut samples = Vec::new();
+        assert_reconstructs(
+            &expected,
+            |f, p| {
+                let y = oracle(f, p)?;
+                samples.push((p[0], y));
+                Some(y)
+            },
+            &settings,
+        );
+
+        let mut t = ThieleInterpolator::new(&field);
+        for (x, y) in samples {
+            if t.push(x, y) == ThieleStatus::Done {
+                break;
+            }
+        }
+        let (p, q) = t.into_result().unwrap();
+        assert_eq!(
+            p,
+            expected
+                .numerator
+                .to_univariate_from_univariate(0)
+                .coefficients()
+        );
+        assert_eq!(
+            q,
+            expected
+                .denominator
+                .to_univariate_from_univariate(0)
+                .coefficients()
+        );
+    }
+}
+
+#[test]
 fn every_method_reconstructs() {
     let field = field();
     for (row, &(names, num, den)) in FUNCTIONS.iter().enumerate() {

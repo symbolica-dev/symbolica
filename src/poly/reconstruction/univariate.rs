@@ -1,6 +1,6 @@
 //! Univariate rational interpolation, the building block of every method:
 //! Thiele interpolation with degree discovery (FireFly, arXiv:1904.00009,
-//! Eqs. (22)-(25), in the division-free form of arXiv:2409.08757, Eqs. (6)-(7)),
+//! Eqs. (22)-(25), using the convergents in [`ThieleInterpolator`]),
 //! the optional race against unbalanced approximants, rows at degrees learned
 //! from an earlier row (`degree_row`), and sparse rows on the exponents of an
 //! earlier row (`sparse_row`). Also embedding univariate results in the
@@ -16,7 +16,7 @@ use super::*;
 use crate::{
     arith,
     domains::{Field, Ring, RingOps, rational_polynomial::FromNumeratorAndDenominator},
-    interpolation::NewtonInterpolator,
+    interpolation::{NewtonInterpolator, ThieleInterpolator, ThieleStatus},
     poly::univariate::{UnivariatePolynomial, visit_convergents},
     tensors::matrix::Matrix,
 };
@@ -91,19 +91,14 @@ impl Context<'_> {
         let mut line = LineSamples::new(self, map);
         self.stats.univariate_interpolations += 1;
         let f = self.field.clone();
-        let mut nodes = Vec::new();
-        let mut differences = Vec::new();
         let mut seen = HashSet::new();
         let dense = UnivariatePolynomial::new(
             &f,
             None,
             Arc::new(self.template.variables()[variable].clone()),
         );
-        let mut p_prev = dense.one();
-        let mut q_prev = dense.zero();
-        let mut p = dense.zero();
-        let mut q = dense.one();
-        let mut checks = 0;
+        let mut thiele =
+            ThieleInterpolator::with_verification_points(&f, self.settings.verification_points);
         // The slices of a polynomial output are polynomials: only the rows
         // with a constant denominator can win, and the reciprocal never.
         let polynomial = self.settings.polynomial;
@@ -168,11 +163,7 @@ impl Context<'_> {
                 // after its candidate has agreed `race_checks` times. The
                 // samples it therefore still reads, besides a known one, are
                 // announced.
-                let checks_missing = if nodes.is_empty() {
-                    verification_points + 1
-                } else {
-                    verification_points - checks
-                };
+                let checks_missing = thiele.samples_needed();
                 let race_needed = [&race, &reciprocal_race]
                     .into_iter()
                     .flatten()
@@ -234,15 +225,13 @@ impl Context<'_> {
             }) else {
                 continue;
             };
-            // The races, then Thiele interpolation. Their inversions are
-            // joined into one (Montgomery's trick): an inversion costs far
-            // more than a multiplication.
-            let mut inverses = Inverses::new(&f);
+            // Batch the two degree races' inversions. Thiele updates over a
+            // finite field only need an inversion at final normalization.
             let mut outcome = None;
             let mut pending = [None, None];
             if let Some(race) = &mut race {
                 match race.begin(t, RaceValue::Plain(y), race_checks) {
-                    Begun::Pending(product) => pending[0] = Some(inverses.push(product)),
+                    Begun::Pending(product) => pending[0] = Some(product),
                     Begun::Done(done) => outcome = done,
                 }
             }
@@ -252,7 +241,7 @@ impl Context<'_> {
             let reciprocal = outcome.is_none() && !f.is_zero(&y);
             if reciprocal && let Some(race) = &mut reciprocal_race {
                 match race.begin(t, RaceValue::Reciprocal(y), race_checks) {
-                    Begun::Pending(product) => pending[1] = Some(inverses.push(product)),
+                    Begun::Pending(product) => pending[1] = Some(product),
                     Begun::Done(done) => outcome = done,
                 }
             }
@@ -281,50 +270,19 @@ impl Context<'_> {
             } else {
                 None
             };
-            let dv = q.evaluate(&t);
-            let agrees = !nodes.is_empty() && !f.is_zero(&dv) && f.mul(&y, &dv) == p.evaluate(&t);
-            // Division-free reciprocal differences (arXiv:2409.08757, Eqs. (6)-(7)).
-            // Keeping b = numerator/denominator replaces one inversion per
-            // previous node with a single final inversion. Check intermediate
-            // zero denominators exactly as in the ordinary Thiele recurrence.
-            // Skip them when the sparse race wins on this sample.
-            let mut difference = None;
-            if !agrees && sparse.is_none() {
-                let mut numerator = y;
-                let mut denominator = f.one();
-                let mut valid = true;
-                for (x, a) in nodes.iter().zip(&differences) {
-                    let den = arith!(f, &numerator - &(a * &denominator));
-                    if f.is_zero(&den) {
-                        valid = false;
-                        break;
-                    }
-                    numerator = arith!(f, &(&t - x) * &denominator);
-                    denominator = den;
-                }
-                if valid {
-                    difference = Some((numerator, inverses.push(denominator)));
-                }
+            // Thiele wins a tie. Skip its update if the sparse race has
+            // already won and Thiele needs more than this one sample.
+            if (sparse.is_none() || thiele.samples_needed() == 1)
+                && thiele.push(t, y) == ThieleStatus::Done
+            {
+                let (p, q) = thiele.into_result().unwrap();
+                return Ok(Fraction::from_num_den(
+                    embed_times_power(&self.template, variable, p, 0),
+                    embed_times_power(&self.template, variable, q, 0),
+                    &f,
+                    false,
+                ));
             }
-            inverses.invert();
-            if let (Some(race), Some(i)) = (&mut race, pending[0]) {
-                race.finish(t, RaceValue::Plain(y), inverses.get(i));
-            }
-            if let (Some(race), Some(i)) = (&mut reciprocal_race, pending[1]) {
-                race.finish(t, RaceValue::Reciprocal(y), inverses.get(i));
-            }
-            if agrees {
-                checks += 1;
-                if checks == self.settings.verification_points {
-                    return Ok(Fraction::from_num_den(
-                        embed(&self.template, variable, p),
-                        embed(&self.template, variable, q),
-                        &f,
-                        true,
-                    ));
-                }
-            }
-            // Thiele interpolation wins a tie.
             if let Some((terms, reciprocal)) = sparse {
                 self.stats.ben_or_tiwari_interpolations += 1;
                 let mut h = self.template.zero();
@@ -337,28 +295,17 @@ impl Context<'_> {
                 let (numerator, denominator) = if reciprocal { (one, h) } else { (h, one) };
                 return Ok(Fraction::from_num_den(numerator, denominator, &f, true));
             }
-            if agrees {
-                continue;
+            let [plain, reciprocal] = invert_products(&f, pending);
+            if let (Some(race), Some(inv)) = (&mut race, plain) {
+                race.finish(t, RaceValue::Plain(y), inv);
             }
-            checks = 0;
-            let Some((numerator, i)) = difference else {
-                continue;
-            };
-            let b = f.mul(&numerator, &inverses.get(i));
-            if nodes.is_empty() {
-                p = dense.constant(b);
-            } else {
-                let factor = &dense.monomial(f.one(), 1) - &dense.constant(*nodes.last().unwrap());
-                let next_p = p.clone().mul_coeff(&b) + &factor * &p_prev;
-                let next_q = q.clone().mul_coeff(&b) + &factor * &q_prev;
-                p_prev = p;
-                q_prev = q;
-                p = next_p;
-                q = next_q;
+            if let (Some(race), Some(inv)) = (&mut reciprocal_race, reciprocal) {
+                race.finish(t, RaceValue::Reciprocal(y), inv);
             }
-            nodes.push(t);
-            differences.push(b);
-            if p.degree() > self.degree_bound as usize || q.degree() > self.degree_bound as usize {
+            if thiele
+                .candidate()
+                .is_some_and(|(p, q)| p.len().max(q.len()) > max_degree + 1)
+            {
                 // A transformed oracle can exceed the bound because a
                 // hypothesized factor is wrong; only the function's own
                 // slices show that the bound is too small.
@@ -1212,53 +1159,13 @@ impl DegreeRace {
     }
 }
 
-/// Up to three nonzero elements, inverted together with Montgomery's trick:
-/// one inversion and three multiplications per further element.
-struct Inverses<'a> {
-    field: &'a Zp64,
-    values: [Element; 3],
-    len: usize,
-}
-
-impl<'a> Inverses<'a> {
-    fn new(field: &'a Zp64) -> Self {
-        Self {
-            field,
-            values: [field.zero(); 3],
-            len: 0,
-        }
-    }
-
-    /// Add `x`, whose inverse [`Self::get`] returns at the returned index
-    /// after [`Self::invert`].
-    fn push(&mut self, x: Element) -> usize {
-        self.values[self.len] = x;
-        self.len += 1;
-        self.len - 1
-    }
-
-    fn invert(&mut self) {
-        let f = self.field;
-        let n = self.len;
-        if n == 0 {
-            return;
-        }
-        let mut prefix = self.values;
-        for i in 1..n {
-            prefix[i] = f.mul(&prefix[i - 1], &self.values[i]);
-        }
-        let mut inverse = f.inv(&prefix[n - 1]);
-        for i in (1..n).rev() {
-            let value = self.values[i];
-            self.values[i] = f.mul(&inverse, &prefix[i - 1]);
-            inverse = f.mul(&inverse, &value);
-        }
-        self.values[0] = inverse;
-    }
-
-    fn get(&self, i: usize) -> Element {
-        self.values[i]
-    }
+/// Invert the two degree races' products together with Montgomery's trick.
+fn invert_products(f: &Zp64, products: [Option<Element>; 2]) -> [Option<Element>; 2] {
+    let [Some(a), Some(b)] = products else {
+        return products.map(|value| value.map(|v| f.inv(&v)));
+    };
+    let inv = f.inv(&f.mul(&a, &b));
+    [Some(f.mul(&b, &inv)), Some(f.mul(&a, &inv))]
 }
 
 /// The degree of the dense polynomial `p` (0 for zero).
@@ -1942,13 +1849,10 @@ mod tests {
                     let other = if f.is_zero(&other) { f.one() } else { other };
                     let got = match joined.begin(x, RaceValue::Reciprocal(y), checks) {
                         Begun::Pending(product) => {
-                            let mut inverses = Inverses::new(&f);
-                            let i = inverses.push(other);
-                            let j = inverses.push(product);
-                            inverses.invert();
-                            assert_eq!(inverses.get(i), f.inv(&other));
-                            assert_eq!(inverses.get(j), f.inv(&product));
-                            joined.finish(x, RaceValue::Reciprocal(y), inverses.get(j));
+                            let [a, b] = invert_products(&f, [Some(other), Some(product)]);
+                            assert_eq!(a, Some(f.inv(&other)));
+                            assert_eq!(b, Some(f.inv(&product)));
+                            joined.finish(x, RaceValue::Reciprocal(y), b.unwrap());
                             None
                         }
                         Begun::Done(outcome) => outcome,
