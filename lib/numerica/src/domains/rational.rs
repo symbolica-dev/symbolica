@@ -1370,6 +1370,37 @@ impl Rational {
         p: &Integer,
         acceptance_scale: Option<Integer>,
     ) -> Result<Rational, &'static str> {
+        Self::maximal_quotient_candidate(v, p, acceptance_scale, false)
+    }
+
+    /// Propose a rational number from a CRT residue `v` modulo `m` even if
+    /// some of its component residues are wrong. The caller must check the
+    /// agreement modulus `gcd(m, v * denominator - numerator)` and verify the
+    /// candidate independently before accepting it.
+    ///
+    /// If `a/b` agrees modulo `m/e`, the pair `(e*a, e*b)` satisfies the full
+    /// congruence. A large quotient can therefore reveal this pair when
+    /// enough good images outweigh the size of the errors. Reduce the pair
+    /// instead of rejecting the common factor as in the strict algorithm.
+    pub fn maximal_quotient_reconstruction_with_errors(
+        v: &Integer,
+        m: &Integer,
+    ) -> Result<Rational, &'static str> {
+        // A zero numerator never appears as a nonzero Euclidean remainder.
+        // It is plausible when the zero residues outweigh the others.
+        let zeros = v.gcd(m);
+        if &zeros * &zeros > *m {
+            return Ok(Rational::zero());
+        }
+        Self::maximal_quotient_candidate(v, m, None, true)
+    }
+
+    fn maximal_quotient_candidate(
+        v: &Integer,
+        p: &Integer,
+        acceptance_scale: Option<Integer>,
+        allow_errors: bool,
+    ) -> Result<Rational, &'static str> {
         let mut acceptance_scale = match acceptance_scale {
             Some(t) => t.clone(),
             None => {
@@ -1413,7 +1444,7 @@ impl Rational {
             (t, old_t) = (next_t, t);
         }
 
-        if d.is_zero() || !Z.gcd(&n, &d).is_one() {
+        if d.is_zero() || (!allow_errors && !Z.gcd(&n, &d).is_one()) {
             return Err("Reconstruction failed");
         }
         if d < Integer::zero() {
@@ -1693,6 +1724,20 @@ mod test {
         integer::{Integer, Z},
         rational::{FractionField, Q, Rational},
     };
+
+    #[test]
+    fn maximal_quotient_with_inconsistent_residues() {
+        // One inconsistent residue modulo 101, with a much larger good modulus.
+        let good = Integer::from(1_000_000_000_039i64);
+        let bad = Integer::from(101);
+        let modulus = &good * &bad;
+        for numerator in [0, -7, 17] {
+            let value = &good + Integer::from(numerator);
+            assert!(Rational::maximal_quotient_reconstruction(&value, &modulus, None).is_err());
+            let guess = Rational::maximal_quotient_reconstruction_with_errors(&value, &modulus);
+            assert_eq!(guess, Ok(Rational::from(numerator)));
+        }
+    }
 
     #[test]
     fn rounding() {

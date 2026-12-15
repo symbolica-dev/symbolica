@@ -138,6 +138,7 @@ const FACTOR_SEARCH_MIN_IMAGES: usize = 3;
 
 /// A candidate over Q, waiting for the verification phase of its round.
 struct Candidate {
+    inconsistent: Vec<u64>,
     checks_left: usize,
     numerator: MultivariatePolynomial<RationalField, u16>,
     denominator: MultivariatePolynomial<RationalField, u16>,
@@ -445,7 +446,7 @@ impl Lifting {
     /// Commit the outcome of an image phase (see the module documentation):
     /// a failure ends the lifting or skips the prime, and an image updates the
     /// state and may give a candidate for the verification phase.
-    pub(super) fn commit_image(&mut self, ImageOutcome(image): ImageOutcome) {
+    pub(super) fn commit_image(&mut self, ImageOutcome(image): ImageOutcome) -> Result<()> {
         self.consecutive_unusable = 0;
         let image = match image {
             Ok(image) => {
@@ -459,16 +460,27 @@ impl Lifting {
                 if self.failed_images >= MAX_CONSECUTIVE_FAILED_IMAGES {
                     self.result = Some(Err(Error::PrimeLimit));
                 }
-                return;
+                return Ok(());
             }
             Err(error) => {
                 self.result = Some(Err(error));
-                return;
+                return Ok(());
             }
         };
         if let Err(error) = self.lift(image) {
             self.result = Some(Err(error));
+        } else if self.settings.max_bad_primes > 0
+            && self.candidate.is_none()
+            && let Some(recovered) = recovery::recover(
+                &self.residues,
+                &self.modulus,
+                &self.crt_primes,
+                &self.settings.deadline,
+            )?
+        {
+            self.set_coefficients(recovered.coefficients, recovered.inconsistent);
         }
+        Ok(())
     }
 
     /// Recover every retained image in the current normalization, without
@@ -679,7 +691,7 @@ impl Lifting {
         if image.denominator.is_one() && partial.degree() == degree {
             let numerator = partial.into_numerator();
             let denominator = numerator.one();
-            self.set_candidate(numerator, denominator);
+            self.set_candidate(numerator, denominator, Vec::new());
         } else {
             self.partial = Some(partial);
         }
@@ -722,7 +734,7 @@ impl Lifting {
             if prediction.unknowns == 0 {
                 let numerator = prediction.expand();
                 let denominator = numerator.one();
-                self.set_candidate(numerator, denominator);
+                self.set_candidate(numerator, denominator, Vec::new());
             } else {
                 self.expansion = Some(Box::new(prediction));
             }
@@ -839,6 +851,11 @@ impl Lifting {
             }
             return Ok(());
         };
+        self.set_coefficients(coefficients, Vec::new());
+        Ok(())
+    }
+
+    fn set_coefficients(&mut self, coefficients: Vec<Rational>, inconsistent: Vec<u64>) {
         let mut numerator = MultivariatePolynomial::<_, u16>::new(&Q, None, self.variables.clone());
         let mut denominator = numerator.zero();
         for ((side, ex), c) in self.support.iter().zip(coefficients) {
@@ -848,19 +865,20 @@ impl Lifting {
                 denominator.append_monomial(c, ex);
             }
         }
-        self.set_candidate(numerator, denominator);
-        Ok(())
+        self.set_candidate(numerator, denominator, inconsistent);
     }
 
     fn set_candidate(
         &mut self,
         mut numerator: MultivariatePolynomial<RationalField, u16>,
         mut denominator: MultivariatePolynomial<RationalField, u16>,
+        inconsistent: Vec<u64>,
     ) {
         if let Some(factors) = &self.factors {
             factors.restore(&mut numerator, &mut denominator);
         }
         self.candidate = Some(Candidate {
+            inconsistent,
             checks_left: self.settings.verification_primes,
             numerator,
             denominator,
@@ -967,6 +985,14 @@ impl Lifting {
                 candidate.checks_left -= 1;
                 if candidate.checks_left > 0 {
                     self.candidate = Some(candidate);
+                    return;
+                }
+                if let Err(error) = recovery::verified(
+                    candidate.inconsistent,
+                    self.settings.max_bad_primes,
+                    &mut self.stats,
+                ) {
+                    self.result = Some(Err(error));
                     return;
                 }
                 self.result = Some(Ok(RationalPolynomial::from_num_den(

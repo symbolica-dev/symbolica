@@ -206,9 +206,9 @@ impl Inherited {
 
 /// What ends a session early, from a thread.
 enum Stop {
-    /// A worker found the deadline passed before a call, or a lane within
+    /// A worker detected a timeout or interrupt before a call, or a lane within
     /// its reconstruction.
-    TimeLimit,
+    Limit(Error),
     /// A thread panicked: the panic is raised again on the calling thread.
     Panic(Box<dyn Any + Send>),
 }
@@ -259,7 +259,7 @@ impl State {
     /// The error of a request once the session has stopped.
     fn stopped(&self) -> Option<Error> {
         match self.stop.as_ref()? {
-            Stop::TimeLimit => Some(Error::TimeLimit),
+            Stop::Limit(error) => Some(error.clone()),
             Stop::Panic(_) => Some(Error::Stopped),
         }
     }
@@ -626,10 +626,10 @@ where
             let answer = match call {
                 // A worker that cannot call stops the session; the point is
                 // left claimed, since no output can use it any more.
-                Err(_) => {
+                Err(error) => {
                     held.permit = false;
                     self.give_permit(&mut state);
-                    self.stop(&mut state, Stop::TimeLimit);
+                    self.stop(&mut state, Stop::Limit(error));
                     return;
                 }
                 Ok(answer) => answer,
@@ -1072,8 +1072,8 @@ where
 
     fn failed(&mut self, output: usize, error: &Error) {
         let mut state = self.pool.lock();
-        if *error == Error::TimeLimit {
-            self.pool.stop(&mut state, Stop::TimeLimit);
+        if matches!(error, Error::TimeLimit | Error::Cancelled) {
+            self.pool.stop(&mut state, Stop::Limit(error.clone()));
             return;
         }
         state.store.fail_from(output);

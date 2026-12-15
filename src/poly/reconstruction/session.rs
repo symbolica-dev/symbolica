@@ -78,8 +78,9 @@ pub(super) trait Values {
     /// [`Error::OutputCount`], [`Error::NoOutputs`] and
     /// [`Error::HintedOutput`], all after an oracle call or, for
     /// `UnusablePrime`, an earlier one at this prime; and
-    /// [`Error::TimeLimit`] before the oracle is called, in which case the
-    /// output has not consumed the point, and so for [`Error::Stopped`] when
+    /// [`Error::TimeLimit`] or [`Error::Cancelled`] before an oracle call.
+    /// In the latter two cases the output has not consumed the point.
+    /// The same holds for [`Error::Stopped`] when
     /// a lower output of the phase has failed on another lane (see
     /// [`Self::failed`]) or another thread has panicked.
     ///

@@ -567,7 +567,7 @@ fn rational_in_field<E: PositiveExponent, T>(
     let convert = |index, g| {
         hints
             .of(index)
-            .restore(g, settings.deadline)
+            .restore(g, &settings.deadline)
             .and_then(&finish)
     };
     let mut reporter =
@@ -635,7 +635,7 @@ fn rational_over_q<E: PositiveExponent, T>(
     let convert = |index, g| {
         hints
             .of(index)
-            .restore(g, settings.deadline)
+            .restore(g, &settings.deadline)
             .and_then(&finish)
     };
     let mut reporter =

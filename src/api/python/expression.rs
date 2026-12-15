@@ -3990,28 +3990,32 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, verification_primes = 1, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, verification_primes = 1, max_bad_primes = 0, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, interrupt_check = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_number(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         black_box: Bound<'_, PyAny>,
         verification_primes: i64,
+        max_bad_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        interrupt_check: Option<Py<PyAny>>,
         replay: Option<Py<PyAny>>,
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
         let settings = reconstruction::Settings::number(
             verification_primes,
+            max_bad_primes,
             max_primes,
             max_time,
             n_cores,
             lookahead,
             progress,
+            interrupt_check,
             replay,
         );
         let (number, stats) = reconstruction::reconstruct::<Rational>(
@@ -4033,28 +4037,32 @@ impl PythonExpression {
     #[doc = reconstruction::number_reconstruct_multiple_doc!()]
     #[gen_stub(skip)]
     #[classmethod]
-    #[pyo3(signature = (black_box, *, verification_primes = 1, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, replay = None, return_stats = false))]
+    #[pyo3(signature = (black_box, *, verification_primes = 1, max_bad_primes = 0, max_primes = None, max_time = None, n_cores = 1, lookahead = "certain", progress = None, interrupt_check = None, replay = None, return_stats = false))]
     #[allow(clippy::too_many_arguments)]
     pub fn reconstruct_numbers(
         _cls: &Bound<'_, PyType>,
         py: Python<'_>,
         black_box: Bound<'_, PyAny>,
         verification_primes: i64,
+        max_bad_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        interrupt_check: Option<Py<PyAny>>,
         replay: Option<Py<PyAny>>,
         return_stats: bool,
     ) -> PyResult<Py<PyAny>> {
         let settings = reconstruction::Settings::number(
             verification_primes,
+            max_bad_primes,
             max_primes,
             max_time,
             n_cores,
             lookahead,
             progress,
+            interrupt_check,
             replay,
         );
         let results = reconstruction::reconstruct_multiple::<Rational>(

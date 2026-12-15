@@ -139,7 +139,7 @@ pub(in super::super) fn reconstruct(session: Session<'_, Rational>) -> Outcome<R
             &mut outputs,
             values,
             &create,
-            |index, output, values| output.step(index, &field, &point, values),
+            |index, output, values| output.step(index, &field, &point, values, settings),
             None,
         );
         match steps {
@@ -266,6 +266,10 @@ struct Number {
     modulus: Integer,
     /// The candidate that the next value checks.
     candidate: Option<Rational>,
+    // With recovery, also retain provisional agreements. If a later check
+    // refutes the candidate, those values can themselves be corrupt.
+    crt_primes: Vec<u64>,
+    inconsistent: Vec<u64>,
     verification_primes: usize,
     agreements: usize,
     consecutive_unusable: usize,
@@ -283,6 +287,8 @@ impl Number {
             residue: Integer::zero(),
             modulus: Integer::one(),
             candidate: None,
+            crt_primes: Vec::new(),
+            inconsistent: Vec::new(),
             consecutive_unusable: 0,
             consecutive_poles: 0,
             result: None,
@@ -317,6 +323,7 @@ impl Number {
         field: &Zp64,
         point: &[Element],
         values: &mut dyn Values,
+        settings: &Settings,
     ) -> Result<Option<bool>> {
         if !self.is_running() {
             return Ok(None);
@@ -328,14 +335,17 @@ impl Number {
         let value = values.value(index, field, point, &mut Vec::new());
         // As in `Context::probe_raw`: the time limit or a stop leaves the
         // prime unread; any other answer, errors included, reads it.
-        if !matches!(value, Err(Error::TimeLimit | Error::Stopped)) {
+        if !matches!(
+            value,
+            Err(Error::TimeLimit | Error::Cancelled | Error::Stopped)
+        ) {
             let probes = self.stats.probes;
             self.stats.probes += 1;
             self.stats.note_prime(field.get_prime(), probes);
         }
         match value {
             Ok(value) => {
-                self.read(field, value);
+                self.read(field, value, settings)?;
                 Ok(Some(false))
             }
             Err(Error::UnusablePrime) => {
@@ -352,7 +362,7 @@ impl Number {
 
     /// Use the value at the prime of `field`, `None` where the number has
     /// none (see the module documentation).
-    fn read(&mut self, field: &Zp64, value: Option<Element>) {
+    fn read(&mut self, field: &Zp64, value: Option<Element>, settings: &Settings) -> Result<()> {
         self.consecutive_unusable = 0;
         let Some(value) = value else {
             self.stats.poles += 1;
@@ -360,7 +370,7 @@ impl Number {
             if self.consecutive_poles >= MAX_CONSECUTIVE_FAILED_IMAGES {
                 self.finish(Error::PrimeLimit);
             }
-            return;
+            return Ok(());
         };
         self.consecutive_poles = 0;
         if let Some(candidate) = self.candidate.take() {
@@ -370,17 +380,47 @@ impl Number {
                 if field.div(&numerator, &denominator) == value {
                     self.agreements += 1;
                     if self.agreements == self.verification_primes {
-                        self.result = Some(Ok(candidate));
+                        self.result = Some(
+                            recovery::verified(
+                                std::mem::take(&mut self.inconsistent),
+                                settings.max_bad_primes,
+                                &mut self.stats,
+                            )
+                            .map(|()| candidate),
+                        );
                     } else {
+                        if settings.max_bad_primes > 0 {
+                            self.combine(field, value, true);
+                        }
                         self.candidate = Some(candidate);
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
         self.agreements = 0;
+        self.inconsistent.clear();
         // Refuted, or no candidate: the value is the next image.
         self.stats.successful_images += 1;
+        self.combine(field, value, settings.max_bad_primes > 0);
+        self.candidate =
+            Rational::maximal_quotient_reconstruction(&self.residue, &self.modulus, None).ok();
+        if settings.max_bad_primes > 0
+            && self.candidate.is_none()
+            && let Some(mut recovered) = recovery::recover(
+                std::slice::from_ref(&self.residue),
+                &self.modulus,
+                &self.crt_primes,
+                &settings.deadline,
+            )?
+        {
+            self.candidate = recovered.coefficients.pop();
+            self.inconsistent = recovered.inconsistent;
+        }
+        Ok(())
+    }
+
+    fn combine(&mut self, field: &Zp64, value: Element, retain_prime: bool) {
         let prime = Integer::from(field.get_prime());
         let residue = Integer::from(field.from_element(&value));
         if self.modulus.is_one() {
@@ -394,8 +434,9 @@ impl Number {
             );
         }
         self.modulus *= &prime;
-        self.candidate =
-            Rational::maximal_quotient_reconstruction(&self.residue, &self.modulus, None).ok();
+        if retain_prime {
+            self.crt_primes.push(field.get_prime());
+        }
     }
 }
 

@@ -141,7 +141,7 @@ impl<R: Ring> Hints<R> {
         variables: &Arc<Vec<PolyVariable>>,
         raw: &[RawHint],
         output: Option<usize>,
-        deadline: Deadline,
+        deadline: &Deadline,
         reduce: impl Fn(&MultivariatePolynomial<IntegerRing, u16>) -> MultivariatePolynomial<R, u16>,
         associate: impl Fn(MultivariatePolynomial<R, u16>) -> MultivariatePolynomial<R, u16>,
         constant_reason: &str,
@@ -368,7 +368,7 @@ impl<R: EuclideanDomain> Hints<R> {
     pub(super) fn restore(
         &self,
         g: RationalPolynomial<R, u16>,
-        deadline: Deadline,
+        deadline: &Deadline,
     ) -> Result<HintedFraction<R>> {
         let mut numerator = g.numerator;
         let mut factors = Vec::new();
@@ -413,7 +413,7 @@ impl OutputHints<Zp64> {
                 variables,
                 raw,
                 output,
-                settings.deadline,
+                &settings.deadline,
                 |p| p.map_coeff(|c| c.to_finite_field(field), field.clone()),
                 |p| p.make_monic(),
                 "is constant modulo the prime",
@@ -430,7 +430,7 @@ impl OutputHints<IntegerRing> {
                 variables,
                 raw,
                 output,
-                settings.deadline,
+                &settings.deadline,
                 |p| p.clone(),
                 |p| {
                     let p = p.make_primitive();

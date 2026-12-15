@@ -87,8 +87,8 @@
 //! # Errors
 //!
 //! An oracle error, an inconsistent number of outputs, an empty first value
-//! vector, an output hint for an output beyond the first value vector, or the
-//! time limit ends the whole session at once (see `Error::ends_session`):
+//! vector, an output hint beyond the first value vector, an interrupt or
+//! the time limit ends the whole session at once (see `Error::ends_session`):
 //! the oracle is not called again. When the outputs of a phase run on several
 //! lanes, the session reports the error of the lowest output that meets one,
 //! as when they run in turn (see `run_phase`). Every other failure concerns one output,
@@ -100,9 +100,10 @@
 //! The lifting ends with the result, a fatal error, `ProbeLimit` (the budget
 //! is shared by all primes and the checks), the time limit, or `PrimeLimit`:
 //! `max_primes` reached, the smooth primes exhausted, or too many consecutive
-//! failed images or undecided checks. An oracle whose images at different
-//! primes are not reductions of one function over Q never gives a stable
-//! candidate and is only stopped by these limits.
+//! failed images or undecided checks. With `max_bad_primes` positive,
+//! [`recovery`] can propose a candidate from a subset of the retained
+//! images. Only after verification can it yield `BadPrimeLimit`. Inconsistent
+//! images can still prevent any candidate from verifying.
 //!
 //! # Heuristics
 //!
@@ -125,6 +126,7 @@ mod denominator;
 mod functions;
 pub(super) mod number;
 mod numerator;
+mod recovery;
 mod support_reuse;
 
 /// The methods other than the BMA ones reconstruct images modulo the
@@ -356,7 +358,7 @@ impl<'s> Rounds<'s> {
                     Phase::Image
                 };
                 let steps = collect_phase(outputs, values, &create, phase, &field)?;
-                self.commit(outputs, steps);
+                self.commit(outputs, steps)?;
                 self.settings.leave_prime(prime);
                 match report(Some(prime), outputs, values, self.unusable) {
                     Err(Error::Interrupted) => {
@@ -401,7 +403,7 @@ impl<'s> Rounds<'s> {
             };
             let field = Zp64::new(prime);
             let checks = collect_phase(outputs, values, &create, Phase::Verification, &field)?;
-            self.commit(outputs, checks);
+            self.commit(outputs, checks)?;
             self.settings.leave_prime(prime);
             match report(Some(prime), outputs, values, self.unusable) {
                 Err(Error::Interrupted) => {
@@ -421,11 +423,11 @@ impl<'s> Rounds<'s> {
 
     /// Commit each output's work. An output that met an unusable prime
     /// commits nothing (see [`Lifting::note_unusable_prime`]).
-    fn commit(&mut self, outputs: &mut [Lifting], steps: Vec<Option<Step>>) {
+    fn commit(&mut self, outputs: &mut [Lifting], steps: Vec<Option<Step>>) -> Result<()> {
         let mut unusable = false;
         for (output, step) in outputs.iter_mut().zip(steps) {
             match step {
-                Some(Step::Image(image)) => output.commit_image(image),
+                Some(Step::Image(image)) => output.commit_image(image)?,
                 Some(Step::Check(check)) => output.commit_check(check),
                 Some(Step::Unusable) => {
                     unusable = true;
@@ -435,6 +437,7 @@ impl<'s> Rounds<'s> {
             }
         }
         self.unusable += usize::from(unusable);
+        Ok(())
     }
 }
 
