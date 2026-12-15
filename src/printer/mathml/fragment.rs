@@ -280,63 +280,68 @@ impl Renderer<'_, '_> {
         parent: Parent,
         page: (usize, usize),
     ) -> Option<Custom> {
-        let data = atom.get_symbol()?.get_global_data();
-        let output;
-        let fragment = if let Some(callback) = &data.custom_print {
-            if let Some(structured) = &callback.structured {
-                output = structured(atom, self.opts, &state)?;
-                output
-                    .resolve(atom)
-                    .map_err(|reason| self.reject(path, reason))
-                    .ok()?
-            } else {
-                let raw = (callback.flat)(atom, self.opts, &state)?;
-                let raw = if parent.groups_raw() {
-                    Self::fence(raw)
-                } else {
-                    raw
-                };
-                return self
-                    .custom_fragment(atom, path, raw, false)
-                    .map(Custom::single);
-            }
-        } else {
-            data.display
-                .get()?
-                .resolve(atom)
-                .map_err(|reason| self.reject(path, reason))
-                .ok()?
-        };
-        if let PrintFragment::Raw(raw) = fragment {
-            let raw = if parent.groups_raw() {
-                Self::fence(raw.clone())
-            } else {
-                raw.clone()
+        let symbol = atom.get_symbol()?;
+        for source in PrintSource::ordered(symbol, self.opts, self.semantic.is_some()) {
+            let layout = source.layout(atom, self.opts, &state, || {
+                match self.semantic.as_mut().unwrap() {
+                    Scoped::Legacy(f) => f(atom, self.opts, &state)
+                        .map(|s| s.map(|raw| PrintFragment::raw(raw).into())),
+                    Scoped::Layout(f) => f(atom, self.opts, &state),
+                }
+            });
+            let layout = match layout {
+                Ok(Some(layout)) => layout,
+                Ok(None) => continue,
+                Err(MathMlAborted) => {
+                    self.failed = true;
+                    return None;
+                }
             };
-            return self
-                .custom_fragment(atom, path, raw, false)
-                .map(Custom::single);
+            let result = match layout.resolve(atom) {
+                Ok(fragment) => self.render_layout(
+                    fragment,
+                    atom,
+                    path,
+                    parent,
+                    page,
+                    matches!(source, PrintSource::Scoped),
+                ),
+                Err(reason) => {
+                    self.reject(path, reason);
+                    None
+                }
+            };
+            if result.is_some() || self.failed {
+                return result;
+            }
         }
-        self.structured(fragment, atom, path, parent, page)
+        None
     }
 
-    pub(super) fn structured(
+    pub(super) fn render_layout(
         &mut self,
         fragment: &PrintFragment,
         atom: AtomView<'_>,
         path: &mut Vec<usize>,
         parent: Parent,
         (start, limit): (usize, usize),
+        scoped: bool,
     ) -> Option<Custom> {
-        // Include the outer rows in the fixed markup. This charges exactly
-        // what we emit, without constructing the path or wrapping children twice.
+        // Stage raw and structured markup under the same limits. Preserve
+        // scoped raw paths and the enclosing row for structured operands.
         let depth = path.len();
+        let mut fragment = fragment;
+        while let PrintFragment::Head(inner) = fragment {
+            fragment = inner;
+        }
+        let raw = matches!(fragment, PrintFragment::Raw(_));
+        let tagged = self.export.is_none() && if raw { scoped } else { depth != 0 };
         let mut template = MathMl {
             atom,
-            markup: if depth == 0 || self.export.is_some() {
-                String::new()
-            } else {
+            markup: if tagged {
                 Self::open_tagged(path, 0)
+            } else {
+                String::from("<mrow>")
             },
             path,
             export: self.export.as_mut(),
@@ -345,8 +350,19 @@ impl Renderer<'_, '_> {
             path_bytes: 0,
             slots: Vec::new(),
         };
-        template.markup.push_str("<mrow>");
-        if template.fragment(fragment, parent).is_err() {
+        if tagged && !raw {
+            template.markup.push_str("<mrow>");
+        }
+        let staged = match fragment {
+            PrintFragment::Raw(text) if text.len() > template.markup_limit() => Err(fmt::Error),
+            PrintFragment::Raw(text) if !scoped && parent.groups_raw() => {
+                Self::write_fence(&mut template.markup, text);
+                Ok(())
+            }
+            PrintFragment::Raw(text) => template.write(text),
+            _ => template.fragment(fragment, parent),
+        };
+        if staged.is_err() {
             if self.export.is_some() {
                 self.exceed(Limit::Bytes);
                 return Some(Custom::single(String::new()));
@@ -355,7 +371,7 @@ impl Renderer<'_, '_> {
             return None;
         }
         template.markup.push_str("</mrow>");
-        if depth != 0 && template.export.is_none() {
+        if tagged && !raw {
             template.markup.push_str("</mrow>");
         }
         let markup_limit = template.markup_limit();
@@ -461,12 +477,13 @@ pub(crate) fn format_fragment(
     let limit = opts.max_terms.unwrap_or(500);
     let mut renderer = Renderer::new(opts, state, MathMlLayout::DETAILED, limit, &[], None, None);
     let body = renderer
-        .structured(
+        .render_layout(
             fragment,
             atom,
             &mut vec![],
             Parent::native(state),
             (0, limit),
+            false,
         )?
         .body;
     Some(without_markers(body, renderer.markers.len()))

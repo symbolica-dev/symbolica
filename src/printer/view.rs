@@ -79,7 +79,14 @@ pub(super) trait Backend {
     fn text(&mut self, s: &str, style: Option<MathStyle>) -> fmt::Result;
     fn operator(&mut self, s: &str) -> fmt::Result;
     fn delimiter(&mut self, s: &str) -> fmt::Result;
-    fn numeric_super(&mut self, _script: &PrintFragment) -> Result<bool, fmt::Error> {
+    fn head(&mut self, part: &PrintFragment, parent: Parent) -> fmt::Result {
+        self.fragment(part, parent)
+    }
+    fn numeric_script<'a>(
+        &mut self,
+        _kind: Script,
+        _parts: impl ExactSizeIterator<Item = &'a PrintFragment>,
+    ) -> Result<bool, fmt::Error> {
         Ok(false)
     }
     fn argument(&mut self, index: usize, slot: Slot, parent: Parent) -> fmt::Result;
@@ -120,7 +127,7 @@ pub(super) trait Backend {
 
     // The same terminal convention applies to bare, paired and tensor scripts.
     fn plain_script(&mut self, kind: Script, part: &PrintFragment) -> fmt::Result {
-        if matches!(kind, Script::Super) && self.numeric_super(part)? {
+        if self.numeric_script(kind, std::iter::once(part))? {
             return Ok(());
         }
         self.write(if matches!(kind, Script::Super) {
@@ -185,6 +192,7 @@ pub(super) trait Backend {
             P::Raw(s) => self.render(View::Raw(s), parent),
             P::Argument(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Plain)), parent),
             P::Index(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Named)), parent),
+            P::Head(part) => self.head(part, parent),
             P::At(i, layout) => self.at(*i, layout, parent),
             P::Arguments | P::ArgumentRange { .. } => {
                 let AtomView::Fun(f) = self.atom() else {
@@ -516,6 +524,9 @@ pub(super) trait Backend {
             if let ScriptPair::Both { upper, .. } = pair {
                 self.plain_script(Script::Super, upper)?;
             }
+            return Ok(());
+        }
+        if mode.is_symbolica() && self.numeric_script(kind, run.iter().map(ScriptPair::first))? {
             return Ok(());
         }
         let d = kind.delimiters(mode);

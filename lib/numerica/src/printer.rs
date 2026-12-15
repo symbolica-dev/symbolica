@@ -82,11 +82,22 @@ pub enum PrintUserData {
     Map(HashMap<PrintUserDataKey, PrintUserData>),
 }
 
+/// Which notation to try first for a variable or function. Returning
+/// `None` delegates to the other printer and finally to native notation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrinterOrder {
+    #[default]
+    ScopedFirst,
+    RegisteredFirst,
+}
+
 /// Various options for printing expressions.
 #[derive(Debug, Clone)]
 pub struct PrintOptions {
     /// The overall print mode.
     pub mode: PrintMode,
+    /// Priority of per-render and symbol-specific printers.
+    pub printer_order: PrinterOrder,
     /// The maximum line length before splitting into multiple lines. If None, no splitting is done.
     pub max_line_length: Option<usize>,
     /// The number of spaces to use for indentation.
@@ -121,6 +132,8 @@ pub struct PrintOptions {
     pub function_brackets: (char, char),
     /// Whether to print the exponent of numbers as a superscript.
     pub num_exp_as_superscript: bool,
+    /// Use Unicode subscripts for exact integer indices in plain output.
+    pub num_sub_as_subscript: bool,
     /// Whether to print the tracked precision of floating point coefficients.
     pub print_precision: bool,
     /// Preserve floating centers, component precisions, and errors in a machine-readable literal.
@@ -146,6 +159,18 @@ pub struct PrintOptions {
 }
 
 impl PrintOptions {
+    /// Select the priority of per-render and symbol-specific printers.
+    pub const fn printer_order(mut self, order: PrinterOrder) -> Self {
+        self.printer_order = order;
+        self
+    }
+
+    /// Use Unicode subscripts for exact integer indices in plain output.
+    pub const fn num_sub_as_subscript(mut self, enabled: bool) -> Self {
+        self.num_sub_as_subscript = enabled;
+        self
+    }
+
     /// Print an expression as a bounded MathML fragment, suitable for embedding
     /// inside a `<math>` element. Custom printers should also return fragments.
     pub fn mathml() -> Self {
@@ -177,6 +202,8 @@ impl PrintOptions {
             multiplication_operator: '*',
             double_star_for_exponentiation: false,
             function_brackets: ('(', ')'),
+            printer_order: PrinterOrder::ScopedFirst,
+            num_sub_as_subscript: false,
             num_exp_as_superscript: false,
             mode: PrintMode::Symbolica,
             print_precision: false,
@@ -192,135 +219,48 @@ impl PrintOptions {
         }
     }
 
-    /// Print the output in a Mathematica-readable format.
-    pub fn mathematica() -> PrintOptions {
+    fn uncolored(mode: PrintMode) -> Self {
         Self {
-            max_line_length: None,
-            indentation: 4,
-            fill_indented_lines: true,
-            terms_on_new_line: false,
+            mode,
             color_mode: ColorMode::Never,
             color_top_level_sum: false,
             color_builtin_symbols: false,
-            print_ring: true,
-            symmetric_representation_for_finite_field: false,
-            explicit_rational_polynomial: false,
-            number_thousands_separator: None,
-            multiplication_operator: ' ',
-            double_star_for_exponentiation: false,
-            function_brackets: ('[', ']'),
-            num_exp_as_superscript: false,
-            mode: PrintMode::Mathematica,
-            print_precision: true,
-            lossless_floats: false,
-            precision: None,
-            pretty_matrix: false,
-            hide_namespace: Some(Cow::Borrowed("symbolica")),
-            hide_all_namespaces: false,
-            include_attributes: false,
             color_namespace: false,
-            max_terms: None,
             bracket_level_colors: None,
-            custom_print_mode: HashMap::default(),
+            ..Self::new()
         }
     }
 
-    /// Print the output in a Latex input format.
-    pub fn latex() -> PrintOptions {
+    /// Print the output in a Mathematica-readable format.
+    pub fn mathematica() -> PrintOptions {
         Self {
-            max_line_length: None,
-            indentation: 4,
-            fill_indented_lines: true,
-            terms_on_new_line: false,
-            color_mode: ColorMode::Never,
-            color_top_level_sum: false,
-            color_builtin_symbols: false,
-            print_ring: true,
-            symmetric_representation_for_finite_field: false,
-            explicit_rational_polynomial: false,
-            number_thousands_separator: None,
             multiplication_operator: ' ',
-            double_star_for_exponentiation: false,
-            function_brackets: ('(', ')'),
-            num_exp_as_superscript: false,
-            mode: PrintMode::Latex,
-            print_precision: false,
-            lossless_floats: false,
-            precision: None,
-            pretty_matrix: false,
-            hide_namespace: None,
-            hide_all_namespaces: true,
-            include_attributes: false,
-            color_namespace: false,
-            max_terms: None,
-            bracket_level_colors: None,
-            custom_print_mode: HashMap::default(),
+            function_brackets: ('[', ']'),
+            print_precision: true,
+            hide_namespace: Some(Cow::Borrowed("symbolica")),
+            hide_all_namespaces: false,
+            ..Self::uncolored(PrintMode::Mathematica)
         }
+    }
+
+    /// Print the output in a LaTeX input format.
+    pub fn latex() -> PrintOptions {
+        Self::uncolored(PrintMode::Latex).multiplication_operator(' ')
     }
 
     /// Print the output in a Typst-readable format.
     pub fn typst() -> PrintOptions {
-        Self {
-            max_line_length: None,
-            indentation: 4,
-            fill_indented_lines: true,
-            terms_on_new_line: false,
-            color_mode: ColorMode::Never,
-            color_top_level_sum: false,
-            color_builtin_symbols: false,
-            print_ring: true,
-            symmetric_representation_for_finite_field: false,
-            explicit_rational_polynomial: false,
-            number_thousands_separator: None,
-            multiplication_operator: ' ',
-            double_star_for_exponentiation: false,
-            function_brackets: ('(', ')'),
-            num_exp_as_superscript: false,
-            mode: PrintMode::Typst,
-            print_precision: false,
-            lossless_floats: false,
-            precision: None,
-            pretty_matrix: false,
-            hide_namespace: None,
-            hide_all_namespaces: true,
-            include_attributes: false,
-            color_namespace: false,
-            max_terms: None,
-            bracket_level_colors: None,
-            custom_print_mode: HashMap::default(),
-        }
+        Self::uncolored(PrintMode::Typst).multiplication_operator(' ')
     }
 
     /// Print the output suitable for a file.
     pub fn file() -> PrintOptions {
         Self {
-            max_line_length: None,
-            indentation: 4,
-            fill_indented_lines: true,
-            terms_on_new_line: false,
-            color_mode: ColorMode::Never,
-            color_top_level_sum: false,
-            color_builtin_symbols: false,
             print_ring: false,
-            symmetric_representation_for_finite_field: false,
-            explicit_rational_polynomial: false,
-            number_thousands_separator: None,
-            multiplication_operator: '*',
-            double_star_for_exponentiation: false,
-            function_brackets: ('(', ')'),
-            num_exp_as_superscript: false,
-            mode: PrintMode::Symbolica,
             print_precision: true,
             lossless_floats: true,
-            precision: None,
-            pretty_matrix: false,
-            hide_namespace: None,
             hide_all_namespaces: false,
-            include_attributes: false,
-            color_namespace: false,
-            max_terms: None,
-            bracket_level_colors: None,
-            custom_print_mode: HashMap::default(),
+            ..Self::uncolored(PrintMode::Symbolica)
         }
     }
 

@@ -2243,6 +2243,8 @@ class Print:
         Choose at most one shape and one family. Special families take priority
         over shape. Bold is available for ordinary, calligraphic and fraktur letters.
         """
+    def as_head(self) -> Print:
+        """Color this fragment like a built-in symbol in terminal output."""
     def accent(self, kind: _Accent) -> Print:
         """Decorate this fragment, including any scripts already attached."""
     def hat(self) -> Print: ...
@@ -4193,13 +4195,17 @@ class Expression:
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
         color: bool | None = None,
+        num_sub_as_subscript: bool = True,
+        printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
     ) -> str:
         """
         Convert the expression into a human-readable string, with tunable settings.
         Use `formatted` for interactive notebooks and `to_mathml` for complete export.
         The local print callback may return Print, trusted source or None to delegate.
         strict raises ValueError for a rejected layout. color overrides automatic
-        ANSI terminal detection in Symbolica mode.
+        ANSI terminal detection in Symbolica mode. num_sub_as_subscript
+        compacts exact integer indices. Use printer_order="registered_first"
+        to let symbol printers delegate to the local callback.
 
         Examples
         --------
@@ -4314,6 +4320,8 @@ class Expression:
         font_size: float | None = None,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
+        num_sub_as_subscript: bool = True,
+        printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
     ) -> FormattedOutput:
         """
         Display native MathML with bounded pagination. Use mathml=False for the
@@ -4395,6 +4403,7 @@ class Expression:
         *,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
+        printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
     ) -> str:
         """
         Convert the expression into a LaTeX string.
@@ -4417,6 +4426,7 @@ class Expression:
         *,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
+        printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
     ) -> str:
         """
         Convert the expression into a Typst string.
@@ -4443,6 +4453,7 @@ class Expression:
         show_namespaces: bool = False,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
+        printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
     ) -> str:
         """Export a complete math element or raise ValueError on a limit.
 

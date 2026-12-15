@@ -28,11 +28,13 @@ mod fragment;
 #[doc(hidden)]
 pub use fragment::{ApplyPrint, PrintSpec};
 pub use fragment::{
-    ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, ScriptPair, TensorIndex,
+    ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, ScriptPair,
+    StructuredPrintFunction, TensorIndex,
 };
 pub(crate) use fragment::{CustomPrint, RegisteredDisplay};
 mod scoped;
 pub(crate) use scoped::FlatScope;
+use scoped::PrintSource;
 pub use scoped::{PrintError, PrintRejection};
 mod layout;
 pub use layout::Accent;
@@ -144,6 +146,10 @@ impl<T> AnsiWrap<T> {
         *SHOULD_COLORIZE
     }
 
+    fn write_start(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        write!(out, "\x1b[{};38;5;{}m", self.mode, self.color)
+    }
+
     /// Return whether styling is enabled under the given policy.
     pub fn should_colorize_with_mode(color_mode: ColorMode) -> bool {
         match color_mode {
@@ -177,11 +183,8 @@ impl<T> AnsiWrap<T> {
 impl<T: fmt::Display> fmt::Display for AnsiWrap<T> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if Self::should_colorize_with_mode(self.color_mode) {
-            write!(
-                f,
-                "\u{1b}[{};38;5;{}m{}\u{1b}[0m",
-                self.mode, self.color, self.value
-            )
+            self.write_start(f)?;
+            write!(f, "{}\x1b[0m", self.value)
         } else {
             write!(f, "{}", self.value)
         }
@@ -472,7 +475,9 @@ impl<'a> AtomPrinter<'a> {
     pub fn new(atom: AtomView<'a>) -> AtomPrinter<'a> {
         AtomPrinter {
             atom,
-            print_opts: PrintOptions::default().num_exp_as_superscript(*TERMINAL_OUTPUT),
+            print_opts: PrintOptions::default()
+                .num_exp_as_superscript(*TERMINAL_OUTPUT)
+                .num_sub_as_subscript(*TERMINAL_OUTPUT),
         }
     }
 
@@ -526,20 +531,13 @@ impl<'a> AtomPrinter<'a> {
 
     /// Format an integer. Input must be digits only.
     pub fn format_digits<W: std::fmt::Write>(
-        mut s: String,
+        s: String,
         opts: &PrintOptions,
         print_state: &PrintState,
         f: &mut W,
     ) -> fmt::Result {
         if print_state.superscript && opts.mode.is_symbolica() {
-            let map = ['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'];
-            s = s
-                .as_bytes()
-                .iter()
-                .map(|x| map[(x - b'0') as usize])
-                .collect();
-
-            return f.write_str(&s);
+            return Script::Super.write_integer(&s, f);
         }
 
         if let Some(c) = opts.number_thousands_separator {

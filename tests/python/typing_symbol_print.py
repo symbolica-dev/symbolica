@@ -31,7 +31,10 @@ slashed: Print = Print.arg(0).slashed().accent("tilde")
 
 momentum.validate()
 momentum.validate_for(symbol(0))
-terminal: str = symbol.format(print=lambda atom, **options: chain, strict=True, color=True)
+terminal: str = symbol.format(
+    print=lambda atom, **options: chain.as_head(), strict=True, color=True,
+    num_sub_as_subscript=True, printer_order="registered_first",
+)
 latex: str = symbol.to_latex(print=lambda atom, **options: momentum, strict=True)
 typst: str = symbol.to_typst(print=lambda atom, **options: momentum)
 mathml: str = symbol.to_mathml(print=lambda atom, **options: momentum, max_bytes=1_000_000)

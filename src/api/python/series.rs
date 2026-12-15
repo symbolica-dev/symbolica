@@ -48,12 +48,12 @@ impl PythonSeries {
     ) -> String {
         self.series
             .format_string(
-                &PrintOptions {
+                &display::print_options(
+                    mode,
                     max_line_length,
                     indentation,
                     fill_indented_lines,
                     terms_on_new_line,
-                    color_mode,
                     color_top_level_sum,
                     color_builtin_symbols,
                     bracket_level_colors,
@@ -65,24 +65,14 @@ impl PythonSeries {
                     double_star_for_exponentiation,
                     function_brackets,
                     num_exp_as_superscript,
-                    mode: mode.into(),
                     precision,
-                    print_precision: false,
-                    lossless_floats: false,
-                    pretty_matrix: false,
-                    hide_all_namespaces: !show_namespaces,
-                    color_namespace: true,
-                    hide_namespace: if show_namespaces {
-                        hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                    } else {
-                        None
-                    },
+                    show_namespaces,
+                    hide_namespace,
                     include_attributes,
                     max_terms,
-                    custom_print_mode: custom_print_mode
-                        .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                        .unwrap_or_default(),
-                },
+                    custom_print_mode,
+                )
+                .color_mode(color_mode),
                 PrintState::new(),
             )
             .to_string()

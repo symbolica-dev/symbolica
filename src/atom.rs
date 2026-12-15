@@ -59,7 +59,7 @@ use crate::{
     poly::series::Series,
     printer::{
         AnsiWrap, AtomPrinter, CustomPrint, Parent, PrintFragment, PrintFunction, PrintOptions,
-        PrintOutput, PrintState, RegisteredDisplay,
+        PrintOutput, PrintState, RegisteredDisplay, StructuredPrintFunction,
     },
     state::{CustomFunctionDefinitionKeys, RecycledAtom, State, StateMap, SymbolData, Workspace},
     transformer::StatsOptions,
@@ -1880,61 +1880,6 @@ impl Symbol {
         self.get_global_data().display.get().map(|d| &d.fragment)
     }
 
-    pub(crate) fn write_display<W: std::fmt::Write>(
-        self,
-        atom: AtomView<'_>,
-        opts: &PrintOptions,
-        state: PrintState,
-        parent: Parent,
-        out: &mut W,
-        scope: &mut crate::printer::FlatScope<'_>,
-    ) -> Result<bool, std::fmt::Error> {
-        if !opts.lossless_floats
-            && let Some(printer) = &mut scope.printer
-            && let Some(output) = printer(atom, opts, &state)?
-        {
-            match output.resolve(atom) {
-                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
-                Err(reason) => scope.declined(atom, reason)?,
-            }
-        }
-        let data = self.get_global_data();
-        if let Some(print) = &data.custom_print {
-            if let Some(structured) = &print.structured {
-                let Some(part) = structured(atom, opts, &state) else {
-                    return Ok(false);
-                };
-                let part = match part.resolve(atom) {
-                    Ok(part) => part,
-                    Err(reason) => {
-                        scope.declined(atom, reason)?;
-                        return Ok(false);
-                    }
-                };
-                return part.write_to(atom, opts, state, parent, out, scope);
-            }
-            let Some(raw) = (print.flat)(atom, opts, &state) else {
-                return Ok(false);
-            };
-            if parent.groups_raw() {
-                write!(out, "({raw})")?;
-            } else {
-                out.write_str(&raw)?;
-            }
-            return Ok(true);
-        }
-        // File and full output use lossless literals and must retain symbol names.
-        if !opts.lossless_floats
-            && let Some(display) = data.display.get()
-        {
-            match display.resolve(atom) {
-                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
-                Err(reason) => scope.declined(atom, reason)?,
-            }
-        }
-        Ok(false)
-    }
-
     /// Get the custom normalization function of the symbol, if any.
     pub fn get_normalization_function(&self) -> Option<&'static NormalizationFunction> {
         self.get_global_data().custom_normalization.as_ref()
@@ -1950,7 +1895,19 @@ impl Symbol {
         self.get_global_data().custom_series.as_deref()
     }
 
-    /// Get the custom print function of the symbol, if any.
+    /// Get the structured callback without flattening its result. Fixed templates
+    /// are available from [Self::get_display]. To let a registered callback
+    /// delegate to a scoped printer, use [PrintOptions::printer_order].
+    pub fn get_print_output(self) -> Option<&'static StructuredPrintFunction> {
+        self.get_global_data()
+            .custom_print
+            .as_ref()?
+            .structured
+            .as_deref()
+    }
+
+    /// Get the string adapter for a custom print function, if any.
+    /// Use [Self::get_print_output] to preserve child paths and export budgets.
     pub fn get_print_function(&self) -> Option<&'static PrintFunction> {
         self.get_global_data()
             .custom_print

@@ -56,6 +56,97 @@ pub(crate) struct FlatScope<'a> {
     pub(crate) reject: Option<&'a mut dyn FnMut(AtomView<'_>, &'static str)>,
 }
 
+// Select lazily. Borrow the scoped callback only for its invocation so
+// structured children can dispatch through it again while rendering.
+#[derive(Clone, Copy)]
+pub(super) enum PrintSource {
+    Scoped,
+    Registered(Symbol),
+}
+
+pub(super) enum Layout {
+    Callback(PrintOutput),
+    Static(&'static RegisteredDisplay),
+}
+
+impl Layout {
+    pub(super) fn resolve(&self, atom: AtomView<'_>) -> Result<&PrintFragment, &'static str> {
+        match self {
+            Self::Callback(output) => output.resolve(atom),
+            Self::Static(display) => display.resolve(atom),
+        }
+    }
+}
+
+impl PrintSource {
+    #[inline]
+    pub(super) fn ordered(
+        symbol: Symbol,
+        opts: &PrintOptions,
+        scoped: bool,
+    ) -> impl Iterator<Item = Self> {
+        let registered = Some(Self::Registered(symbol));
+        let local = (scoped && !opts.lossless_floats).then_some(Self::Scoped);
+        match opts.printer_order {
+            PrinterOrder::ScopedFirst => [local, registered],
+            PrinterOrder::RegisteredFirst => [registered, local],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub(super) fn layout<E>(
+        self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: &PrintState,
+        scoped: impl FnOnce() -> Result<Option<PrintOutput>, E>,
+    ) -> Result<Option<Layout>, E> {
+        let Self::Registered(symbol) = self else {
+            return scoped().map(|part| part.map(Layout::Callback));
+        };
+        let data = symbol.get_global_data();
+        let output = if let Some(callback) = &data.custom_print {
+            let part = match &callback.structured {
+                Some(f) => f(atom, opts, state),
+                None => (callback.flat)(atom, opts, state).map(|s| PrintFragment::raw(s).into()),
+            };
+            part.map(Layout::Callback)
+        } else if !opts.lossless_floats {
+            data.display.get().map(|d| Layout::Static(d))
+        } else {
+            None
+        };
+        Ok(output)
+    }
+}
+
+impl Symbol {
+    pub(crate) fn write_display<W: fmt::Write>(
+        self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: PrintState,
+        parent: Parent,
+        out: &mut W,
+        scope: &mut FlatScope<'_>,
+    ) -> Result<bool, fmt::Error> {
+        for source in PrintSource::ordered(self, opts, scope.printer.is_some()) {
+            let Some(layout) = source.layout(atom, opts, &state, || {
+                scope.printer.as_mut().unwrap()(atom, opts, &state)
+            })?
+            else {
+                continue;
+            };
+            match layout.resolve(atom) {
+                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
+                Err(reason) => scope.declined(atom, reason)?,
+            }
+        }
+        Ok(false)
+    }
+}
+
 impl FlatScope<'_> {
     pub(crate) fn declined(&mut self, atom: AtomView<'_>, reason: &'static str) -> fmt::Result {
         if let Some(reject) = &mut self.reject {

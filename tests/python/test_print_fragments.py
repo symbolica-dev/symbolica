@@ -119,7 +119,7 @@ def test_invalid_templates():
 def test_fixed_references_select_only_the_requested_arguments():
     letter = Print.text("p", style=("bold", "italic"))
     p = S(name(), print=letter.subscript(Print.arg(0)))
-    assert p(4, 6).format() == p(4).format() == "𝒑_(4)"
+    assert p(4, 6).format() == p(4).format() == "𝒑₄"
     assert p(4, 6) != p(4)
     assert p(4, 6).format(mode=PrintMode.Latex) == p(4).format(mode=PrintMode.Latex)
     second = S(name())
@@ -155,7 +155,7 @@ def test_static_labels_follow_polynomial_variables():
 def test_infix_with_styled_identifiers_and_named_indices():
     bold_p = Print.text("p", style="bold")
     numeric = S(name(), print=bold_p.subscript(Print.arg(0)))
-    assert numeric(0).format() == "𝐩_(0)"
+    assert numeric(0).format() == "𝐩₀"
     p = S(name(), print=bold_p.subscript(Print.index(0)))
     dot = S(name(), print=Print.infix("·"))
     expr = dot(p(0), p(1))
@@ -164,7 +164,7 @@ def test_infix_with_styled_identifiers_and_named_indices():
     assert expr.format(mode=PrintMode.Typst) == "bold(upright(p))_(i) dot bold(upright(p))_(j)"
     assert (expr**2).format(mode=PrintMode.Latex) == r"(\mathbf{p}_{i}\cdot \mathbf{p}_{j})^{2}"
     assert p(26).format() == "𝐩_(ii)"
-    assert p(-1).format() == "𝐩_(-1)"
+    assert p(-1).format() == "𝐩₋₁"
     assert p(E("x+y")).format() == "𝐩_(x+y)"
     html = expr.format(mode=PrintMode.MathML)
     ElementTree.fromstring(html)
@@ -444,8 +444,8 @@ def test_root_children_and_backend_order():
 def test_ordered_tensor_indices_and_powers():
     curvature = S(name(), print=Print.tensor("R", "^___"))
     expr = curvature(0, 1, 2, 3)
-    assert expr.format() == "R⁰_(1,2,3)"
-    assert expr.format(num_exp_as_superscript=False) == "R^(0)_(1,2,3)"
+    assert expr.format() == "R⁰₍₁,₂,₃₎"
+    assert expr.format(num_exp_as_superscript=False, num_sub_as_subscript=False) == "R^(0)_(1,2,3)"
     assert expr.format(mode=PrintMode.Latex) == r"R^{0}{}_{1\,2\,3}"
     assert expr.format(mode=PrintMode.Typst) == 'R^(0)""_(1 thin 2 thin 3)'
     assert (expr**2).format(mode=PrintMode.Latex) == r"(R^{0}{}_{1\,2\,3})^{2}"
@@ -545,8 +545,8 @@ def test_multiscripts_preserve_left_and_right_paths():
         left=[(Print.arg(0), Print.arg(1))], right=[(None, Print.arg(2))],
     ))
     expr = carbon(6, 14, 2)
-    assert expr.format() == "_(6)¹⁴C²"
-    assert expr.format(num_exp_as_superscript=False) == "_(6)^(14)C^(2)"
+    assert expr.format() == "₆¹⁴C²"
+    assert expr.format(num_exp_as_superscript=False) == "₆^(14)C^(2)"
     assert expr.format(mode=PrintMode.Latex) == r"{}_{6}^{14}C^{2}"
     assert expr.format(mode=PrintMode.Typst) == "attach(C, bl: 6, tl: 14)^(2)"
     element = ElementTree.fromstring(expr.format(mode=PrintMode.MathML)).find(".//mmultiscripts")
@@ -617,7 +617,7 @@ def test_at_projects_tensor_slots_without_changing_child_printers():
     assert first.format() == "[4,μ]"
     assert second.format() == "DUAL"
     expr = tensor(first, second)
-    assert expr.format() == "T^(μ)_(3)"
+    assert expr.format() == "T^(μ)₃"
     assert expr.format(mode=PrintMode.Latex) == "T^{μ}{}_{3}"
     html = expr.format(mode=PrintMode.MathML)
     assert "<mi>μ</mi>" in html and "<mn>3</mn>" in html
@@ -673,7 +673,8 @@ def test_high_rank_tensor_keeps_nested_index_paths():
     layout = Print.tensor("T", "_" * 100, indices=[Print.at(i, Print.arg(1)) for i in range(100)])
     tensor = S(name(), print=layout)
     expr = tensor(*(slot(4, i) for i in range(100)))
-    assert expr.format(strict=True, max_line_length=None) == "T_(" + ",".join(map(str, range(100))) + ")"
+    plain = expr.format(strict=True, max_line_length=None, num_sub_as_subscript=False)
+    assert plain == "T_(" + ",".join(map(str, range(100))) + ")"
     assert expr.to_mathml(strict=True).count("<mn>") == 100
     page = expr.format(mode=PrintMode.MathML, strict=True)
     assert "<mmultiscripts>" in page
@@ -887,7 +888,7 @@ def test_accented_arguments_keep_nested_paging_and_paths():
         expanded = request(viewer, "expand", value=[0, 1], layout=1, size=25)
         assert expanded["marker_starts"][0] == compact["marker_starts"][0] + 25
         for item in (page, expanded):
-            assert '<mover accent="true">' in item["html"] and "115deg" in item["html"]
+            assert '<mover accent="true">' in item["html"] and "to bottom right" in item["html"]
         assert request(viewer, "open", value=[0, 1])["total"] == 6545
     finally:
         viewer.close()
@@ -983,3 +984,126 @@ def test_complete_mathml_and_terminal_styles():
     assert "\x1b[" not in f(power(3)).format(mode=PrintMode.Typst, color=True)
     assert power(3).format(num_exp_as_superscript=False) == "T^(3)"
     assert power(E("x+1")).format() == "T^(1+x)"
+
+
+def test_only_exact_integers_get_compact_scripts():
+    q = S(name(), print=Print.text("q").subscript(Print.arg(0)))
+    x = S(name(), print=Print.text("x").superscript(Print.arg(0)))
+    assert q(-27).format() == "q₋₂₇"
+    assert q(27).format(num_sub_as_subscript=False) == "q_(27)"
+    assert q(E("123456789012345678901")).format() == "q₁₂₃₄₅₆₇₈₉₀₁₂₃₄₅₆₇₈₉₀₁"
+    for value in [E("7.0"), E("7.5"), E("1/3"), E("x+y")]:
+        assert q(value).format() == f"q_({value.format()})"
+        assert x(value).format() == f"x^({value.format()})"
+    decimal = S(name(), print=Print.text("e").scripts("7.0", "-2.5"))
+    assert decimal.format() == "e_(7.0)^(-2.5)"
+    tensor = S(name(), print=Print.tensor("T", "__^^"))
+    assert tensor(2, 7, 8, 9).format() == "T₍₂,₇₎⁽⁸˒⁹⁾"
+    assert tensor(2, E("i"), 8, 9).format() == "T_(2,i)⁽⁸˒⁹⁾"
+
+
+def test_head_color_is_scoped_and_orthogonal_to_lettering():
+    p = Print.text("p", style=("italic", "bold"))
+    moment = S(name(), print=p.as_head().subscript(Print.arg(0)))
+    whole = S(name(), print=p.subscript(Print.arg(0)).as_head())
+    prefix, reset = "\x1b[0;38;5;5m", "\x1b[0m"
+    assert moment(27).format(color=True) == f"{prefix}𝒑{reset}₂₇"
+    assert whole(27).format(color=True) == f"{prefix}𝒑₂₇{reset}"
+    assert whole(27).format(color=False) == "𝒑₂₇"
+    index = S(name(), print=p.subscript(Print.arg(0).as_head()))
+    assert index(27).format(color=True) == f"𝒑{prefix}₂₇{reset}"
+    assert index(27).format(color=False) == "𝒑₂₇"
+    # Inner bracket colors reset the terminal. The following script must
+    # regain the enclosing head's foreground.
+    fenced = S(name(), print=Print.fenced("[", p, "]").superscript("2").as_head())
+    assert fenced.format(color=True).endswith(f"{prefix}²{reset}")
+    assert whole(27).format(color=True, color_builtin_symbols=False) == "𝒑₂₇"
+    plain = S(name(), print=p.subscript(Print.arg(0)))
+    for mode in [PrintMode.Latex, PrintMode.Typst, PrintMode.MathML]:
+        assert moment(27).format(mode=mode) == whole(27).format(mode=mode) == plain(27).format(mode=mode)
+    add = S(name(), print=Print.infix("+").as_head())
+    assert (add(1, 2)**2).format(color=False) == "(1+2)²"
+
+
+def test_slash_follows_the_decorated_operand():
+    p = Print.text("p", style="bold").as_head()
+    base = S(name(), print=p.slashed().subscript(Print.arg(0)))
+    full = S(name(), print=p.subscript(Print.arg(0)).slashed())
+    assert "115deg" in base(1).to_mathml()
+    assert "to bottom right" in full(1).to_mathml()
+    assert "to bottom right" in S(name(), print=p.cancel()).to_mathml()
+    assert "to bottom right" in S(name(), print=Print.text("abc").slashed()).to_mathml()
+
+
+def test_registered_first_priority_and_delegation():
+    calls = []
+
+    def registered(a, **options):
+        calls.append("registered")
+        return Print.text("custom") if a == target else None
+
+    def scoped(a, **options):
+        calls.append("scoped")
+        return Print.text("local")
+
+    head = S(name(), print=registered)
+    target = head(1)
+    for method in ["format", "to_latex", "to_typst", "to_mathml"]:
+        render = getattr(target, method)
+        calls.clear()
+        assert "local" in render(print=scoped)
+        assert calls == ["scoped"]
+        calls.clear()
+        assert "custom" in render(print=scoped, printer_order="registered_first")
+        assert calls == ["registered"]
+        calls.clear()
+        assert "local" in getattr(head(2), method)(print=scoped, printer_order="registered_first")
+        assert calls == ["registered", "scoped"]
+    with pytest.raises(ValueError, match="printer_order"):
+        target.format(print=scoped, printer_order="wrong")
+    fixed = S(name(), print=Print.fenced("[", Print.arg(0), "]"))
+    viewer = fixed(head(2)).formatted(print=scoped, printer_order="registered_first").mathml_viewer()
+    assert viewer is not None
+    try:
+        html = viewer.page()["html"]
+        assert "<mo>[</mo>" in html and "<mi>local</mi>" in html
+    finally:
+        viewer.close()
+
+
+def test_raw_preview_rejections_keep_navigation_and_export():
+    raw = "<mi>" + "x" * 5000 + "</mi>"
+    f = S(name(), print=lambda a, **kw: raw)
+    expr = f(1, 2, 3)
+    assert raw in expr.to_mathml(strict=True)
+    with pytest.raises(ValueError, match="markup budget"):
+        expr.format(mode=PrintMode.MathML, strict=True)
+    viewer = expr.formatted(page_size=2).mathml_viewer()
+    assert viewer is not None
+    try:
+        page = viewer.page()
+        assert (page["end"], page["total"]) == (2, 3)
+        assert page["marker_ids"] == [0] and page["marker_starts"] == [2]
+        assert "<mn>3</mn>" in request(viewer, "next")["html"]
+    finally:
+        viewer.close()
+    # Opening an oversized nested call must also make progress.
+    nested = S(name())(f(*range(600)))
+    viewer = nested.formatted(page_size=2).mathml_viewer()
+    assert viewer is not None
+    try:
+        page = viewer.page()
+        assert [m[0] for m in page["markers"]] == [[0]]
+        opened = request(viewer, "open", value=[0])
+        assert opened["start"] == page["marker_starts"][0]
+        assert opened["total"] == 600 and opened["marker_starts"] == [opened["start"] + 2]
+    finally:
+        viewer.close()
+    for value in [f, f(), S(name() + "z" * 4200)]:
+        viewer = value.formatted().mathml_viewer()
+        assert viewer is not None
+        try:
+            page = viewer.page()
+            assert page["marker_ids"] == [] and "data-symbolica-marker" not in page["html"]
+        finally:
+            viewer.close()

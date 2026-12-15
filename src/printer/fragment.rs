@@ -51,6 +51,8 @@ pub enum PrintFragment {
     /// Trusted, mode-specific source. In MathML use a fragment without a math
     /// root, viewer paths, or markers. Prefer [`Self::text`] for user input.
     Raw(String),
+    /// Use the terminal foreground of a built-in symbol for this fragment.
+    Head(Box<Self>),
     /// Render one argument with its own notation.
     Argument(usize),
     /// Apply a local layout to a child, using that child's argument numbering.
@@ -258,6 +260,13 @@ impl PrintFragment {
     /// Draw a line under the full width of this fragment.
     pub fn underline(self) -> Self {
         self.accent(Accent::Underline)
+    }
+
+    /// Color this fragment like a built-in symbol in plain output. Apply
+    /// before attaching scripts to color only the base. Transparent elsewhere.
+    #[allow(clippy::wrong_self_convention)]
+    pub fn as_head(self) -> Self {
+        Self::Head(Box::new(self))
     }
 
     /// Insert trusted source for the current print mode.
@@ -671,7 +680,7 @@ impl PrintFragment {
                         0
                     });
                 }
-                Accent(_, body) | WithPrecedence(_, body) | Fenced(_, body, _) => {
+                Head(body) | Accent(_, body) | WithPrecedence(_, body) | Fenced(_, body, _) => {
                     visit(body, depth + 1, nodes, slots, atom)?
                 }
                 Sequence(parts) => {
@@ -827,6 +836,73 @@ impl<'a, 'w, 's, W: fmt::Write> Flat<'a, 'w, 's, W> {
     }
 }
 
+// Recognize exact integers only. Floats, fractions and finite-field elements
+// keep their ordinary notation, even when their printed value looks integral.
+fn script_integer(
+    atom: AtomView<'_>,
+    part: &PrintFragment,
+) -> Option<(smartstring::alias::String, bool)> {
+    use PrintFragment::*;
+    let mut digits = smartstring::alias::String::new();
+    match part {
+        Text(s) => {
+            let unsigned = s.strip_prefix('-').unwrap_or(s);
+            if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            digits.push_str(s);
+        }
+        Head(inner) => return script_integer(atom, inner).map(|(n, _)| (n, true)),
+        At(i, layout) => {
+            let AtomView::Fun(f) = atom else { return None };
+            return script_integer(f.get(*i), layout);
+        }
+        Argument(i) | Index(i) => {
+            let AtomView::Fun(f) = atom else { return None };
+            let arg = f.get(*i);
+            if matches!(part, Index(_)) && alphabet::nonnegative_integer(arg).is_some() {
+                return None;
+            }
+            let AtomView::Num(n) = arg else { return None };
+            match n.get_coeff_view() {
+                CoefficientView::Natural(n, 1, 0, _) => write!(digits, "{n}").unwrap(),
+                CoefficientView::Large(r, i) if i.is_zero() => {
+                    let r = r.to_rat();
+                    if !r.is_integer() {
+                        return None;
+                    }
+                    write!(digits, "{}", r.numerator_ref()).unwrap();
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    Some((digits, false))
+}
+
+// Inner brackets, operators and child printers can reset the foreground.
+// Restore the enclosing head color without buffering the rendered subtree.
+struct HeadWriter<'a>(&'a mut dyn fmt::Write);
+
+impl fmt::Write for HeadWriter<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for part in text.split_inclusive("\x1b[0m") {
+            self.0.write_str(part)?;
+            if part.ends_with("\x1b[0m") {
+                AnsiWrap::purple("").write_start(&mut self.0)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn color_heads(opts: &PrintOptions) -> bool {
+    opts.mode.is_symbolica()
+        && opts.color_builtin_symbols
+        && AnsiWrap::<&str>::should_colorize_with_mode(opts.color_mode)
+}
+
 impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
     const MATHML: bool = false;
 
@@ -904,43 +980,65 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
         Ok(())
     }
 
-    fn numeric_super(&mut self, script: &PrintFragment) -> Result<bool, fmt::Error> {
-        if !self.opts.mode.is_symbolica() || !self.opts.num_exp_as_superscript {
+    fn head(&mut self, part: &PrintFragment, parent: Parent) -> fmt::Result {
+        if !color_heads(self.opts) {
+            return self.fragment(part, parent);
+        }
+        AnsiWrap::purple("").write_start(self.out)?;
+        Flat {
+            atom: self.atom,
+            opts: self.opts,
+            child: self.child,
+            out: &mut HeadWriter(self.out),
+            scope: self.scope,
+        }
+        .fragment(part, parent)?;
+        self.out.write_str("\x1b[0m")
+    }
+
+    fn numeric_script<'p>(
+        &mut self,
+        kind: Script,
+        parts: impl ExactSizeIterator<Item = &'p PrintFragment>,
+    ) -> Result<bool, fmt::Error> {
+        let enabled = match kind {
+            Script::Sub => self.opts.num_sub_as_subscript,
+            Script::Super => self.opts.num_exp_as_superscript,
+            _ => false,
+        };
+        if !enabled || !self.opts.mode.is_symbolica() {
             return Ok(false);
         }
-        let mut state = self.child;
-        state.superscript = true;
-        match script {
-            PrintFragment::Argument(i) => {
-                let AtomView::Fun(f) = self.atom else {
-                    return Ok(false);
-                };
-                let AtomView::Num(n) = f.get(*i) else {
-                    return Ok(false);
-                };
-                if !n.get_coeff_view().is_integer() {
-                    return Ok(false);
-                }
-                n.fmt_output(self.out, self.opts, state, self.scope)?;
+        // Decide the whole run before emitting anything. Never probe a child
+        // callback or parse its output to decide whether a script is numeric.
+        let Some(numbers) = parts
+            .map(|p| script_integer(self.atom, p))
+            .collect::<Option<smallvec::SmallVec<[_; 4]>>>()
+        else {
+            return Ok(false);
+        };
+        let (open, sep, close) = if matches!(kind, Script::Sub) {
+            ('₍', ',', '₎')
+        } else {
+            ('⁽', '˒', '⁾')
+        };
+        if numbers.len() > 1 {
+            self.out.write_char(open)?;
+        }
+        for (i, (n, head)) in numbers.iter().enumerate() {
+            if i > 0 {
+                self.out.write_char(sep)?;
             }
-            PrintFragment::At(i, layout) => {
-                let AtomView::Fun(f) = self.atom else {
-                    return Ok(false);
-                };
-                return Flat::new(f.get(*i), self.opts, self.child, self.out, self.scope)
-                    .numeric_super(layout);
+            if *head && color_heads(self.opts) {
+                AnsiWrap::purple("").write_start(self.out)?;
+                kind.write_integer(n, self.out)?;
+                self.out.write_str("\x1b[0m")?;
+            } else {
+                kind.write_integer(n, self.out)?;
             }
-            PrintFragment::Text(s) => {
-                let digits = s.strip_prefix('-').unwrap_or(s);
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return Ok(false);
-                }
-                if digits.len() < s.len() {
-                    self.out.write_char('⁻')?;
-                }
-                AtomPrinter::format_digits(digits.to_owned(), self.opts, &state, self.out)?;
-            }
-            _ => return Ok(false),
+        }
+        if numbers.len() > 1 {
+            self.out.write_char(close)?;
         }
         Ok(true)
     }
@@ -1145,14 +1243,15 @@ impl RegisteredDisplay {
     }
 }
 
-type StructuredPrint =
+/// A symbol callback that returns the original layout without rendering children.
+pub type StructuredPrintFunction =
     dyn Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput> + Send + Sync;
 
 /// Keep the string callback API available to downstream printers. Native
 /// MathML consumes the structured result directly, without flattening it.
 pub(crate) struct CustomPrint {
     pub(crate) flat: PrintFunction,
-    pub(crate) structured: Option<Arc<StructuredPrint>>,
+    pub(crate) structured: Option<Arc<StructuredPrintFunction>>,
 }
 
 impl From<PrintFunction> for CustomPrint {
@@ -1172,7 +1271,7 @@ impl CustomPrint {
         + 'static,
     ) -> Self {
         let callback = Arc::new(callback);
-        let structured = Some(callback.clone() as Arc<StructuredPrint>);
+        let structured = Some(callback.clone() as Arc<StructuredPrintFunction>);
         Self {
             flat: Box::new(move |a, o, s| {
                 callback(a, o, s)?.resolve(a).ok()?.format_checked(a, o, *s)

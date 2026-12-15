@@ -1745,3 +1745,78 @@ fn high_argument_slots_preserve_scope_and_range_checks() {
     assert!(page.body().contains("<mn>256</mn>"), "{}", page.body());
     assert!(P::arg(257).validate_for(expr.as_view()).is_err());
 }
+
+#[test]
+fn registered_first_preserves_structured_output_and_delegates_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use symbolica::printer::mathml::MathMlLimits;
+    let layout = Arc::new(P::text("L".repeat(5000)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let head = SymbolBuilder::new(wrap_symbol!("order_tests::custom"))
+        .with_print_output({
+            let calls = calls.clone();
+            let layout = layout.clone();
+            move |a, _, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                matches!(a, AtomView::Fun(_)).then(|| layout.clone())
+            }
+        })
+        .build()
+        .unwrap();
+    let atom = function!(head, 1);
+    let opts = PrintOptions::new().printer_order(PrinterOrder::RegisteredFirst);
+    let callback = head.get_print_output().unwrap();
+    let Some(PrintOutput::Shared(output)) = callback(atom.as_view(), &opts, &PrintState::new())
+    else {
+        panic!("expected the original shared layout")
+    };
+    assert!(Arc::ptr_eq(&output, &layout));
+    let html = atom
+        .as_view()
+        .render_mathml_with_printer(
+            &opts,
+            &MathMlLimits::new().strict(true),
+            |_, _, _| -> Result<Option<P>, ()> { panic!("already handled") },
+        )
+        .unwrap();
+    assert!(html.contains(&"L".repeat(5000)));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let var = parse!("order_tests::custom");
+    for options in [
+        opts.clone(),
+        PrintOptions::mathml().printer_order(PrinterOrder::RegisteredFirst),
+    ] {
+        calls.store(0, Ordering::Relaxed);
+        let mut scoped = 0;
+        let result = var.as_view().format_with_printer(&options, |_, _, _| {
+            scoped += 1;
+            None::<P>
+        });
+        assert!(result.contains("custom"));
+        assert_eq!((calls.load(Ordering::Relaxed), scoped), (1, 1));
+    }
+}
+
+#[test]
+fn oversized_raw_layouts_fall_back_to_pageable_arguments() {
+    use symbolica::printer::mathml::MathMlLimits;
+    let head = symbol!(
+        "raw_budget::root",
+        print = |_, _, _| Some(format!("<mi>{}</mi>", "x".repeat(5000)))
+    );
+    let atom = function!(head, 1, 2, 3);
+    let opts = PrintOptions::mathml();
+    let view = atom.as_view();
+    let page = view.render_mathml_page(&opts, &MathMlPageOptions::new().limit(2));
+    assert_eq!((page.end, page.total), (2, 3));
+    assert_eq!(page.check_prints().unwrap_err().path, Vec::<usize>::new());
+    assert_eq!(page.markers.len(), 1);
+    assert_eq!(page.markers[0].start, 2);
+    assert!(page.body().contains("<mn>1</mn>"));
+    assert!(
+        view.render_mathml(&opts, &MathMlLimits::new().strict(true))
+            .unwrap()
+            .contains(&"x".repeat(5000))
+    );
+}

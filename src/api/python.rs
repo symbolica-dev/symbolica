@@ -112,7 +112,7 @@ use crate::{
     },
     printer::{
         AtomPrinter, ColorMode, PrintFragment, PrintMode, PrintOptions, PrintOutput, PrintState,
-        PrintUserData, PrintUserDataKey,
+        PrintUserData, PrintUserDataKey, PrinterOrder,
     },
     solve::{Solution, SolutionCondition, SolveDomain},
     state::{RecycledAtom, State, Workspace},
@@ -816,6 +816,14 @@ fn print_options_to_dict<'py>(
     )?;
     dict.set_item("function_brackets", options.function_brackets)?;
     dict.set_item("num_exp_as_superscript", options.num_exp_as_superscript)?;
+    dict.set_item("num_sub_as_subscript", options.num_sub_as_subscript)?;
+    dict.set_item(
+        "printer_order",
+        match options.printer_order {
+            PrinterOrder::ScopedFirst => "scoped_first",
+            PrinterOrder::RegisteredFirst => "registered_first",
+        },
+    )?;
     dict.set_item("precision", options.precision)?;
     dict.set_item("pretty_matrix", options.pretty_matrix)?;
     dict.set_item("hide_namespace", options.hide_namespace.as_deref())?;

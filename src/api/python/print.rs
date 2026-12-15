@@ -216,6 +216,12 @@ impl PythonPrint {
         Self::checked(PrintFragment::styled(text, combined))
     }
 
+    /// Color this fragment like a built-in symbol in terminal output.
+    /// Apply before attaching indices to color only the base.
+    fn as_head(&self) -> PyResult<Self> {
+        Self::checked(self.fragment().clone().as_head())
+    }
+
     /// Decorate the entire fragment. Apply before a subscript to decorate
     /// the base alone, or afterwards to include the script.
     fn accent(&self, kind: &str) -> PyResult<Self> {

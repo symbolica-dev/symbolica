@@ -645,39 +645,32 @@ impl PythonMatrix {
         // this matrix
         Ok(Self::snapshot(slf)?.matrix.format_string(
             &PrintOptions {
-                max_line_length,
-                indentation,
-                fill_indented_lines,
-                terms_on_new_line: false,
-                color_mode: ColorMode::Auto,
-                color_top_level_sum: false,
-                color_builtin_symbols: false,
-                bracket_level_colors: None,
-                print_ring: false,
-                symmetric_representation_for_finite_field: false,
-                explicit_rational_polynomial: false,
-                number_thousands_separator,
-                multiplication_operator,
-                double_star_for_exponentiation,
-                function_brackets,
-                num_exp_as_superscript,
-                mode: mode.into(),
-                precision,
-                print_precision: false,
-                lossless_floats: false,
                 pretty_matrix,
-                hide_all_namespaces: !show_namespaces,
-                color_namespace: true,
-                hide_namespace: if show_namespaces {
-                    hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-                } else {
-                    None
-                },
-                include_attributes,
-                max_terms,
-                custom_print_mode: custom_print_mode
-                    .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                    .unwrap_or_default(),
+                ..display::print_options(
+                    mode,
+                    max_line_length,
+                    indentation,
+                    fill_indented_lines,
+                    false,
+                    false,
+                    false,
+                    None,
+                    false,
+                    false,
+                    false,
+                    number_thousands_separator,
+                    multiplication_operator,
+                    double_star_for_exponentiation,
+                    function_brackets,
+                    num_exp_as_superscript,
+                    precision,
+                    show_namespaces,
+                    hide_namespace,
+                    include_attributes,
+                    max_terms,
+                    custom_print_mode,
+                )
+                .color_mode(ColorMode::Auto)
             },
             PrintState::default(),
         ))

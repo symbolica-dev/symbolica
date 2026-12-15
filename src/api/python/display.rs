@@ -222,22 +222,23 @@ impl MathMLPageSource for PageSource {
             AtomView::Pow(_) => ("Power", "expressions"),
             _ => ("Value", "expressions"),
         };
-        let mut result = MathMLPage::new(page.html(), page.start, page.end, page.total);
+        // A root omission at offset zero would open this very same page.
+        // Keep the static ellipsis and remove the link together with its target.
+        let root_hole = matches!(page.markers.as_slice(), [m] if m.path.is_empty() && m.start == 0);
+        let html = if root_hole {
+            page.static_html()
+        } else {
+            page.html()
+        };
+        let mut result = MathMLPage::new(html, page.start, page.end, page.total);
         result.kind = kind.into();
         result.unit = unit.into();
-        // A root omission cannot navigate anywhere new. It is emitted before
-        // descending, so dropping it does not renumber any other marker links.
-        debug_assert!(
-            page.markers.len() <= 1
-                || page
-                    .markers
-                    .iter()
-                    .all(|hole| !hole.path.is_empty() || hole.start != 0)
-        );
+        if root_hole {
+            return Ok(result);
+        }
         result.markers = page
             .markers
             .into_iter()
-            .filter(|hole| !hole.path.is_empty() || hole.start != 0)
             .map(|hole| {
                 let mut target = path.to_vec();
                 target.extend(hole.path);
@@ -410,6 +411,7 @@ pub(super) fn print_options(
         double_star_for_exponentiation,
         function_brackets,
         num_exp_as_superscript,
+        num_sub_as_subscript: num_exp_as_superscript,
         mode: mode.into(),
         precision,
         hide_all_namespaces: !show_namespaces,

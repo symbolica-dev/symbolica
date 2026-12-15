@@ -2127,41 +2127,33 @@ impl PythonTransformer {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<PythonTransformer> {
-        self.append_transformer(Transformer::Print(PrintOptions {
-            max_line_length,
-            indentation,
-            fill_indented_lines,
-            terms_on_new_line,
-            color_mode: ColorMode::Auto,
-            color_top_level_sum,
-            color_builtin_symbols,
-            bracket_level_colors,
-            print_ring,
-            symmetric_representation_for_finite_field,
-            explicit_rational_polynomial,
-            number_thousands_separator,
-            multiplication_operator,
-            double_star_for_exponentiation,
-            function_brackets,
-            num_exp_as_superscript,
-            mode: mode.into(),
-            precision,
-            print_precision: false,
-            lossless_floats: false,
-            pretty_matrix: false,
-            hide_all_namespaces: !show_namespaces,
-            color_namespace: true,
-            hide_namespace: if show_namespaces {
-                hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-            } else {
-                None
-            },
-            include_attributes,
-            max_terms,
-            custom_print_mode: custom_print_mode
-                .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                .unwrap_or_default(),
-        }))
+        self.append_transformer(Transformer::Print(
+            display::print_options(
+                mode,
+                max_line_length,
+                indentation,
+                fill_indented_lines,
+                terms_on_new_line,
+                color_top_level_sum,
+                color_builtin_symbols,
+                bracket_level_colors,
+                print_ring,
+                symmetric_representation_for_finite_field,
+                explicit_rational_polynomial,
+                number_thousands_separator,
+                multiplication_operator,
+                double_star_for_exponentiation,
+                function_brackets,
+                num_exp_as_superscript,
+                precision,
+                show_namespaces,
+                hide_namespace,
+                include_attributes,
+                max_terms,
+                custom_print_mode,
+            )
+            .color_mode(ColorMode::Auto),
+        ))
     }
 
     /// Print statistics of a transformer, tagging it with `tag`.
@@ -3392,66 +3384,13 @@ impl PythonExpression {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn print_options(
-        mode: PythonPrintMode,
-        max_line_length: Option<usize>,
-        indentation: usize,
-        fill_indented_lines: bool,
-        terms_on_new_line: bool,
-        color_top_level_sum: bool,
-        color_builtin_symbols: bool,
-        bracket_level_colors: Option<[u8; 16]>,
-        print_ring: bool,
-        symmetric_representation_for_finite_field: bool,
-        explicit_rational_polynomial: bool,
-        number_thousands_separator: Option<char>,
-        multiplication_operator: char,
-        double_star_for_exponentiation: bool,
-        function_brackets: (char, char),
-        num_exp_as_superscript: bool,
-        precision: Option<usize>,
-        show_namespaces: bool,
-        hide_namespace: Option<&str>,
-        include_attributes: bool,
-        max_terms: Option<usize>,
-        custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
-        color_mode: ColorMode,
-    ) -> PrintOptions {
-        PrintOptions {
-            max_line_length,
-            indentation,
-            fill_indented_lines,
-            terms_on_new_line,
-            color_mode,
-            color_top_level_sum,
-            color_builtin_symbols,
-            bracket_level_colors,
-            print_ring,
-            symmetric_representation_for_finite_field,
-            explicit_rational_polynomial,
-            number_thousands_separator,
-            multiplication_operator,
-            double_star_for_exponentiation,
-            function_brackets,
-            num_exp_as_superscript,
-            mode: mode.into(),
-            precision,
-            print_precision: false,
-            lossless_floats: false,
-            pretty_matrix: false,
-            hide_all_namespaces: !show_namespaces,
-            color_namespace: true,
-            hide_namespace: if show_namespaces {
-                hide_namespace.map(|x| std::borrow::Cow::Owned(x.to_owned()))
-            } else {
-                None
-            },
-            include_attributes,
-            max_terms,
-            custom_print_mode: custom_print_mode
-                .map(|m| m.into_iter().map(|(k, v)| (k, v.0)).collect())
-                .unwrap_or_default(),
+    fn printer_order(value: &str) -> PyResult<PrinterOrder> {
+        match value {
+            "scoped_first" => Ok(PrinterOrder::ScopedFirst),
+            "registered_first" => Ok(PrinterOrder::RegisteredFirst),
+            _ => Err(exceptions::PyValueError::new_err(
+                "printer_order must be 'scoped_first' or 'registered_first'",
+            )),
         }
     }
 
@@ -4074,7 +4013,10 @@ impl PythonExpression {
     ) -> PyResult<PythonExpression> {
         let terms = terms
             .try_iter()?
-            .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
+            .map(|t| {
+                t?.extract::<ConvertibleToExpression>()
+                    .map(|t| t.to_expression().expr)
+            })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(detach(py, || Atom::sum(&terms)).into())
     }
@@ -4108,7 +4050,10 @@ impl PythonExpression {
     ) -> PyResult<PythonExpression> {
         let factors = factors
             .try_iter()?
-            .map(|t| t?.extract::<ConvertibleToExpression>().map(|t| t.to_expression().expr))
+            .map(|t| {
+                t?.extract::<ConvertibleToExpression>()
+                    .map(|t| t.to_expression().expr)
+            })
             .collect::<PyResult<Vec<_>>>()?;
         Ok(detach(py, || Atom::product(&factors)).into())
     }
@@ -4655,6 +4600,7 @@ impl PythonExpression {
             &PrintOptions {
                 max_terms: Some(100),
                 num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
+                num_sub_as_subscript: *crate::printer::TERMINAL_OUTPUT,
                 ..(*DEFAULT_PRINT_OPTIONS).clone()
             },
             PrintState::new(),
@@ -4722,7 +4668,7 @@ impl PythonExpression {
         {
             return Ok(r"$$\text{Large expression: use the MathML viewer}$$".to_owned());
         }
-        Python::attach(|py| self.to_latex(py, Some(80), None, false))
+        Python::attach(|py| self.to_latex(py, Some(80), None, false, "scoped_first"))
     }
 
     /// Convert the expression into a pretty string representation.
@@ -4735,6 +4681,7 @@ impl PythonExpression {
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
+                    .num_sub_as_subscript(true)
                     .max_terms(Some(100)),
                 PrintState::new(),
             )
@@ -4815,6 +4762,11 @@ impl PythonExpression {
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
     ///     The opening and closing brackets used when printing function arguments.
+    /// num_sub_as_subscript: bool
+    ///     Use Unicode subscripts for exact integer indices in plain output.
+    /// printer_order: str
+    ///     Use 'registered_first' to let symbol printers delegate to print.
+    ///     The default 'scoped_first' tries print first.
     /// num_exp_as_superscript: bool
     ///     Whether small integer exponents should be printed as superscripts.
     /// precision: int | None
@@ -4857,7 +4809,7 @@ impl PythonExpression {
             show_namespaces = false,
             hide_namespace = None,
             include_attributes = false,
-            custom_print_mode = None, *, print = None, strict = false, color = None)
+            custom_print_mode = None, *, print = None, strict = false, color = None, num_sub_as_subscript=true, printer_order="scoped_first")
         )]
     // inspect.signature tokenizes extension signatures as ASCII. Escape the
     // middle-dot default so notebook completion can read all parameters.
@@ -4870,7 +4822,7 @@ impl PythonExpression {
         explicit_rational_polynomial=False, number_thousands_separator=None, \
         multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
-        show_namespaces=False, hide_namespace=None, include_attributes=False, custom_print_mode=None, *, print=None, strict=False, color=None)"
+        show_namespaces=False, hide_namespace=None, include_attributes=False, custom_print_mode=None, *, print=None, strict=False, color=None, num_sub_as_subscript=True, printer_order='scoped_first')"
     )]
     pub fn format(
         &self,
@@ -4901,8 +4853,10 @@ impl PythonExpression {
         print: Option<Py<PyAny>>,
         strict: bool,
         color: Option<bool>,
+        num_sub_as_subscript: bool,
+        printer_order: &str,
     ) -> PyResult<String> {
-        let options = Self::print_options(
+        let options = display::print_options(
             mode,
             max_line_length,
             indentation,
@@ -4925,16 +4879,20 @@ impl PythonExpression {
             include_attributes,
             max_terms,
             custom_print_mode,
-            match (mode, color) {
-                (PythonPrintMode::Symbolica, Some(true)) => ColorMode::Always,
-                (PythonPrintMode::Symbolica, None) => ColorMode::Auto,
-                _ => ColorMode::Never,
-            },
-        );
+        )
+        .num_sub_as_subscript(num_sub_as_subscript)
+        .printer_order(Self::printer_order(printer_order)?)
+        .color_mode(match (mode, color) {
+            (PythonPrintMode::Symbolica, Some(true)) => ColorMode::Always,
+            (PythonPrintMode::Symbolica, None) => ColorMode::Auto,
+            _ => ColorMode::Never,
+        });
         self.render_text(py, &options, print.as_ref(), strict)
     }
 
     /// Convert the expression into a rich display object, with tunable settings.
+    /// Set printer_order='registered_first' to give symbol printers priority.
+    /// num_sub_as_subscript controls exact integer subscripts in plain output.
     ///
     /// In notebooks, the returned object displays as native MathML. Large expressions
     /// use a bounded, live pager (`symbolica[notebook]`). `page_size` controls the
@@ -4976,7 +4934,7 @@ impl PythonExpression {
             show_namespaces = false,
             hide_namespace = None,
             include_attributes = false,
-            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None, print = None, strict = false)
+            custom_print_mode = None, *, mathml = true, page_size = None, font_size = None, print = None, strict = false, num_sub_as_subscript=true, printer_order="scoped_first")
         )]
     #[pyo3(
         text_signature = "($self, max_terms=100, mode=..., max_line_length=80, \
@@ -4988,7 +4946,7 @@ impl PythonExpression {
         multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
         show_namespaces=False, hide_namespace=None, include_attributes=False, \
-        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None, strict=False)"
+        custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None, strict=False, num_sub_as_subscript=True, printer_order='scoped_first')"
     )]
     pub fn formatted(
         slf: Py<Self>,
@@ -5021,11 +4979,13 @@ impl PythonExpression {
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
+        num_sub_as_subscript: bool,
+        printer_order: &str,
     ) -> PyResult<PythonFormattedOutput> {
         if print.as_ref().is_some_and(|f| !f.bind(py).is_callable()) {
             return Err(exceptions::PyTypeError::new_err("print must be callable"));
         }
-        let options = Self::print_options(
+        let options = display::print_options(
             mode,
             max_line_length,
             indentation,
@@ -5048,8 +5008,9 @@ impl PythonExpression {
             include_attributes,
             max_terms,
             custom_print_mode,
-            ColorMode::Never,
-        );
+        )
+        .num_sub_as_subscript(num_sub_as_subscript)
+        .printer_order(Self::printer_order(printer_order)?);
 
         if matches!(mode, PythonPrintMode::MathML)
             || (mathml && matches!(mode, PythonPrintMode::Symbolica))
@@ -5080,6 +5041,7 @@ impl PythonExpression {
                         include_attributes,
                         hide_all_namespaces: opts.hide_all_namespaces,
                         hide_namespace: opts.hide_namespace,
+                        printer_order: opts.printer_order,
                         custom_print_mode: opts.custom_print_mode,
                         ..(*LATEX_PRINT_OPTIONS).clone()
                     };
@@ -5122,7 +5084,8 @@ impl PythonExpression {
     ///     Override notation for this render.
     /// strict: bool
     ///     Raise ValueError on a rejected layout.
-    #[pyo3(signature = (max_line_length = None, *, print=None, strict=false))]
+    /// Set printer_order='registered_first' to let symbol printers delegate to print.
+    #[pyo3(signature = (max_line_length = None, *, print=None, strict=false, printer_order="scoped_first"))]
     pub fn to_latex(
         &self,
         py: Python<'_>,
@@ -5130,10 +5093,12 @@ impl PythonExpression {
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
+        printer_order: &str,
     ) -> PyResult<String> {
         let options = PrintOptions {
             max_line_length,
             max_terms: Some(100),
+            printer_order: Self::printer_order(printer_order)?,
             hide_all_namespaces: true,
             hide_namespace: None,
             ..(*LATEX_PRINT_OPTIONS).clone()
@@ -5159,7 +5124,8 @@ impl PythonExpression {
     ///     Override notation for this render.
     /// strict: bool
     ///     Raise ValueError on a rejected layout.
-    #[pyo3(signature = (show_namespaces = false, *, print=None, strict=false))]
+    /// Set printer_order='registered_first' to let symbol printers delegate to print.
+    #[pyo3(signature = (show_namespaces = false, *, print=None, strict=false, printer_order="scoped_first"))]
     pub fn to_typst(
         &self,
         py: Python<'_>,
@@ -5167,8 +5133,10 @@ impl PythonExpression {
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
+        printer_order: &str,
     ) -> PyResult<String> {
         let options = PrintOptions {
+            printer_order: Self::printer_order(printer_order)?,
             hide_all_namespaces: !show_namespaces,
             hide_namespace: None,
             ..PrintOptions::typst()
@@ -5182,7 +5150,8 @@ impl PythonExpression {
     /// for a bounded, interactive preview. A print callback may return a
     /// Print layout, trusted MathML source or None to delegate. With strict=True,
     /// a rejected template raises ValueError instead of falling back.
-    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, print=None, strict=false))]
+    /// Set printer_order='registered_first' to let symbol printers delegate to print.
+    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, print=None, strict=false, printer_order="scoped_first"))]
     pub fn to_mathml(
         &self,
         py: Python<'_>,
@@ -5193,6 +5162,7 @@ impl PythonExpression {
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
+        printer_order: &str,
     ) -> PyResult<String> {
         use crate::printer::mathml::MathMlLimits;
         let limits = MathMlLimits::new()
@@ -5201,6 +5171,7 @@ impl PythonExpression {
             .max_depth(max_depth)
             .strict(strict);
         let opts = PrintOptions {
+            printer_order: Self::printer_order(printer_order)?,
             hide_all_namespaces: !show_namespaces,
             ..PrintOptions::mathml()
         };

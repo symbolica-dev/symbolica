@@ -941,7 +941,17 @@ impl PolyVariable {
                 v.format(opts, state, &mut text).unwrap();
                 text
             }
-            PolyVariable::Symbol(v) => v.get_stripped_name().to_string(),
+            PolyVariable::Symbol(v) => v
+                .get_global_data()
+                .display
+                .get()
+                .filter(|_| !opts.lossless_floats)
+                .and_then(|display| {
+                    let var = crate::atom::InlineVar::new(*v);
+                    let atom = var.as_view();
+                    display.applicable(atom)?.format_checked(atom, opts, state)
+                })
+                .unwrap_or_else(|| v.get_stripped_name().to_string()),
             PolyVariable::Temporary(t) if opts.mode.is_mathml() => {
                 format!("<msub><mi>T</mi><mn>{t}</mn></msub>")
             }

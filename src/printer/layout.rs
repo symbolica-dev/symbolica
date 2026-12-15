@@ -10,6 +10,23 @@ pub(super) enum Script {
 }
 
 impl Script {
+    /// The caller has verified that the input is a signed decimal integer.
+    pub fn write_integer(self, text: &str, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let (digits, minus) = match self {
+            Self::Super => (['⁰', '¹', '²', '³', '⁴', '⁵', '⁶', '⁷', '⁸', '⁹'], '⁻'),
+            Self::Sub => (['₀', '₁', '₂', '₃', '₄', '₅', '₆', '₇', '₈', '₉'], '₋'),
+            _ => unreachable!(),
+        };
+        for c in text.bytes() {
+            out.write_char(match c {
+                b'-' => minus,
+                b'0'..=b'9' => digits[(c - b'0') as usize],
+                _ => return Err(std::fmt::Error),
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn delimiters(self, mode: PrintMode) -> Delimiters {
         use PrintMode::*;
         use Script::*;
@@ -113,6 +130,15 @@ impl Accent {
     ) -> (&'static str, &'static str) {
         use super::PrintFragment::{Styled, Text};
         use Accent::*;
+        // Terminal color and binding declarations have no visible width.
+        let mut body = body;
+        while let super::PrintFragment::Head(part) | super::PrintFragment::WithPrecedence(_, part) =
+            body
+        {
+            body = part;
+        }
+        let short =
+            matches!(body, Text(s) | Styled(s, _) if !s.is_empty() && s.chars().nth(1).is_none());
         match mode {
             PrintMode::MathML => {
                 const OVER: &str = r#"<mover accent="true"><mrow>"#;
@@ -130,11 +156,13 @@ impl Accent {
                     ),
                     // MathML Core has no menclose. Paint the stroke on the row so
                     // the original children remain selectable and expandable.
-                    Slashed => (
+                    // A steep slash fits one glyph. For a composite or a dynamic
+                    // argument, span the row regardless of the final aspect ratio.
+                    Slashed if short => (
                         r#"<mrow style="background:linear-gradient(115deg,transparent calc(50% - .025em),currentColor 0 calc(50% + .025em),transparent 0)">"#,
                         "</mrow>",
                     ),
-                    Cancel => (
+                    Slashed | Cancel => (
                         r#"<mrow style="background:linear-gradient(to bottom right,transparent calc(50% - .025em),currentColor 0 calc(50% + .025em),transparent 0)">"#,
                         "</mrow>",
                     ),
@@ -152,26 +180,23 @@ impl Accent {
                     r"}\slashed{\symbolicaslashbase}}",
                 )
             }
-            PrintMode::Latex => {
-                let short = matches!(body, Text(s) | Styled(s, _) if s.chars().nth(1).is_none());
-                (
-                    match self {
-                        Hat if short => r"\hat{",
-                        Hat => r"\widehat{",
-                        Tilde if short => r"\tilde{",
-                        Tilde => r"\widetilde{",
-                        Bar => r"\bar{",
-                        Vec => r"\vec{",
-                        Dot => r"\dot{",
-                        DDot => r"\ddot{",
-                        Slashed => r"\slashed{",
-                        Cancel => r"\cancel{",
-                        Overline => r"\overline{",
-                        Underline => r"\underline{",
-                    },
-                    "}",
-                )
-            }
+            PrintMode::Latex => (
+                match self {
+                    Hat if short => r"\hat{",
+                    Hat => r"\widehat{",
+                    Tilde if short => r"\tilde{",
+                    Tilde => r"\widetilde{",
+                    Bar => r"\bar{",
+                    Vec => r"\vec{",
+                    Dot => r"\dot{",
+                    DDot => r"\ddot{",
+                    Slashed => r"\slashed{",
+                    Cancel => r"\cancel{",
+                    Overline => r"\overline{",
+                    Underline => r"\underline{",
+                },
+                "}",
+            ),
             _ => {
                 let typst = mode.is_typst();
                 (

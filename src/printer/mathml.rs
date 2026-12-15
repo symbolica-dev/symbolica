@@ -273,6 +273,11 @@ impl MathMlPage {
         format!("{MATH_OPEN}{}{MATH_CLOSE}", self.body)
     }
 
+    /// A complete static element with ellipses in place of interactive links.
+    pub fn static_html(&self) -> String {
+        format!("{MATH_OPEN}{}{MATH_CLOSE}", self.fragment())
+    }
+
     /// The MathML body without the enclosing `<math>` element, with omission
     /// tokens replaced by an ellipsis. Use this for static output.
     pub fn fragment(&self) -> std::borrow::Cow<'_, str> {
@@ -335,6 +340,7 @@ fn mathml_options(options: &PrintOptions) -> PrintOptions {
         color_mode: ColorMode::Never,
         color_builtin_symbols: false,
         num_exp_as_superscript: false,
+        num_sub_as_subscript: false,
         max_line_length: None,
         max_terms: None,
         ..options.clone()
@@ -940,90 +946,6 @@ impl Renderer<'_, '_> {
         }
     }
 
-    fn semantic(
-        &mut self,
-        atom: AtomView<'_>,
-        path: &mut Vec<usize>,
-        state: PrintState,
-        parent: Parent,
-        page: (usize, usize),
-    ) -> Option<Custom> {
-        if !matches!(atom, AtomView::Var(_) | AtomView::Fun(_)) {
-            return None;
-        }
-        let result = match self.semantic.as_mut()? {
-            Scoped::Legacy(f) => f(atom, self.opts, &state)
-                .map(|s| s.map(|raw| PrintOutput::Owned(PrintFragment::raw(raw)))),
-            Scoped::Layout(f) => f(atom, self.opts, &state),
-        };
-        // Release the callback borrow before descending. The same scoped
-        // printer can supply aliases or layouts for visible descendants.
-        let output = match result {
-            Ok(Some(PrintOutput::Owned(PrintFragment::Raw(raw)))) => {
-                return self
-                    .custom_fragment(atom, path, raw, true)
-                    .map(Custom::single);
-            }
-            Ok(value) => value?,
-            Err(MathMlAborted) => {
-                self.failed = true;
-                return Some(Custom::single(String::new()));
-            }
-        };
-        let fragment = output
-            .resolve(atom)
-            .map_err(|reason| self.reject(path, reason))
-            .ok()?;
-        if let PrintFragment::Raw(raw) = fragment {
-            return self
-                .custom_fragment(atom, path, raw.clone(), true)
-                .map(Custom::single);
-        }
-        self.structured(fragment, atom, path, parent, page)
-    }
-
-    fn custom_fragment(
-        &mut self,
-        atom: AtomView<'_>,
-        path: &[usize],
-        fragment: String,
-        semantic: bool,
-    ) -> Option<String> {
-        // Custom callbacks are responsible for bounded work. Their returned
-        // fragment is an atomic presentation. Charge the generated grouping and
-        // path too, including UTF-8 bytes and every opening/closing delimiter.
-        let fragment = if semantic && self.export.is_none() {
-            Self::tagged(fragment, path)
-        } else {
-            Self::row(fragment)
-        };
-        let nodes = fragment.bytes().filter(|c| *c == b'<').count().max(1);
-        // The per-leaf ceiling applies even when a page has a larger allowance.
-        // Decline an oversized scoped fragment so its native arguments remain
-        // navigable instead of replacing it with a marker for itself.
-        if let Some(b) = &self.export {
-            if fragment.len() > b.bytes {
-                self.exceed(Limit::Bytes);
-            }
-            return Some(fragment);
-        }
-        if semantic && (fragment.len() > MAX_LEAF_BYTES || nodes > MAX_NODES) {
-            self.reject(path, "custom MathML exceeds the fixed markup budget");
-            return None;
-        }
-        if fragment.len() > MAX_LEAF_BYTES || fragment.len() > self.bytes || nodes > self.nodes {
-            // A bounded semantic leaf only rejected by the remaining budget
-            // must not fall back to raw tensor arguments. Let its containing
-            // sum keep complete terms and omit the unfinished suffix instead.
-            self.budget_exhausted = true;
-            self.budget_holes += 1;
-            return Some(self.hole(atom, path));
-        }
-        self.bytes -= fragment.len();
-        self.nodes -= nodes;
-        Some(fragment)
-    }
-
     fn hard_limit(&self, atom: AtomView<'_>, depth: usize) -> bool {
         self.bytes < MAX_LEAF_BYTES || self.hard_semantic_limit(atom, depth)
     }
@@ -1108,14 +1030,14 @@ impl Renderer<'_, '_> {
             }
             return self.hole(atom, path);
         }
-        if let Some(custom) = self.semantic(atom, path, state, parent, (0, self.nested_limit)) {
+        if let Some(custom) = self.custom(atom, path, state, parent, (0, self.nested_limit)) {
             return custom.body;
         }
         if self.failed {
             return String::new();
         }
         // The native formatter reserves enough room for its largest leaf.
-        // Scoped notation already has an exact byte/node check, so a small
+        // Custom notation already has an exact byte/node check, so a small
         // tensor or scalar product can still use the remaining space.
         if self.bytes < MAX_LEAF_BYTES {
             self.budget_exhausted = true;
@@ -1144,12 +1066,6 @@ impl Renderer<'_, '_> {
             return self.hole(atom, path);
         }
         self.nodes -= 1;
-        if let Some(custom) = self.custom(atom, path, state, parent, (0, self.nested_limit)) {
-            return custom.body;
-        }
-        if self.failed {
-            return String::new();
-        }
         if let Some(builtin) = self.builtin(atom, path, depth) {
             return if depth > 0 && self.export.is_none() {
                 Self::tagged(builtin, path)
@@ -2255,24 +2171,17 @@ impl<'a> AtomView<'a> {
             if renderer.semantic.is_some() && renderer.hard_limit(atom, 0) {
                 Some(Custom::single(renderer.hole(atom, &[])))
             } else {
-                renderer
-                    .semantic(
-                        atom,
-                        &mut vec![],
-                        state,
-                        Parent::native(state),
-                        (start, limit),
-                    )
-                    .or_else(|| {
-                        renderer.custom(
-                            atom,
-                            &mut vec![],
-                            state,
-                            Parent::native(state),
-                            (start, limit),
-                        )
-                    })
-                    .or_else(|| renderer.builtin(atom, &mut vec![], 0).map(Custom::single))
+                let layout = renderer.custom(
+                    atom,
+                    &mut vec![],
+                    state,
+                    Parent::native(state),
+                    (start, limit),
+                );
+                if renderer.failed {
+                    return Err(MathMlAborted);
+                }
+                layout.or_else(|| renderer.builtin(atom, &mut vec![], 0).map(Custom::single))
             }
         } else {
             None
@@ -3134,34 +3043,30 @@ mod tests {
             rejection: None,
             export: None,
         };
+        let raw_layout = |renderer: &mut Renderer<'_, '_>, mut path: Vec<usize>, raw: String| {
+            renderer.render_layout(
+                &PrintFragment::raw(raw),
+                atom.as_view(),
+                &mut path,
+                Parent::Free,
+                (0, 25),
+                true,
+            )
+        };
         let before = renderer.checkpoint();
         let utf8 = format!("<mi>{}</mi>", "μ".repeat(2040));
         assert!(utf8.len() <= MAX_LEAF_BYTES);
-        assert!(
-            renderer
-                .custom_fragment(atom.as_view(), &[], utf8, true)
-                .is_none()
-        );
+        assert!(raw_layout(&mut renderer, vec![], utf8).is_none());
         assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
-        assert!(
-            renderer
-                .custom_fragment(atom.as_view(), &[], "<m/>".repeat(999), true)
-                .is_none()
-        );
+        assert!(raw_layout(&mut renderer, vec![], "<m/>".repeat(999)).is_none());
         assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
         let raw = format!("<mi>{}</mi>", "x".repeat(4000));
-        assert!(
-            renderer
-                .custom_fragment(atom.as_view(), &vec![usize::MAX; 64], raw.clone(), true)
-                .is_none()
-        );
+        assert!(raw_layout(&mut renderer, vec![usize::MAX; 64], raw.clone()).is_none());
         assert!(renderer.rejection.take().is_some());
         assert_eq!(renderer.checkpoint(), before);
-        let accepted = renderer
-            .custom_fragment(atom.as_view(), &[1, 2], raw, true)
-            .unwrap();
+        let accepted = raw_layout(&mut renderer, vec![1, 2], raw).unwrap().body;
         assert_eq!(renderer.bytes, MAX_TEXT_BYTES - accepted.len());
         assert_eq!(renderer.nodes, MAX_NODES - 4);
         assert!(!renderer.budget_exhausted);
