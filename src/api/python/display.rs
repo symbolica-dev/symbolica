@@ -306,8 +306,8 @@ impl MathMLViewer {
         }
     }
 
-    /// Create a viewer with a local layout callback, including shared and
-    /// static layouts. Returning None delegates to the symbol's own notation.
+    /// Create a viewer with a local layout callback. Returning `None`
+    /// delegates to the symbol's own notation.
     pub fn expression_with_printer<R: Into<PrintOutput>>(
         expression: Py<PythonExpression>,
         options: PrintOptions,

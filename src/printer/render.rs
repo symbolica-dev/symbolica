@@ -95,7 +95,7 @@ impl<E> Render<'_, E> {
     ///
     /// The callback can run more than once for the same symbol, including
     /// inside coefficients and matrix entries. Use [`PrintContext::role`]
-    /// to distinguish occurrences. You can reuse a layout by returning an
+    /// to distinguish occurrences. To reuse a layout, return an
     /// `Arc<PrintFragment>` or a `&'static PrintFragment`.
     pub fn with_print<'a, T: Into<PrintOutput>>(
         self,

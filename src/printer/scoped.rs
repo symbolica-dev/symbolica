@@ -67,6 +67,7 @@ type Callback<'a> = dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Resul
 
 #[derive(Default)]
 pub(crate) struct FlatScope<'a> {
+    pub(super) checks: LayoutChecks,
     pub(super) context: Option<PrintContext<'a>>,
     pub(super) contextual: Option<&'a mut render::ContextCallback<'a, fmt::Error>>,
     pub(crate) printer: Option<&'a mut Callback<'a>>,
@@ -74,20 +75,19 @@ pub(crate) struct FlatScope<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum PrintSource {
+enum PrintSource<'a> {
     Scoped,
-    Callback(&'static CustomPrint),
-    Static(&'static RegisteredDisplay),
+    Callback(&'a CustomPrint),
+    Template(&'a RegisteredDisplay),
 }
 
-impl PrintSource {
+impl<'a> PrintSource<'a> {
     #[inline]
-    fn registered(symbol: Symbol, opts: &PrintOptions) -> Option<Self> {
-        let data = symbol.get_global_data();
+    fn registered(data: &'a crate::state::SymbolData, opts: &PrintOptions) -> Option<Self> {
         if let Some(callback) = &data.custom_print {
             Some(Self::Callback(callback))
         } else if !opts.lossless_floats {
-            data.display.get().map(|d| Self::Static(d))
+            data.display.get().map(|d| Self::Template(d))
         } else {
             None
         }
@@ -99,6 +99,7 @@ impl PrintSource {
 pub(super) trait Dispatch {
     type Error;
     fn context(&self) -> Option<PrintContext<'_>>;
+    fn checks(&mut self) -> &mut LayoutChecks;
     fn has_scoped(&self) -> bool;
     fn scoped(
         &mut self,
@@ -125,7 +126,7 @@ pub(super) trait Dispatch {
         mut render: impl FnMut(&mut Self, &PrintFragment, bool) -> Result<Option<T>, Self::Error>,
     ) -> Result<Option<T>, Self::Error> {
         if let Some(symbol) = symbol {
-            let registered = PrintSource::registered(symbol, opts);
+            let registered = PrintSource::registered(symbol.get_global_data(), opts);
             let local = (self.has_scoped() && !opts.lossless_floats).then_some(PrintSource::Scoped);
             let sources = match opts.printer_order {
                 PrinterOrder::ScopedFirst => [local, registered],
@@ -134,13 +135,13 @@ pub(super) trait Dispatch {
             for source in sources.into_iter().flatten() {
                 let output;
                 let part = match source {
-                    PrintSource::Static(display) => display.resolve(atom),
+                    PrintSource::Template(display) => display.resolve(atom),
                     PrintSource::Scoped => {
                         let Some(choice) = self.scoped(atom, opts, &state, parent)? else {
                             continue;
                         };
                         output = choice;
-                        output.resolve(atom)
+                        output.resolve(atom, self.checks())
                     }
                     PrintSource::Callback(c) => {
                         let choice = if let (Some(f), Some(ctx)) = (&c.contextual, self.context()) {
@@ -156,7 +157,7 @@ pub(super) trait Dispatch {
                             continue;
                         };
                         output = choice;
-                        output.resolve(atom)
+                        output.resolve(atom, self.checks())
                     }
                 };
                 let part = match part {
@@ -198,6 +199,9 @@ impl Dispatch for FlatScope<'_> {
     type Error = fmt::Error;
     fn context(&self) -> Option<PrintContext<'_>> {
         self.context
+    }
+    fn checks(&mut self) -> &mut LayoutChecks {
+        &mut self.checks
     }
     fn has_scoped(&self) -> bool {
         self.printer.is_some() || self.contextual.is_some()

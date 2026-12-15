@@ -11,7 +11,7 @@ from pathlib import Path
 
 TARGETS = {
     ("Integer", "solve_integer_relation"),
-    ("Expression", "register_display"), ("Expression", "formatted"),
+    ("Expression", "formatted"),
     *(("Print", method) for method in (
         "accent", "hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cancel", "overline", "underline",
         "text", "raw", "arg", "at", "index", "infix", "with_precedence", "fraction", "root", "arguments", "args", "factors", "sequence", "fenced", "tensor", "scripts", "multiscripts", "subscript", "superscript",

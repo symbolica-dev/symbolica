@@ -1,6 +1,6 @@
 //! Regression tests for composing symbol notation with native MathML paging.
 #![allow(deprecated)] // Exercise the original AtomView callbacks and paging entry points.
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use symbolica::{
     atom::SymbolBuilder,
     prelude::*,
@@ -23,9 +23,9 @@ fn registration_after_parsing_is_display_only() {
     let before = bytes();
     let file = expr.render().file().to_string();
     let display = P::fenced("[", P::arg(0), "]");
-    symbol.register_display(display.clone()).unwrap();
+    let _ = symbol!("display_tests::coef", print = display.clone());
     assert_eq!(symbol, symbol!("display_tests::coef", print = display));
-    assert!(symbol.register_display(P::text("bad")).is_err());
+    assert!(try_symbol!("display_tests::coef", print = "bad").is_err());
     assert!(symbol.is_exportable());
     assert!(!symbol.has_semantic_callbacks());
     assert_eq!(before, bytes());
@@ -34,11 +34,11 @@ fn registration_after_parsing_is_display_only() {
     assert_eq!(expr, parse!("display_tests::coef(x+y)"));
     assert_eq!(parse!("display_tests::coef(x,y)").to_string(), "[x]");
     assert_eq!(parse!("display_tests::coef()").to_string(), "coef()");
-    assert!(Symbol::SIN.register_display(P::text("bad")).is_err());
+    assert!(try_symbol!("sin", print = "bad").is_err());
 }
 
 #[test]
-fn callbacks_compose_with_static_notation() {
+fn callbacks_compose_with_symbol_notation() {
     let f = symbol!(
         "display_tests::tensor",
         print = |_, opts, _| {
@@ -53,7 +53,7 @@ fn callbacks_compose_with_static_notation() {
     );
     assert!(!f.is_exportable());
     assert!(!f.has_semantic_callbacks());
-    assert!(f.register_display(P::text("bad")).is_err());
+    assert!(try_symbol!("display_tests::tensor", print = "bad").is_err());
     assert!(Symbol::PI.has_semantic_callbacks());
     let old = symbol!(
         "display_tests::old",
@@ -80,30 +80,23 @@ fn callbacks_compose_with_static_notation() {
 }
 
 #[test]
-fn builder_accepts_cached_and_mixed_print_outputs() {
-    static FIRST: LazyLock<P> = LazyLock::new(|| P::arg(0));
-    let first = SymbolBuilder::new(wrap_symbol!("display_tests::first"))
-        .with_print_output(|_, _, _| Some(&*FIRST))
-        .build()
-        .unwrap();
-    let layout = Arc::new(P::arg(1));
-    let second = SymbolBuilder::new(wrap_symbol!("display_tests::second"))
-        .with_print_output(move |_, _, _| Some(Arc::clone(&layout)))
-        .build()
-        .unwrap();
-    assert_eq!(function!(first, 2, 6).to_string(), "2");
-    assert_eq!(function!(second, 2, 6).to_string(), "6");
+fn builder_accepts_mixed_print_outputs() {
+    static THIRD: P = P::Argument(2);
+    let first = Arc::new(P::arg(0));
     let mixed = SymbolBuilder::new(wrap_symbol!("display_tests::mixed"))
-        .with_print_output(|_, opts, _| {
+        .with_print_output(move |_, opts, _| {
             Some(if opts.mode.is_latex() {
                 PrintOutput::Owned(P::arg(1))
+            } else if opts.mode.is_mathml() {
+                PrintOutput::Borrowed(&THIRD)
             } else {
-                PrintOutput::Borrowed(&FIRST)
+                PrintOutput::Shared(first.clone())
             })
         })
         .build()
         .unwrap();
-    let expr = function!(mixed, 2, 6);
+    let expr = function!(mixed, 2, 6, 9);
+    assert!(expr.render().mathml().to_string().contains("<mn>9</mn>"));
     assert_eq!(expr.to_string(), "2");
     assert_eq!(expr.render().latex().to_string(), "6");
 }
@@ -139,13 +132,14 @@ fn python_print_shares_its_layout_with_rust_callbacks() {
 
 #[test]
 fn borrowed_callbacks_choose_a_layout_for_each_render() {
+    use std::sync::LazyLock;
     static BRACKET: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
-    static FRAC: LazyLock<P> = LazyLock::new(|| P::fraction(P::arg(0), P::arg(1)));
+    static FRACTION: LazyLock<P> = LazyLock::new(|| P::fraction(P::arg(0), P::arg(1)));
     let f = symbol!(
-        "display_tests::borrowed",
+        "display_tests::choice",
         print = |_, opts, _| {
             Some(if opts.mode.is_latex() {
-                &*FRAC
+                &*FRACTION
             } else {
                 &*BRACKET
             })
@@ -157,7 +151,7 @@ fn borrowed_callbacks_choose_a_layout_for_each_render() {
     assert_eq!(function!(f, &one).to_string(), "[[1]]");
     assert_eq!(two.to_string(), "[2]");
     assert_eq!(two.render().latex().to_string(), r"\frac{2}{3}");
-    assert!(one.render().latex().to_string().contains("borrowed"));
+    assert!(one.render().latex().to_string().contains("choice"));
     let flat = f.get_print_function().unwrap();
     assert_eq!(
         flat(one.as_view(), &PrintOptions::new(), &PrintState::new()).as_deref(),
@@ -185,6 +179,7 @@ fn shared_templates_can_be_replaced_without_stale_validation() {
     {
         let mut entry = current.lock().unwrap();
         assert_eq!(Arc::strong_count(&entry), 1);
+        assert_eq!(Arc::weak_count(&entry), 0);
         *Arc::make_mut(&mut entry) = P::fenced("[", P::arguments(), "]");
     }
     assert_eq!(two.to_string(), "[2,3]");
@@ -239,8 +234,10 @@ fn argument_lists_resume_without_losing_the_wrapper() {
 
 #[test]
 fn large_nested_children_keep_their_original_paths() {
-    static OUTER: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
-    let outer = symbol!("display_tests::outer", print = |_, _, _| Some(&*OUTER));
+    let outer = symbol!(
+        "display_tests::outer",
+        print = P::fenced("[", P::arg(0), "]")
+    );
     let layout = Arc::new(P::text("T").subscript(P::arg(1)).superscript(P::arg(0)));
     let inner = symbol!(
         "display_tests::inner",
@@ -277,18 +274,17 @@ fn large_nested_children_keep_their_original_paths() {
 
 #[test]
 fn invalid_or_oversized_templates_never_hide_arguments() {
-    let s = symbol!("display_tests::invalid");
-    assert!(s.register_display(P::arg(1024)).is_err());
-    assert!(
-        s.register_display(P::sequence([P::arg(0), P::arg(0)]))
-            .is_err()
+    for layout in [
+        P::arg(1024),
+        P::sequence([P::arg(0), P::arg(0)]),
+        P::sequence([P::arg(0), P::arguments()]),
+    ] {
+        assert!(try_symbol!("display_tests::invalid", print = layout).is_err());
+    }
+    let _ = symbol!(
+        "display_tests::invalid",
+        print = P::fenced("x".repeat(4096), P::arguments(), "]")
     );
-    assert!(
-        s.register_display(P::sequence([P::arg(0), P::arguments()]))
-            .is_err()
-    );
-    s.register_display(P::fenced("x".repeat(4096), P::arguments(), "]"))
-        .unwrap();
     let e = parse!("display_tests::invalid(a,b,c)");
     let page = e
         .as_view()
@@ -343,7 +339,6 @@ fn bare_argument_preserves_grouping_in_arithmetic() {
 
 #[test]
 fn print_accepts_strings_templates_and_legacy_callbacks() {
-    use symbolica::try_symbol;
     fn legacy(_: AtomView<'_>, _: &PrintOptions, _: &PrintState) -> Option<String> {
         Some("old".to_owned())
     }
@@ -1056,15 +1051,16 @@ fn at_passes_precedence_through_multiple_scopes_and_prints_each_visible_child_on
 }
 
 #[test]
-fn at_preflights_nested_shapes_even_for_cached_callbacks() {
-    static LAYOUT: LazyLock<P> = LazyLock::new(|| {
-        P::sequence([
-            P::text("prefix"),
-            P::arg(0),
-            P::at(1, P::at(0, P::index(1))),
-        ])
-    });
-    let f = symbol!("at_tests::project", print = |_, _, _| Some(&*LAYOUT));
+fn at_preflights_nested_shapes_for_shared_layouts() {
+    let layout = Arc::new(P::sequence([
+        P::text("prefix"),
+        P::arg(0),
+        P::at(1, P::at(0, P::index(1))),
+    ]));
+    let f = symbol!(
+        "at_tests::project",
+        print = move |_, _, _| Some(layout.clone())
+    );
     let flat = f.get_print_function().unwrap();
     let valid = function!(f, 9, parse!("dual(mink(4,0))"));
     assert_eq!(valid.to_string(), "prefix9i");
@@ -1083,7 +1079,6 @@ fn at_preflights_nested_shapes_even_for_cached_callbacks() {
         }
     }
     assert_eq!(valid.to_string(), "prefix9i");
-    let invalid = symbol!("at_tests::invalid");
     for layout in [
         P::sequence([P::at(0, P::arg(1)), P::arg(0)]),
         P::at(0, P::sequence([P::index(1), P::arg(1)])),
@@ -1091,7 +1086,7 @@ fn at_preflights_nested_shapes_even_for_cached_callbacks() {
         P::at(0, P::arg(1024)),
         (0..32).fold(P::arg(0), |p, _| P::at(0, p)),
     ] {
-        assert!(invalid.register_display(layout).is_err());
+        assert!(try_symbol!("at_tests::invalid", print = layout).is_err());
     }
 }
 
@@ -1165,14 +1160,13 @@ fn ordered_factor_ranges_keep_endpoints_and_factor_precedence() {
 
 #[test]
 fn argument_ranges_validate_before_output_and_page_beyond_fixed_slots() {
-    let invalid = symbol!("range_tests::invalid");
     for layout in [
         P::sequence([P::args(1..), P::arg(2)]),
         P::sequence([P::arg(2), P::args(1..=2)]),
         P::sequence([P::args(..1), P::args(1..)]),
         P::sequence([P::arguments(), P::args(1..)]),
     ] {
-        assert!(invalid.register_display(layout).is_err());
+        assert!(try_symbol!("range_tests::invalid", print = layout).is_err());
     }
     let bounded = symbol!(
         "range_tests::bounded",
@@ -1249,12 +1243,11 @@ fn scoped_layouts_page_in_original_coordinates_and_delegate() {
             .html()
             .contains("default")
     );
-    static SHARED: LazyLock<P> = LazyLock::new(|| P::args(2..));
     let aborted =
         expr.as_view()
             .render_mathml_page_with_printer(&opts, &page, &cache, &mut |atom, _, _| {
                 if atom.get_symbol() == Some(head) {
-                    Ok(Some(&*SHARED))
+                    Ok(Some(P::args(2..)))
                 } else {
                     Err(MathMlAborted)
                 }
@@ -1274,12 +1267,11 @@ fn styles_compose_in_any_order_and_conflicts_are_rejected() {
     use MathStyle as S;
     assert_eq!(S::Bold | S::Italic, S::Italic | S::Bold);
     assert_eq!(S::Bold | S::Bold, S::Bold);
-    let label = symbol!("style_tests::letter");
     for style in [S::Upright | S::Italic, S::Fraktur | S::Blackboard | S::Bold] {
-        assert!(label.register_display(P::styled("A", style).hat()).is_err());
+        assert!(try_symbol!("style_tests::letter", print = P::styled("A", style).hat()).is_err());
     }
     let form = P::styled("A", S::Bold | S::Calligraphic);
-    label.register_display(form.clone()).unwrap();
+    let label = symbol!("style_tests::letter", print = form.clone());
     let a = label.to_atom();
     assert_eq!(a.to_string(), "𝓐");
     assert_eq!(a.render().latex().to_string(), r"\boldsymbol{\mathcal{A}}");
@@ -1319,10 +1311,12 @@ fn accents_scope_scripts_and_group_like_atoms() {
     let value = function!(over, 2, 3);
     assert_eq!(value.to_string(), "overline(2+3)^(n)");
     assert_eq!(value.render().latex().to_string(), r"\overline{2+3}^{n}");
-    let bad = symbol!("accent_tests::bad");
     assert!(
-        bad.register_display(P::sequence([P::arg(0).vec(), P::arg(0).bar()]))
-            .is_err()
+        try_symbol!(
+            "accent_tests::bad",
+            print = P::sequence([P::arg(0).vec(), P::arg(0).bar()])
+        )
+        .is_err()
     );
 }
 

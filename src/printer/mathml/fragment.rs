@@ -270,6 +270,9 @@ impl Dispatch for (&mut Renderer<'_, '_>, &mut Vec<usize>) {
             _ => None,
         }
     }
+    fn checks(&mut self) -> &mut LayoutChecks {
+        &mut self.0.checks
+    }
     fn has_scoped(&self) -> bool {
         !matches!(self.0.semantic, None | Some(Scoped::Context(_, None)))
     }

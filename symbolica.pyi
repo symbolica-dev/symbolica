@@ -1502,35 +1502,23 @@ def S(
     >>> e = f(1,2)
     >>> print(e)  # f(1,2)
 
-
     Define a symmetric function:
     >>> f = S('f', is_symmetric=True)
     >>> e = f(2,1)
     >>> print(e)  # f(1,2)
 
-
-    Define a linear and symmetric function:
-    >>> p1, p2, p3, p4 = ES('p1', 'p2', 'p3', 'p4')
-    >>> dot = S('dot', is_symmetric=True, is_linear=True)
-    >>> e = dot(p2+2*p3,p1+3*p2-p3)
-    dot(p1,p2)+2*dot(p1,p3)+3*dot(p2,p2)-dot(p2,p3)+6*dot(p2,p3)-2*dot(p3,p3)
+    Display vectors with numeric subscripts and a symmetric, linear dot product.
+    >>> from symbolica import Print, S
+    >>> p = S("p", print=Print.text("p", style="bold").subscript(Print.arg(0)))
+    >>> dot = S("dot", is_symmetric=True, is_linear=True, print=Print.infix("·"))
+    >>> dot(p(1), p(2)).format()
+    '𝐩₁·𝐩₂'
+    >>> dot(p(1) + p(2), p(3)).format()
+    '𝐩₁·𝐩₃+𝐩₂·𝐩₃'
 
     Define a custom normalization function:
     >>> e = S('real_log', normalization=T().replace(E("x_(exp(x1_))"), E("x1_")))
     >>> E("real_log(exp(x)) + real_log(5)")
-
-    Define a custom print function:
-    >>> def print_mu(mu: Expression, mode: PrintMode, **kwargs) -> str | None:
-    >>>     if mode == PrintMode.Latex:
-    >>>         if mu.get_type() == AtomType.Fn:
-    >>>             return "\\mu_{" + ",".join(a.format() for a in mu) + "}"
-    >>>         else:
-    >>>             return "\\mu"
-    >>> mu = S("mu", print=print_mu)
-    >>> expr = E("mu + mu(1,2)")
-    >>> print(expr.to_latex())
-
-    If the function returns `None`, the default print function is used.
 
     Define a custom derivative function:
     >>> tag = S('tag', derivative=lambda f, index: f)
@@ -1590,8 +1578,8 @@ def S(
         name cannot be used in the transformer as this will lead to a definition of the
         symbol. Use a wildcard with the same attributes instead.
     print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
-        Pass a static `Print` template or a function receiving the variable or call as its first argument.
-        Return a string, a `Print` template with pageable children, or `None` for default printing.
+        Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
+        Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
         The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
         Alternatively, provide a dictionary mapping mode names (case-insensitive strings
         or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
@@ -2785,35 +2773,23 @@ class Expression:
         >>> e = f(1,2)
         >>> print(e)  # f(1,2)
 
-
         Define a symmetric function:
         >>> f = S('f', is_symmetric=True)
         >>> e = f(2,1)
         >>> print(e)  # f(1,2)
 
-
-        Define a linear and symmetric function:
-        >>> p1, p2, p3, p4 = S('p1', 'p2', 'p3', 'p4')
-        >>> dot = S('dot', is_symmetric=True, is_linear=True)
-        >>> e = dot(p2+2*p3,p1+3*p2-p3)
-        dot(p1,p2)+2*dot(p1,p3)+3*dot(p2,p2)-dot(p2,p3)+6*dot(p2,p3)-2*dot(p3,p3)
+        Display vectors with numeric subscripts and a symmetric, linear dot product.
+        >>> from symbolica import Print, S
+        >>> p = S("p", print=Print.text("p", style="bold").subscript(Print.arg(0)))
+        >>> dot = S("dot", is_symmetric=True, is_linear=True, print=Print.infix("·"))
+        >>> dot(p(1), p(2)).format()
+        '𝐩₁·𝐩₂'
+        >>> dot(p(1) + p(2), p(3)).format()
+        '𝐩₁·𝐩₃+𝐩₂·𝐩₃'
 
         Define a custom normalization function:
         >>> e = S('real_log', normalization=T().replace(E("x_(exp(x1_))"), E("x1_")))
         >>> E("real_log(exp(x)) + real_log(5)")
-
-        Define a custom print function:
-        >>> def print_mu(mu: Expression, mode: PrintMode, **kwargs) -> str | None:
-        >>>     if mode == PrintMode.Latex:
-        >>>         if mu.get_type() == AtomType.Fn:
-        >>>             return "\\mu_{" + ",".join(a.format() for a in mu) + "}"
-        >>>         else:
-        >>>             return "\\mu"
-        >>> mu = S("mu", print=print_mu)
-        >>> expr = E("mu + mu(1,2)")
-        >>> print(expr.to_latex())
-
-        If the function returns `None`, the default print function is used.
 
         Define a custom derivative function:
         >>> tag = S('tag', derivative=lambda f, index: f)
@@ -2873,8 +2849,8 @@ class Expression:
             name cannot be used in the transformer as this will lead to a definition of the
             symbol. Use a wildcard with the same attributes instead.
         print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
-            Pass a static `Print` template or a function receiving the variable or call as its first argument.
-            Return a string, a `Print` template with pageable children, or `None` for default printing.
+            Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
+            Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
             The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
             Alternatively, provide a dictionary mapping mode names (case-insensitive strings
             or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
@@ -4551,9 +4527,6 @@ class Expression:
         Get the attributes of a variable or function if the current atom
         is a variable or function, otherwise throw an error.
         """
-
-    def register_display(self, display: Print) -> None:
-        """Set a process-local display template for an existing symbol."""
 
     def get_symbol_data(
         self, key: str | int | Expression | None = None

@@ -26,20 +26,19 @@ def test_late_registration_and_conflicts():
     expr = E(f"{n}(x+y)")
     original_hash = hash(expr)
     template = Print.fenced("[", Print.arg(0), "]")
-    S(n).register_display(template)
-    expr.register_display(Print.fenced("[", Print.arg(0), "]"))
+    S(n, print=template)
     assert S(n, print=template) == S(n)
     assert hash(expr) == original_hash
     assert expr == E(f"{n}(x+y)")
     assert expr.format() == "[x+y]"
     assert S(n)(1, 2).format() == "[1]"
     assert S(n).format() == n
-    with pytest.raises(ValueError, match="different display"):
-        expr.register_display(Print.text("other"))
-    with pytest.raises(TypeError, match="variable or function"):
-        E("x+y").register_display(template)
-    with pytest.raises(ValueError, match="callback"):
-        S(name(), print={"latex": "a"}).register_display(template)
+    with pytest.raises(TypeError, match="different display"):
+        S(n, print=Print.text("other"))
+    other = name()
+    S(other, print={"latex": "a"})
+    with pytest.raises(TypeError, match="callback"):
+        S(other, print=template)
 
 
 @pytest.mark.parametrize("constructor", [S, Expression.symbol])
@@ -122,8 +121,7 @@ def test_fixed_references_select_only_the_requested_arguments():
     assert p(4, 6).format() == p(4).format() == "𝒑₄"
     assert p(4, 6) != p(4)
     assert p(4, 6).format(mode=PrintMode.Latex) == p(4).format(mode=PrintMode.Latex)
-    second = S(name())
-    second.register_display(Print.arg(1))
+    second = S(name(), print=Print.arg(1))
     assert second(4, 6, 8).format() == "6"
     assert second(4).format() == f"{second}(4)"
     label = S(name(), print=Print.index(2))
@@ -144,10 +142,10 @@ def test_sparse_references_keep_the_selected_argument_path():
         viewer.close()
 
 
-def test_static_labels_follow_polynomial_variables():
-    x = S(name())
-    polynomial = (x**2 + 1).to_polynomial()
-    x.register_display(Print.text("κ"))
+def test_labels_follow_polynomial_variables():
+    n = name()
+    polynomial = (S(n)**2 + 1).to_polynomial()
+    S(n, print=Print.text("κ"))
     for mode in [PrintMode.Symbolica, PrintMode.Latex, PrintMode.Typst, PrintMode.MathML]:
         assert "κ" in polynomial.format(mode=mode)
 
@@ -830,8 +828,9 @@ def test_range_inside_at_uses_original_offsets_for_open_and_expand():
     (("upright", "bold", "bold"), "𝐀", r"\mathbf{A}", "bold(upright(A))"),
 ])
 def test_combined_styles(styles, glyph, latex, typst):
-    letter = S(name(), print=Print.text("A", style=styles))
-    letter.register_display(Print.text("A", style=list(reversed(styles))))
+    n = name()
+    letter = S(n, print=Print.text("A", style=styles))
+    assert S(n, print=Print.text("A", style=list(reversed(styles)))) == letter
     assert letter.format() == glyph
     assert letter.format(mode=PrintMode.Latex) == latex
     assert letter.format(mode=PrintMode.Typst) == typst
@@ -852,8 +851,9 @@ def test_combined_styles(styles, glyph, latex, typst):
 ])
 def test_automatic_accents(kind, latex, typst, markup):
     p = Print.text("p")
-    expr = S(name(), print=getattr(p, kind)())
-    expr.register_display(p.accent(kind))
+    n = name()
+    expr = S(n, print=getattr(p, kind)())
+    assert S(n, print=p.accent(kind)) == expr
     assert expr.format() == f"{kind}(p)"
     assert expr.format(mode=PrintMode.Latex) == latex
     assert expr.format(mode=PrintMode.Typst) == typst

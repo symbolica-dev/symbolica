@@ -10,6 +10,7 @@ use std::{
 mod transform;
 pub use transform::PrintTransform;
 mod output;
+pub(crate) use output::LayoutChecks;
 pub use output::PrintOutput;
 
 const MAX_TEMPLATE_NODES: usize = 1024;
@@ -23,9 +24,8 @@ const MAX_FIXED_ARGUMENTS: usize = 1024;
 ///
 /// ```
 /// use symbolica::prelude::*;
-/// let coef = symbol!("example::coef");
 /// let expr = parse!("example::coef(x+y)");
-/// coef.register_display(PrintFragment::fenced("[", PrintFragment::arg(0), "]")).unwrap();
+/// let _ = symbol!("example::coef", print = PrintFragment::fenced("[", PrintFragment::arg(0), "]"));
 /// assert_eq!(expr.to_string(), "[x+y]");
 /// ```
 ///
@@ -619,7 +619,7 @@ impl PrintFragment {
     }
 
     // Preflight the whole layout before writing or calling child printers.
-    // A cached layout can be reused on calls with different nested shapes.
+    // A layout can be reused on calls with different nested shapes.
     fn check_for(&self, atom: Option<AtomView<'_>>) -> Result<Slots, &'static str> {
         fn visit(
             part: &PrintFragment,
@@ -735,10 +735,6 @@ impl PrintFragment {
         let mut slots = Slots::default();
         visit(self, 1, &mut 0, &mut slots, atom)?;
         Ok(slots)
-    }
-
-    fn arity(&self) -> Result<Arity, &'static str> {
-        Ok(self.check()?.arity())
     }
 
     /// Format a fragment after the caller has checked applicability.
@@ -1287,7 +1283,7 @@ pub(crate) struct RegisteredDisplay {
 impl RegisteredDisplay {
     pub(crate) fn new(fragment: PrintFragment) -> Result<Self, &'static str> {
         Ok(Self {
-            arity: fragment.arity()?,
+            arity: fragment.check()?.arity(),
             fragment,
         })
     }
@@ -1343,7 +1339,10 @@ impl CustomPrint {
         Self {
             contextual: None,
             flat: Box::new(move |a, o, s| {
-                callback(a, o, s)?.resolve(a).ok()?.format_checked(a, o, *s)
+                callback(a, o, s)?
+                    .resolve(a, &mut LayoutChecks::default())
+                    .ok()?
+                    .format_checked(a, o, *s)
             }),
             structured,
         }
@@ -1353,7 +1352,7 @@ impl CustomPrint {
 // The macro gives inline closures their argument types through `callback`.
 // Inherent methods take precedence over trait methods, so an unconstrained
 // `None` or `Some("...".into())` still infers Option<String> as before.
-// An explicit fragment result or a static value uses ApplyPrint instead.
+// An explicit fragment result or a direct value uses ApplyPrint instead.
 #[doc(hidden)]
 pub struct PrintSpec<T>(pub T);
 

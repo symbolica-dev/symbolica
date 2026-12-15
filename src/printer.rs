@@ -51,7 +51,7 @@ pub use fragment::{
     ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, PrintTransform, ScriptPair,
     StructuredPrintFunction, TensorIndex,
 };
-pub(crate) use fragment::{CustomPrint, RegisteredDisplay};
+pub(crate) use fragment::{CustomPrint, LayoutChecks, RegisteredDisplay};
 mod render;
 pub use render::*;
 mod scoped;

@@ -1072,17 +1072,8 @@ impl SymbolBuilder {
         self
     }
 
-    /// ```
-    /// use symbolica::{atom::SymbolBuilder, wrap_symbol};
-    ///
-    /// let f = SymbolBuilder::new(wrap_symbol!("mu")).with_print_function(|view, opt, _state| {
-    ///     if !opt.mode.is_latex() {
-    ///       None
-    ///     } else {
-    ///        Some("\\mu".to_string())
-    ///     }
-    /// }).build().unwrap();
-    /// ```
+    /// Return verbatim output for the selected format, or `None` for default printing.
+    /// For a template with pageable arguments, use [Self::with_display].
     pub fn with_print_function(
         mut self,
         print_function: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<String>
@@ -1095,17 +1086,17 @@ impl SymbolBuilder {
         self
     }
 
-    /// Register a static template when building or looking up the symbol.
-    /// See [`Symbol::register_display`].
+    /// Set the symbol's notation, including in previously parsed expressions.
+    /// Repeating the same template is allowed. A different template, a print
+    /// callback or a built-in symbol causes [`Self::build`] to return an error.
     pub fn with_display(mut self, display: PrintFragment) -> Self {
         self.display = Some(display);
         self
     }
 
     /// Choose a display template for each use of the symbol, or return `None`
-    /// to keep its usual notation. Use [`Symbol::register_display`] for a fixed
-    /// template you can set after parsing, or [`Self::with_print_output`] to
-    /// reuse a template across calls.
+    /// to keep its usual notation. Use [`Self::with_display`] for a fixed
+    /// template or [`Self::with_print_output`] to reuse layouts across calls.
     pub fn with_structured_print_function(
         self,
         callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintFragment>
@@ -1134,16 +1125,16 @@ impl SymbolBuilder {
     }
 
     /// Choose a layout at print time, or return `None` for native notation.
-    /// Return a [`PrintFragment`], `&'static PrintFragment`, or `Arc<PrintFragment>`
-    /// directly. Use [`PrintOutput`] to mix these in a single callback.
+    /// Return a [`PrintFragment`], `&'static PrintFragment`, or `Arc<PrintFragment>`.
+    /// Use [`PrintOutput`] to mix these in a single callback.
     ///
     /// ```
-    /// use std::sync::Arc;
-    /// use symbolica::{atom::SymbolBuilder, printer::PrintFragment, wrap_symbol};
+    /// use std::sync::LazyLock;
+    /// use symbolica::{atom::SymbolBuilder, printer::PrintFragment as P, wrap_symbol};
     ///
-    /// let layout = Arc::new(PrintFragment::fenced("[", PrintFragment::arg(0), "]"));
+    /// static BRACKETS: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
     /// let f = SymbolBuilder::new(wrap_symbol!("example::bracket"))
-    ///     .with_print_output(move |_, _, _| Some(Arc::clone(&layout)))
+    ///     .with_print_output(|_, opts, _| opts.mode.is_latex().then(|| &*BRACKETS))
     ///     .build().unwrap();
     /// ```
     pub fn with_print_output<R: Into<PrintOutput>>(
@@ -1361,7 +1352,7 @@ impl SymbolBuilder {
         Token::check_symbol_name(partial_symbol)?;
 
         if self.display.is_some() && self.print_function.is_some() {
-            return Err("cannot combine a static display with a print callback".into());
+            return Err("cannot combine a display template with a print callback".into());
         }
         let display = self.display.map(RegisteredDisplay::new).transpose()?;
         let symbol = if self.attributes.is_none()
@@ -1858,7 +1849,7 @@ impl Symbol {
     }
 
     /// Whether normalization, differentiation, series or evaluation uses a
-    /// custom callback. Display callbacks and static templates are excluded.
+    /// custom callback. Print callbacks and display templates are excluded.
     pub fn has_semantic_callbacks(&self) -> bool {
         self.get_normalization_function().is_some()
             || self.get_derivative_function().is_some()
@@ -1867,19 +1858,9 @@ impl Symbol {
     }
 
     /// Whether the symbol can be exported without losing registered callbacks.
-    /// Static display templates are process-local and do not affect this flag.
+    /// Display templates do not affect this flag.
     pub fn is_exportable(&self) -> bool {
         !self.has_semantic_callbacks() && self.get_print_function().is_none()
-    }
-
-    /// Set a display template for this symbol, even in expressions you have
-    /// already created. The template applies for the rest of this process
-    /// and is not saved when you export the symbol.
-    ///
-    /// Repeating the same registration is allowed. A different template,
-    /// an existing print callback or a built-in symbol causes an error.
-    pub fn register_display(self, display: PrintFragment) -> Result<(), &'static str> {
-        self.install_display(RegisteredDisplay::new(display)?)
     }
 
     fn install_display(self, display: RegisteredDisplay) -> Result<(), &'static str> {
@@ -1895,8 +1876,8 @@ impl Symbol {
         Ok(())
     }
 
-    /// Get the process-local static display, if one was registered.
-    pub fn get_display(self) -> Option<&'static PrintFragment> {
+    /// Get the display template supplied with `print`, if any.
+    pub fn get_display(&self) -> Option<&PrintFragment> {
         self.get_global_data().display.get().map(|d| &d.fragment)
     }
 
@@ -4385,69 +4366,43 @@ macro_rules! tag {
 /// See [NormalizationFunction] for more details.
 ///
 /// ### Printing
-/// You can define a custom printing function using the `print` flag:
-/// ```no_run
-/// use symbolica::prelude::*;
-/// let _ = symbol!("mu", print = |a, opt, _state| {
-///     if !opt.mode.is_latex() {
-///         return None; // use default printer
-///     }
+/// Use [PrintFragment::arg] to display the first argument as a numeric
+/// subscript and [PrintFragment::infix] to put a dot between the vectors.
+/// Separate the symbol attributes from the print template with a semicolon.
 ///
-///     let mut fmt = "\\mu".to_string();
-///     if let AtomView::Fun(f) = a {
-///         fmt.push_str("_{");
-///         let n_args = f.get_nargs();
-///         for (i, a) in f.iter().enumerate() {
-///             a.format(&mut fmt, opt, PrintState::new()).unwrap();
-///             if i < n_args - 1 {
-///                 fmt.push_str(",");
-///             }
-///         }
-///         fmt.push_str("}");
-///     }
-///
-///     Some(fmt)
-/// });
-/// ```
-/// which renders the symbol/function as `\mu_{...}` in LaTeX.
-/// String callbacks still return verbatim output (see [PrintFunction]).
-/// A callback can also return a [`PrintFragment`] to preserve pageable children.
-/// Pass a fixed template or a literal label directly for exportable, process-local
-/// notation. This also works after parsing (see [`Symbol::register_display`]).
 /// ```
 /// use symbolica::prelude::*;
-/// let _ = symbol!("example::label", print = "λ");
-/// let _ = symbol!("example::brackets", print = PrintFragment::fenced("[", PrintFragment::arguments(), "]"));
-/// let _ = symbol!("example::coef", print = |_, opts, _| {
-///     opts.mode.is_mathml().then(|| PrintFragment::fenced("[", PrintFragment::arg(0), "]"))
-/// });
+/// use PrintFragment as P;
+///
+/// let p = symbol!("vectors::p", print = P::styled("p", MathStyle::Bold).subscript(P::arg(0)));
+/// let dot = symbol!("vectors::dot"; Symmetric, Linear; print = P::infix("·"));
+/// let expr = function!(dot, function!(p, 1), function!(p, 2));
+/// let opts = RenderOptions::new().num_sub_as_subscript(true);
+/// assert_eq!(expr.render_with(&opts).to_string(), "𝐩₁·𝐩₂");
 /// ```
 ///
-/// For a choice of layouts, return a `&'static PrintFragment` or an
-/// `Arc<PrintFragment>` to reuse a template without cloning its tree. The
-/// callback still runs for every occurrence. Arguments, parentheses and pages
-/// are resolved for the current expression. Symbolica keeps a bounded set of
-/// weak references per thread for validation, so use `Arc::make_mut` for edits.
+/// You can also set `print` to a template after parsing a symbol. The
+/// template applies to existing expressions and keeps the symbol exportable.
+/// For dynamic notation, a callback can return a [`PrintFragment`],
+/// `&'static PrintFragment`, or `Arc<PrintFragment>`. Return `None` for default printing.
+///
 /// ```
-/// use std::sync::{Arc, LazyLock};
+/// use std::sync::Arc;
 /// use symbolica::prelude::*;
-/// static UP: LazyLock<PrintFragment> = LazyLock::new(|| PrintFragment::tensor("T", "^").unwrap());
-/// static DOWN: LazyLock<PrintFragment> = LazyLock::new(|| PrintFragment::tensor("T", "_").unwrap());
+/// let upper = Arc::new(PrintFragment::tensor("T", "^").unwrap());
+/// let lower = Arc::new(PrintFragment::tensor("T", "_").unwrap());
 /// let up = symbol!("example::up", print = PrintFragment::arg(0));
 /// let down = symbol!("example::down", print = PrintFragment::arg(0));
 /// let t = symbol!("example::position", print = move |atom, _, _| {
 ///     let AtomView::Fun(call) = atom else { return None };
 ///     match call.iter().next()?.get_symbol()? {
-///         s if s == up => Some(&*UP),
-///         s if s == down => Some(&*DOWN),
+///         s if s == up => Some(upper.clone()),
+///         s if s == down => Some(lower.clone()),
 ///         _ => None,
 ///     }
 /// });
 /// assert_eq!(function!(t, function!(up, 1)).to_string(), "T^(1)");
 /// assert_eq!(function!(t, function!(down, 2)).to_string(), "T_(2)");
-///
-/// let layout = Arc::new(PrintFragment::tensor("T", "^_").unwrap());
-/// let _ = symbol!("example::shared", print = move |_, _, _| Some(Arc::clone(&layout)));
 /// ```
 ///
 /// ### Derivatives
@@ -4503,14 +4458,6 @@ macro_rules! tag {
 /// let _ = symbol!("my_symbol", data = UserData::String("custom user data".to_owned()));
 /// ```
 /// It can be retrieved later using [Symbol::get_data]. See [UserData] for more details.
-///
-/// To set special settings together with attributes, separate the attributes with another
-/// `;`:
-///
-/// ```no_run
-/// use symbolica::prelude::*;
-/// let _ = symbol!("gamma"; Symmetric, Linear; print = |_, _, _| { None });
-/// ```
 #[macro_export]
 macro_rules! symbol {
     ($id: expr) => {
