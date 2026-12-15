@@ -38,3 +38,5 @@ terminal: str = symbol.format(
 latex: str = symbol.to_latex(print=lambda atom, **options: momentum, strict=True)
 typst: str = symbol.to_typst(print=lambda atom, **options: momentum)
 mathml: str = symbol.to_mathml(print=lambda atom, **options: momentum, max_bytes=1_000_000)
+slash: Print = Print.map_arg(0, lambda child: child.map_base(Print.slashed))
+changed: Print = momentum.with_base("q").with_style("bold").with_superscript("a")

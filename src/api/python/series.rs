@@ -47,7 +47,7 @@ impl PythonSeries {
         color_mode: ColorMode,
     ) -> String {
         self.series
-            .format_string(
+            .display_text(
                 &display::print_options(
                     mode,
                     max_line_length,
@@ -73,7 +73,6 @@ impl PythonSeries {
                     custom_print_mode,
                 )
                 .color_mode(color_mode),
-                PrintState::new(),
             )
             .to_string()
     }
@@ -270,15 +269,11 @@ impl PythonSeries {
 
     /// Convert the series into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .series
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.series.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .series
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.series.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the series into an HTML representation.
@@ -365,8 +360,7 @@ impl PythonSeries {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.series
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.series.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 

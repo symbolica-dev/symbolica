@@ -25,14 +25,13 @@ fn solution_text(solution: &Solution, atom: &impl Fn(&Atom) -> String) -> String
 }
 
 fn formatted_atom_with_color(atom: &Atom, color: ColorMode) -> String {
-    atom.format_string(
+    atom.display_text(
         &PrintOptions::new()
             .max_line_length(Some(80))
             .multiplication_operator('·')
             .num_exp_as_superscript(true)
             .max_terms(Some(100))
             .color_mode(color),
-        PrintState::new(),
     )
 }
 

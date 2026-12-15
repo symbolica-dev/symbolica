@@ -1,5 +1,4 @@
-//! Bounded bookmarks into borrowed immutable storage. Locations are captured
-//! only from valid views/iterators, never from frontend-provided byte offsets.
+//! Reuse bookmarks when browsing several pages of the same expression.
 use super::*;
 use crate::atom::ListIterator;
 use std::{collections::VecDeque, ops::Range, sync::Mutex};
@@ -21,12 +20,9 @@ struct Bookmarks {
     cursors: VecDeque<Cursor>,
 }
 
-/// A bounded cache of positions in a borrowed expression, used to resume
-/// paged MathML rendering and to locate omitted subexpressions by path.
-///
-/// The cache is `Send + Sync` and uses interior mutability, so one cache can be
-/// shared by concurrent renders of the same expression. Its memory use is
-/// bounded regardless of how many pages are requested.
+/// Save positions in an expression so you can resume browsing or locate
+/// an omitted subexpression by its path. Reuse one cache for the same
+/// expression, even when requesting pages from several threads.
 ///
 /// ```
 /// use symbolica::{parse, printer::{PrintOptions, mathml::{MathMlCursorCache, MathMlPageOptions}}};

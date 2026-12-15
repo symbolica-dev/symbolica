@@ -307,18 +307,18 @@ impl Ring for AtomField {
     fn format_mathml<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        crate::printer::mathml::atom_coefficient(element.as_view(), opts, state, f)
+        element.as_view().write_mathml_coefficient(opts, state, f)
     }
 
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
         element.as_view().format(f, opts, state)
@@ -350,8 +350,8 @@ impl SelfRing for Atom {
 
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &crate::printer::PrintOptions,
-        state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
         self.as_view().format(f, opts, state)

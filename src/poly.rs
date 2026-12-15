@@ -34,9 +34,9 @@ use crate::domains::factorized_rational_polynomial::{
 use crate::domains::integer::{Integer, gcd_signed, gcd_unsigned};
 use crate::domains::rational::Rational;
 use crate::domains::rational_polynomial::{FromNumeratorAndDenominator, RationalPolynomial};
-use crate::domains::{EuclideanDomain, Ring, SelfRing};
+use crate::domains::{EuclideanDomain, Ring};
 use crate::parser::{Operator, Token};
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 use crate::state::Workspace;
 
 use self::factor::Factorize;
@@ -934,29 +934,22 @@ impl PolyVariable {
         }
     }
 
-    fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
+    pub(crate) fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
         match self {
-            PolyVariable::Symbol(v) if opts.mode.is_mathml() => {
+            // File output historically uses bare polynomial variable names.
+            PolyVariable::Symbol(v) if opts.lossless_floats && !opts.mode.is_mathml() => {
+                v.get_stripped_name().to_owned()
+            }
+            PolyVariable::Symbol(v) => {
                 let mut text = String::new();
                 v.format(opts, state, &mut text).unwrap();
                 text
             }
-            PolyVariable::Symbol(v) => v
-                .get_global_data()
-                .display
-                .get()
-                .filter(|_| !opts.lossless_floats)
-                .and_then(|display| {
-                    let var = crate::atom::InlineVar::new(*v);
-                    let atom = var.as_view();
-                    display.applicable(atom)?.format_checked(atom, opts, state)
-                })
-                .unwrap_or_else(|| v.get_stripped_name().to_string()),
             PolyVariable::Temporary(t) if opts.mode.is_mathml() => {
                 format!("<msub><mi>T</mi><mn>{t}</mn></msub>")
             }
             PolyVariable::Temporary(t) => format!("_TMP_{}", *t),
-            PolyVariable::Function(_, a) | PolyVariable::Power(a) => a.format_string(opts, state),
+            PolyVariable::Function(_, a) | PolyVariable::Power(a) => opts.format_value(a, state),
         }
     }
 

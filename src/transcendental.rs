@@ -818,7 +818,7 @@ fn root_numeric_eval(tags: &[AtomView], prec: u32) -> Result<Complex<Float>, Str
     let index = usize::try_from(*index_tag).map_err(|_| {
         format!(
             "root index {} is not a non-negative integer",
-            index_tag.printer(numerica::printer::PrintOptions::file())
+            index_tag.printer(numerica::printer::legacy::PrintOptions::file())
         )
     })?;
 
@@ -826,7 +826,7 @@ fn root_numeric_eval(tags: &[AtomView], prec: u32) -> Result<Complex<Float>, Str
     if poly.degree() == 0 {
         return Err(format!(
             "root polynomial {} has no roots",
-            poly_tag.printer(numerica::printer::PrintOptions::file())
+            poly_tag.printer(numerica::printer::legacy::PrintOptions::file())
         ));
     }
 

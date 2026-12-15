@@ -156,6 +156,8 @@ def test_infix_with_styled_identifiers_and_named_indices():
     bold_p = Print.text("p", style="bold")
     numeric = S(name(), print=bold_p.subscript(Print.arg(0)))
     assert numeric(0).format() == "𝐩₀"
+    assert "𝐩" in numeric(0).to_mathml()
+    assert '<mi mathvariant="bold">p</mi>' in numeric(0).to_mathml(preserve_letters=True)
     p = S(name(), print=bold_p.subscript(Print.index(0)))
     dot = S(name(), print=Print.infix("·"))
     expr = dot(p(0), p(1))
@@ -1107,3 +1109,83 @@ def test_raw_preview_rejections_keep_navigation_and_export():
             assert page["marker_ids"] == [] and "data-symbolica-marker" not in page["html"]
         finally:
             viewer.close()
+
+
+def test_map_arg_uses_selected_layout_without_mutating_cached_fragments():
+    p = S(name(), print=Print.text("p", style="bold").subscript(Print.index(0)))
+    q = S(name(), print=Print.text("q").superscript(Print.index(0)))
+    apply = S(name(), print=Print.map_arg(0, lambda child: child.map_base(Print.hat)))
+    assert apply(p(0)).format() == "hat(𝐩)_(i)"
+    assert apply(q(1)).format() == "hat(q)^(j)"
+    assert p(0).format() == "𝐩_(i)"
+    assert q(1).format() == "q^(j)"
+    calls = []
+
+    def override(a, **kwargs):
+        if a.get_head() == p:
+            calls.append(a)
+            return Print.text("k").subscript(Print.index(0))
+
+    assert apply(p(0)).format(print=override) == "hat(k)_(i)"
+    assert calls == [p(0)]
+    assert apply(p(0)).format(print=override, printer_order="registered_first") == "hat(𝐩)_(i)"
+    assert calls == [p(0)]
+    assert "<mover" in apply(p(0)).to_mathml(print=override)
+    assert calls == [p(0), p(0)]
+
+
+def test_edit_script_slots_and_tensor_bases():
+    base = Print.text("p").scripts("old", "old")
+    edited = base.with_base("q").with_style("bold").with_subscript("i").with_superscript("j")
+    assert S(name(), print=edited).format() == "𝐪_(i)^(j)"
+    assert S(name(), print=base).format() == "p_(old)^(old)"
+    t = S(name(), print=Print.tensor("T", "_^"))
+    bar = S(name(), print=Print.map_arg(0, lambda child: child.map_base(Print.bar)))
+    assert bar(t(S("i"), S("j"))).format() == "bar(T)_(i)^(j)"
+    assert "<mmultiscripts" in bar(t(2, 3)).to_mathml()
+    with pytest.raises(TypeError):
+        Print.map_arg(0, None)
+
+
+def test_mapped_arguments_keep_paging_and_original_paths():
+    child = S(name(), print=Print.text("A").subscript(Print.arg(1)))
+    outer = S(name(), print=Print.map_arg(0, lambda part: part.map_base(Print.slashed)))
+    large = E("(a+b+c+d)^32").expand()
+    viewer = outer(child(7, large)).formatted().mathml_viewer()
+    assert viewer is not None
+    try:
+        page = viewer.page()
+        assert [m[0] for m in page["markers"]] == [[0, 1]]
+        compact = next(item for item in page["layouts"] if item["layout"] == 1)
+        expanded = request(viewer, "expand", value=[0, 1], layout=1, size=25)
+        assert expanded["marker_starts"][0] == compact["marker_starts"][0] + 25
+        for item in (page, expanded):
+            assert "<msub>" in item["html"] and "115deg" in item["html"]
+        assert request(viewer, "open", value=[0, 1])["total"] == 6545
+    finally:
+        viewer.close()
+
+
+def test_mapped_invalid_edits_fall_back_and_report_the_child():
+    child = S(name(), print=Print.text("C"))
+    outer = S(name(), print=Print.map_arg(0, lambda part: part.with_subscript(Print.arg(1))))
+    expr = outer(child(1))
+    assert expr.format() == "C"
+    for render in (expr.format, expr.to_mathml):
+        with pytest.raises(ValueError, match=r"\[0\]"):
+            render(strict=True)
+    bad = S(name(), print=Print.map_arg(0, lambda part: 1 / 0))
+    assert bad(child(1)).format() == "C"
+    with pytest.raises(ValueError, match="child print transformation failed"):
+        bad(child(1)).to_mathml(strict=True)
+
+
+def test_map_arg_registration_can_be_repeated():
+    symbol = name()
+
+    def register():
+        return S(symbol, print=Print.map_arg(0, lambda child: child.map_base(Print.hat)))
+
+    assert register() == register()
+    with pytest.raises(TypeError, match="different display template"):
+        S(symbol, print=Print.map_arg(0, lambda child: child.map_base(Print.bar)))

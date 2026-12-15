@@ -19,7 +19,7 @@ use crate::domains::{
     integer::{DoubleInteger, Integer, MultiPrecisionInteger, extended_gcd_i128},
 };
 use crate::kernels::RingKernels;
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 use super::integer::Z;
 use super::{
@@ -212,6 +212,34 @@ pub struct FiniteField<UField> {
     r_bits: u32,
     one: FiniteFieldElement<UField>,
     is_prime: bool,
+}
+
+impl<U: FiniteFieldWorkspace> FiniteField<U>
+where
+    Self: FiniteFieldCore<U>,
+{
+    fn write_representative(
+        &self,
+        element: &<Self as Set>::Element,
+        opts: &PrintOptions,
+        state: PrintState,
+        out: &mut impl std::fmt::Write,
+    ) -> Result<bool, Error> {
+        self.representative(element, opts.symmetric_representation_for_finite_field)
+            .write_with_options(opts, state, out)
+    }
+
+    pub(crate) fn representative(
+        &self,
+        element: &<Self as Set>::Element,
+        symmetric: bool,
+    ) -> Integer {
+        if symmetric {
+            self.to_symmetric_integer(element)
+        } else {
+            self.to_integer(element)
+        }
+    }
 }
 
 impl<UField: FiniteFieldWorkspace> UniformlySampleableRing for FiniteField<UField>
@@ -707,11 +735,7 @@ impl Ring for Zp {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -1408,11 +1432,7 @@ impl Ring for Zp64 {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -1726,11 +1746,7 @@ impl Ring for FiniteField<Two> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -2079,11 +2095,7 @@ impl Ring for FiniteField<Mersenne32> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -2455,11 +2467,7 @@ impl Ring for FiniteField<Mersenne64> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -2840,11 +2848,7 @@ impl Ring for FiniteField<Integer> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -3164,11 +3168,7 @@ impl Ring for FiniteField<MultiPrecisionInteger> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.to_integer(element), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 

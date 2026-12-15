@@ -73,12 +73,7 @@ impl Delimiters {
     }
 
     pub fn fraction(mode: PrintMode) -> Self {
-        let (open, between, close) = match mode {
-            PrintMode::Latex => ("\\frac{", "}{", "}"),
-            PrintMode::Typst => ("frac(", ",", ")"),
-            PrintMode::MathML => ("<mfrac>", "", "</mfrac>"),
-            _ => ("", "/", ""),
-        };
+        let (open, between, close) = mode.fraction_delimiters();
         Self {
             open,
             between,

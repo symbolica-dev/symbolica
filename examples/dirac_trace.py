@@ -11,11 +11,11 @@ from functools import cache
 from symbolica import AtomType, Expression, N, Print as P, S
 
 
-# Display p(0) as p_i, p(1) as p_j, and so on. Put the slash on the letter
-# before adding the index. Both layouts use the same numeric argument.
+# Display p(0) as p_i, p(1) as p_j, and so on. The slash edits the
+# displayed base of any momentum, keeping its lettering and indices.
 letter = P.text("p", style=("bold", "italic"))
 p = S("traceDemo::momentum", print=letter.subscript(P.index(0)))
-slash = S("traceDemo::slash", print=P.at(0, letter.slashed().subscript(P.index(0))))
+slash = S("traceDemo::slash", print=P.map_arg(0, lambda child: child.map_base(P.slashed)))
 dot = S("traceDemo::dot", is_symmetric=True, print=P.infix("·"))
 
 # Matrix order matters. Keep the chain in the arguments of a single call.

@@ -219,7 +219,7 @@ impl PythonPolynomial {
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
         color_mode: ColorMode,
     ) -> String {
-        self.poly.format_string(
+        self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -245,7 +245,6 @@ impl PythonPolynomial {
                 custom_print_mode,
             )
             .color_mode(color_mode),
-            PrintState::new(),
         )
     }
 }
@@ -584,23 +583,17 @@ impl PythonPolynomial {
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into an HTML representation.
@@ -650,14 +643,13 @@ impl PythonPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -681,8 +673,7 @@ impl PythonPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -2276,7 +2267,7 @@ impl PythonFiniteFieldPolynomial {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.poly.format_string(
+        Ok(self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -2302,29 +2293,22 @@ impl PythonFiniteFieldPolynomial {
                 custom_print_mode,
             )
             .color_mode(ColorMode::Auto),
-            PrintState::new(),
         ))
     }
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a rich display object, with tunable settings.
@@ -2465,14 +2449,13 @@ impl PythonFiniteFieldPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -2500,8 +2483,7 @@ impl PythonFiniteFieldPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -3839,7 +3821,7 @@ impl PythonPrimeTwoPolynomial {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.poly.format_string(
+        Ok(self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -3865,29 +3847,22 @@ impl PythonPrimeTwoPolynomial {
                 custom_print_mode,
             )
             .color_mode(ColorMode::Auto),
-            PrintState::new(),
         ))
     }
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a rich display object, with tunable settings.
@@ -4028,14 +4003,13 @@ impl PythonPrimeTwoPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -4063,8 +4037,7 @@ impl PythonPrimeTwoPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -4929,7 +4902,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.poly.format_string(
+        Ok(self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -4955,29 +4928,22 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
                 custom_print_mode,
             )
             .color_mode(ColorMode::Auto),
-            PrintState::new(),
         ))
     }
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a rich display object, with tunable settings.
@@ -5118,14 +5084,13 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -5153,8 +5118,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -6111,7 +6075,7 @@ impl PythonGaloisFieldPolynomial {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.poly.format_string(
+        Ok(self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -6137,29 +6101,22 @@ impl PythonGaloisFieldPolynomial {
                 custom_print_mode,
             )
             .color_mode(ColorMode::Auto),
-            PrintState::new(),
         ))
     }
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a rich display object, with tunable settings.
@@ -6300,14 +6257,13 @@ impl PythonGaloisFieldPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -6335,8 +6291,7 @@ impl PythonGaloisFieldPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -7253,7 +7208,7 @@ impl PythonNumberFieldPolynomial {
         max_terms: Option<usize>,
         custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
     ) -> PyResult<String> {
-        Ok(self.poly.format_string(
+        Ok(self.poly.display_text(
             &display::print_options(
                 mode,
                 max_line_length,
@@ -7279,29 +7234,22 @@ impl PythonNumberFieldPolynomial {
                 custom_print_mode,
             )
             .color_mode(ColorMode::Auto),
-            PrintState::new(),
         ))
     }
 
     /// Convert the polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a rich display object, with tunable settings.
@@ -7442,14 +7390,13 @@ impl PythonNumberFieldPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -7477,8 +7424,7 @@ impl PythonNumberFieldPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -8471,13 +8417,11 @@ pub struct PythonFactorizedRationalPolynomial {
 #[pymethods]
 impl PythonFactorizedRationalPolynomial {
     pub fn __repr__(&self) -> String {
-        self.poly
-            .format_string(&PLAIN_PRINT_OPTIONS, PrintState::new())
+        PLAIN_PRINT_OPTIONS.format_value(&self.poly, PrintState::new())
     }
 
     pub fn __str__(&self) -> String {
-        self.poly
-            .format_string(&DEFAULT_PRINT_OPTIONS, PrintState::new())
+        DEFAULT_PRINT_OPTIONS.format_value(&self.poly, PrintState::new())
     }
 
     /// Get the polynomial variables in their internal order.
@@ -8608,23 +8552,17 @@ impl PythonRationalPolynomial {
 
     /// Convert the rational polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the rational polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the rational polynomial into a rich display object, with tunable settings.
@@ -8765,14 +8703,13 @@ impl PythonRationalPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -8784,8 +8721,7 @@ impl PythonRationalPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -9410,23 +9346,17 @@ impl PythonFiniteFieldRationalPolynomial {
 
     /// Convert the rational polynomial into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Print the rational polynomial in a human-readable format.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the polynomial into a plain string, useful for importing and exporting.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .poly
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.poly.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the rational polynomial into a rich display object, with tunable settings.
@@ -9567,14 +9497,13 @@ impl PythonFiniteFieldRationalPolynomial {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.poly.format_string(
+            self.poly.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always),
-                PrintState::new(),
             )
         };
 
@@ -9586,8 +9515,7 @@ impl PythonFiniteFieldRationalPolynomial {
     pub fn to_latex(&self) -> PyResult<String> {
         Ok(format!(
             "$${}$$",
-            self.poly
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+            self.poly.display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 

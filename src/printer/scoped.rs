@@ -1,4 +1,5 @@
-//! Per-render overrides. No callback is installed on the symbol or thread.
+//! Customize the notation for a single output.
+use super::legacy::{PrintOptions, PrintState};
 use super::*;
 
 /// The first requested layout that could not be applied.
@@ -6,7 +7,7 @@ use super::*;
 pub struct PrintRejection {
     /// Zero-based child indices in the original expression.
     pub path: Vec<usize>,
-    /// Template validation error or fixed markup limit.
+    /// Why the printer could not use the requested layout.
     pub reason: &'static str,
 }
 
@@ -22,15 +23,22 @@ impl fmt::Display for PrintRejection {
 
 impl std::error::Error for PrintRejection {}
 
-/// A scoped callback error, a strict layout rejection or a complete export limit.
+/// Why formatting a value or exporting MathML failed.
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrintError<E = std::convert::Infallible> {
+    /// The custom printer returned this error.
     Callback(E),
+    /// Strict printing stopped at a layout that could not be applied.
     Rejected(PrintRejection),
+    /// MathML export exceeded the number of allowed nodes.
     NodeLimit,
+    /// The MathML element would exceed the byte limit.
     ByteLimit,
+    /// The expression is nested too deeply for the requested MathML export.
     DepthLimit,
+    /// Writing to the output destination failed.
+    Write,
 }
 
 impl<E: fmt::Display> fmt::Display for PrintError<E> {
@@ -41,83 +49,173 @@ impl<E: fmt::Display> fmt::Display for PrintError<E> {
             Self::NodeLimit => f.write_str("MathML node limit exceeded"),
             Self::ByteLimit => f.write_str("MathML byte limit exceeded"),
             Self::DepthLimit => f.write_str("MathML depth limit exceeded"),
+            Self::Write => f.write_str("Could not write formatted output"),
         }
     }
 }
 
 impl<E: std::error::Error> std::error::Error for PrintError<E> {}
 
+impl<E> From<fmt::Error> for PrintError<E> {
+    fn from(_: fmt::Error) -> Self {
+        Self::Write
+    }
+}
+
 type Callback<'a> = dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<PrintOutput>, fmt::Error>
     + 'a;
 
 #[derive(Default)]
 pub(crate) struct FlatScope<'a> {
+    pub(super) context: Option<PrintContext<'a>>,
+    pub(super) contextual: Option<&'a mut render::ContextCallback<'a, fmt::Error>>,
     pub(crate) printer: Option<&'a mut Callback<'a>>,
     pub(crate) reject: Option<&'a mut dyn FnMut(AtomView<'_>, &'static str)>,
 }
 
-// Select lazily. Borrow the scoped callback only for its invocation so
-// structured children can dispatch through it again while rendering.
 #[derive(Clone, Copy)]
-pub(super) enum PrintSource {
+enum PrintSource {
     Scoped,
-    Registered(Symbol),
-}
-
-pub(super) enum Layout {
-    Callback(PrintOutput),
+    Callback(&'static CustomPrint),
     Static(&'static RegisteredDisplay),
-}
-
-impl Layout {
-    pub(super) fn resolve(&self, atom: AtomView<'_>) -> Result<&PrintFragment, &'static str> {
-        match self {
-            Self::Callback(output) => output.resolve(atom),
-            Self::Static(display) => display.resolve(atom),
-        }
-    }
 }
 
 impl PrintSource {
     #[inline]
-    pub(super) fn ordered(
-        symbol: Symbol,
-        opts: &PrintOptions,
-        scoped: bool,
-    ) -> impl Iterator<Item = Self> {
-        let registered = Some(Self::Registered(symbol));
-        let local = (scoped && !opts.lossless_floats).then_some(Self::Scoped);
-        match opts.printer_order {
-            PrinterOrder::ScopedFirst => [local, registered],
-            PrinterOrder::RegisteredFirst => [registered, local],
+    fn registered(symbol: Symbol, opts: &PrintOptions) -> Option<Self> {
+        let data = symbol.get_global_data();
+        if let Some(callback) = &data.custom_print {
+            Some(Self::Callback(callback))
+        } else if !opts.lossless_floats {
+            data.display.get().map(|d| Self::Static(d))
+        } else {
+            None
         }
-        .into_iter()
-        .flatten()
     }
+}
 
-    pub(super) fn layout<E>(
-        self,
+// Both backends select and validate layouts in the same order. Release the
+// callback borrow before descending so nested children can use it again.
+pub(super) trait Dispatch {
+    type Error;
+    fn context(&self) -> Option<PrintContext<'_>>;
+    fn has_scoped(&self) -> bool;
+    fn scoped(
+        &mut self,
         atom: AtomView<'_>,
         opts: &PrintOptions,
         state: &PrintState,
-        scoped: impl FnOnce() -> Result<Option<PrintOutput>, E>,
-    ) -> Result<Option<Layout>, E> {
-        let Self::Registered(symbol) = self else {
-            return scoped().map(|part| part.map(Layout::Callback));
-        };
-        let data = symbol.get_global_data();
-        let output = if let Some(callback) = &data.custom_print {
-            let part = match &callback.structured {
-                Some(f) => f(atom, opts, state),
-                None => (callback.flat)(atom, opts, state).map(|s| PrintFragment::raw(s).into()),
+        parent: Parent,
+    ) -> Result<Option<PrintOutput>, Self::Error>;
+    fn reject_layout(
+        &mut self,
+        atom: AtomView<'_>,
+        reason: &'static str,
+    ) -> Result<(), Self::Error>;
+
+    #[inline]
+    fn dispatch<T>(
+        &mut self,
+        symbol: Option<Symbol>,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: PrintState,
+        parent: Parent,
+        transform: Option<&PrintTransform>,
+        mut render: impl FnMut(&mut Self, &PrintFragment, bool) -> Result<Option<T>, Self::Error>,
+    ) -> Result<Option<T>, Self::Error> {
+        if let Some(symbol) = symbol {
+            let registered = PrintSource::registered(symbol, opts);
+            let local = (self.has_scoped() && !opts.lossless_floats).then_some(PrintSource::Scoped);
+            let sources = match opts.printer_order {
+                PrinterOrder::ScopedFirst => [local, registered],
+                PrinterOrder::RegisteredFirst => [registered, local],
             };
-            part.map(Layout::Callback)
-        } else if !opts.lossless_floats {
-            data.display.get().map(|d| Layout::Static(d))
-        } else {
-            None
-        };
-        Ok(output)
+            for source in sources.into_iter().flatten() {
+                let output;
+                let part = match source {
+                    PrintSource::Static(display) => display.resolve(atom),
+                    PrintSource::Scoped => {
+                        let Some(choice) = self.scoped(atom, opts, &state, parent)? else {
+                            continue;
+                        };
+                        output = choice;
+                        output.resolve(atom)
+                    }
+                    PrintSource::Callback(c) => {
+                        let choice = if let (Some(f), Some(ctx)) = (&c.contextual, self.context()) {
+                            f(atom, ctx.at(state, parent))
+                        } else {
+                            match &c.structured {
+                                Some(f) => f(atom, opts, &state),
+                                None => (c.flat)(atom, opts, &state)
+                                    .map(|s| PrintFragment::raw(s).into()),
+                            }
+                        };
+                        let Some(choice) = choice else {
+                            continue;
+                        };
+                        output = choice;
+                        output.resolve(atom)
+                    }
+                };
+                let part = match part {
+                    Ok(part) => part,
+                    Err(reason) => {
+                        self.reject_layout(atom, reason)?;
+                        continue;
+                    }
+                };
+                let scoped = matches!(source, PrintSource::Scoped);
+                if let Some(edit) = transform {
+                    match edit.apply(part.clone(), atom) {
+                        Ok(edited) => {
+                            if let Some(result) = render(self, &edited, scoped)? {
+                                return Ok(Some(result));
+                            }
+                        }
+                        Err(reason) => self.reject_layout(atom, reason)?,
+                    }
+                    return render(self, part, scoped);
+                }
+                if let Some(output) = render(self, part, scoped)? {
+                    return Ok(Some(output));
+                }
+            }
+        }
+        if let Some(edit) = transform {
+            match edit.apply(PrintFragment::Native, atom) {
+                Ok(PrintFragment::Native) => (),
+                Ok(edited) => return render(self, &edited, false),
+                Err(reason) => self.reject_layout(atom, reason)?,
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Dispatch for FlatScope<'_> {
+    type Error = fmt::Error;
+    fn context(&self) -> Option<PrintContext<'_>> {
+        self.context
+    }
+    fn has_scoped(&self) -> bool {
+        self.printer.is_some() || self.contextual.is_some()
+    }
+    fn scoped(
+        &mut self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: &PrintState,
+        parent: Parent,
+    ) -> Result<Option<PrintOutput>, fmt::Error> {
+        if let (Some(f), Some(ctx)) = (&mut self.contextual, self.context) {
+            return f(atom, ctx.at(*state, parent));
+        }
+        self.printer.as_mut().unwrap()(atom, opts, state)
+    }
+    fn reject_layout(&mut self, atom: AtomView<'_>, reason: &'static str) -> fmt::Result {
+        self.declined(atom, reason)
     }
 }
 
@@ -131,19 +229,20 @@ impl Symbol {
         out: &mut W,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, fmt::Error> {
-        for source in PrintSource::ordered(self, opts, scope.printer.is_some()) {
-            let Some(layout) = source.layout(atom, opts, &state, || {
-                scope.printer.as_mut().unwrap()(atom, opts, &state)
-            })?
-            else {
-                continue;
-            };
-            match layout.resolve(atom) {
-                Ok(part) => return part.write_to(atom, opts, state, parent, out, scope),
-                Err(reason) => scope.declined(atom, reason)?,
-            }
-        }
-        Ok(false)
+        Ok(scope
+            .dispatch(
+                Some(self),
+                atom,
+                opts,
+                state,
+                parent,
+                None,
+                |scope, part, _| {
+                    part.write_to(atom, opts, state, parent, out, scope)
+                        .map(Some)
+                },
+            )?
+            .unwrap_or(false))
     }
 }
 
@@ -157,26 +256,26 @@ impl FlatScope<'_> {
     }
 }
 
-// Resolve the path only on failure. Children borrow their encoded bytes from
-// the parent, so this distinguishes repeated occurrences of the same symbol.
-fn path_to(root: AtomView<'_>, child: AtomView<'_>, path: &mut Vec<usize>) {
-    let target = child.get_data().as_ptr();
-    if root.get_data().as_ptr() != target {
-        for (i, part) in root.children().enumerate() {
-            if part.get_data().as_ptr_range().contains(&target) {
-                path.push(i);
-                path_to(part, child, path);
-                break;
+impl AtomView<'_> {
+    // Resolve the path only on failure. Children borrow their encoded bytes from
+    // the parent, so this distinguishes repeated occurrences of the same symbol.
+    pub(super) fn path_to(self, child: AtomView<'_>, path: &mut Vec<usize>) {
+        let target = child.get_data().as_ptr();
+        if self.get_data().as_ptr() != target {
+            for (i, part) in self.children().enumerate() {
+                if part.get_data().as_ptr_range().contains(&target) {
+                    path.push(i);
+                    part.path_to(child, path);
+                    break;
+                }
             }
         }
     }
-}
 
-impl AtomView<'_> {
-    /// Override variable and function notation for one render. Returning
-    /// `None` delegates to the registered printer, display or native notation.
-    /// The callback also handles visible children of structured templates.
-    /// MathML uses the usual bounded preview. Use [`Self::render_mathml`] for export.
+    /// Override variable and function notation for this call, including
+    /// arguments shown by a display template. Return `None` to keep the
+    /// symbol's usual notation. For a complete MathML export, use
+    /// [`Self::render_mathml`].
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -230,7 +329,7 @@ impl AtomView<'_> {
         let mut rejected = None;
         let mut reject = |atom: AtomView<'_>, reason| {
             let mut path = Vec::new();
-            path_to(self, atom, &mut path);
+            self.path_to(atom, &mut path);
             rejected = Some(PrintRejection { path, reason });
         };
         let mut callback = |a: AtomView<'_>, o: &PrintOptions, s: &PrintState| {
@@ -242,6 +341,7 @@ impl AtomView<'_> {
         let mut scope = FlatScope {
             printer: Some(&mut callback),
             reject: strict.then_some(&mut reject),
+            ..Default::default()
         };
         let mut out = String::new();
         self.format_scoped(&mut out, opts, PrintState::new(), &mut scope)

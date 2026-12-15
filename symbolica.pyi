@@ -2219,9 +2219,9 @@ class Print:
 
     Select the arguments to show, at most once each. A missing argument
     makes the whole template fall back to ordinary printing.
-    Strings inside a composition are escaped literal text. A callback can reuse
-    a Print object without copying its layout. Cache the layout by index
-    positions, for example, and let each call supply its children.
+    Strings inside a composition are escaped literal text. You can return the
+    same Print object from several calls. Each call fills in the template
+    with its own arguments.
 
     >>> p = S("momentum", print=Print.text("p", style="bold").subscript(Print.index(0)))
     >>> dot = S("scalar_product", print=Print.infix("·"))
@@ -2243,6 +2243,21 @@ class Print:
         Choose at most one shape and one family. Special families take priority
         over shape. Bold is available for ordinary, calligraphic and fraktur letters.
         """
+    @staticmethod
+    def map_arg(index: int, transform: Callable[[Print], Print | str]) -> Print:
+        """Change how argument `index` appears inside this function.
+
+        The callback receives the argument's usual layout and returns a Print
+        or literal text. For example, use map_base to put a hat on a letter
+        while keeping its index. A failed edit keeps the original layout
+        unless strict printing is enabled.
+        """
+    def map_base(self, transform: Callable[[Print], Print | str]) -> Print:
+        """Transform the base beneath scripts, preserving the original template."""
+    def with_base(self, base: Print | str) -> Print: ...
+    def with_style(self, style: _MathStyle | Sequence[_MathStyle]) -> Print: ...
+    def with_subscript(self, script: Print | str) -> Print: ...
+    def with_superscript(self, script: Print | str) -> Print: ...
     def as_head(self) -> Print:
         """Color this fragment like a built-in symbol in terminal output."""
     def accent(self, kind: _Accent) -> Print:
@@ -4451,6 +4466,7 @@ class Expression:
         max_bytes: int = 16_777_216,
         max_depth: int = 64,
         show_namespaces: bool = False,
+        preserve_letters: bool = False,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
         printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
@@ -4459,6 +4475,7 @@ class Expression:
 
         Limits count rendered expression visits, UTF-8 bytes, and nesting
         levels (up to 64). With strict=True a rejected layout raises ValueError.
+        Set preserve_letters=True to keep the original letters and put styling in mathvariant.
         """
 
     def to_sympy(self) -> str:

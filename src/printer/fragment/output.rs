@@ -1,13 +1,18 @@
-//! Retain a callback's result until the enclosing printer finishes using it.
+//! Layouts returned by custom print callbacks.
 use super::*;
 use std::{cell::RefCell, sync::Weak};
 
-/// A layout returned by a scoped printer. Return a fragment, a static reference,
-/// or an Arc directly when all branches use the same ownership model.
-/// Use `PrintFragment::raw` for trusted source and `PrintFragment::text` for literals.
+/// A layout returned by a custom printer.
+///
+/// Use this type when a callback sometimes builds a new [`PrintFragment`]
+/// and sometimes reuses a saved layout. If the callback always returns the
+/// same type of layout, you can return it directly.
 pub enum PrintOutput {
+    /// A layout created for this occurrence.
     Owned(PrintFragment),
+    /// A reference to a static layout.
     Borrowed(&'static PrintFragment),
+    /// A layout that can be reused across calls.
     Shared(Arc<PrintFragment>),
 }
 

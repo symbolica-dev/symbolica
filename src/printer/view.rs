@@ -92,6 +92,8 @@ pub(super) trait Backend {
     fn argument(&mut self, index: usize, slot: Slot, parent: Parent) -> fmt::Result;
     fn arguments(&mut self, list: Arguments, parent: Parent) -> fmt::Result;
     fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result;
+    fn map_arg(&mut self, index: usize, transform: &PrintTransform, parent: Parent) -> fmt::Result;
+    fn native(&mut self, parent: Parent) -> fmt::Result;
     fn at(&mut self, index: usize, layout: &PrintFragment, parent: Parent) -> fmt::Result;
 
     #[inline(always)]
@@ -193,6 +195,8 @@ pub(super) trait Backend {
             P::Argument(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Plain)), parent),
             P::Index(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Named)), parent),
             P::Head(part) => self.head(part, parent),
+            P::Native => self.native(parent),
+            P::MapArg(i, transform) => self.map_arg(*i, transform, parent),
             P::At(i, layout) => self.at(*i, layout, parent),
             P::Arguments | P::ArgumentRange { .. } => {
                 let AtomView::Fun(f) = self.atom() else {

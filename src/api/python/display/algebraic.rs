@@ -70,7 +70,7 @@ pub(in crate::api::python) fn formatted_with_options<T: AlgebraicMathMl + Send +
         return formatted(value, options, size, font_size);
     }
     Ok(super::text_output(&options, |options| {
-        value.format_string(options, PrintState::new())
+        options.format_value(&value, PrintState::new())
     }))
 }
 
@@ -101,14 +101,12 @@ pub(in crate::api::python) fn formatted<T: AlgebraicMathMl + Send + Sync + 'stat
                 page.end,
                 page.total
             ),
-            FormattedOutputBackend::Text => value.format_string(
-                &PrintOptions {
-                    mode: PrintMode::Symbolica,
-                    color_mode: ColorMode::Never,
-                    ..options.clone()
-                },
-                PrintState::new(),
-            ),
+            FormattedOutputBackend::Text => (PrintOptions {
+                mode: PrintMode::Symbolica,
+                color_mode: ColorMode::Never,
+                ..options.clone()
+            })
+            .format_value(&value, PrintState::new()),
             FormattedOutputBackend::Latex => unreachable!(),
         }))
     })

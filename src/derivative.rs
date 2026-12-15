@@ -6,7 +6,7 @@ use std::{
 
 use ahash::{HashMap, HashSet};
 
-use numerica::printer::PrintOptions;
+use numerica::printer::legacy::PrintOptions;
 
 use crate::{
     atom::{

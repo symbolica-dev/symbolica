@@ -17,7 +17,7 @@ use crate::{
         ReplaceWith, Replacement,
     },
     poly::series::SeriesDepth,
-    printer::{AnsiWrap, AtomPrinter, PrintOptions},
+    printer::{AnsiWrap, AtomPrinter, legacy::PrintOptions},
     state::{RecycledAtom, Workspace},
     utils::Settable,
 };
@@ -1123,7 +1123,7 @@ mod test {
         id::{Condition, Match, MatchSettings, ReplaceSettings, WildcardRestriction},
         parse,
         poly::series::SeriesDepth,
-        printer::PrintOptions,
+        printer::legacy::PrintOptions,
         state::Workspace,
         symbol,
         transformer::{StatsOptions, TransformerState},

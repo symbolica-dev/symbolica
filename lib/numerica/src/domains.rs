@@ -33,7 +33,7 @@ use rand_core::RngCore;
 use integer::{Integer, Z};
 
 use crate::kernels::RingKernels;
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 /// The internal ordering trait is used to compare elements of a ring.
 /// This ordering is defined even for rings that do not have a total ordering, such
@@ -92,6 +92,13 @@ impl_internal_ordering_range!(Vec<T>);
 pub trait SelfRing: Clone + PartialEq + Eq + Hash + InternalOrdering + Debug + Display {
     fn is_zero(&self) -> bool;
     fn is_one(&self) -> bool;
+    /// Return the magnitude if the value is known to be negative.
+    /// Rings without a distinguished sign may always return `None`.
+    fn negative_magnitude(&self) -> Option<Self> {
+        None
+    }
+
+    #[deprecated(note = "use Printable::print_to or call .render() in Symbolica")]
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
@@ -99,11 +106,9 @@ pub trait SelfRing: Clone + PartialEq + Eq + Hash + InternalOrdering + Debug + D
         f: &mut W,
     ) -> Result<bool, Error>;
 
+    #[deprecated(note = "use .render_with(&options).to_string() in Symbolica")]
     fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
-        let mut s = String::new();
-        self.format(opts, state, &mut s)
-            .expect("Could not write to string");
-        s
+        opts.format_value(self, state)
     }
 }
 
@@ -281,6 +286,12 @@ pub trait Ring:
     fn is_zero(&self, a: &Self::Element) -> bool;
     /// Return `true` iff `a` is the multiplicative identity `1`.
     fn is_one(&self, a: &Self::Element) -> bool;
+    /// Return the magnitude if the value is known to be negative.
+    /// Rings without a distinguished sign may always return `None`.
+    fn negative_magnitude(&self, _value: &Self::Element) -> Option<Self::Element> {
+        None
+    }
+
     /// Should return `true` iff `gcd(1,x)` returns `1` for any `x`.
     /// For fraction fields, this is most often `false`, as `gcd(1,1/2)` is commonly
     /// defined to be `1/2`.
@@ -365,6 +376,9 @@ pub trait Ring:
     }
 
     /// Format a ring element with custom [PrintOptions] and [PrintState].
+    #[deprecated(
+        note = "use PrintableRing::print_element or call .render() on ring.wrap(element) in Symbolica"
+    )]
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
@@ -375,6 +389,7 @@ pub trait Ring:
 
     /// Format a coefficient as a MathML fragment. Structural domains can
     /// override this; the default safely preserves the exact domain notation.
+    #[deprecated(note = "use PrintableRing::print_element or Render::mathml in Symbolica")]
     fn format_mathml<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
@@ -382,7 +397,7 @@ pub trait Ring:
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        crate::printer::mathml::coefficient(self, element, opts, state, f)
+        opts.write_scalar_mathml(self, element, state, f)
     }
 
     /// Whether the ring does not contain additional information
@@ -690,13 +705,10 @@ impl<'a, R: Ring> RingPrinter<'a, R> {
 
 impl<R: Ring> Display for RingPrinter<'_, R> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring
-            .format(
-                self.element,
-                &self.opts.clone().update_with_fmt(f),
-                self.state.update_with_fmt(f),
-                f,
-            )
+        self.opts
+            .clone()
+            .update_with_fmt(f)
+            .write_element(self.ring, self.element, self.state.update_with_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -741,26 +753,16 @@ impl<R: Ring, C: Clone + Borrow<R>> WrappedRingElement<R, C> {
 
 impl<R: Ring, C: Clone + Borrow<R>> Debug for WrappedRingElement<R, C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring()
-            .format(
-                &self.element,
-                &PrintOptions::default(),
-                PrintState::default(),
-                f,
-            )
+        PrintOptions::default()
+            .write_element(self.ring(), &self.element, PrintState::default(), f)
             .map(|_| ())
     }
 }
 
 impl<R: Ring, C: Clone + Borrow<R>> Display for WrappedRingElement<R, C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring()
-            .format(
-                &self.element,
-                &PrintOptions::default(),
-                PrintState::default(),
-                f,
-            )
+        PrintOptions::from_fmt(f)
+            .write_element(self.ring(), &self.element, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -800,7 +802,7 @@ impl<R: Ring, C: Clone + Borrow<R>> SelfRing for WrappedRingElement<R, C> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        self.ring().format(&self.element, opts, state, f)
+        opts.write_element(self.ring(), &self.element, state, f)
     }
 }
 

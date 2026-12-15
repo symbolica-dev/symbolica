@@ -15,6 +15,20 @@ pub use provider::{MathMLPageRequest, MathMLPageSource, MathMLViewer};
 pub(super) use provider::{MathMLPageRequest, MathMLPageSource, MathMLViewer};
 mod paging;
 
+pub(super) trait PythonDisplay: crate::printer::RenderExt {
+    fn display_text(&self, options: &PrintOptions) -> String {
+        self.render_with(&options.clone().into()).to_string()
+    }
+
+    fn display_page(&self, options: &PrintOptions, page: &MathMlPageOptions<'_>) -> MathMlPage {
+        crate::printer::Render::new(options.clone())
+            .mathml_page(self, page)
+            .expect("a non-strict preview has no fallible callback")
+    }
+}
+
+impl<T: crate::printer::RenderExt> PythonDisplay for T {}
+
 /// Convert the stable provider expansions to the native representation.
 pub(super) fn native_expansions(expansions: &[(Vec<usize>, usize)]) -> Vec<MathMlExpansion> {
     expansions
@@ -106,7 +120,7 @@ pub(super) fn with_math(format: impl FnOnce(&dyn Fn(&Atom) -> String) -> String)
         fragments.push(preview(
             &atom
                 .as_view()
-                .render_mathml_page(&default_options(), &MathMlPageOptions::new()),
+                .display_page(&default_options(), &MathMlPageOptions::new()),
             None,
         ));
         marker
@@ -523,7 +537,7 @@ pub(super) fn preview(page: &MathMlPage, font_size: Option<f64>) -> String {
 /// A cell embedded in a larger result must not become its own scrollport.
 /// The containing result owns horizontal overflow, including math glyph ink.
 pub(super) fn embedded_preview(atom: AtomView<'_>) -> String {
-    let page = atom.render_mathml_page(&default_options(), &MathMlPageOptions::new());
+    let page = atom.display_page(&default_options(), &MathMlPageOptions::new());
     preview_with_scroll(&page, false, None)
 }
 
@@ -568,7 +582,7 @@ pub(super) fn formatted(
                 call_print_function(py, function, a, o, s)
             })?
         } else {
-            atom.render_mathml_page(&options, &request)
+            atom.display_page(&options, &request)
         };
         if strict {
             page.check_prints().map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
@@ -737,10 +751,11 @@ mod tests {
                     .page_size(2)
                     .into_python(py)?;
                 for layout in MathMlLayout::all() {
-                    let expected = owner.get().expr.as_view().render_mathml_page(
-                        &options,
-                        &MathMlPageOptions::new().limit(2).layout(layout),
-                    );
+                    let expected = owner
+                        .get()
+                        .expr
+                        .as_view()
+                        .display_page(&options, &MathMlPageOptions::new().limit(2).layout(layout));
                     let actual = viewer.call_method1(py, "_render_page", (layout.index(),))?;
                     let actual = actual.bind(py).cast::<PyDict>()?;
                     assert_eq!(

@@ -10,7 +10,7 @@ use crate::domains::integer::Integer;
 use crate::domains::{
     InternalOrdering, Ring, RingOps, SampleableRing, Set, UniformlySampleableRing,
 };
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use avx2 as backend;
@@ -487,8 +487,7 @@ impl<const N: usize> Ring for Zp64Lanes<N> {
             if i > 0 {
                 f.write_str(", ")?;
             }
-            self.field
-                .format(&FiniteFieldElement(*x), opts, PrintState::new(), f)?;
+            opts.write_element(&self.field, &FiniteFieldElement(*x), PrintState::new(), f)?;
         }
         f.write_char(']')?;
         Ok(false)
@@ -793,7 +792,7 @@ mod test {
     use crate::domains::{
         Field, InternalOrdering, Ring, RingOps, SampleableRing, Set, UniformlySampleableRing,
     };
-    use crate::printer::{PrintOptions, PrintState};
+    use crate::printer::legacy::{PrintOptions, PrintState};
 
     /// Small primes, and large primes below and above `2^62`, `2^63` and close to `2^64`.
     const PRIMES: [u64; 7] = [
@@ -1221,7 +1220,8 @@ mod test {
             ..PrintOptions::default()
         };
         let mut s = String::new();
-        ring.format(&x, &opts, PrintState::new(), &mut s).unwrap();
+        opts.write_element(&ring, &x, PrintState::new(), &mut s)
+            .unwrap();
         assert_eq!(s, "[0, 1, 2, -1]");
     }
 }

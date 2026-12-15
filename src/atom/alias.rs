@@ -5,7 +5,7 @@ use ahash::{HashMap, HashSet};
 use crate::{
     atom::EvaluationError,
     evaluate::EvaluatorBuilder,
-    printer::{AtomPrinter, PrintOptions},
+    printer::{AtomPrinter, legacy::PrintOptions},
 };
 
 use super::{Atom, AtomCore, AtomType, AtomView};
@@ -34,7 +34,7 @@ pub struct AliasedAtom {
 
 impl std::fmt::Display for AliasedAtom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        AtomPrinter::new(self.get_root().as_view()).fmt(f)
+        std::fmt::Display::fmt(self.get_root(), f)
     }
 }
 

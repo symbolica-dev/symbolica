@@ -33,7 +33,7 @@ fn main() {
 
     let vars: Arc<Vec<_>> = Arc::new(var_names.iter().map(|v| symbol!(v).into()).collect());
 
-    let print_opt = PrintOptions::file();
+    let mut render = Render::new(RenderOptions::file());
 
     buffer.clear();
     while let Ok(n) = stdin.read_line(&mut buffer) {
@@ -47,8 +47,7 @@ fn main() {
             .unwrap();
 
         buffer.clear();
-        symbolica::domains::SelfRing::format(&r, &print_opt, PrintState::new(), &mut buffer)
-            .unwrap();
+        render.write_to(&r, &mut buffer).unwrap();
         writeln!(stdout, "{buffer}").unwrap();
 
         buffer.clear();

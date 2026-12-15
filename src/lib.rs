@@ -201,10 +201,15 @@ pub mod prelude {
 
     pub use crate::printer::{
         Accent, ArgumentSeparator, Associativity, AtomPrinter, CanonicalOrderingSettings,
-        IndexPosition, InfixOperator, MathStyle, Precedence, PrintError, PrintFragment, PrintMode,
-        PrintOptions, PrintOutput, PrintRejection, PrintState, PrinterOrder, ScriptPair,
-        TensorIndex,
+        ColorMode, IndexPosition, InfixOperator, IntegerFormat, LayoutOptions, MathStyle,
+        NamespaceOptions, NumberOptions, NumberState, Precedence, PrintContext, PrintError,
+        PrintFragment, PrintMode, PrintOutput, PrintRejection, PrintResult, PrintRole,
+        PrintUserData, PrintUserDataKey, Printable, PrintableRing, Printed, Printer, PrinterOrder,
+        Render, RenderExt, RenderOptions, RenderSession, Rendered, ScriptPair, StyleOptions,
+        SymbolicPrinter, TensorIndex,
     };
+    #[allow(deprecated)]
+    pub use crate::printer::{PrintOptions, PrintState};
 
     pub use crate::solve::{
         Complexes, Integers, Rationals, Reals, Solution, SolutionCondition, SolutionSet,

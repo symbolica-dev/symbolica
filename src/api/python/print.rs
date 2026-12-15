@@ -80,6 +80,36 @@ enum StyleInput {
 #[cfg(feature = "python_stubgen")]
 impl_stub_type!(StyleInput = String | Vec<String>);
 
+impl StyleInput {
+    fn parse(&self) -> PyResult<MathStyle> {
+        let names = match self {
+            StyleInput::Single(name) => std::slice::from_ref(name),
+            StyleInput::Multiple(names) => names.as_slice(),
+        };
+        let mut styles = names.iter().map(|name| match name.as_str() {
+            "upright" => Ok(MathStyle::Upright),
+            "italic" => Ok(MathStyle::Italic),
+            "bold" => Ok(MathStyle::Bold),
+            "calligraphic" => Ok(MathStyle::Calligraphic),
+            "blackboard" => Ok(MathStyle::Blackboard),
+            "fraktur" => Ok(MathStyle::Fraktur),
+            _ => Err(exceptions::PyValueError::new_err(
+                "expected style upright, italic, bold, calligraphic, blackboard or fraktur",
+            )),
+        });
+        let Some(first) = styles.next() else {
+            return Err(exceptions::PyValueError::new_err(
+                "expected at least one style",
+            ));
+        };
+        let mut combined = first?;
+        for next in styles {
+            combined = combined | next?;
+        }
+        Ok(combined)
+    }
+}
+
 type ScriptColumn = (Option<PrintPart>, Option<PrintPart>);
 
 fn script_columns(columns: Option<Vec<ScriptColumn>>) -> PyResult<Vec<ScriptPair>> {
@@ -105,8 +135,8 @@ fn script_columns(columns: Option<Vec<ScriptColumn>>) -> PyResult<Vec<ScriptPair
 /// Select the arguments to show, at most once each. A missing argument
 /// makes the whole template fall back to ordinary printing. Use
 /// `Print.arguments()` to show all arguments with paging.
-/// A callback can reuse a Print object without copying its layout. Cache the
-/// layout by index positions, for example, and let each call supply its children.
+/// You can return the same `Print` object from several calls. Each call
+/// fills in the template with its own arguments.
 ///
 /// >>> f = S("bracketed", print=Print.fenced("[", Print.arg(0), "]"))
 /// >>> f(1).format()
@@ -136,17 +166,25 @@ impl PythonPrint {
         &self.0
     }
 
-    /// Keep the layout without copying its tree or retaining a Python object.
-    /// A [`SymbolBuilder::with_print_output`] callback can also return a
-    /// cloned `PythonPrint` directly.
+    /// Share the layout between Rust callbacks. A [`SymbolBuilder::with_print_output`]
+    /// callback can also return a cloned `PythonPrint` directly.
     pub fn into_shared(self) -> Arc<PrintFragment> {
         self.0
     }
 
-    /// Take the layout for [`SymbolBuilder::with_display`], cloning the tree
-    /// only if another owner still holds it.
+    /// Convert the template to a Rust layout for [`SymbolBuilder::with_display`].
     pub fn into_fragment(self) -> PrintFragment {
         Arc::unwrap_or_clone(self.0)
+    }
+
+    fn transform_part(
+        transform: &Bound<'_, PyAny>,
+        part: PrintFragment,
+    ) -> PyResult<PrintFragment> {
+        transform
+            .call1((Self::new(part),))?
+            .extract::<PrintPart>()
+            .map(PrintFragment::from)
     }
 
     fn decorate(&self, kind: Accent) -> PyResult<Self> {
@@ -189,31 +227,68 @@ impl PythonPrint {
         let Some(style) = style else {
             return Ok(Self::new(PrintFragment::text(text)));
         };
-        let names = match &style {
-            StyleInput::Single(name) => std::slice::from_ref(name),
-            StyleInput::Multiple(names) => names.as_slice(),
-        };
-        let mut styles = names.iter().map(|name| match name.as_str() {
-            "upright" => Ok(MathStyle::Upright),
-            "italic" => Ok(MathStyle::Italic),
-            "bold" => Ok(MathStyle::Bold),
-            "calligraphic" => Ok(MathStyle::Calligraphic),
-            "blackboard" => Ok(MathStyle::Blackboard),
-            "fraktur" => Ok(MathStyle::Fraktur),
-            _ => Err(exceptions::PyValueError::new_err(
-                "expected style upright, italic, bold, calligraphic, blackboard or fraktur",
-            )),
-        });
-        let Some(first) = styles.next() else {
-            return Err(exceptions::PyValueError::new_err(
-                "expected at least one style",
+        Self::checked(PrintFragment::styled(text, style.parse()?))
+    }
+
+    /// Change the lettering of a literal base while keeping its scripts.
+    fn with_style(&self, style: StyleInput) -> PyResult<Self> {
+        Self::checked(self.fragment().clone().with_style(style.parse()?))
+    }
+
+    /// Replace the base beneath the scripts.
+    fn with_base(&self, base: PrintPart) -> PyResult<Self> {
+        Self::checked(self.fragment().clone().with_base(base))
+    }
+
+    /// Set the lower script and preserve any aligned upper script.
+    fn with_subscript(&self, script: PrintPart) -> PyResult<Self> {
+        Self::checked(self.fragment().clone().with_subscript(script))
+    }
+
+    /// Set the upper script and preserve any aligned lower script.
+    fn with_superscript(&self, script: PrintPart) -> PyResult<Self> {
+        Self::checked(self.fragment().clone().with_superscript(script))
+    }
+
+    /// Transform just the base beneath the scripts, leaving this layout intact.
+    fn map_base(&self, transform: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::checked(
+            self.fragment()
+                .clone()
+                .try_map_base(|base| Self::transform_part(transform, base))?,
+        )
+    }
+
+    /// Change how argument `index` appears inside this function. The callback
+    /// receives the argument's usual layout and returns a `Print` or literal text.
+    /// For example, use `map_base` to put a hat on a letter while keeping its index.
+    /// A failed edit keeps the original layout unless strict printing is enabled.
+    ///
+    /// >>> p = S("mapDemo::p", print=Print.text("p").subscript(Print.index(0)))
+    /// >>> hat = S("mapDemo::hat", print=Print.map_arg(0, lambda child: child.map_base(Print.hat)))
+    /// >>> hat(p(1)).format()
+    /// 'hat(p)_(j)'
+    #[staticmethod]
+    fn map_arg(index: usize, transform: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if !transform.is_callable() {
+            return Err(exceptions::PyTypeError::new_err(
+                "transform must be callable",
             ));
-        };
-        let mut combined = first?;
-        for next in styles {
-            combined = combined | next?;
         }
-        Self::checked(PrintFragment::styled(text, combined))
+        let key = python_callable_fingerprint(transform)?;
+        let transform = transform.clone().unbind();
+        Self::checked(PrintFragment::map_arg_with_key(
+            index,
+            Some(key),
+            move |child| {
+                Python::attach(|py| Self::transform_part(transform.bind(py), child)).map_err(
+                    |err| {
+                        error!("Python print transformation failed: {err}");
+                        "child print transformation failed"
+                    },
+                )
+            },
+        ))
     }
 
     /// Color this fragment like a built-in symbol in terminal output.

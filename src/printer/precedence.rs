@@ -1,4 +1,5 @@
 //! Binding rules shared by flat output and the pageable MathML renderer.
+use super::legacy::PrintState;
 use super::*;
 
 /// Binding strength, from weakest to strongest.

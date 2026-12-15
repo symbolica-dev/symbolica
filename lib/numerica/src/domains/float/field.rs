@@ -1,5 +1,5 @@
 use std::{
-    fmt::{self, Display, Formatter, Write},
+    fmt::{self, Display, Formatter},
     hash::Hash,
 };
 
@@ -7,7 +7,7 @@ use xprec::Df64;
 
 use crate::{
     domains::{RealEmbedding, RingOps, Set, integer::Integer},
-    printer::{self, PrintMode},
+    printer::{self, NumberOptions, NumberState, PrintMode, Printed},
 };
 
 use super::{
@@ -42,6 +42,67 @@ impl Display for FloatComparisonError {
 }
 
 impl std::error::Error for FloatComparisonError {}
+
+impl printer::legacy::PrintOptions {
+    fn write_float(
+        &self,
+        value: &impl Scalar,
+        state: printer::legacy::PrintState,
+        out: &mut impl fmt::Write,
+    ) -> Result<bool, fmt::Error> {
+        let options = NumberOptions::from(self);
+        let digits = |out: &mut dyn fmt::Write| {
+            options
+                .write_float(value, self.mode, state.into(), out)
+                .map(|r| r.suppressed_unit)
+        };
+        if self.mode.is_mathml() {
+            state.write_mathml_literal(out, |text| digits(text))
+        } else {
+            digits(out)
+        }
+    }
+}
+
+impl NumberOptions {
+    pub(crate) fn write_float(
+        &self,
+        value: &impl Scalar,
+        mode: PrintMode,
+        state: NumberState,
+        out: &mut dyn fmt::Write,
+    ) -> Result<Printed<()>, fmt::Error> {
+        if state.suppress_one && !value.has_error() {
+            // For dual numbers is_one only tests the primal component.
+            if value.is_one() && *value == value.one() {
+                return state.write_unit(false, out);
+            }
+            if value.real_sign().is_none_or(|s| s.is_lt()) && *value == -value.one() {
+                return state.write_unit(true, out);
+            }
+        }
+        let digits = |f: &mut dyn fmt::Write| match (self.precision, state.signed) {
+            (Some(p), true) => write!(f, "{value:+.p$}"),
+            (Some(p), false) => write!(f, "{value:.p$}"),
+            (None, true) => write!(f, "{value:+}"),
+            (None, false) => write!(f, "{value}"),
+        };
+        let (open, close) = match mode {
+            PrintMode::Mathematica => ("*^", ""),
+            PrintMode::Latex => (r"\cdot 10^{", "}"),
+            PrintMode::Typst => (" dot 10^(", ")"),
+            _ => return digits(out).map(|_| Printed::shown(())),
+        };
+        let mut text = String::new();
+        digits(&mut text)?;
+        if let Some((mantissa, power)) = text.split_once('e') {
+            write!(out, "{mantissa}{open}{power}{close}")?;
+        } else {
+            out.write_str(&text)?;
+        }
+        Ok(Printed::shown(()))
+    }
+}
 
 /// A field of floating point type `T`. For `f64` fields, use [`FloatField<F64>`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -303,41 +364,11 @@ impl<T: Scalar + Hash + Eq + InternalOrdering> Ring for FloatField<T> {
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
-        opts: &printer::PrintOptions,
-        state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        if opts.mode.is_mathematica() {
-            let mut s = String::new();
-            if let Some(p) = opts.precision {
-                if state.in_sum {
-                    s.write_fmt(format_args!("{self:+.p$}"))?
-                } else {
-                    s.write_fmt(format_args!("{self:.p$}"))?
-                }
-            } else if state.in_sum {
-                s.write_fmt(format_args!("{self:+}"))?
-            } else {
-                s.write_fmt(format_args!("{self}"))?
-            }
-
-            f.write_str(&s.replace('e', "*^"))?;
-            return Ok(false);
-        }
-
-        if let Some(p) = opts.precision {
-            if state.in_sum {
-                f.write_fmt(format_args!("{element:+.p$}"))?
-            } else {
-                f.write_fmt(format_args!("{element:.p$}"))?
-            }
-        } else if state.in_sum {
-            f.write_fmt(format_args!("{element:+}"))?
-        } else {
-            f.write_fmt(format_args!("{element}"))?
-        }
-
-        Ok(false)
+        opts.write_float(element, state, f)
     }
 
     #[inline(always)]
@@ -510,53 +541,11 @@ impl SelfRing for F64 {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &printer::PrintOptions,
-        state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        if opts.mode.is_mathematica() || opts.mode.is_latex() || opts.mode.is_typst() {
-            let mut s = String::new();
-            if let Some(p) = opts.precision {
-                if state.in_sum {
-                    s.write_fmt(format_args!("{self:+.p$}"))?
-                } else {
-                    s.write_fmt(format_args!("{self:.p$}"))?
-                }
-            } else if state.in_sum {
-                s.write_fmt(format_args!("{self:+}"))?
-            } else {
-                s.write_fmt(format_args!("{self}"))?
-            }
-
-            if s.contains('e') {
-                match opts.mode {
-                    PrintMode::Mathematica => s = s.replace('e', "*^"),
-                    PrintMode::Latex => s = s.replace('e', "\\cdot 10^{") + "}",
-                    PrintMode::Typst => s = s.replace('e', " dot 10^(") + ")",
-                    _ => {
-                        unreachable!()
-                    }
-                }
-            }
-
-            f.write_str(&s)?;
-
-            return Ok(false);
-        }
-
-        if let Some(p) = opts.precision {
-            if state.in_sum {
-                f.write_fmt(format_args!("{self:+.p$}"))?
-            } else {
-                f.write_fmt(format_args!("{self:.p$}"))?
-            }
-        } else if state.in_sum {
-            f.write_fmt(format_args!("{self:+}"))?
-        } else {
-            f.write_fmt(format_args!("{self}"))?
-        }
-
-        Ok(false)
+        opts.write_float(self, state, f)
     }
 }
 
@@ -574,11 +563,11 @@ impl SelfRing for DoubleFloat {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &printer::PrintOptions,
-        state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        Float::from(*self).format(opts, state, f)
+        opts.write_float(&Float::from(*self), state, f)
     }
 }
 
@@ -596,11 +585,11 @@ impl<const N: usize> SelfRing for FixedFloat<N> {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &printer::PrintOptions,
-        state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        self.to_float().format(opts, state, f)
+        opts.write_float(&self.to_float(), state, f)
     }
 }
 
@@ -618,53 +607,11 @@ impl SelfRing for Float {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &printer::PrintOptions,
-        state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        if opts.mode.is_mathematica() || opts.mode.is_latex() || opts.mode.is_typst() {
-            let mut s = String::new();
-            if let Some(p) = opts.precision {
-                if state.in_sum {
-                    s.write_fmt(format_args!("{self:+.p$}"))?
-                } else {
-                    s.write_fmt(format_args!("{self:.p$}"))?
-                }
-            } else if state.in_sum {
-                s.write_fmt(format_args!("{self:+}"))?
-            } else {
-                s.write_fmt(format_args!("{self}"))?
-            }
-
-            if s.contains('e') {
-                match opts.mode {
-                    PrintMode::Mathematica => s = s.replace('e', "*^"),
-                    PrintMode::Latex => s = s.replace('e', "\\cdot 10^{") + "}",
-                    PrintMode::Typst => s = s.replace('e', " dot 10^(") + ")",
-                    _ => {
-                        unreachable!()
-                    }
-                }
-            }
-
-            f.write_str(&s)?;
-
-            return Ok(false);
-        }
-
-        if let Some(p) = opts.precision {
-            if state.in_sum {
-                f.write_fmt(format_args!("{self:+.p$}"))?
-            } else {
-                f.write_fmt(format_args!("{self:.p$}"))?
-            }
-        } else if state.in_sum {
-            f.write_fmt(format_args!("{self:+}"))?
-        } else {
-            f.write_fmt(format_args!("{self}"))?
-        }
-
-        Ok(false)
+        opts.write_float(self, state, f)
     }
 }
 
@@ -682,10 +629,11 @@ impl SelfRing for Complex<Float> {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &printer::PrintOptions,
-        mut state: printer::PrintState,
+        opts: &printer::legacy::PrintOptions,
+        mut state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
+        state.suppress_one = false;
         let re_zero = Scalar::is_zero(&self.re);
         let im_zero = Scalar::is_zero(&self.im);
         let add_paren =
@@ -697,7 +645,7 @@ impl SelfRing for Complex<Float> {
         }
 
         if !re_zero || im_zero {
-            self.re.format(opts, state, f)?;
+            opts.write_float(&self.re, state, f)?;
         }
 
         if !re_zero && !im_zero {
@@ -705,7 +653,7 @@ impl SelfRing for Complex<Float> {
         }
 
         if !im_zero {
-            self.im.format(opts, state, f)?;
+            opts.write_float(&self.im, state, f)?;
 
             if opts.mode.is_symbolica() && opts.color_builtin_symbols {
                 f.write_str("\u{1b}\u{5b}\u{33}\u{35}\u{6d}\u{1d456}\u{1b}\u{5b}\u{30}\u{6d}")?;
@@ -738,8 +686,8 @@ impl SelfRing for Complex<ErrorPropagatingFloat<Float>> {
     #[inline(always)]
     fn format<W: std::fmt::Write>(
         &self,
-        opts: &crate::printer::PrintOptions,
-        mut state: crate::printer::PrintState,
+        opts: &crate::printer::legacy::PrintOptions,
+        mut state: crate::printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
         if opts.lossless_floats && opts.mode.is_symbolica() {
@@ -753,6 +701,7 @@ impl SelfRing for Complex<ErrorPropagatingFloat<Float>> {
             f.write_char(']')?;
             return Ok(false);
         }
+        state.suppress_one = false;
         let re_zero = self.re.is_exact_zero();
         let im_zero = self.im.is_exact_zero();
         let add_paren =
@@ -773,7 +722,7 @@ impl SelfRing for Complex<ErrorPropagatingFloat<Float>> {
                     f.write_str("0.")?;
                 }
             } else {
-                self.re.get_num().format(opts, state, f)?;
+                opts.write_float(self.re.get_num(), state, f)?;
             }
 
             if opts.print_precision {
@@ -801,7 +750,7 @@ impl SelfRing for Complex<ErrorPropagatingFloat<Float>> {
                     f.write_str("0.")?;
                 }
             } else {
-                self.im.get_num().format(opts, state, f)?;
+                opts.write_float(self.im.get_num(), state, f)?;
             }
 
             if opts.print_precision {

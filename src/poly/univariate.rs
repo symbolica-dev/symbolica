@@ -26,7 +26,7 @@ use crate::{
             FromNumeratorAndDenominator, RationalPolynomial, RationalPolynomialField,
         },
     },
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
     transcendental::{root, root_var},
 };
 
@@ -588,7 +588,17 @@ impl<R: Ring> Ring for UnivariatePolynomialRing<R> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        element.format(opts, state, f)
+        crate::printer::AlgebraicSource::legacy_format(element, opts, state, f)
+    }
+
+    fn format_mathml<W: std::fmt::Write>(
+        &self,
+        element: &Self::Element,
+        opts: &PrintOptions,
+        state: PrintState,
+        f: &mut W,
+    ) -> Result<bool, std::fmt::Error> {
+        opts.write_in_mathml(self, element, state, f)
     }
 
     fn has_independent_elements(&self) -> bool {
@@ -666,8 +676,7 @@ impl<F: Ring + std::fmt::Debug> std::fmt::Debug for UnivariatePolynomial<F> {
 
 impl<F: Ring + std::fmt::Display> std::fmt::Display for UnivariatePolynomial<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
-            .map(|_| ())
+        crate::printer::AlgebraicSource::fmt_display(self, f)
     }
 }
 
@@ -1173,94 +1182,10 @@ impl<F: Ring> SelfRing for UnivariatePolynomial<F> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if self.is_constant() {
-            if self.is_zero() {
-                if state.in_sum {
-                    f.write_str("+")?;
-                }
-                f.write_char('0')?;
-                return Ok(false);
-            } else {
-                return self.ring.format(&self.coefficients[0], opts, state, f);
-            }
-        }
-
-        let non_zero = self
-            .coefficients
-            .iter()
-            .filter(|c| !self.ring.is_zero(c))
-            .count();
-
-        let add_paren = non_zero > 1 && state.in_product
-            || ((state.in_exp || state.in_exp_base)
-                && (non_zero > 1
-                    || self
-                        .coefficients
-                        .iter()
-                        .filter(|c| !self.ring.is_one(c))
-                        .count()
-                        > 0));
-
-        if add_paren {
-            if state.in_sum {
-                f.write_str("+")?;
-                state.in_sum = false;
-            }
-
-            state.in_product = false;
-            state.in_exp = false;
-            state.in_exp_base = false;
-            f.write_str("(")?;
-        }
-
-        let v = self.variable.format_string(
-            opts,
-            PrintState {
-                in_exp: true,
-                ..state
-            },
-        );
-
-        for (e, c) in self.coefficients.iter().enumerate() {
-            state.suppress_one = e > 0;
-
-            if self.ring.is_zero(c) {
-                continue;
-            }
-
-            let suppressed_one = self.ring.format(
-                c,
-                opts,
-                state.step(state.in_sum, state.in_product, false, false),
-                f,
-            )?;
-
-            if !suppressed_one && e > 0 {
-                f.write_char(opts.multiplication_operator)?;
-            }
-
-            if e == 1 {
-                write!(f, "{v}")?;
-            } else if e > 1 {
-                write!(f, "{v}^{e}")?;
-            }
-
-            state.in_sum = true;
-            state.in_product = true;
-        }
-
-        if self.is_zero() {
-            f.write_char('0')?;
-        }
-
-        if add_paren {
-            f.write_str(")")?;
-        }
-
-        Ok(false)
+        crate::printer::AlgebraicSource::legacy_format(self, opts, state, f)
     }
 }
 

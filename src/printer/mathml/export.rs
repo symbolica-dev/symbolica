@@ -1,16 +1,17 @@
-//! Complete export uses the native traversal without interactive page boundaries.
+//! Export a complete MathML element with limits on size and nesting.
 use super::*;
 
-/// Limits for a complete `<math>` element. Bytes include the outer element.
-/// Nodes count rendered expression visits, including those supplied by callbacks.
-/// Depth starts at zero. The recursive renderer supports at most 64 levels.
+/// Limits for exporting a complete `<math>` element. An export that exceeds
+/// a limit returns a [`PrintError`] so you can adjust the limit or request
+/// a smaller preview.
 #[derive(Clone, Copy, Debug)]
 pub struct MathMlLimits {
-    max_nodes: usize,
-    max_bytes: usize,
-    max_depth: usize,
-    strict: bool,
-    initial_state: PrintState,
+    pub(in crate::printer) max_nodes: usize,
+    pub(in crate::printer) max_bytes: usize,
+    pub(in crate::printer) max_depth: usize,
+    pub(in crate::printer) strict: bool,
+    preserve_letters: bool,
+    pub(in crate::printer) initial_state: PrintState,
 }
 
 impl Default for MathMlLimits {
@@ -20,6 +21,12 @@ impl Default for MathMlLimits {
 }
 
 impl MathMlLimits {
+    pub(in crate::printer) fn body_bytes<E>(&self) -> Result<usize, PrintError<E>> {
+        self.max_bytes
+            .checked_sub(MATH_OPEN.len() + MATH_CLOSE.len())
+            .ok_or(PrintError::ByteLimit)
+    }
+
     /// Allow up to one million visits, 16 MiB and 64 levels.
     pub const fn new() -> Self {
         Self {
@@ -27,29 +34,41 @@ impl MathMlLimits {
             max_bytes: 16 * 1024 * 1024,
             max_depth: 64,
             strict: false,
+            preserve_letters: false,
             initial_state: PrintState::new(),
         }
     }
 
+    /// Limit the number of values printed, including those selected by callbacks.
     pub const fn max_nodes(mut self, n: usize) -> Self {
         self.max_nodes = n;
         self
     }
+    /// Limit the size in bytes, including the outer `<math>` element.
     pub const fn max_bytes(mut self, n: usize) -> Self {
         self.max_bytes = n;
         self
     }
+    /// Limit nesting to at most `n` levels. The maximum supported value is 64.
     pub const fn max_depth(mut self, n: usize) -> Self {
         self.max_depth = n;
         self
     }
-    /// Set the root print context when embedding this expression in a larger layout.
-    /// Descendants inherit the level offset and get their own arithmetic context.
+    /// Specify where the expression appears when embedding it in a larger formula.
     pub const fn initial_state(mut self, state: PrintState) -> Self {
         self.initial_state = state;
         self
     }
-    /// Fail on a rejected layout. Explicit delegation is always allowed.
+    /// Keep the original letters of styled identifiers and put the style
+    /// in the MathML mathvariant attribute. This makes the text easier to
+    /// search or copy. Some browsers ignore variants other than normal,
+    /// so the default uses styled Unicode characters.
+    pub const fn preserve_letters(mut self, enabled: bool) -> Self {
+        self.preserve_letters = enabled;
+        self
+    }
+
+    /// Return an error if a layout cannot be applied. A callback may still return `None`.
     pub const fn strict(mut self, strict: bool) -> Self {
         self.strict = strict;
         self
@@ -68,6 +87,7 @@ pub(super) struct ExportBudget {
     pub bytes: usize,
     pub depth: usize,
     pub strict: bool,
+    pub preserve_letters: bool,
     pub error: Option<Limit>,
 }
 
@@ -92,28 +112,18 @@ impl Renderer<'_, '_> {
 
 impl AtomView<'_> {
     /// Export a complete MathML element, without viewer markers or truncation.
-    /// Page size and `max_terms` do not apply. Intentional argument selection
-    /// in a template is respected. Use [`MathMlLimits::strict`] to reject fallback.
-    ///
-    /// ```
-    /// use symbolica::{prelude::*, printer::mathml::MathMlLimits};
-    /// let expr = parse!("1/x");
-    /// let opts = PrintOptions::mathml();
-    /// let limits = MathMlLimits::new().strict(true);
-    /// let html = expr.as_view().render_mathml(&opts, &limits).unwrap();
-    /// assert!(html.contains("<mfrac>"));
-    /// assert_eq!(expr.as_view().render_mathml(&opts, &limits.max_bytes(10)), Err(PrintError::ByteLimit));
-    /// ```
+    #[deprecated(note = "use Render::mathml")]
     pub fn render_mathml(
         self,
         options: &PrintOptions,
         limits: &MathMlLimits,
     ) -> Result<String, PrintError> {
-        self.export_mathml(options, limits, None)
+        Render::new(options.clone()).mathml(&self, limits)
     }
 
-    /// Export with a local structured printer. Errors preserve the callback's
-    /// original error type. Returning `Ok(None)` delegates to native dispatch.
+    /// Customize symbol notation for this export. Return `Ok(None)` to keep
+    /// the usual notation or `Err(e)` to stop the export with [`PrintError::Callback`].
+    #[deprecated(note = "use Render::with_try_print and Render::mathml")]
     pub fn render_mathml_with_printer<R: Into<PrintOutput>, E>(
         self,
         options: &PrintOptions,
@@ -127,22 +137,27 @@ impl AtomView<'_> {
                 MathMlAborted
             })
         };
-        self.export_mathml(options, limits, Some(Scoped::Layout(&mut callback)))
+        let mut inner = *limits;
+        inner.max_bytes = limits.body_bytes()?;
+        let opts = RenderOptions::from(options.clone())
+            .into_mathml()
+            .into_legacy();
+        self.export_mathml_body(&opts, &mut inner, Some(Scoped::Layout(&mut callback)))
+            .map(|body| Renderer::surround(body, MATH_OPEN, MATH_CLOSE))
             .map_err(|err| match error {
                 Some(e) => PrintError::Callback(e),
                 None => err,
             })
     }
 
-    fn export_mathml<E>(
+    pub(in crate::printer) fn export_mathml_body<E>(
         self,
-        options: &PrintOptions,
-        limits: &MathMlLimits,
+        opts: &PrintOptions,
+        limits: &mut MathMlLimits,
         printer: Option<Scoped<'_>>,
     ) -> Result<String, PrintError<E>> {
-        let opts = mathml_options(options);
         let mut renderer = Renderer::new(
-            &opts,
+            opts,
             limits.initial_state,
             MathMlLayout::DETAILED,
             1,
@@ -156,13 +171,11 @@ impl AtomView<'_> {
         renderer.nested_limit = usize::MAX;
         renderer.depth_limit = usize::MAX;
         renderer.export = Some(ExportBudget {
-            bytes: limits
-                .max_bytes
-                .checked_sub(MATH_OPEN.len() + MATH_CLOSE.len())
-                .ok_or(PrintError::ByteLimit)?,
+            bytes: limits.max_bytes,
             nodes: limits.max_nodes,
             depth: limits.max_depth.min(64),
             strict: limits.strict,
+            preserve_letters: limits.preserve_letters,
             error: None,
         });
         let body = renderer.render(self, &mut Vec::new(), 0);
@@ -171,7 +184,9 @@ impl AtomView<'_> {
         {
             return Err(PrintError::Rejected(rejection));
         }
-        if let Some(error) = renderer.export.unwrap().error {
+        let budget = renderer.export.unwrap();
+        limits.max_nodes = budget.nodes;
+        if let Some(error) = budget.error {
             return Err(match error {
                 Limit::Nodes => PrintError::NodeLimit,
                 Limit::Bytes => PrintError::ByteLimit,
@@ -181,6 +196,6 @@ impl AtomView<'_> {
         if renderer.failed || !renderer.markers.is_empty() {
             return Err(PrintError::ByteLimit);
         }
-        Ok(format!("{MATH_OPEN}{body}{MATH_CLOSE}"))
+        Ok(body)
     }
 }

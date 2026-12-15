@@ -34,7 +34,7 @@ use crate::{
         integer::{Integer, IntegerRing},
         rational::{Fraction, FractionField},
     },
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
     tensors::matrix::Matrix,
 };
 
@@ -356,7 +356,8 @@ impl<'a, F: Ring> DoubleEndedIterator for SparseMatrixRowIterator<'a, F> {
 
 impl<F: Ring> Display for SparseMatrix<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -419,7 +420,8 @@ impl<F: Ring> SelfRing for SparseMatrix<F> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        self.to_dense().format(opts, state, f)
+        crate::printer::composite::Grid::sparse(self, opts.pretty_matrix)
+            .write_legacy(opts, state, f)
     }
 }
 

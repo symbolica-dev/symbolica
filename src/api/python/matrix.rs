@@ -643,37 +643,34 @@ impl PythonMatrix {
     ) -> PyResult<String> {
         // do not hold a borrow while printing, as print functions of symbols may change
         // this matrix
-        Ok(Self::snapshot(slf)?.matrix.format_string(
-            &PrintOptions {
-                pretty_matrix,
-                ..display::print_options(
-                    mode,
-                    max_line_length,
-                    indentation,
-                    fill_indented_lines,
-                    false,
-                    false,
-                    false,
-                    None,
-                    false,
-                    false,
-                    false,
-                    number_thousands_separator,
-                    multiplication_operator,
-                    double_star_for_exponentiation,
-                    function_brackets,
-                    num_exp_as_superscript,
-                    precision,
-                    show_namespaces,
-                    hide_namespace,
-                    include_attributes,
-                    max_terms,
-                    custom_print_mode,
-                )
-                .color_mode(ColorMode::Auto)
-            },
-            PrintState::default(),
-        ))
+        Ok(Self::snapshot(slf)?.matrix.display_text(&PrintOptions {
+            pretty_matrix,
+            ..display::print_options(
+                mode,
+                max_line_length,
+                indentation,
+                fill_indented_lines,
+                false,
+                false,
+                false,
+                None,
+                false,
+                false,
+                false,
+                number_thousands_separator,
+                multiplication_operator,
+                double_star_for_exponentiation,
+                function_brackets,
+                num_exp_as_superscript,
+                precision,
+                show_namespaces,
+                hide_namespace,
+                include_attributes,
+                max_terms,
+                custom_print_mode,
+            )
+            .color_mode(ColorMode::Auto)
+        }))
     }
 
     /// Convert the matrix into a rich display object, with tunable settings.
@@ -762,7 +759,7 @@ impl PythonMatrix {
         display::page_size(page_size)?;
         display::font_size(font_size)?;
         Ok(display::text_output(&options, |options| {
-            this.matrix.format_string(options, PrintState::new())
+            this.matrix.display_text(options)
         }))
     }
 
@@ -772,7 +769,7 @@ impl PythonMatrix {
             "$${}$$",
             Self::snapshot(slf)?
                 .matrix
-                .format_string(&*LATEX_PRINT_OPTIONS, PrintState::new())
+                .display_text(&LATEX_PRINT_OPTIONS)
         ))
     }
 
@@ -803,21 +800,21 @@ impl PythonMatrix {
     pub fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the matrix into a human-readable string.
     pub fn __str__(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*DEFAULT_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&DEFAULT_PRINT_OPTIONS))
     }
 
     /// Convert the matrix into a plain string, useful for importing and exporting.
     pub fn format_plain(slf: &Bound<'_, Self>) -> PyResult<String> {
         Ok(Self::snapshot(slf)?
             .matrix
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+            .display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Render bounded native MathML cells in a matrix layout.
@@ -871,7 +868,7 @@ impl PythonMatrix {
         let text = if cycle {
             "...".to_string()
         } else {
-            Self::snapshot(slf)?.matrix.format_string(
+            Self::snapshot(slf)?.matrix.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
@@ -879,7 +876,6 @@ impl PythonMatrix {
                     .max_terms(Some(100))
                     .color_mode(ColorMode::Always)
                     .pretty_matrix(true),
-                PrintState::new(),
             )
         };
 

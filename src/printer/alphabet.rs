@@ -77,6 +77,20 @@ pub(super) enum Lettering {
 }
 
 impl Lettering {
+    pub(super) fn mathml_variant(self) -> &'static str {
+        match self {
+            Self::Upright => "normal",
+            Self::Italic => "italic",
+            Self::Bold => "bold",
+            Self::BoldItalic => "bold-italic",
+            Self::Calligraphic => "script",
+            Self::BoldCalligraphic => "bold-script",
+            Self::Blackboard => "double-struck",
+            Self::Fraktur => "fraktur",
+            Self::BoldFraktur => "bold-fraktur",
+        }
+    }
+
     // Unicode has gaps for letters already encoded in Letterlike Symbols.
     pub(super) fn unicode(self, text: &str) -> String {
         let mut result = String::new();

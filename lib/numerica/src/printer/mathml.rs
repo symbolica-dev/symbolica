@@ -1,5 +1,8 @@
-//! Safe MathML tokens for coefficient domains without a structural renderer.
-use super::{ColorMode, PrintMode, PrintOptions, PrintState};
+//! Format numeric coefficients and escape text for MathML.
+use super::{
+    ColorMode, NumberState, PrintMode,
+    legacy::{PrintOptions, PrintState},
+};
 use crate::domains::Ring;
 
 pub fn escape(text: &str) -> String {
@@ -15,8 +18,8 @@ pub fn token(tag: &str, text: &str) -> String {
 }
 
 /// Format an unsigned decimal number as MathML, using a multiplication sign and
-/// a power of ten for scientific notation. Preserve the mantissa verbatim;
-/// signs on the whole number belong to the enclosing expression.
+/// a power of ten for scientific notation. All mantissa digits are preserved.
+/// Pass the sign separately when printing a signed number.
 ///
 /// Return `None` for text outside decimal/scientific notation.
 pub fn number(text: &str) -> Option<String> {
@@ -62,68 +65,99 @@ pub fn number(text: &str) -> Option<String> {
     }
 }
 
-/// Preserve exact domain notation as text, while giving ordinary numbers,
-/// signs and rational coefficients their mathematical structure.
-pub fn coefficient<R: Ring, W: std::fmt::Write>(
-    ring: &R,
-    element: &R::Element,
-    opts: &PrintOptions,
-    state: PrintState,
-    f: &mut W,
-) -> Result<bool, std::fmt::Error> {
-    let mut plain = opts.clone();
-    plain.mode = PrintMode::Symbolica;
-    plain.color_mode = ColorMode::Never;
-    plain.num_exp_as_superscript = false;
-    plain.max_line_length = None;
-    struct BoundedText(String);
-    impl std::fmt::Write for BoundedText {
-        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            if self.0.len().saturating_add(value.len()) > 4096 {
-                return Err(std::fmt::Error);
+impl PrintOptions {
+    pub(crate) fn write_scalar_mathml<R: Ring>(
+        &self,
+        ring: &R,
+        element: &R::Element,
+        state: PrintState,
+        f: &mut impl std::fmt::Write,
+    ) -> Result<bool, std::fmt::Error> {
+        let mut plain = self.clone();
+        plain.mode = PrintMode::Symbolica;
+        plain.color_mode = ColorMode::Never;
+        plain.num_exp_as_superscript = false;
+        plain.max_line_length = None;
+        state.write_mathml_literal(f, |text| plain.write_element(ring, element, state, text))
+    }
+}
+
+pub(crate) struct BoundedText(String);
+
+impl std::fmt::Write for BoundedText {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.0.len().saturating_add(value.len()) > 4096 {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
+impl PrintState {
+    pub(crate) fn write_mathml_literal(
+        self,
+        f: &mut impl std::fmt::Write,
+        write: impl FnOnce(&mut BoundedText) -> Result<bool, std::fmt::Error>,
+    ) -> Result<bool, std::fmt::Error> {
+        let mut text = BoundedText(String::new());
+        let Ok(suppressed) = write(&mut text) else {
+            if self.in_sum {
+                f.write_str("<mo form=\"infix\">+</mo>")?;
             }
-            self.0.push_str(value);
-            Ok(())
-        }
+            f.write_str("<mtext>⋯</mtext>")?;
+            return Ok(false);
+        };
+        NumberState::from(self).write_mathml(&text.0, f)?;
+        Ok(suppressed)
     }
-    let mut text = BoundedText(String::new());
-    let Ok(suppressed) = ring.format(element, &plain, state, &mut text) else {
-        if state.in_sum {
-            f.write_str("<mo form=\"infix\">+</mo>")?;
-        }
-        f.write_str("<mtext>⋯</mtext>")?;
-        return Ok(false);
-    };
-    let text = text.0;
-    let (sign, body) = if let Some(rest) = text.strip_prefix('-') {
-        (
-            if state.in_sum {
-                "<mo form=\"infix\">−</mo>"
-            } else {
-                "<mo>−</mo>"
-            },
-            rest,
-        )
-    } else if let Some(rest) = text.strip_prefix('+') {
-        ("<mo form=\"infix\">+</mo>", rest)
-    } else {
-        ("", text.as_str())
-    };
-    f.write_str(sign)?;
-    if !body.is_empty() {
-        let integer = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
-        if let Some(number) = number(body) {
-            f.write_str(&number)?;
-        } else if let Some((num, den)) = body.split_once('/')
-            && integer(num)
-            && integer(den)
-        {
-            write!(f, "<mfrac>{}{}</mfrac>", token("mn", num), token("mn", den))?;
+}
+
+impl NumberState {
+    /// Write a signed coefficient as MathML. Decimal numbers, scientific notation
+    /// and integer fractions such as `-3/4` use mathematical notation. Other text
+    /// is escaped and displayed literally. Set `signed` to print a leading minus
+    /// as subtraction.
+    pub fn write_mathml<W: std::fmt::Write>(self, text: &str, f: &mut W) -> std::fmt::Result {
+        let (sign, body) = if let Some(rest) = text.strip_prefix('-') {
+            (
+                if self.signed {
+                    "<mo form=\"infix\">−</mo>"
+                } else {
+                    "<mo>−</mo>"
+                },
+                rest,
+            )
+        } else if let Some(rest) = text.strip_prefix('+') {
+            ("<mo form=\"infix\">+</mo>", rest)
         } else {
-            f.write_str(&token("mtext", body))?;
+            ("", text)
+        };
+        // A unary minus and its operand must occupy a single slot in a
+        // fraction or a script. In a sum the sign is a separate infix operator.
+        let group = !self.signed && !sign.is_empty() && !body.is_empty();
+        if group {
+            f.write_str("<mrow>")?;
         }
+        f.write_str(sign)?;
+        if !body.is_empty() {
+            let integer = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+            if let Some(number) = number(body) {
+                f.write_str(&number)?;
+            } else if let Some((num, den)) = body.split_once('/')
+                && integer(num)
+                && integer(den)
+            {
+                write!(f, "<mfrac>{}{}</mfrac>", token("mn", num), token("mn", den))?;
+            } else {
+                f.write_str(&token("mtext", body))?;
+            }
+        }
+        if group {
+            f.write_str("</mrow>")?;
+        }
+        Ok(())
     }
-    Ok(suppressed)
 }
 
 #[cfg(test)]
@@ -166,19 +200,16 @@ mod tests {
 
     #[test]
     fn floating_ring_coefficients_use_the_same_scientific_structure() {
-        use crate::domains::{
-            Ring,
-            float::{Float, FloatField},
-        };
-        use crate::printer::{PrintOptions, PrintState};
+        use crate::domains::float::{Float, FloatField};
+        use crate::printer::legacy::{PrintOptions, PrintState};
 
         let field = FloatField::<Float>::new(53);
         let value = Float::parse("-4.21359549995700e+100", Some(53)).unwrap();
         let mut state = PrintState::new();
         state.in_sum = true;
         let mut html = String::new();
-        field
-            .format_mathml(&value, &PrintOptions::new(), state, &mut html)
+        PrintOptions::mathml()
+            .write_element(&field, &value, state, &mut html)
             .unwrap();
         assert!(
             html.starts_with("<mo form=\"infix\">−</mo><mrow><mn>4.21359549995700</mn>"),

@@ -8,7 +8,11 @@ use std::{
 
 use crate::{
     domains::{RingOps, Set, finite_field::Zp64},
-    printer::{PrintOptions, PrintState},
+    printer::{
+        Printed,
+        composite::Operand,
+        legacy::{PrintOptions, PrintState},
+    },
 };
 
 use super::{
@@ -246,6 +250,49 @@ where
 }
 
 impl<R: Ring> Fraction<R> {
+    fn write_fraction<W: std::fmt::Write>(
+        &self,
+        opts: &PrintOptions,
+        state: PrintState,
+        out: &mut W,
+        is_one: impl FnOnce(&R::Element) -> bool,
+        negative_magnitude: impl FnOnce(&R::Element) -> Option<R::Element>,
+        emit: impl Fn(&R::Element, PrintState, &mut W) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        if is_one(&self.denominator) {
+            return emit(&self.numerator, state, out);
+        }
+        let magnitude = opts
+            .mode
+            .fraction_magnitude(state.in_sum, || negative_magnitude(&self.numerator));
+        let part = |value: &R::Element, position: Operand, out: &mut W| {
+            let child = match position {
+                Operand::Free => state.step(false, false, false, false),
+                Operand::Product { signed } => state.step(signed, true, false, false),
+                Operand::Power => state.step(false, false, false, true),
+            };
+            emit(
+                value,
+                PrintState {
+                    suppress_one: false,
+                    ..child
+                },
+                out,
+            )?;
+            Ok::<_, Error>(Printed::shown(()))
+        };
+        opts.mode
+            .write_quotient(
+                out,
+                state.in_sum,
+                magnitude.is_some(),
+                state.in_exp || state.in_exp_base,
+                |out, pos| part(magnitude.as_ref().unwrap_or(&self.numerator), pos, out),
+                |out, pos| part(&self.denominator, pos, out),
+            )
+            .map(|r| r.suppressed_unit)
+    }
+
     pub fn numerator(&self) -> R::Element {
         self.numerator.clone()
     }
@@ -622,6 +669,13 @@ impl<R: EuclideanDomain + FractionNormalization> Ring for FractionField<R> {
         self.ring.is_one(&a.numerator) && self.ring.is_one(&a.denominator)
     }
 
+    fn negative_magnitude(&self, value: &Fraction<R>) -> Option<Fraction<R>> {
+        Some(Fraction {
+            numerator: self.ring.negative_magnitude(&value.numerator)?,
+            denominator: value.denominator.clone(),
+        })
+    }
+
     fn one_is_gcd_unit() -> bool {
         false
     }
@@ -646,56 +700,31 @@ impl<R: EuclideanDomain + FractionNormalization> Ring for FractionField<R> {
         }
     }
 
+    fn format_mathml<W: std::fmt::Write>(
+        &self,
+        element: &Self::Element,
+        opts: &PrintOptions,
+        state: PrintState,
+        f: &mut W,
+    ) -> Result<bool, Error> {
+        opts.write_in_mathml(self, element, state, f)
+    }
+
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        let has_denom = !self.ring.is_one(&element.denominator);
-
-        let write_par = has_denom && (state.in_exp || state.in_exp_base);
-        if write_par {
-            if state.in_sum {
-                state.in_sum = false;
-                f.write_char('+')?;
-            }
-
-            f.write_char('(')?;
-            state.in_exp = false;
-            state.in_exp_base = false;
-        }
-
-        if self.ring.format(
-            &element.numerator,
+        element.write_fraction(
             opts,
-            PrintState {
-                in_product: state.in_product || has_denom,
-                suppress_one: state.suppress_one && !has_denom,
-                level: state.level + 1,
-                ..state
-            },
+            state,
             f,
-        )? {
-            return Ok(true);
-        };
-
-        if has_denom {
-            f.write_char('/')?;
-            self.ring.format(
-                &element.denominator,
-                opts,
-                state.step(false, true, false, true),
-                f,
-            )?;
-        }
-
-        if write_par {
-            f.write_char(')')?;
-        }
-
-        Ok(false)
+            |x| self.ring.is_one(x),
+            |x| self.ring.negative_magnitude(x),
+            |x, child, out| opts.write_element(&self.ring, x, child, out),
+        )
     }
 
     fn has_independent_elements(&self) -> bool {
@@ -757,50 +786,27 @@ where
         self.numerator.is_one() && self.denominator.is_one()
     }
 
+    fn negative_magnitude(&self) -> Option<Self> {
+        Some(Self {
+            numerator: self.numerator.negative_magnitude()?,
+            denominator: self.denominator.clone(),
+        })
+    }
+
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        let has_denom = !self.denominator.is_one();
-
-        let write_par = has_denom && (state.in_exp || state.in_exp_base);
-        if write_par {
-            if state.in_sum {
-                state.in_sum = false;
-                f.write_char('+')?;
-            }
-
-            f.write_char('(')?;
-            state.in_exp = false;
-            state.in_exp_base = false;
-        }
-
-        if self.numerator.format(
+        self.write_fraction(
             opts,
-            PrintState {
-                in_product: state.in_product || has_denom,
-                suppress_one: state.suppress_one && !has_denom,
-                level: state.level + 1,
-                ..state
-            },
+            state,
             f,
-        )? {
-            return Ok(true);
-        }
-
-        if has_denom {
-            f.write_char('/')?;
-            self.denominator
-                .format(opts, state.step(false, true, false, true), f)?;
-        }
-
-        if write_par {
-            f.write_char(')')?;
-        }
-
-        Ok(false)
+            SelfRing::is_one,
+            SelfRing::negative_magnitude,
+            |x, child, out| opts.write_value(x, child, out),
+        )
     }
 }
 
@@ -809,7 +815,8 @@ where
     R::Element: SelfRing,
 {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::default(), PrintState::new(), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }

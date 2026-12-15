@@ -42,7 +42,8 @@ struct Pending {
 }
 
 enum Target {
-    Child(usize),
+    Child(usize, Option<PrintTransform>),
+    Native,
     List(SelectedArguments),
 }
 
@@ -107,12 +108,20 @@ impl Backend for MathMl<'_, '_, '_, '_> {
             return Err(fmt::Error);
         }
         if let Some(style) = style {
-            // MathML Core only requires the normal variant. Use explicit
-            // glyphs so browsers need not implement the other variants.
-            self.write("<mi mathvariant=\"normal\">")?;
-            self.write(&AnsiHtmlFormatter::escape_html(
-                &style.lettering().unicode(text),
-            ))?;
+            let lettering = style.lettering();
+            let export = self
+                .export
+                .as_deref()
+                .or_else(|| self.direct.as_ref().and_then(|(r, _)| r.export.as_ref()));
+            if export.is_some_and(|b| b.preserve_letters) {
+                self.write("<mi mathvariant=\"")?;
+                self.write(lettering.mathml_variant())?;
+                self.write("\">")?;
+                self.write(&AnsiHtmlFormatter::escape_html(text))?;
+            } else {
+                self.write("<mi mathvariant=\"normal\">")?;
+                self.write(&AnsiHtmlFormatter::escape_html(&lettering.unicode(text)))?;
+            }
             self.write("</mi>")
         } else {
             self.write(&Renderer::token("mi", text))
@@ -173,11 +182,21 @@ impl Backend for MathMl<'_, '_, '_, '_> {
             if wrap {
                 self.write("<mrow><mo>(</mo>")?;
             }
-            self.defer(Target::Child(i), parent);
+            self.defer(Target::Child(i, None), parent);
             if wrap {
                 self.write("<mo>)</mo></mrow>")?;
             }
         }
+        Ok(())
+    }
+
+    fn map_arg(&mut self, index: usize, edit: &PrintTransform, parent: Parent) -> fmt::Result {
+        self.defer(Target::Child(index, Some(edit.clone())), parent);
+        Ok(())
+    }
+
+    fn native(&mut self, parent: Parent) -> fmt::Result {
+        self.defer(Target::Native, parent);
         Ok(())
     }
 
@@ -243,6 +262,48 @@ impl Backend for MathMl<'_, '_, '_, '_> {
     }
 }
 
+impl Dispatch for (&mut Renderer<'_, '_>, &mut Vec<usize>) {
+    type Error = MathMlAborted;
+    fn context(&self) -> Option<PrintContext<'_>> {
+        match &self.0.semantic {
+            Some(Scoped::Context(ctx, _)) => Some(*ctx),
+            _ => None,
+        }
+    }
+    fn has_scoped(&self) -> bool {
+        !matches!(self.0.semantic, None | Some(Scoped::Context(_, None)))
+    }
+    fn scoped(
+        &mut self,
+        atom: AtomView<'_>,
+        opts: &PrintOptions,
+        state: &PrintState,
+        parent: Parent,
+    ) -> Result<Option<PrintOutput>, MathMlAborted> {
+        match self.0.semantic.as_mut().unwrap() {
+            Scoped::Context(ctx, callback) => {
+                callback.as_mut().unwrap()(atom, ctx.at(*state, parent))
+            }
+            Scoped::Legacy(f) => {
+                f(atom, opts, state).map(|s| s.map(|raw| PrintFragment::raw(raw).into()))
+            }
+            Scoped::Layout(f) => f(atom, opts, state),
+        }
+    }
+    fn reject_layout(
+        &mut self,
+        _: AtomView<'_>,
+        reason: &'static str,
+    ) -> Result<(), MathMlAborted> {
+        self.0.reject(self.1, reason);
+        if self.0.failed {
+            Err(MathMlAborted)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Renderer<'_, '_> {
     pub(super) fn builtin(
         &mut self,
@@ -279,43 +340,29 @@ impl Renderer<'_, '_> {
         state: PrintState,
         parent: Parent,
         page: (usize, usize),
+        edit: Option<&PrintTransform>,
     ) -> Option<Custom> {
-        let symbol = atom.get_symbol()?;
-        for source in PrintSource::ordered(symbol, self.opts, self.semantic.is_some()) {
-            let layout = source.layout(atom, self.opts, &state, || {
-                match self.semantic.as_mut().unwrap() {
-                    Scoped::Legacy(f) => f(atom, self.opts, &state)
-                        .map(|s| s.map(|raw| PrintFragment::raw(raw).into())),
-                    Scoped::Layout(f) => f(atom, self.opts, &state),
+        let opts = self.opts;
+        let result = (&mut *self, path).dispatch(
+            atom.get_symbol(),
+            atom,
+            opts,
+            state,
+            parent,
+            edit,
+            |(renderer, path), part, scoped| {
+                let result = renderer.render_layout(part, atom, path, parent, page, scoped);
+                if renderer.failed {
+                    Err(MathMlAborted)
+                } else {
+                    Ok(result)
                 }
-            });
-            let layout = match layout {
-                Ok(Some(layout)) => layout,
-                Ok(None) => continue,
-                Err(MathMlAborted) => {
-                    self.failed = true;
-                    return None;
-                }
-            };
-            let result = match layout.resolve(atom) {
-                Ok(fragment) => self.render_layout(
-                    fragment,
-                    atom,
-                    path,
-                    parent,
-                    page,
-                    matches!(source, PrintSource::Scoped),
-                ),
-                Err(reason) => {
-                    self.reject(path, reason);
-                    None
-                }
-            };
-            if result.is_some() || self.failed {
-                return result;
-            }
-        }
-        None
+            },
+        );
+        result.unwrap_or_else(|_| {
+            self.failed = true;
+            None
+        })
     }
 
     pub(super) fn render_layout(
@@ -416,22 +463,26 @@ impl Renderer<'_, '_> {
                 path.push(i as usize);
                 local = f.get(i as usize);
             }
-            let AtomView::Fun(f) = local else {
-                unreachable!()
-            };
             let chained =
                 matches!(parent, Parent::Operand(..)) && matches!(slot.parent, Parent::Operand(..));
             self.with_sibling_budget(slots_left.len(), chained, |renderer| match slot.target {
-                Target::Child(i) => {
+                Target::Native => {
+                    body.push_str(&renderer.native_operand(local, path, slot.parent));
+                }
+                Target::Child(i, edit) => {
+                    let AtomView::Fun(f) = local else {
+                        unreachable!()
+                    };
                     path.push(i);
                     let child_depth = path.len();
-                    body.push_str(&renderer.render_factor(
+                    body.push_str(&renderer.render_operand(
                         f.get(i),
                         path,
                         child_depth,
                         &mut None,
                         renderer.state_at(child_depth),
                         slot.parent,
+                        edit.as_ref(),
                     ));
                     if slot.scope.is_empty() && f.get_nargs() == 1 {
                         page = Some((1, 1));

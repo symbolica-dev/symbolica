@@ -73,7 +73,7 @@ use crate::{
     },
     coefficient::{Coefficient, CoefficientView, ConvertToRing},
     domains::{
-        Ring, RingOps, SelfRing,
+        Ring, RingOps,
         algebraic::{AlgebraicContext, AlgebraicExtension},
         atom::AtomField,
         dual::HyperDual,
@@ -111,8 +111,9 @@ use crate::{
         series::Series,
     },
     printer::{
-        AtomPrinter, ColorMode, PrintFragment, PrintMode, PrintOptions, PrintOutput, PrintState,
-        PrintUserData, PrintUserDataKey, PrinterOrder,
+        AtomPrinter, ColorMode, PrintFragment, PrintMode, PrintOutput, PrintUserData,
+        PrintUserDataKey, PrinterOrder,
+        legacy::{PrintOptions, PrintState},
     },
     solve::{Solution, SolutionCondition, SolveDomain},
     state::{RecycledAtom, State, Workspace},
@@ -159,6 +160,7 @@ mod atom;
 mod citation;
 mod condition;
 mod display;
+use display::PythonDisplay;
 mod evaluator;
 mod expression;
 #[cfg_attr(

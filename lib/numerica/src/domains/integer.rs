@@ -18,7 +18,11 @@ use crate::{
     arith,
     domains::{RingOps, Set},
     kernels::RingKernels,
-    printer::{PrintOptions, PrintState},
+    printer::{
+        IntegerFormat, NumberOptions, NumberState, PrintResult, Printable, PrintableRing, Printed,
+        Printer,
+        legacy::{PrintOptions, PrintState},
+    },
     tensors::matrix::Matrix,
 };
 
@@ -2501,6 +2505,10 @@ impl RingOps<&<Self as Set>::Element> for IntegerRing {
 }
 
 impl Ring for IntegerRing {
+    fn negative_magnitude(&self, value: &Integer) -> Option<Integer> {
+        value.negative_magnitude()
+    }
+
     #[inline]
     fn zero(&self) -> Self::Element {
         Integer::zero()
@@ -2697,7 +2705,7 @@ impl Ring for IntegerRing {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        element.format(opts, state, f)
+        element.write_with_options(opts, state, f)
     }
 
     fn has_independent_elements(&self) -> bool {
@@ -2751,6 +2759,10 @@ impl OrderedRing for IntegerRing {
 }
 
 impl SelfRing for Integer {
+    fn negative_magnitude(&self) -> Option<Integer> {
+        self.is_negative().then(|| -self)
+    }
+
     fn is_zero(&self) -> bool {
         self.is_zero()
     }
@@ -2765,56 +2777,77 @@ impl SelfRing for Integer {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        match self {
-            Integer::Single(n) => {
-                if state.suppress_one {
-                    if *n == 1 {
-                        if state.in_sum {
-                            write!(f, "+")?;
-                            return Ok(true);
-                        } else {
-                            write!(f, "")?;
-                            return Ok(true);
-                        }
-                    } else if *n == -1 {
-                        write!(f, "-")?;
-                        return Ok(true);
-                    }
-                }
+        self.write_with_options(opts, state, f)
+    }
+}
 
-                if state.in_sum {
-                    write!(f, "{n:+}")?
-                } else {
-                    write!(f, "{n}")?
-                }
-            }
-            Integer::Double(n) => {
-                if state.in_sum {
-                    write!(f, "{n:+}")?
-                } else {
-                    write!(f, "{n}")?
-                }
-            }
-            Integer::Large(r) => {
-                if opts.explicit_rational_polynomial {
-                    // write the GMP number in hexadecimal representation,
-                    // since the conversion is much faster than for the decimal representation
-                    if r.is_negative() {
-                        write!(f, "-#{:X}", r.as_abs())?
-                    } else if state.in_sum {
-                        write!(f, "+#{r:X}")?
-                    } else {
-                        write!(f, "#{r:X}")?
-                    }
-                } else if state.in_sum {
-                    write!(f, "{r:+}")?
-                } else {
-                    write!(f, "{r}")?
-                }
-            }
+impl<P: Printer> Printable<P> for Integer {
+    fn print_to(&self, p: &mut P) -> PrintResult<P> {
+        p.write_number(|options, state, out| self.write_integer(options, state, out))
+    }
+}
+
+impl<P: Printer> PrintableRing<P> for IntegerRing {
+    fn print_element(&self, value: &Integer, p: &mut P) -> PrintResult<P> {
+        value.print_to(p)
+    }
+}
+
+impl Integer {
+    pub(crate) fn write_with_options(
+        &self,
+        opts: &PrintOptions,
+        state: PrintState,
+        f: &mut impl std::fmt::Write,
+    ) -> Result<bool, Error> {
+        let digits = |out: &mut dyn std::fmt::Write| {
+            self.write_integer(&NumberOptions::from(opts), state.into(), out)
+                .map(|r| r.suppressed_unit)
+        };
+        if opts.mode.is_mathml() {
+            state.write_mathml_literal(f, |text| digits(text))
+        } else {
+            digits(f)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_integer(
+        &self,
+        options: &NumberOptions,
+        state: NumberState,
+        out: &mut (impl std::fmt::Write + ?Sized),
+    ) -> Result<Printed<()>, Error> {
+        if state.suppress_one && matches!(self, Integer::Single(1 | -1)) {
+            return state.write_unit(matches!(self, Integer::Single(-1)), out);
         }
 
-        Ok(false)
+        match self {
+            Integer::Large(r) if options.integer_format == IntegerFormat::HexLarge => {
+                if r.is_negative() {
+                    write!(out, "-#{:X}", r.as_abs())?;
+                } else if state.signed {
+                    write!(out, "+#{r:X}")?;
+                } else {
+                    write!(out, "#{r:X}")?;
+                }
+            }
+            _ if options.thousands_separator.is_some() => {
+                if self.is_negative() {
+                    out.write_char('-')?;
+                } else if state.signed {
+                    out.write_char('+')?;
+                }
+                options.write_digits(self.to_string().trim_start_matches('-'), out)?;
+            }
+            Integer::Single(n) if state.signed => write!(out, "{n:+}")?,
+            Integer::Single(n) => write!(out, "{n}")?,
+            Integer::Double(n) if state.signed => write!(out, "{n:+}")?,
+            Integer::Double(n) => write!(out, "{n}")?,
+            Integer::Large(r) if state.signed => write!(out, "{r:+}")?,
+            Integer::Large(r) => write!(out, "{r}")?,
+        }
+        Ok(Printed::shown(()))
     }
 }
 

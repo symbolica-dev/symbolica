@@ -1,4 +1,5 @@
 //! Presentation templates. Argument references are relative to the current call.
+use super::legacy::{PrintOptions, PrintState};
 use super::*;
 use crate::atom::SymbolBuilder;
 use std::{
@@ -6,22 +7,19 @@ use std::{
     sync::Arc,
 };
 
+mod transform;
+pub use transform::PrintTransform;
 mod output;
 pub use output::PrintOutput;
 
 const MAX_TEMPLATE_NODES: usize = 1024;
 const MAX_FIXED_ARGUMENTS: usize = 1024;
 
-/// A display template for a variable or function. Child indices are zero-based.
-/// Select the arguments to show, at most once each. Unselected arguments are
-/// hidden. A missing argument makes the whole template fall back to ordinary
-/// printing. [`Self::args`] and [`Self::factors`] select a range, while
-/// [`Self::at`] applies a layout inside a child. A template without
-/// arguments replaces the entire expression. Templates support up to 32
-/// levels and 1024 nodes. Fixed references select arguments 0 through 1023
-/// in each scope. Use [`Self::arguments`] for arbitrarily long lists.
-/// Interactive MathML limits fixed markup separately from pageable children.
-/// Complete MathML export uses the caller's export limits instead.
+/// A display template for a variable or function.
+///
+/// Use [`Self::arg`] to show an argument by its zero-based index. For
+/// example, the following template puts square brackets around the first
+/// argument of `coef`, even in an expression that was parsed earlier.
 ///
 /// ```
 /// use symbolica::prelude::*;
@@ -31,7 +29,9 @@ const MAX_FIXED_ARGUMENTS: usize = 1024;
 /// assert_eq!(expr.to_string(), "[x+y]");
 /// ```
 ///
-/// Combine styled identifiers with named indices, or use [Self::arg] to keep numeric subscripts.
+/// Use [`Self::index`] to turn integer arguments into index names such as
+/// `i` and `j`. Use [`Self::arg`] to keep the original numbers.
+///
 /// ```
 /// use symbolica::prelude::*;
 /// use PrintFragment as P;
@@ -41,6 +41,15 @@ const MAX_FIXED_ARGUMENTS: usize = 1024;
 /// let expr = function!(dot, function!(p, 0), function!(p, 1));
 /// assert_eq!(expr.to_string(), "𝐩_(i)·𝐩_(j)");
 /// ```
+///
+/// Each argument may appear at most once. Unselected arguments are hidden.
+/// A missing argument causes the whole template to fall back to ordinary
+/// printing. Use [`Self::args`] or [`Self::factors`] to select a range and
+/// [`Self::at`] to choose how a nested argument appears.
+///
+/// Templates can contain up to 1024 nodes and nest up to 32 levels deep.
+/// Fixed argument indices range from 0 to 1023 at each level. Use
+/// [`Self::arguments`] to display a list of any length with MathML paging.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PrintFragment {
@@ -57,6 +66,10 @@ pub enum PrintFragment {
     Argument(usize),
     /// Apply a local layout to a child, using that child's argument numbering.
     At(usize, Arc<Self>),
+    /// Resolve and edit the child's own layout, preserving its argument scope.
+    MapArg(usize, PrintTransform),
+    /// The current atom with its native notation. Descendants retain their printers.
+    Native,
     /// Name a numeric index, preserving other arguments as ordinary children.
     Index(usize),
     /// An operator between all arguments of a call with at least two arguments.
@@ -97,14 +110,14 @@ pub enum PrintFragment {
     },
 }
 
-/// How a run of arguments is typeset. The renderer chooses the actual spacing.
+/// How to separate consecutive arguments in a display template.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgumentSeparator {
     /// Ordinary function arguments.
     Comma,
     /// Spaced labels, without arithmetic grouping.
     Space,
-    /// Ordered factors, with multiplicative precedence and operand grouping.
+    /// Multiply the arguments in order, adding parentheses around sums.
     Product,
 }
 
@@ -124,8 +137,8 @@ pub enum IndexPosition {
     Upper,
 }
 
-/// One nonempty column of lower and/or upper scripts. A one-sided column
-/// stores only its fragment. Aligned columns share a single horizontal slot.
+/// A subscript, a superscript or a vertically aligned pair of both.
+/// Use [`Self::both`] to place one index directly above another.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScriptPair {
     Lower(PrintFragment),
@@ -136,7 +149,7 @@ pub enum ScriptPair {
     },
 }
 
-/// The index type used by the tensor helpers.
+/// A lower index, upper index or aligned pair of indices on a tensor.
 pub use self::ScriptPair as TensorIndex;
 
 impl ScriptPair {
@@ -305,8 +318,9 @@ impl PrintFragment {
         Self::At(index, layout.into())
     }
 
-    /// Name nonnegative integer arguments up to i64::MAX as i, j, …, h,
-    /// ii, ij, and so on. Other arguments keep their own notation and paging.
+    /// Display `0` as `i`, `1` as `j`, and so on through `h`, then `ii`, `ij`, …
+    /// Other values keep their usual notation. To show `p(4)` with a numeric
+    /// subscript, use `PrintFragment::text("p").subscript(PrintFragment::arg(0))`.
     pub fn index(argument: usize) -> Self {
         Self::Index(argument)
     }
@@ -344,18 +358,18 @@ impl PrintFragment {
         self
     }
 
-    /// Reference all arguments, retaining native paging.
+    /// Display all arguments separated by commas, with paging in MathML.
     pub fn arguments() -> Self {
         Self::Arguments
     }
     /// Show a comma-separated range of arguments. Page numbers are relative
     /// to the range. Child paths always retain their original indices.
-    /// One pageable range per call can be combined with disjoint fixed slots.
+    /// You can also select individual arguments outside the range.
     pub fn args(range: impl RangeBounds<usize>) -> Self {
         Self::join(range, ArgumentSeparator::Comma)
     }
 
-    /// Display an ordered product without constructing a fragment per factor.
+    /// Display the selected arguments as a product in their original order.
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -363,7 +377,7 @@ impl PrintFragment {
     /// let chain = symbol!("example::chain", print = P::fenced("[", P::factors(2..), "]")
     ///     .scripts(P::arg(0), P::arg(1)));
     /// let value = function!(chain, 1, 2, parse!("a+b"), parse!("c"));
-    /// assert_eq!(value.printer(PrintOptions::latex()).to_string(), "[(a+b) c]_{1}^{2}");
+    /// assert_eq!(value.render().latex().to_string(), "[(a+b) c]_{1}^{2}");
     /// ```
     pub fn factors(range: impl RangeBounds<usize>) -> Self {
         Self::join(range, ArgumentSeparator::Product)
@@ -426,8 +440,8 @@ impl PrintFragment {
         TensorIndex::Lower(self)
     }
 
-    /// Attach one index per argument in order. The positions may be computed
-    /// lazily from the arguments of the current call in a print callback.
+    /// Attach one index per argument in order. In a callback you can choose
+    /// upper or lower positions based on the arguments of the current call.
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -622,7 +636,7 @@ impl PrintFragment {
             match part {
                 Text(_) | Raw(_) => (),
                 Styled(_, style) => style.check()?,
-                Argument(i) | Index(i) | At(i, _) => {
+                Argument(i) | Index(i) | At(i, _) | MapArg(i, _) => {
                     if *i >= MAX_FIXED_ARGUMENTS {
                         return Err("use arguments() for large argument lists");
                     }
@@ -668,12 +682,13 @@ impl PrintFragment {
                     }
                     slots.range = Some((*start, *end));
                 }
-                Arguments | InfixArguments(_) => {
+                Native | Arguments | InfixArguments(_) => {
                     if slots.all.is_some() || !slots.indices.is_empty() || slots.range.is_some() {
                         return Err(
                             "a full list (arguments or infix) must be the only argument reference",
                         );
                     }
+                    slots.native = matches!(part, Native);
                     slots.all = Some(if matches!(part, InfixArguments(_)) {
                         2
                     } else {
@@ -798,6 +813,19 @@ impl<'a, 'w, 's, W: fmt::Write> Flat<'a, 'w, 's, W> {
             child,
             out,
             scope,
+        }
+    }
+
+    fn native_operand(&mut self, atom: AtomView<'_>, parent: Parent) -> fmt::Result {
+        // The current symbol was already resolved. Only descendants dispatch again.
+        match atom {
+            AtomView::Fun(f) => f
+                .format_native(None, self.out, self.opts, self.child, parent, self.scope)
+                .map(|_| ()),
+            AtomView::Var(v) => v
+                .get_symbol()
+                .format_with_custom(self.opts, self.child, false, self.out),
+            other => other.format_operand(self.out, self.opts, self.child, parent, self.scope),
         }
     }
 
@@ -1062,6 +1090,34 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
         }
     }
 
+    fn map_arg(&mut self, index: usize, transform: &PrintTransform, parent: Parent) -> fmt::Result {
+        let AtomView::Fun(f) = self.atom else {
+            unreachable!()
+        };
+        let arg = f.get(index);
+        let result = self.scope.dispatch(
+            arg.get_symbol(),
+            arg,
+            self.opts,
+            self.child,
+            parent,
+            Some(transform),
+            |scope, part, _| {
+                Flat::new(arg, self.opts, self.child, self.out, scope)
+                    .fragment(part, parent)
+                    .map(Some)
+            },
+        )?;
+        if result.is_none() {
+            self.native_operand(arg, parent)?;
+        }
+        Ok(())
+    }
+
+    fn native(&mut self, parent: Parent) -> fmt::Result {
+        self.native_operand(self.atom, parent)
+    }
+
     fn at(&mut self, index: usize, layout: &PrintFragment, parent: Parent) -> fmt::Result {
         let AtomView::Fun(f) = self.atom else {
             unreachable!()
@@ -1133,6 +1189,7 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
 
 #[derive(Default)]
 pub(crate) struct Slots {
+    native: bool,
     scoped: bool,
     // Minimum arity for a template that consumes the whole argument list.
     all: Option<usize>,
@@ -1169,6 +1226,9 @@ impl Slots {
     // The same minimum applies at the root and inside each at() scope.
     // An empty argument list still requires a call, unlike a literal label.
     fn arity(&self) -> Arity {
+        if self.native {
+            return Arity::Label;
+        }
         if let Some(minimum) = self.all {
             return Arity::AtLeast(minimum);
         }
@@ -1217,8 +1277,7 @@ impl Arity {
     }
 }
 
-/// Immutable templates are checked once, before publication. Keep the arity
-/// alongside the template so symbols without displays need no extra space.
+// Cache the validated arity alongside the registered template.
 #[derive(PartialEq, Eq)]
 pub(crate) struct RegisteredDisplay {
     pub(crate) fragment: PrintFragment,
@@ -1233,23 +1292,20 @@ impl RegisteredDisplay {
         })
     }
 
-    pub(crate) fn applicable(&self, atom: AtomView<'_>) -> Option<&PrintFragment> {
-        self.resolve(atom).ok()
-    }
-
     pub(crate) fn resolve(&self, atom: AtomView<'_>) -> Result<&PrintFragment, &'static str> {
         self.arity.check(atom, &self.fragment)?;
         Ok(&self.fragment)
     }
 }
 
-/// A symbol callback that returns the original layout without rendering children.
+/// A symbol callback that returns a display template or `None` to keep the usual notation.
 pub type StructuredPrintFunction =
     dyn Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput> + Send + Sync;
 
-/// Keep the string callback API available to downstream printers. Native
-/// MathML consumes the structured result directly, without flattening it.
+type ContextualPrint = dyn Fn(AtomView, PrintContext<'_>) -> Option<PrintOutput> + Send + Sync;
+
 pub(crate) struct CustomPrint {
+    pub(crate) contextual: Option<Arc<ContextualPrint>>,
     pub(crate) flat: PrintFunction,
     pub(crate) structured: Option<Arc<StructuredPrintFunction>>,
 }
@@ -1257,6 +1313,7 @@ pub(crate) struct CustomPrint {
 impl From<PrintFunction> for CustomPrint {
     fn from(flat: PrintFunction) -> Self {
         Self {
+            contextual: None,
             flat,
             structured: None,
         }
@@ -1264,6 +1321,17 @@ impl From<PrintFunction> for CustomPrint {
 }
 
 impl CustomPrint {
+    pub(crate) fn contextual(
+        f: impl Fn(AtomView, PrintContext<'_>) -> Option<PrintOutput> + Send + Sync + 'static,
+    ) -> Self {
+        let f = Arc::new(f);
+        let legacy = f.clone();
+        let mut result =
+            Self::structured(move |a, o, s| legacy(a, PrintContext::legacy(&o.clone().into(), *s)));
+        result.contextual = Some(f);
+        result
+    }
+
     pub(crate) fn structured(
         callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput>
         + Send
@@ -1273,6 +1341,7 @@ impl CustomPrint {
         let callback = Arc::new(callback);
         let structured = Some(callback.clone() as Arc<StructuredPrintFunction>);
         Self {
+            contextual: None,
             flat: Box::new(move |a, o, s| {
                 callback(a, o, s)?.resolve(a).ok()?.format_checked(a, o, *s)
             }),

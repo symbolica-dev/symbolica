@@ -26,15 +26,16 @@ use std::{
     ops::{Add, AddAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 
-use colored::{Color, Colorize};
-
 use crate::{
     domains::{
         Derivable, EuclideanDomain, Field, InternalOrdering, Ring, SelfRing,
         integer::{Integer, Z},
         rational::{Q, Rational},
     },
-    printer::{PrintOptions, PrintState},
+    printer::{
+        composite::Grid,
+        legacy::{PrintOptions, PrintState},
+    },
     tensors::sparse::SparseMatrix,
 };
 
@@ -70,6 +71,11 @@ impl<F: Ring> Vector<F> {
             data: vec![self.field.zero(); self.data.len()],
             field: self.field.clone(),
         }
+    }
+
+    /// The ring of the vector entries.
+    pub fn field(&self) -> &F {
+        &self.field
     }
 
     pub fn len(&self) -> usize {
@@ -190,35 +196,7 @@ impl<F: Ring> SelfRing for Vector<F> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if state.in_sum {
-            f.write_char('+')?;
-        }
-
-        if opts.mode.is_latex() {
-            f.write_str("\\begin{pvector}")?;
-
-            for (ri, r) in self.data.iter().enumerate() {
-                self.field.format(r, opts, PrintState::new(), f)?;
-
-                if ri + 1 < self.data.len() {
-                    f.write_str(" & ")?;
-                }
-            }
-
-            f.write_str("\\end{pvector}")?;
-            Ok(false)
-        } else {
-            f.write_char('{')?;
-            for (ri, r) in self.data.iter().enumerate() {
-                self.field.format(r, opts, PrintState::new(), f)?;
-
-                if ri + 1 < self.data.len() {
-                    f.write_char(',')?;
-                }
-            }
-            f.write_char('}')?;
-            Ok(false)
-        }
+        Grid::vector(self).write_legacy(opts, state, f)
     }
 }
 
@@ -820,7 +798,8 @@ impl<F: Ring> IndexMut<usize> for Vector<F> {
 
 impl<F: Ring> Display for Vector<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -1425,75 +1404,10 @@ impl<F: Ring> SelfRing for Matrix<F> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if state.in_sum {
-            f.write_char('+')?;
-        }
-        state.in_sum = false;
-        state.in_product = false;
-        state.in_exp = false;
-
-        if opts.mode.is_latex() {
-            f.write_str("\\begin{pmatrix}")?;
-
-            for (ri, r) in self.row_iter().enumerate() {
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        f.write_str(" & ")?;
-                    }
-                }
-                if ri + 1 < self.nrows as usize {
-                    f.write_str(r" \\ ")?;
-                }
-            }
-
-            f.write_str("\\end{pmatrix}")?;
-            Ok(false)
-        } else if opts.pretty_matrix {
-            f.write_char('[')?;
-            for (ri, r) in self.row_iter().enumerate() {
-                if ri > 0 {
-                    f.write_char(' ')?;
-                }
-                f.write_char('[')?;
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        write!(f, "{}", ", ".bold().color(Color::BrightMagenta))?;
-                    }
-                }
-                f.write_char(']')?;
-
-                if ri + 1 < self.nrows as usize {
-                    f.write_str(",\n")?;
-                }
-            }
-            f.write_char(']')?;
-            Ok(false)
-        } else {
-            f.write_char('{')?;
-            for (ri, r) in self.row_iter().enumerate() {
-                f.write_char('{')?;
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        f.write_char(',')?;
-                    }
-                }
-                f.write_char('}')?;
-                if ri + 1 < self.nrows as usize {
-                    f.write_char(',')?;
-                }
-            }
-            f.write_char('}')?;
-            Ok(false)
-        }
+        Grid::matrix(self, opts.pretty_matrix).write_legacy(opts, state, f)
     }
 }
 
@@ -1544,7 +1458,8 @@ impl<F: Ring> IndexMut<(u32, u32)> for Matrix<F> {
 
 impl<F: Ring> Display for Matrix<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }

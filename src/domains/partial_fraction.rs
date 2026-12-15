@@ -116,7 +116,7 @@ use smallvec::SmallVec;
 use crate::{
     arith,
     domains::{
-        EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, SelfRing, Set,
+        EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, Set,
         factorized_rational_polynomial::{
             FactorizedRationalPolynomial, FromNumeratorAndFactorizedDenominator,
         },
@@ -129,7 +129,7 @@ use crate::{
         LexOrder, PolyVariable, PositiveExponent, factor::Factorize,
         polynomial::MultivariatePolynomial, univariate::UnivariatePolynomial,
     },
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
 };
 
 mod alignment;
@@ -1221,6 +1221,23 @@ impl<F: Field> PartialFractionRing<F> {
             self.basis.monic(index as u32).to_vec(),
             self.variable.clone(),
         )
+    }
+
+    /// Borrow each nonzero numerator block, its monic denominator and the power.
+    pub(crate) fn terms_for_display<'a>(
+        &'a self,
+        value: &'a PartialFraction<F>,
+    ) -> impl Iterator<Item = (&'a [F::Element], &'a [F::Element], usize)> + Clone {
+        value.chains.iter().flat_map(move |chain| {
+            let degree = self.basis.degree(chain.factor);
+            let factor = self.basis.monic(chain.factor);
+            value.coefficients[chain.offset as usize..]
+                .chunks_exact(degree)
+                .take(chain.exponent as usize)
+                .enumerate()
+                .filter(move |(_, block)| block.iter().any(|x| !self.field.is_zero(x)))
+                .map(move |(j, block)| (block, factor, j + 1))
+        })
     }
 
     fn polynomial(&self, coefficients: Vec<F::Element>) -> UnivariatePolynomial<F> {
@@ -2895,8 +2912,8 @@ impl<F: Field> Display for PartialFractionRing<F> {
                     f.write_str(", ")?;
                 }
                 f.write_str("1/")?;
-                self.factor(i).format(
-                    &PrintOptions::from_fmt(f),
+                PrintOptions::from_fmt(f).write_value(
+                    &self.factor(i),
                     PrintState::new().step(false, false, false, true),
                     f,
                 )?;
@@ -3101,76 +3118,24 @@ impl<F: Field> Ring for PartialFractionRing<F> {
         Some(self.mul(a, &self.try_inv(b)?))
     }
 
+    fn format_mathml<W: std::fmt::Write>(
+        &self,
+        element: &Self::Element,
+        opts: &PrintOptions,
+        state: PrintState,
+        f: &mut W,
+    ) -> Result<bool, std::fmt::Error> {
+        opts.write_in_mathml(self, element, state, f)
+    }
+
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if element.is_zero() {
-            if state.in_sum {
-                f.write_char('+')?;
-            }
-            f.write_char('0')?;
-            return Ok(false);
-        }
-        let terms = usize::from(element.poly > 0)
-            + element
-                .chains
-                .iter()
-                .map(|c| {
-                    let degree = self.basis.degree(c.factor);
-                    (0..c.exponent as usize)
-                        .filter(|j| {
-                            element.coefficients[c.offset as usize + j * degree..][..degree]
-                                .iter()
-                                .any(|x| !self.field.is_zero(x))
-                        })
-                        .count()
-                })
-                .sum::<usize>();
-        let parenthesize = terms > 1 && (state.in_product || state.in_exp || state.in_exp_base);
-        if parenthesize {
-            if state.in_sum {
-                f.write_char('+')?;
-            }
-            f.write_char('(')?;
-            state = PrintState::new();
-        }
-        let mut in_sum = state.in_sum;
-        if element.poly > 0 {
-            self.polynomial(element.polynomial_part().to_vec()).format(
-                opts,
-                state.step(in_sum, state.in_product, false, false),
-                f,
-            )?;
-            in_sum = true;
-        }
-        for c in &element.chains {
-            let degree = self.basis.degree(c.factor);
-            let factor = self.factor(c.factor as usize);
-            for j in 0..c.exponent as usize {
-                let block = &element.coefficients[c.offset as usize + j * degree..][..degree];
-                if block.iter().all(|x| self.field.is_zero(x)) {
-                    continue;
-                }
-                let numerator = self.polynomial(block.to_vec());
-                numerator.format(opts, state.step(in_sum, true, false, false), f)?;
-                f.write_char('/')?;
-                if j == 0 {
-                    factor.format(opts, state.step(false, true, false, true), f)?;
-                } else {
-                    factor.format(opts, state.step(false, false, false, true), f)?;
-                    write!(f, "^{}", j + 1)?;
-                }
-                in_sum = true;
-            }
-        }
-        if parenthesize {
-            f.write_char(')')?;
-        }
-        Ok(false)
+        crate::printer::AlgebraicSource::legacy_format(&(self, element), opts, state, f)
     }
 }
 

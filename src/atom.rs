@@ -58,8 +58,9 @@ use crate::{
     parser::{ParseSettings, Token},
     poly::series::Series,
     printer::{
-        AnsiWrap, AtomPrinter, CustomPrint, Parent, PrintFragment, PrintFunction, PrintOptions,
-        PrintOutput, PrintState, RegisteredDisplay, StructuredPrintFunction,
+        AnsiWrap, CustomPrint, Parent, PrintFragment, PrintFunction, PrintOutput,
+        RegisteredDisplay, RenderExt, StructuredPrintFunction,
+        legacy::{PrintOptions, PrintState},
     },
     state::{CustomFunctionDefinitionKeys, RecycledAtom, State, StateMap, SymbolData, Workspace},
     transformer::StatsOptions,
@@ -291,9 +292,9 @@ macro_rules! hide_namespace {
     ($e:expr) => {
         $crate::atom::AtomCore::printer(
             &$e,
-            $crate::printer::PrintOptions {
+            $crate::printer::legacy::PrintOptions {
                 hide_namespace: Some($crate::namespace!().into()),
-                ..$crate::printer::PrintOptions::new()
+                ..$crate::printer::legacy::PrintOptions::new()
             },
         )
     };
@@ -940,7 +941,7 @@ impl std::fmt::Debug for Symbol {
 
 impl std::fmt::Display for Symbol {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::default(), f)
+        self.render().fmt(f)
     }
 }
 
@@ -1101,10 +1102,10 @@ impl SymbolBuilder {
         self
     }
 
-    /// Return a template whose arguments are rendered by the enclosing printer.
-    /// Return `None` for native notation. For a fixed template that can also be
-    /// installed after parsing, use [`Symbol::register_display`]. For cached
-    /// templates, use [`Self::with_print_output`].
+    /// Choose a display template for each use of the symbol, or return `None`
+    /// to keep its usual notation. Use [`Symbol::register_display`] for a fixed
+    /// template you can set after parsing, or [`Self::with_print_output`] to
+    /// reuse a template across calls.
     pub fn with_structured_print_function(
         self,
         callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintFragment>
@@ -1113,6 +1114,23 @@ impl SymbolBuilder {
         + 'static,
     ) -> Self {
         self.with_print_output(callback)
+    }
+
+    /// Choose a symbol's appearance based on the output format or its position
+    /// in an expression. Return `None` to keep the usual notation.
+    /// The same callback can be passed to `symbol!("name", print = |atom, ctx| ...)`.
+    pub fn with_context_print<R: Into<PrintOutput>>(
+        mut self,
+        callback: impl Fn(AtomView, crate::printer::PrintContext<'_>) -> Option<R>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.print_function = Some(CustomPrint::contextual(move |a, ctx| {
+            callback(a, ctx).map(Into::into)
+        }));
+        self.custom_function_keys.print = None;
+        self
     }
 
     /// Choose a layout at print time, or return `None` for native notation.
@@ -1854,10 +1872,12 @@ impl Symbol {
         !self.has_semantic_callbacks() && self.get_print_function().is_none()
     }
 
-    /// Register a process-local display template, including for existing atoms.
-    /// Identical registrations are idempotent. A conflicting template, a print
-    /// callback or a built-in symbol causes an error. No symbol attributes,
-    /// serialized data or identity are changed.
+    /// Set a display template for this symbol, even in expressions you have
+    /// already created. The template applies for the rest of this process
+    /// and is not saved when you export the symbol.
+    ///
+    /// Repeating the same registration is allowed. A different template,
+    /// an existing print callback or a built-in symbol causes an error.
     pub fn register_display(self, display: PrintFragment) -> Result<(), &'static str> {
         self.install_display(RegisteredDisplay::new(display)?)
     }
@@ -1895,9 +1915,8 @@ impl Symbol {
         self.get_global_data().custom_series.as_deref()
     }
 
-    /// Get the structured callback without flattening its result. Fixed templates
-    /// are available from [Self::get_display]. To let a registered callback
-    /// delegate to a scoped printer, use [PrintOptions::printer_order].
+    /// Get the callback that chooses this symbol's display template, if any.
+    /// For a fixed template, use [`Self::get_display`].
     pub fn get_print_output(self) -> Option<&'static StructuredPrintFunction> {
         self.get_global_data()
             .custom_print
@@ -1906,8 +1925,9 @@ impl Symbol {
             .as_deref()
     }
 
-    /// Get the string adapter for a custom print function, if any.
-    /// Use [Self::get_print_output] to preserve child paths and export budgets.
+    /// Get a callback that formats this symbol as a string, if one is registered.
+    /// Use [`Self::get_print_output`] when you need to inspect the layout or
+    /// page through its arguments in MathML.
     pub fn get_print_function(&self) -> Option<&'static PrintFunction> {
         self.get_global_data()
             .custom_print
@@ -2525,10 +2545,7 @@ pub enum Indeterminate {
 
 impl std::fmt::Display for Indeterminate {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Indeterminate::Symbol(v, _) => f.write_str(v.get_stripped_name()),
-            Indeterminate::Function(_, a) => std::fmt::Display::fmt(a, f),
-        }
+        self.render().fmt(f)
     }
 }
 
@@ -2956,7 +2973,7 @@ impl Hash for AtomView<'_> {
 
 impl std::fmt::Display for AtomView<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        AtomPrinter::new(*self).fmt(f)
+        self.render().fmt(f)
     }
 }
 
@@ -3212,7 +3229,7 @@ impl AtomView<'_> {
 
     /// Print the view using the portable [`PrintOptions::file()`] options.
     pub fn to_plain_string(&self) -> String {
-        format!("{}", self.printer(PrintOptions::file()))
+        self.render().file().to_string()
     }
 
     /// Get the number of terms.
@@ -3407,19 +3424,18 @@ impl AtomView<'_> {
 /// println!("{:>+}", a); // print with a leading sign and print every term on a new line
 /// ```
 ///
-/// Advanced output options can be set using [PrintOptions]. Use [PrintOptions::file()]
-/// to print an expression in a format that can be parsed again.
+/// Choose a preset with [`RenderExt::render`] or customize it with
+/// [`crate::printer::RenderOptions`]. Use `a.render().file()` to include
+/// namespaces and preserve floating-point precision.
 ///
 /// ```
 /// use symbolica::prelude::*;
 /// let a = parse!("x^2+cos(x)");
-/// println!("{}", a.printer(PrintOptions::latex()));
-/// println!("{}", a.printer(PrintOptions::mathematica()));
-/// println!("{}", a.printer(PrintOptions::file()));
-/// println!("{}", a.printer(PrintOptions {
-///      color_builtin_symbols: true,
-///     ..PrintOptions::new()
-/// }));
+/// println!("{}", a.render().latex());
+/// println!("{}", a.render().mathematica());
+/// println!("{}", a.render().file());
+/// let options = RenderOptions::new().color_builtin_symbols(true);
+/// println!("{}", a.render_with(&options));
 /// ```
 #[must_use]
 #[derive(Clone)]
@@ -3476,7 +3492,7 @@ impl Default for Atom {
 
 impl std::fmt::Display for Atom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        AtomPrinter::new(self.as_view()).fmt(f)
+        self.render().fmt(f)
     }
 }
 
@@ -3741,7 +3757,7 @@ impl Atom {
 
     /// Print the atom using the portable [`PrintOptions::file()`] options.
     pub fn to_plain_string(&self) -> String {
-        format!("{}", self.printer(PrintOptions::file()))
+        self.render().file().to_string()
     }
 
     /// Print statistics about the operation `op`, such as its duration and term growth.
@@ -4593,6 +4609,16 @@ macro_rules! symbol_set_attr {
     // Match named values and literals before capturing the entire expression.
     // Everything else, including an opaque expr forwarded by another macro,
     // receives the original Fn signature so Rust can infer closure parameters.
+    (@list $b:ident, print = | $a:tt, $ctx:tt | $($rest:tt)+) => {
+        $crate::symbol_set_attr!(@context $b, |$a,$ctx| $($rest)+);
+    };
+    (@list $b:ident, print = move | $a:tt, $ctx:tt | $($rest:tt)+) => {
+        $crate::symbol_set_attr!(@context $b, move |$a,$ctx| $($rest)+);
+    };
+    (@context $b:ident, $value:expr $(, $($tail:tt)+)?) => {
+        $b = $b.with_context_print($value);
+        $($crate::symbol_set_attr!(@list $b, $($tail)+);)?
+    };
     (@list $b:ident, print = move | $($rest:tt)+) => {
         $crate::symbol_set_attr!(@next $b, print = move | $($rest)+);
     };

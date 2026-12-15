@@ -1,5 +1,6 @@
 use super::*;
 use crate::atom::{FunctionBuilder, NormalizationFunction, ZeroTestSettings};
+use crate::printer::{RenderExt, RenderOptions};
 use crate::utils::Settable;
 use pyo3::types::{PySlice, PySliceMethods, PyString, PyStringMethods};
 
@@ -3402,7 +3403,7 @@ impl PythonExpression {
         strict: bool,
     ) -> PyResult<String> {
         if print.is_none() && !strict {
-            return Ok(self.expr.format_string(options, PrintState::new()));
+            return Ok(self.expr.display_text(options));
         }
         if print.is_some_and(|f| !f.bind(py).is_callable()) {
             return Err(exceptions::PyTypeError::new_err("print must be callable"));
@@ -4589,28 +4590,23 @@ impl PythonExpression {
 
     /// Convert the expression into a portable string.
     pub fn __repr__(&self) -> PyResult<String> {
-        Ok(self
-            .expr
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.expr.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the expression into a human-readable string.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self.expr.format_string(
-            &PrintOptions {
-                max_terms: Some(100),
-                num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
-                num_sub_as_subscript: *crate::printer::TERMINAL_OUTPUT,
-                ..(*DEFAULT_PRINT_OPTIONS).clone()
-            },
-            PrintState::new(),
-        ))
+        Ok(self.expr.display_text(&PrintOptions {
+            max_terms: Some(100),
+            num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
+            num_sub_as_subscript: *crate::printer::TERMINAL_OUTPUT,
+            ..(*DEFAULT_PRINT_OPTIONS).clone()
+        }))
     }
 
     /// Convert the expression into a bounded native MathML representation.
     pub fn _repr_html_(&self) -> PyResult<String> {
         Ok(display::preview(
-            &self.expr.as_view().render_mathml_page(
+            &self.expr.as_view().display_page(
                 &display::default_options(),
                 &crate::printer::mathml::MathMlPageOptions::new(),
             ),
@@ -4660,7 +4656,7 @@ impl PythonExpression {
         if self
             .expr
             .as_view()
-            .render_mathml_page(
+            .display_page(
                 &display::default_options(),
                 &crate::printer::mathml::MathMlPageOptions::new(),
             )
@@ -4676,14 +4672,13 @@ impl PythonExpression {
         let text = if cycle {
             "...".to_string()
         } else {
-            self.expr.format_string(
+            self.expr.display_text(
                 &PrintOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
                     .num_sub_as_subscript(true)
                     .max_terms(Some(100)),
-                PrintState::new(),
             )
         };
 
@@ -5062,9 +5057,7 @@ impl PythonExpression {
     ///
     /// Yields `5 + x^2`, without any coloring.
     pub fn format_plain(&self) -> PyResult<String> {
-        Ok(self
-            .expr
-            .format_string(&*PLAIN_PRINT_OPTIONS, PrintState::new()))
+        Ok(self.expr.display_text(&PLAIN_PRINT_OPTIONS))
     }
 
     /// Convert the expression into a LaTeX string.
@@ -5150,8 +5143,9 @@ impl PythonExpression {
     /// for a bounded, interactive preview. A print callback may return a
     /// Print layout, trusted MathML source or None to delegate. With strict=True,
     /// a rejected template raises ValueError instead of falling back.
+    /// Set preserve_letters=True to keep the original letters and put styling in mathvariant.
     /// Set printer_order='registered_first' to let symbol printers delegate to print.
-    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, print=None, strict=false, printer_order="scoped_first"))]
+    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, preserve_letters=false, print=None, strict=false, printer_order="scoped_first"))]
     pub fn to_mathml(
         &self,
         py: Python<'_>,
@@ -5159,6 +5153,7 @@ impl PythonExpression {
         max_bytes: usize,
         max_depth: usize,
         show_namespaces: bool,
+        preserve_letters: bool,
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
@@ -5169,6 +5164,7 @@ impl PythonExpression {
             .max_nodes(max_nodes)
             .max_bytes(max_bytes)
             .max_depth(max_depth)
+            .preserve_letters(preserve_letters)
             .strict(strict);
         let opts = PrintOptions {
             printer_order: Self::printer_order(printer_order)?,
@@ -5180,12 +5176,15 @@ impl PythonExpression {
             if !function.bind(py).is_callable() {
                 return Err(exceptions::PyTypeError::new_err("print must be callable"));
             }
-            atom.render_mathml_with_printer(&opts, &limits, |a, o, s| {
+            // Python callbacks receive the full state, including bracket and indentation levels.
+            #[allow(deprecated)]
+            let result = atom.render_mathml_with_printer(&opts, &limits, |a, o, s| {
                 call_print_function(py, &function, a, o, s)
-            })
-            .map_err(Self::print_error)
+            });
+            result.map_err(Self::print_error)
         } else {
-            atom.render_mathml(&opts, &limits)
+            crate::printer::Render::new(opts)
+                .mathml(&atom, &limits)
                 .map_err(|err| exceptions::PyValueError::new_err(err.to_string()))
         }
     }
@@ -5197,7 +5196,7 @@ impl PythonExpression {
     /// >>> from sympy import *
     /// >>> s = sympy.parse_expr(E('x^2+f((1+x)^y)').to_sympy())
     pub fn to_sympy(&self) -> PyResult<String> {
-        Ok(format!("{}", self.expr.printer(PrintOptions::sympy())))
+        Ok(self.expr.render().sympy().to_string())
     }
 
     /// Convert the expression into a Mathematica-parsable string.
@@ -5215,14 +5214,10 @@ impl PythonExpression {
     ///     Whether namespaces should be included in the formatted output.
     #[pyo3(signature = (show_namespaces = true))]
     pub fn to_mathematica(&self, show_namespaces: bool) -> PyResult<String> {
-        Ok(format!(
-            "{}",
-            self.expr.printer(PrintOptions {
-                hide_all_namespaces: !show_namespaces,
-                hide_namespace: None,
-                ..PrintOptions::mathematica()
-            })
-        ))
+        let options = RenderOptions::mathematica().namespaces(
+            crate::printer::NamespaceOptions::new().hide_all_namespaces(!show_namespaces),
+        );
+        Ok(self.expr.render_with(&options).to_string())
     }
 
     /// Hash the expression, using Python-compatible hashes for scalar numbers.
