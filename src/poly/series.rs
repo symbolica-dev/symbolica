@@ -35,9 +35,19 @@ use super::{
     univariate::{PadeApproximant, UnivariatePolynomial},
 };
 
+mod rational;
+
 /// Errors that can occur during series expansion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesError {
+    /// The variable index is outside the polynomial's variable list.
+    InvalidVariableIndex(usize),
+    /// The rational function depends on other polynomial variables.
+    NotUnivariateIn(PolyVariable),
+    /// The expansion point depends on the variable being expanded.
+    VariableExpansionPoint(PolyVariable),
+    /// The shift or truncation order does not fit in the series representation.
+    OrderOverflow,
     /// The requested relative truncation depth is not positive.
     NonPositiveRelativeDepth {
         /// The rejected truncation depth.
@@ -110,6 +120,15 @@ impl std::error::Error for SeriesError {}
 impl std::fmt::Display for SeriesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SeriesError::InvalidVariableIndex(i) => {
+                write!(f, "invalid polynomial variable index {i}")
+            }
+            SeriesError::NotUnivariateIn(v) => write!(
+                f,
+                "rational function is not univariate in {v}, use series_with_parameters"
+            ),
+            SeriesError::VariableExpansionPoint(v) => write!(f, "expansion point depends on {v}"),
+            SeriesError::OrderOverflow => f.write_str("series order is too large"),
             SeriesError::NonPositiveRelativeDepth { depth } => {
                 write!(f, "relative series depth must be positive, got {depth:?}")
             }
@@ -881,6 +900,27 @@ impl<F: Ring> Series<F> {
             .iter()
             .enumerate()
             .map(|(i, c)| (self.get_exponent(i), c))
+    }
+
+    /// Convert the point and coefficients together, preserving the precision
+    /// and the variable of a series computed over an exact coefficient field.
+    #[cfg(any(feature = "python_api", feature = "python_export"))]
+    pub(crate) fn into_atom_series(
+        self,
+        convert: impl Fn(F::Element) -> Atom,
+    ) -> Series<AtomField> {
+        Series {
+            variable: self.variable,
+            expansion_point: convert(self.expansion_point),
+            coefficients: self.coefficients.into_iter().map(convert).collect(),
+            field: AtomField {
+                statistical_zero_test: false,
+                ..Default::default()
+            },
+            shift: self.shift,
+            order: self.order,
+            ramification: self.ramification,
+        }
     }
 
     /// Map the coefficients of the series using a function `f`.

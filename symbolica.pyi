@@ -6289,6 +6289,14 @@ class Expression:
             The variables treated as polynomial variables, in the given order.
         """
 
+    def to_factorized_rational_polynomial(
+        self, vars: Sequence[Expression] | None = None,
+    ) -> FactorizedRationalPolynomial:
+        """
+        Convert to a rational polynomial with a factorized denominator.
+        The optional `vars` list sets the variable order.
+        """
+
     def match(
         self,
         lhs: Expression | int | float | complex | Float | ComplexFloat | Decimal,
@@ -14298,6 +14306,28 @@ class FiniteFieldPolynomial:
         True
         """
 
+class FactorizedRationalPolynomial:
+    """A rational polynomial with a factorized denominator, created by
+    `Expression.to_factorized_rational_polynomial()`.
+    """
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def get_variables(self) -> list[Expression]:
+        """Get the polynomial variables in their internal order."""
+
+    def to_expression(self) -> Expression:
+        """Convert to an expression, preserving the denominator factors."""
+
+    def series(
+        self,
+        x: Expression,
+        expansion_point: Expression | int,
+        depth: int,
+        depth_denom: int = 1,
+        depth_is_absolute: bool = True,
+    ) -> Series:
+        """Like `RationalPolynomial.series`, keeping the denominator factorized."""
+
 class RationalPolynomial:
     """A Symbolica rational polynomial."""
 
@@ -14621,6 +14651,19 @@ class RationalPolynomial:
         x: Expression
             The variable with respect to which to differentiate.
         """
+
+    def series(
+        self,
+        x: Expression,
+        expansion_point: Expression | int,
+        depth: int,
+        depth_denom: int = 1,
+        depth_is_absolute: bool = True,
+    ) -> Series:
+        """Expand in `x` about an exact rational number or rational function
+        independent of `x`, treating other variables as parameters.
+        The depth `depth / depth_denom` includes the specified power for an
+        absolute depth, or counts from the lowest power for a relative depth."""
 
     def apart(self, x: Expression | None = None) -> list[RationalPolynomial]:
         """
