@@ -131,20 +131,19 @@ fn script_columns(columns: Option<Vec<ScriptColumn>>) -> PyResult<Vec<ScriptPair
         .collect()
 }
 
-/// An immutable display template. Strings in a composition are literal text.
-/// Select the arguments to show, at most once each. A missing argument
-/// makes the whole template fall back to ordinary printing. Use
-/// `Print.arguments()` to show all arguments with paging.
-/// You can return the same `Print` object from several calls. Each call
-/// fills in the template with its own arguments.
+/// An immutable display template for a variable or function.
 ///
-/// >>> f = S("bracketed", print=Print.fenced("[", Print.arg(0), "]"))
-/// >>> f(1).format()
-/// '[1]'
-/// >>> p = S("momentum", print=Print.text("p", style="bold").subscript(Print.index(0)))
-/// >>> dot = S("scalar_product", print=Print.infix("·"))
-/// >>> dot(p(0), p(1)).format()
-/// '𝐩_(i)·𝐩_(j)'
+/// Strings inside a layout are escaped literal text. Select each argument
+/// at most once. A missing argument restores ordinary printing for the
+/// whole call. Use Print.arguments() to show all arguments with paging.
+///
+/// Examples
+/// --------
+/// >>> from symbolica import Print, S
+/// >>> p = S("printDemo::momentum", print=Print.text("p", style="bold").subscript(Print.arg(0)))
+/// >>> dot = S("printDemo::dot", print=Print.infix("·"))
+/// >>> print(dot(p(1), p(2)))
+/// 𝐩₁·𝐩₂
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(frozen, from_py_object, name = "Print", module = "symbolica.core")]
 #[derive(Clone)]
@@ -162,17 +161,48 @@ impl PythonPrint {
     }
 
     /// Borrow the Rust layout of a Python `Print` object.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::api::python::PythonPrint;
+    ///
+    /// fn check(layout: &PythonPrint) -> Result<(), &'static str> {
+    ///     layout.fragment().validate()
+    /// }
+    /// ```
     pub fn fragment(&self) -> &PrintFragment {
         &self.0
     }
 
     /// Share the layout between Rust callbacks. A [`SymbolBuilder::with_print_output`]
     /// callback can also return a cloned `PythonPrint` directly.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::{api::python::PythonPrint, atom::SymbolBuilder};
+    ///
+    /// fn configure(builder: SymbolBuilder, layout: PythonPrint) -> SymbolBuilder {
+    ///     let shared = layout.into_shared();
+    ///     builder.with_print_output(move |_, _, _| Some(shared.clone()))
+    /// }
+    /// ```
     pub fn into_shared(self) -> Arc<PrintFragment> {
         self.0
     }
 
     /// Convert the template to a Rust layout for [`SymbolBuilder::with_display`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::{api::python::PythonPrint, atom::SymbolBuilder};
+    ///
+    /// fn configure(builder: SymbolBuilder, layout: PythonPrint) -> SymbolBuilder {
+    ///     builder.with_display(layout.into_fragment())
+    /// }
+    /// ```
     pub fn into_fragment(self) -> PrintFragment {
         Arc::unwrap_or_clone(self.0)
     }
@@ -202,25 +232,61 @@ impl PythonPrint {
 #[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
 #[pymethods]
 impl PythonPrint {
-    /// Raise ValueError if this layout is structurally invalid.
+    /// Check the layout without applying it to an expression. Raise ValueError for
+    /// conflicting argument references or an invalid layout.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print
+    /// >>> Print.fraction().validate()
     fn validate(&self) -> PyResult<()> {
         self.fragment()
             .validate()
             .map_err(exceptions::PyValueError::new_err)
     }
 
-    /// Check every argument reference against this expression, including nested at() scopes.
+    /// Check that the layout fits an expression. Raise ValueError for invalid
+    /// layouts or missing arguments, including inside Print.at.
+    ///
+    /// Parameters
+    /// ----------
+    /// expression : Expression
+    ///     Variable or call whose arguments the layout will use.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> pair = S("pair")
+    /// >>> Print.fraction().validate_for(pair(1, 2))
     fn validate_for(&self, expression: &PythonExpression) -> PyResult<()> {
         self.fragment()
             .validate_for(expression.expr.as_view())
             .map_err(exceptions::PyValueError::new_err)
     }
 
-    /// A literal identifier, escaped for the output format. Supply a single
-    /// style or combine styles, e.g. Print.text("p", style=("bold", "italic")).
-    /// Choose at most one of upright and italic, and one of calligraphic,
-    /// blackboard and fraktur. Special families take priority over shape.
-    /// Bold is available for ordinary, calligraphic and fraktur lettering.
+    /// Create a literal identifier. The renderer escapes special characters for
+    /// each output format.
+    ///
+    /// Parameters
+    /// ----------
+    /// text : str
+    ///     Label to display.
+    /// style : str | Sequence[str] | None
+    ///     Use "upright" or "italic" for shape and at most one of "calligraphic",
+    ///     "blackboard" and "fraktur" for the family. A family takes priority over
+    ///     shape. Combine "bold" with ordinary, calligraphic or fraktur letters.
+    ///     None uses the default lettering.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::velocity", print=Print.text("v", style=("bold", "italic")))
+    /// >>> f.format()
+    /// '𝒗'
     #[staticmethod]
     #[pyo3(signature = (text, style=None))]
     fn text(text: String, style: Option<StyleInput>) -> PyResult<Self> {
@@ -230,27 +296,90 @@ impl PythonPrint {
         Self::checked(PrintFragment::styled(text, style.parse()?))
     }
 
-    /// Change the lettering of a literal base while keeping its scripts.
+    /// Change the lettering of a literal base and keep its scripts. Composite bases
+    /// are unchanged.
+    ///
+    /// Parameters
+    /// ----------
+    /// style : str | Sequence[str]
+    ///     One style name or a combination such as ("bold", "italic"). See
+    ///     Print.text for available styles.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> p = Print.text("p").subscript(Print.arg(0))
+    /// >>> S("printDemo::bold", print=p.with_style("bold"))(2).format()
+    /// '𝐩₂'
     fn with_style(&self, style: StyleInput) -> PyResult<Self> {
         Self::checked(self.fragment().clone().with_style(style.parse()?))
     }
 
-    /// Replace the base beneath the scripts.
+    /// Replace the base while keeping its scripts, head color and precedence.
+    ///
+    /// Parameters
+    /// ----------
+    /// base : Print | str
+    ///     New base for the existing scripts.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> p = Print.text("p").subscript(Print.arg(0))
+    /// >>> S("printDemo::renamed", print=p.with_base("q"))(2).format()
+    /// 'q₂'
     fn with_base(&self, base: PrintPart) -> PyResult<Self> {
         Self::checked(self.fragment().clone().with_base(base))
     }
 
-    /// Set the lower script and preserve any aligned upper script.
+    /// Set or replace the subscript, keeping any aligned superscript.
+    ///
+    /// Parameters
+    /// ----------
+    /// script : Print | str
+    ///     New subscript.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> t = Print.text("T").scripts("i", "j")
+    /// >>> S("printDemo::editsub", print=t.with_subscript("k")).format()
+    /// 'T_(k)^(j)'
     fn with_subscript(&self, script: PrintPart) -> PyResult<Self> {
         Self::checked(self.fragment().clone().with_subscript(script))
     }
 
-    /// Set the upper script and preserve any aligned lower script.
+    /// Set or replace the superscript, keeping any aligned subscript.
+    ///
+    /// Parameters
+    /// ----------
+    /// script : Print | str
+    ///     New superscript.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> t = Print.text("T").scripts("i", "j")
+    /// >>> S("printDemo::editsuper", print=t.with_superscript("k")).format()
+    /// 'T_(i)^(k)'
     fn with_superscript(&self, script: PrintPart) -> PyResult<Self> {
         Self::checked(self.fragment().clone().with_superscript(script))
     }
 
-    /// Transform just the base beneath the scripts, leaving this layout intact.
+    /// Transform the base beneath the scripts. The original template stays
+    /// unchanged.
+    ///
+    /// Parameters
+    /// ----------
+    /// transform : Callable[[Print], Print | str]
+    ///     Function that receives the base and returns its replacement.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> p = Print.text("p").subscript(Print.arg(0))
+    /// >>> S("printDemo::unit", print=p.map_base(Print.hat))(1).format()
+    /// 'hat(p)₁'
     fn map_base(&self, transform: &Bound<'_, PyAny>) -> PyResult<Self> {
         Self::checked(
             self.fragment()
@@ -259,15 +388,26 @@ impl PythonPrint {
         )
     }
 
-    /// Change how argument `index` appears inside this function. The callback
-    /// receives the argument's usual layout and returns a `Print` or literal text.
-    /// For example, use `map_base` to put a hat on a letter while keeping its index.
-    /// A failed edit keeps the original layout unless strict printing is enabled.
+    /// Edit a child's usual layout just for this call. Use Print.at to supply a
+    /// replacement layout instead. A failed edit keeps the original layout unless
+    /// strict printing is enabled.
     ///
-    /// >>> p = S("mapDemo::p", print=Print.text("p").subscript(Print.index(0)))
-    /// >>> hat = S("mapDemo::hat", print=Print.map_arg(0, lambda child: child.map_base(Print.hat)))
-    /// >>> hat(p(1)).format()
-    /// 'hat(p)_(j)'
+    /// Parameters
+    /// ----------
+    /// index : int
+    ///     Zero-based position of the argument to show.
+    /// transform : Callable[[Print], Print | str]
+    ///     Function that receives the child's layout. Argument references in the
+    ///     result select that child's arguments.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> p = S("printDemo::p", print=Print.text("p").subscript(Print.arg(0)))
+    /// >>> edit = Print.map_arg(0, lambda child: child.map_base(Print.hat))
+    /// >>> unit = S("printDemo::unitVector", print=edit)
+    /// >>> unit(p(1)).format()
+    /// 'hat(p)₁'
     #[staticmethod]
     fn map_arg(index: usize, transform: &Bound<'_, PyAny>) -> PyResult<Self> {
         if !transform.is_callable() {
@@ -291,14 +431,39 @@ impl PythonPrint {
         ))
     }
 
-    /// Color this fragment like a built-in symbol in terminal output.
-    /// Apply before attaching indices to color only the base.
+    /// Use the terminal color for function names. Apply this before attaching a
+    /// script to color only the base.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("p").as_head().subscript(Print.arg(0))
+    /// >>> p = S("printDemo::head", print=layout)
+    /// >>> p(2).format(color=False)
+    /// 'p₂'
     fn as_head(&self) -> PyResult<Self> {
         Self::checked(self.fragment().clone().as_head())
     }
 
-    /// Decorate the entire fragment. Apply before a subscript to decorate
-    /// the base alone, or afterwards to include the script.
+    /// Decorate this fragment, including any scripts already attached. Apply the
+    /// accent first to decorate only the base.
+    ///
+    /// Parameters
+    /// ----------
+    /// kind : str
+    ///     One of "hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cancel",
+    ///     "overline" or "underline".
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("p").accent("hat").subscript(Print.arg(0))
+    /// >>> S("printDemo::axis", print=layout)(1).format()
+    /// 'hat(p)₁'
     fn accent(&self, kind: &str) -> PyResult<Self> {
         self.decorate(match kind {
             "hat" => Accent::Hat,
@@ -319,77 +484,224 @@ impl PythonPrint {
         })
     }
 
-    /// Place a hat over this fragment.
+    /// Place a hat over the fragment, for example to mark a unit vector.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::hat", print=Print.text("n").hat())
+    /// >>> f.format()
+    /// 'hat(n)'
     fn hat(&self) -> PyResult<Self> {
         self.decorate(Accent::Hat)
     }
 
-    /// Place a tilde over this fragment.
+    /// Place a tilde over the fragment, for example to mark a transformed quantity.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::tilde", print=Print.text("f").tilde())
+    /// >>> f.format()
+    /// 'tilde(f)'
     fn tilde(&self) -> PyResult<Self> {
         self.decorate(Accent::Tilde)
     }
 
-    /// Place a short bar over this fragment.
+    /// Place a short bar over the fragment. Use Print.overline for a line spanning
+    /// several symbols.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::bar", print=Print.text("z").bar())
+    /// >>> f.format()
+    /// 'bar(z)'
     fn bar(&self) -> PyResult<Self> {
         self.decorate(Accent::Bar)
     }
 
     /// Mark a vector with a right arrow.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::vec", print=Print.text("v").vec())
+    /// >>> f.format()
+    /// 'vec(v)'
     fn vec(&self) -> PyResult<Self> {
         self.decorate(Accent::Vec)
     }
 
-    /// Place one dot above this fragment.
+    /// Place one dot above the fragment, for example for a time derivative. Use
+    /// Print.infix("·") for a dot product.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::dot", print=Print.text("x").dot())
+    /// >>> f.format()
+    /// 'dot(x)'
     fn dot(&self) -> PyResult<Self> {
         self.decorate(Accent::Dot)
     }
 
-    /// Place two dots above this fragment.
+    /// Place two dots above the fragment to denote a second time derivative.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::ddot", print=Print.text("x").ddot())
+    /// >>> f.format()
+    /// 'ddot(x)'
     fn ddot(&self) -> PyResult<Self> {
         self.decorate(Accent::DDot)
     }
 
-    /// Apply Feynman slash notation. LaTeX requires the `slashed` package.
+    /// Apply Feynman slash notation. LaTeX output requires the slashed package.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> p, q = S("p", "q")
+    /// >>> slash = S("printDemo::slash", is_linear=True, print=Print.arg(0).slashed())
+    /// >>> slash(p + q).format()
+    /// 'slashed(p)+slashed(q)'
     fn slashed(&self) -> PyResult<Self> {
         self.decorate(Accent::Slashed)
     }
 
-    /// Strike through this fragment. LaTeX requires the `cancel` package.
+    /// Strike through the fragment. LaTeX output requires the cancel package.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::cancel", print=Print.text("x").cancel())
+    /// >>> f.format()
+    /// 'cancel(x)'
     fn cancel(&self) -> PyResult<Self> {
         self.decorate(Accent::Cancel)
     }
 
-    /// Draw a line over the full width of this fragment.
+    /// Draw a line across the full width of the fragment.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::overline", print=Print.text("AB").overline())
+    /// >>> f.format()
+    /// 'overline(AB)'
     fn overline(&self) -> PyResult<Self> {
         self.decorate(Accent::Overline)
     }
 
-    /// Draw a line under the full width of this fragment.
+    /// Underline the full width of the fragment.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::underline", print=Print.text("AB").underline())
+    /// >>> f.format()
+    /// 'underline(AB)'
     fn underline(&self) -> PyResult<Self> {
         self.decorate(Accent::Underline)
     }
 
-    /// Insert trusted source for the current mode. Use text() for arbitrary input.
+    /// Insert source verbatim. Only use trusted input intended for the selected
+    /// format. Use Print.text for an escaped label.
+    ///
+    /// Parameters
+    /// ----------
+    /// source : str
+    ///     Source in the target format, inserted without escaping.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S, PrintMode
+    /// >>> x = S("printDemo::raw", print=Print.raw("<mi>x</mi>"))
+    /// >>> x.format(mode=PrintMode.MathML)
+    /// '<mrow><mi>x</mi></mrow>'
     #[staticmethod]
     fn raw(source: String) -> Self {
         Self::new(PrintFragment::raw(source))
     }
 
-    /// Render the child at this zero-based index using its own notation.
-    /// Unselected arguments are hidden. For example, `Print.arg(1)` selects
-    /// `b` from `f(a, b, c)` and falls back to ordinary printing for `f(a)`.
+    /// Show one argument using its own notation. Unselected arguments stay hidden.
+    /// A missing argument restores ordinary printing for the whole call.
+    ///
+    /// Parameters
+    /// ----------
+    /// index : int
+    ///     Zero-based position of the argument to show.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::second", print=Print.arg(1))
+    /// >>> f(3, 5, 7).format()
+    /// '5'
     #[staticmethod]
     fn arg(index: usize) -> PyResult<Self> {
         Self::checked(PrintFragment::arg(index))
     }
 
-    /// Render child `index` with a local layout. References inside it select
-    /// that child's arguments and may omit metadata. Visible descendants keep
-    /// their printers and MathML paths. A missing argument makes the entire
-    /// outer template fall back to native notation.
+    /// Display an argument with a local layout. Visible descendants keep their
+    /// printers and MathML paths. A missing reference restores ordinary printing
+    /// for the outer call.
     ///
+    /// Parameters
+    /// ----------
+    /// index : int
+    ///     Zero-based position of the argument to show.
+    /// layout : Print
+    ///     Layout whose references select arguments of the chosen child.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
     /// >>> slot = S("slot")
-    /// >>> T = S("tensor", print=Print.text("T").superscript(Print.at(0, Print.arg(1))))
+    /// >>> layout = Print.text("T").superscript(Print.at(0, Print.arg(1)))
+    /// >>> T = S("printDemo::tensorSlot", print=layout)
     /// >>> T(slot(4, S("mu"))).format()
     /// 'T^(mu)'
     #[staticmethod]
@@ -397,26 +709,54 @@ impl PythonPrint {
         Self::checked(PrintFragment::at(index, layout.0))
     }
 
-    /// Name integer arguments from 0 to 2**63 - 1 as i, j, …, h, ii, ij,
-    /// and so on. Other arguments keep their notation and paging.
-    /// Use Print.arg(argument) to keep numeric subscripts.
+    /// Display nonnegative integers below 2**63 as i, j, …, h, ii, ij, and so on.
+    /// Other values retain their notation. Use Print.arg to keep numeric indices.
+    ///
+    /// Parameters
+    /// ----------
+    /// argument : int
+    ///     Zero-based position of the argument to name.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("p").subscript(Print.index(0))
+    /// >>> p = S("printDemo::indexed", print=layout)
+    /// >>> p(4).format()
+    /// 'p_(m)'
     #[staticmethod]
     fn index(argument: usize) -> PyResult<Self> {
         Self::checked(PrintFragment::index(argument))
     }
 
-    /// Join all arguments of a call with at least two arguments. Giving
-    /// either operand selects a binary layout, defaulting missing left/right
-    /// operands to arguments 0/1. Defaults recognize relations, sums and powers. Other symbols
-    /// use product precedence. Equal-precedence operands are grouped unless
-    /// associativity permits omitting the parentheses on that side.
+    /// Join two or more arguments with an operator. Supplying either operand
+    /// selects a binary layout. Parentheses follow the binding strength and
+    /// associativity of the operator.
     ///
-    /// >>> concat = S("concat", print=Print.infix("++"))
+    /// Parameters
+    /// ----------
+    /// operator : str
+    ///     Operator to place between operands.
+    /// left : Print | str | None
+    ///     Left operand for a binary layout. Defaults to Print.arg(0).
+    /// right : Print | str | None
+    ///     Right operand for a binary layout. Defaults to Print.arg(1).
+    /// precedence : Precedence | None
+    ///     Binding strength. Relations, sums and powers are recognized. Other
+    ///     operators default to product precedence.
+    /// associativity : Associativity | None
+    ///     Sides on which operands of equal precedence may omit parentheses. The
+    ///     default groups both sides.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> concat = S("printDemo::concat", print=Print.infix("++"))
     /// >>> concat(1, 2, 3).format()
     /// '1++2++3'
-    /// >>> plus = S("plus", print=Print.infix("⊕", precedence=Precedence.Sum))
-    /// >>> S("dot", print=Print.infix("·"))(plus(1, 2), 3).format()
-    /// '(1⊕2)·3'
+    /// >>> reverse = S("printDemo::reverse", print=Print.infix("/", Print.arg(1), Print.arg(0)))
+    /// >>> reverse(2, 3).format()
+    /// '3/2'
     #[staticmethod]
     #[pyo3(signature = (operator, left=None, right=None, *, precedence=None, associativity=None))]
     fn infix(
@@ -443,18 +783,42 @@ impl PythonPrint {
         ))
     }
 
-    /// Set the binding strength of this fragment. For an infix operator
-    /// this also controls the grouping of its operands.
+    /// Set the binding strength of the fragment. For an infix operator this also
+    /// controls how its operands are grouped.
+    ///
+    /// Parameters
+    /// ----------
+    /// precedence : Precedence
+    ///     Binding strength used when deciding where to add parentheses.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S, Precedence
+    /// >>> layout = Print.infix("⊕").with_precedence(Precedence.Sum)
+    /// >>> add = S("printDemo::add", print=layout)
+    /// >>> dot = S("printDemo::product", print=Print.infix("·"))
+    /// >>> dot(add(1, 2), 3).format()
+    /// '(1⊕2)·3'
     fn with_precedence(&self, precedence: PythonPrecedence) -> PyResult<Self> {
         Self::checked(self.0.as_ref().clone().with_precedence(precedence.into()))
     }
 
-    /// Render a fraction using arguments 0 and 1 by default. The numerator
-    /// and denominator remain independently pageable in MathML.
+    /// Display a fraction. The numerator and denominator can be paged independently
+    /// in MathML.
     ///
-    /// >>> ratio = S("ratio", print=Print.fraction())
-    /// >>> ratio(E("x+y"), E("a+b")).format()
-    /// '(x+y)/(a+b)'
+    /// Parameters
+    /// ----------
+    /// numerator : Print | str | None
+    ///     Top of the fraction. Defaults to Print.arg(0).
+    /// denominator : Print | str | None
+    ///     Bottom of the fraction. Defaults to Print.arg(1).
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::ratio", print=Print.fraction())
+    /// >>> f(1, 2).format()
+    /// '1/2'
     #[staticmethod]
     #[pyo3(signature = (numerator=None, denominator=None))]
     fn fraction(numerator: Option<PrintPart>, denominator: Option<PrintPart>) -> PyResult<Self> {
@@ -464,8 +828,21 @@ impl PythonPrint {
         ))
     }
 
-    /// Display a square root by default, or an indexed root with a degree.
-    /// Both operands keep their original expression paths in MathML.
+    /// Display a square root or a root of a specified degree.
+    ///
+    /// Parameters
+    /// ----------
+    /// radicand : Print | str | None
+    ///     Expression under the radical. Defaults to Print.arg(0).
+    /// degree : Print | str | None
+    ///     Index of the root. None selects a square root.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::cubeRoot", print=Print.root(degree="3"))
+    /// >>> f(8).format()
+    /// 'root(3,8)'
     #[staticmethod]
     #[pyo3(signature = (radicand=None, degree=None))]
     fn root(radicand: Option<PrintPart>, degree: Option<PrintPart>) -> PyResult<Self> {
@@ -475,15 +852,43 @@ impl PythonPrint {
         ))
     }
 
-    /// Render all arguments with native separators and pagination.
+    /// Show all arguments with commas and MathML paging. Use Print.args to select a
+    /// range or change the separator.
+    ///
+    /// Parameters
+    /// ----------
+    /// None
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::list", print=Print.fenced("[", Print.arguments(), "]"))
+    /// >>> f(1, 2, 3).format()
+    /// '[1,2,3]'
     #[staticmethod]
     fn arguments() -> Self {
         Self::new(PrintFragment::arguments())
     }
 
-    /// Render a pageable slice of arguments with an exclusive stop. Fixed slots
-    /// outside the slice may be displayed separately. The renderer chooses
-    /// spacing for "space" and multiplication notation for "product".
+    /// Display a pageable range of arguments. Arguments outside the range can
+    /// appear elsewhere in the layout.
+    ///
+    /// Parameters
+    /// ----------
+    /// start : int
+    ///     Zero-based position of the first argument to show.
+    /// stop : int | None
+    ///     Exclusive end of the range. None includes all remaining arguments.
+    /// separator : str
+    ///     Use "comma", "space" or "product". The renderer chooses spacing and
+    ///     multiplication notation.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::slice", print=Print.args(1, 3))
+    /// >>> f(1, 2, 3, 4).format()
+    /// '2,3'
     #[staticmethod]
     #[pyo3(signature = (start=0, stop=None, *, separator="comma"))]
     fn args(start: usize, stop: Option<usize>, separator: &str) -> PyResult<Self> {
@@ -504,14 +909,42 @@ impl PythonPrint {
         })
     }
 
-    /// Display an ordered product of arguments, grouping sums as factors.
+    /// Display the selected arguments as a product in their original order. Sums
+    /// are grouped with parentheses.
+    ///
+    /// Parameters
+    /// ----------
+    /// start : int
+    ///     Zero-based position of the first argument to show.
+    /// stop : int | None
+    ///     Exclusive end of the range. None includes all remaining arguments.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> x, y, z = S("x", "y", "z")
+    /// >>> chain = S("printDemo::chain", print=Print.factors())
+    /// >>> chain(x + y, z).format()
+    /// '(x+y)·z'
     #[staticmethod]
     #[pyo3(signature = (start=0, stop=None))]
     fn factors(start: usize, stop: Option<usize>) -> PyResult<Self> {
         Self::args(start, stop, "product")
     }
 
-    /// Juxtapose a sequence of fragments.
+    /// Place fragments next to one another in order, without a separator.
+    ///
+    /// Parameters
+    /// ----------
+    /// parts : Sequence[Print | str]
+    ///     Fragments and literal labels to display from left to right.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::delta", print=Print.sequence(["Δ", Print.arg(0)]))
+    /// >>> f(S("x")).format()
+    /// 'Δx'
     #[staticmethod]
     fn sequence(parts: Vec<PrintPart>) -> PyResult<Self> {
         Self::checked(PrintFragment::sequence(
@@ -520,21 +953,48 @@ impl PythonPrint {
     }
 
     /// Surround a fragment with literal delimiters.
+    ///
+    /// Parameters
+    /// ----------
+    /// open : str
+    ///     Opening delimiter.
+    /// body : Print | str
+    ///     Content between the delimiters.
+    /// close : str
+    ///     Closing delimiter.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> f = S("printDemo::abs", print=Print.fenced("|", Print.arg(0), "|"))
+    /// >>> f(-3).format()
+    /// '|-3|'
     #[staticmethod]
     fn fenced(open: String, body: PrintPart, close: String) -> PyResult<Self> {
         Self::checked(PrintFragment::fenced(open, body.into(), close))
     }
 
-    /// Attach ordered tensor indices. Each ^ places an argument above the
-    /// baseline and each _ places one below it. By default, each position
-    /// uses the corresponding argument, preserving numeric values.
-    /// Supply indices to reorder arguments or insert literal labels.
+    /// Attach an ordered sequence of upper and lower indices. Use Print.scripts to
+    /// align a lower and an upper index in one column.
     ///
-    /// >>> R = S("curvature", print=Print.tensor("R", "^___"))
+    /// Parameters
+    /// ----------
+    /// base : Print | str
+    ///     Symbol or layout to annotate.
+    /// positions : str
+    ///     One character per index, "^" for upper and "_" for lower.
+    /// indices : Sequence[Print | str] | None
+    ///     One layout per position. By default the arguments appear in order with
+    ///     their numeric values.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> R = S("printDemo::curvature", print=Print.tensor("R", "^___"))
     /// >>> R(0, 1, 2, 3).format()
-    /// 'R^(0)_(1,2,3)'
-    /// >>> g = S("metric", print=Print.tensor("g", "__", indices=[Print.index(0), Print.index(1)]))
-    /// >>> g(0, 1).format()
+    /// 'R⁰₍₁,₂,₃₎'
+    /// >>> layout = Print.tensor("g", "__", indices=[Print.index(0), Print.index(1)])
+    /// >>> S("printDemo::metric", print=layout)(0, 1).format()
     /// 'g_(i,j)'
     #[staticmethod]
     #[pyo3(signature = (base, positions, *, indices=None))]
@@ -552,23 +1012,43 @@ impl PythonPrint {
             .map_err(exceptions::PyValueError::new_err)
     }
 
-    /// Attach lower and upper labels in the same column. Use tensor() when
-    /// the two indices should occupy separate positions.
+    /// Align a subscript and superscript in one column to the right of the base.
     ///
-    /// >>> T = S("component", print=Print.text("T").scripts(lower=Print.arg(0), upper="a"))
-    /// >>> T(2).format()
-    /// 'T_(2)^(a)'
+    /// Parameters
+    /// ----------
+    /// lower : Print | str
+    ///     Subscript in the column.
+    /// upper : Print | str
+    ///     Superscript in the same column.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("T").scripts(lower=Print.arg(0), upper="a")
+    /// >>> S("printDemo::component", print=layout)(2).format()
+    /// 'T₂^(a)'
     fn scripts(&self, lower: PrintPart, upper: PrintPart) -> PyResult<Self> {
         Self::checked(self.0.as_ref().clone().scripts(lower, upper))
     }
 
-    /// Attach columns on either side in left-to-right order. Each column is
-    /// a (lower, upper) pair. Use None for a missing script.
+    /// Place columns of scripts on either side of the base. Each column is a
+    /// (lower, upper) pair. Use None for a missing script and supply at least one
+    /// column.
     ///
-    /// >>> carbon = S("carbon", print=Print.text("C").multiscripts(
-    /// ...     left=[(Print.arg(0), Print.arg(1))], right=[(None, "+")]))
-    /// >>> carbon(6, 14).format()
-    /// '_(6)^(14)C^(+)'
+    /// Parameters
+    /// ----------
+    /// left : Sequence[tuple[Print | str | None, Print | str | None]] | None
+    ///     Columns on the left, in left-to-right order.
+    /// right : Sequence[tuple[Print | str | None, Print | str | None]] | None
+    ///     Columns on the right, in left-to-right order.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("C").multiscripts(
+    /// ...     left=[(Print.arg(0), Print.arg(1))], right=[(None, "+")])
+    /// >>> S("printDemo::carbon", print=layout)(6, 14).format()
+    /// '₆¹⁴C^(+)'
     #[pyo3(signature = (*, left=None, right=None))]
     fn multiscripts(
         &self,
@@ -583,12 +1063,42 @@ impl PythonPrint {
             .map_err(exceptions::PyValueError::new_err)
     }
 
-    /// Attach a subscript.
+    /// Attach a script below the base. Use Print.scripts to align a subscript and a
+    /// superscript in one column.
+    ///
+    /// Parameters
+    /// ----------
+    /// script : Print | str
+    ///     Label or argument to display below the base. Use Print.arg for numbers
+    ///     and Print.index for index names.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("p").subscript(Print.arg(0))
+    /// >>> p = S("printDemo::subscript", print=layout)
+    /// >>> print(p(2))
+    /// p₂
     fn subscript(&self, script: PrintPart) -> PyResult<Self> {
         Self::checked(self.0.as_ref().clone().subscript(script.into()))
     }
 
-    /// Attach a superscript.
+    /// Attach a script above the base. Use Print.scripts to align a subscript and a
+    /// superscript in one column.
+    ///
+    /// Parameters
+    /// ----------
+    /// script : Print | str
+    ///     Label or argument to display above the base. Use Print.arg for numbers
+    ///     and Print.index for index names.
+    ///
+    /// Examples
+    /// --------
+    /// >>> from symbolica import Print, S
+    /// >>> layout = Print.text("p").superscript(Print.arg(0))
+    /// >>> p = S("printDemo::superscript", print=layout)
+    /// >>> p(2).format()
+    /// 'p²'
     fn superscript(&self, script: PrintPart) -> PyResult<Self> {
         Self::checked(self.0.as_ref().clone().superscript(script.into()))
     }

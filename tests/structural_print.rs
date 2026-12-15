@@ -376,6 +376,9 @@ fn render_presets_and_terminal_defaults_are_shared() {
     assert_eq!(x.render().file().to_string(), "display_api::x");
     assert_eq!(p.render().file_no_namespace().to_string(), "x^2");
     assert_eq!(p.render().latex().to_string(), "x^{2}");
+    let opts = RenderOptions::new().num_exp_as_superscript(true);
+    assert_eq!(p.render().latex().with(&opts).to_string(), "x²");
+    assert_eq!(p.render().with(&opts).latex().to_string(), "x^{2}");
     assert!(p.render().mathml().to_string().contains("<msup>"));
     let vector = Vector::new(vec![expr.clone()], AtomField::new());
     assert_eq!(vector.render().to_string(), format!("{{{expr}}}"));
@@ -397,10 +400,10 @@ fn builders_can_be_reused_and_overridden() {
     assert_eq!(opts.layout.max_line_length, Some(60));
     let expr = parse!("-12345*display_api::x^2");
     let p = expr.to_polynomial::<_, u16>(&Z, [symbol!("display_api::x")]);
-    assert_eq!(expr.render_with(&opts).to_string(), "-12_345·x²");
-    assert_eq!(p.render_with(&opts).to_string(), "-12_345·x²");
+    assert_eq!(expr.render().with(&opts).to_string(), "-12_345·x²");
+    assert_eq!(p.render().with(&opts).to_string(), "-12_345·x²");
     assert_eq!(
-        parse!("other_api::y").render_with(&opts).to_string(),
+        parse!("other_api::y").render().with(&opts).to_string(),
         "other_api::y"
     );
 }
@@ -410,7 +413,7 @@ fn builders_can_be_reused_and_overridden() {
 fn display_flags_match_the_original_printer_and_do_not_change_the_options() {
     let expr = parse!("display_flags::x+display_flags::y+display_flags::z");
     let opts = RenderOptions::new().color_mode(ColorMode::Never);
-    let value = expr.render_with(&opts);
+    let value = expr.render().with(&opts);
     let old = expr.printer(PrintOptions::new().color_mode(ColorMode::Never));
     assert_eq!(format!("{value:+}"), format!("{old:+}"));
     assert_eq!(format!("{value:#}"), format!("{old:#}"));
@@ -419,8 +422,9 @@ fn display_flags_match_the_original_printer_and_do_not_change_the_options() {
     let f = symbolica::domains::float::F64(2.375);
     let options = RenderOptions::new().precision(6);
     assert_eq!(
-        format!("{:.2}", f.render_with(&options)),
-        f.render_with(&RenderOptions::new().precision(2))
+        format!("{:.2}", f.render().with(&options)),
+        f.render()
+            .with(&RenderOptions::new().precision(2))
             .to_string()
     );
     assert_eq!(options.numbers.precision, Some(6));
@@ -429,7 +433,7 @@ fn display_flags_match_the_original_printer_and_do_not_change_the_options() {
     assert_eq!(format!("{:+}", p.render()), "+x");
     let preview = RenderOptions::mathml().max_terms(1);
     assert_eq!(
-        expr.render_with(&preview).to_string(),
+        expr.render().with(&preview).to_string(),
         Render::new(preview.clone()).format(&expr).unwrap()
     );
 }
@@ -539,8 +543,8 @@ fn legacy_and_structural_output_agree_across_modes() {
         compare(&n);
         let opts = RenderOptions::new().integer_format(IntegerFormat::HexLarge);
         assert_eq!(
-            format!("{:+}", n.render_with(&opts)),
-            format!("{:+}", Z.wrap(n.clone()).render_with(&opts))
+            format!("{:+}", n.render().with(&opts)),
+            format!("{:+}", Z.wrap(n.clone()).render().with(&opts))
         );
     }
     compare(&half);

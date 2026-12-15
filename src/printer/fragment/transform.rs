@@ -46,6 +46,8 @@ impl PrintFragment {
     ///
     /// An invalid edit keeps the original layout unless strict printing is enabled.
     ///
+    /// # Examples
+    ///
     /// ```
     /// use symbolica::prelude::*;
     /// use PrintFragment as P;
@@ -57,7 +59,22 @@ impl PrintFragment {
         Self::try_map_arg(index, move |part| Ok(transform(part)))
     }
 
-    /// Fallible variant of [Self::map_arg]. An error rejects the edit.
+    /// Edit a child layout with a fallible function. On error the child keeps
+    /// its usual layout unless strict printing is enabled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let edit = P::try_map_arg(0, |child| match child {
+    ///     P::Native => Err("expected a custom layout"),
+    ///     part => Ok(part.map_base(P::hat)),
+    /// });
+    /// let unit = symbol!("print_demo::unit", print = edit);
+    /// assert_eq!(function!(unit, 1).to_string(), "1");
+    /// ```
     pub fn try_map_arg(
         index: usize,
         transform: impl Fn(Self) -> Result<Self, &'static str> + Send + Sync + 'static,
@@ -81,6 +98,17 @@ impl PrintFragment {
 
     /// Edit the base beneath scripts, retaining the script columns, head
     /// coloring and precedence. Other layouts are treated as a single base.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let p = P::text("p").subscript(P::index(0));
+    /// let f = symbol!("print_demo::map_base", print = p.map_base(P::hat));
+    /// assert_eq!(function!(f, 0).to_string(), "hat(p)_(i)");
+    /// ```
     pub fn map_base(self, transform: impl FnOnce(Self) -> Self) -> Self {
         self.try_map_base::<std::convert::Infallible>(|base| Ok(transform(base)))
             .unwrap()
@@ -105,11 +133,33 @@ impl PrintFragment {
     }
 
     /// Replace the base, preserving attached scripts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let p = P::text("p").subscript(P::index(0));
+    /// let f = symbol!("print_demo::with_base", print = p.with_base("q"));
+    /// assert_eq!(function!(f, 0).to_string(), "q_(i)");
+    /// ```
     pub fn with_base(self, base: impl Into<Self>) -> Self {
         self.map_base(|_| base.into())
     }
 
     /// Replace the lettering of a literal base. Leave opaque and composite bases intact.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let p = P::text("p").subscript(P::index(0));
+    /// let f = symbol!("print_demo::with_style", print = p.with_style(MathStyle::Bold));
+    /// assert_eq!(function!(f, 0).to_string(), "𝐩_(i)");
+    /// ```
     pub fn with_style(self, style: MathStyle) -> Self {
         self.map_base(|base| match base {
             Self::Text(s) | Self::Styled(s, _) => Self::Styled(s, style),
@@ -118,11 +168,33 @@ impl PrintFragment {
     }
 
     /// Set the lower script, retaining an existing upper script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let t = P::text("T").scripts("i", "j");
+    /// let f = symbol!("print_demo::with_subscript", print = t.with_subscript("k"));
+    /// assert_eq!(f.to_atom().to_string(), "T_(k)^(j)");
+    /// ```
     pub fn with_subscript(self, script: impl Into<Self>) -> Self {
         self.set_script(script.into(), true)
     }
 
     /// Set the upper script, retaining an existing lower script.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let t = P::text("T").scripts("i", "j");
+    /// let f = symbol!("print_demo::with_superscript", print = t.with_superscript("k"));
+    /// assert_eq!(f.to_atom().to_string(), "T_(i)^(k)");
+    /// ```
     pub fn with_superscript(self, script: impl Into<Self>) -> Self {
         self.set_script(script.into(), false)
     }

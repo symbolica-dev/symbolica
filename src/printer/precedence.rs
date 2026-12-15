@@ -45,6 +45,18 @@ pub struct InfixOperator {
 }
 
 impl InfixOperator {
+    /// Choose an operator, its binding strength and how to group operands of equal precedence.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let op = InfixOperator::new("⊕", Precedence::Sum, Associativity::Left);
+    /// let add = symbol!("print_demo::add", print = P::infix(op));
+    /// assert_eq!(function!(add, function!(add, 1, 2), 3).to_string(), "1⊕2⊕3");
+    /// ```
     pub fn new(
         symbol: impl Into<String>,
         precedence: Precedence,

@@ -140,6 +140,7 @@ static NONE_ARG: fn() -> String = || "None".into();
 static DEFAULT_PRINT_OPTIONS: std::sync::LazyLock<PrintOptions> =
     std::sync::LazyLock::new(|| PrintOptions {
         hide_namespace: Some(Cow::Borrowed("python")),
+        num_sub_as_subscript: true,
         ..PrintOptions::new()
     });
 

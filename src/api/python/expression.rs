@@ -4534,7 +4534,6 @@ impl PythonExpression {
         Ok(self.expr.display_text(&PrintOptions {
             max_terms: Some(100),
             num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
-            num_sub_as_subscript: *crate::printer::TERMINAL_OUTPUT,
             ..(*DEFAULT_PRINT_OPTIONS).clone()
         }))
     }
@@ -5153,7 +5152,7 @@ impl PythonExpression {
         let options = RenderOptions::mathematica().namespaces(
             crate::printer::NamespaceOptions::new().hide_all_namespaces(!show_namespaces),
         );
-        Ok(self.expr.render_with(&options).to_string())
+        Ok(self.expr.render().with(&options).to_string())
     }
 
     /// Hash the expression, using Python-compatible hashes for scalar numbers.

@@ -5,16 +5,12 @@ pub(super) static DEFAULT: LazyLock<RenderOptions> = LazyLock::new(RenderOptions
 /// Format a value directly in `println!`, `write!` or `format!`.
 /// For a custom callback or a fallible printer, use [`Render`].
 pub trait RenderExt: for<'r> Printable<RenderSession<'r>> + Sized {
-    /// Use terminal-aware text. Select another format with e.g. [`Rendered::latex`].
+    /// Use terminal-aware text, select a preset such as [`Rendered::latex`],
+    /// or supply your own settings with [`Rendered::with`].
     fn render(&self) -> Rendered<'_, Self> {
-        self.render_with(&DEFAULT)
-    }
-
-    /// Borrow the options for this display. The same settings can be used for other values.
-    fn render_with<'a>(&'a self, options: &'a RenderOptions) -> Rendered<'a, Self> {
         Rendered {
             value: self,
-            options,
+            options: &DEFAULT,
         }
     }
 }
@@ -23,9 +19,8 @@ impl<T: for<'r> Printable<RenderSession<'r>>> RenderExt for T {}
 
 /// A value ready to display. Formatting starts when you write it to a destination.
 ///
-/// Create this with [`RenderExt::render`] or [`RenderExt::render_with`].
-/// Selecting a preset replaces all current settings. To adjust a preset,
-/// use e.g. `expr.render_with(&RenderOptions::latex().precision(5))`.
+/// Create this with [`RenderExt::render`]. Each preset and [`Self::with`]
+/// replaces all previous settings, so the last choice wins.
 #[must_use]
 pub struct Rendered<'a, T> {
     value: &'a T,
@@ -38,13 +33,30 @@ macro_rules! presets {
             $(#[$doc])*
             pub fn $name(self) -> Self {
                 static OPTIONS: LazyLock<RenderOptions> = LazyLock::new(RenderOptions::$name);
-                Self { options: &OPTIONS, ..self }
+                self.with(&OPTIONS)
             }
         )*
     };
 }
 
-impl<T> Rendered<'_, T> {
+impl<'a, T> Rendered<'a, T> {
+    /// Borrow settings for this value. To customize a preset, start with
+    /// the corresponding [`RenderOptions`] constructor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let x = parse!("x^2");
+    /// let opts = RenderOptions::new().num_exp_as_superscript(true);
+    /// assert_eq!(x.render().with(&opts).to_string(), "x²");
+    /// assert_eq!(x.render().with(&opts).latex().to_string(), "x^{2}");
+    /// ```
+    pub fn with(self, options: &'a RenderOptions) -> Self {
+        Self { options, ..self }
+    }
+
     presets! {
         /// Format for LaTeX math mode.
         latex,

@@ -18,6 +18,8 @@ const MAX_FIXED_ARGUMENTS: usize = 1024;
 
 /// A display template for a variable or function.
 ///
+/// # Examples
+///
 /// Use [`Self::arg`] to show an argument by its zero-based index. For
 /// example, the following template puts square brackets around the first
 /// argument of `coef`, even in an expression that was parsed earlier.
@@ -154,6 +156,18 @@ pub use self::ScriptPair as TensorIndex;
 
 impl ScriptPair {
     /// Align two fragments, lower first, in one column.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let pair = ScriptPair::both(P::arg(0), P::arg(1));
+    /// let layout = P::text("T").indices([pair]).unwrap();
+    /// let t = symbol!("print_demo::aligned", print = layout);
+    /// assert_eq!(function!(t, 1, 2).render().latex().to_string(), "T_{1}^{2}");
+    /// ```
     pub fn both(lower: impl Into<PrintFragment>, upper: impl Into<PrintFragment>) -> Self {
         Self::Both {
             lower: lower.into(),
@@ -202,23 +216,47 @@ impl From<&str> for PrintFragment {
 
 impl PrintFragment {
     /// Construct a literal identifier.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::text", print = P::text("λ"));
+    /// assert_eq!(f.to_atom().to_string(), "λ");
+    /// ```
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
     }
+
     /// Construct an identifier with explicit lettering. Combine styles
     /// with `|`, for example `MathStyle::Bold | MathStyle::Italic`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::styled", print = P::styled("p", MathStyle::Bold | MathStyle::Italic));
+    /// assert_eq!(f.to_atom().to_string(), "𝒑");
+    /// ```
     pub fn styled(text: impl Into<String>, style: MathStyle) -> Self {
         Self::Styled(text.into(), style)
     }
+
     /// Decorate the entire fragment. Apply an accent before a subscript
     /// to decorate the base alone, or after it to include the script.
     /// The child retains its native MathML paging and expression paths.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
     /// use {MathStyle as S, PrintFragment as P};
     /// let p = P::styled("p", S::Bold | S::Italic);
-    /// let component = symbol!("example::component", print = p.hat().subscript(P::index(0)));
+    /// let component = symbol!("example::component", print = p.accent(Accent::Hat).subscript(P::index(0)));
     /// assert_eq!(function!(component, 0).to_string(), "hat(𝒑)_(i)");
     /// ```
     pub fn accent(self, accent: Accent) -> Self {
@@ -226,72 +264,209 @@ impl PrintFragment {
     }
 
     /// Place a hat over this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::hat", print = P::text("n").hat());
+    /// assert_eq!(f.to_atom().to_string(), "hat(n)");
+    /// ```
     pub fn hat(self) -> Self {
         self.accent(Accent::Hat)
     }
 
     /// Place a tilde over this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::tilde", print = P::text("f").tilde());
+    /// assert_eq!(f.to_atom().to_string(), "tilde(f)");
+    /// ```
     pub fn tilde(self) -> Self {
         self.accent(Accent::Tilde)
     }
 
     /// Place a short bar over this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::bar", print = P::text("z").bar());
+    /// assert_eq!(f.to_atom().to_string(), "bar(z)");
+    /// ```
     pub fn bar(self) -> Self {
         self.accent(Accent::Bar)
     }
 
     /// Mark a vector with a right arrow.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::vec", print = P::text("p").vec());
+    /// assert_eq!(f.to_atom().to_string(), "vec(p)");
+    /// ```
     pub fn vec(self) -> Self {
         self.accent(Accent::Vec)
     }
 
-    /// Place one dot above this fragment.
+    /// Place one dot above this fragment, for example for a time derivative.
+    /// For a dot product, use `PrintFragment::infix("·")`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::dot", print = P::text("x").dot());
+    /// assert_eq!(f.to_atom().to_string(), "dot(x)");
+    /// ```
     pub fn dot(self) -> Self {
         self.accent(Accent::Dot)
     }
 
     /// Place two dots above this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::ddot", print = P::text("x").ddot());
+    /// assert_eq!(f.to_atom().to_string(), "ddot(x)");
+    /// ```
     pub fn ddot(self) -> Self {
         self.accent(Accent::DDot)
     }
 
     /// Apply Feynman slash notation. LaTeX requires the `slashed` package.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::slashed", print = P::arg(0).slashed());
+    /// assert_eq!(function!(f, parse!("p")).to_string(), "slashed(p)");
+    /// ```
     pub fn slashed(self) -> Self {
         self.accent(Accent::Slashed)
     }
 
     /// Strike through this fragment. LaTeX requires the `cancel` package.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::cancel", print = P::text("x").cancel());
+    /// assert_eq!(f.to_atom().to_string(), "cancel(x)");
+    /// ```
     pub fn cancel(self) -> Self {
         self.accent(Accent::Cancel)
     }
 
     /// Draw a line over the full width of this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::overline", print = P::text("AB").overline());
+    /// assert_eq!(f.to_atom().to_string(), "overline(AB)");
+    /// ```
     pub fn overline(self) -> Self {
         self.accent(Accent::Overline)
     }
 
     /// Draw a line under the full width of this fragment.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::underline", print = P::text("AB").underline());
+    /// assert_eq!(f.to_atom().to_string(), "underline(AB)");
+    /// ```
     pub fn underline(self) -> Self {
         self.accent(Accent::Underline)
     }
 
     /// Color this fragment like a built-in symbol in plain output. Apply
     /// before attaching scripts to color only the base. Transparent elsewhere.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let layout = P::text("p").as_head().subscript(P::arg(0));
+    /// let p = symbol!("print_demo::momentum", print = layout);
+    /// let opts = RenderOptions::new().color_mode(ColorMode::Always);
+    /// assert!(function!(p, 1).render().with(&opts).to_string().contains("\x1b["));
+    /// ```
     #[allow(clippy::wrong_self_convention)]
     pub fn as_head(self) -> Self {
         Self::Head(Box::new(self))
     }
 
-    /// Insert trusted source for the current print mode.
+    /// Insert trusted source for the current print mode without escaping it.
+    /// Use [Self::text] for ordinary labels.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let ell = symbol!("print_demo::ell", print = |_, opts, _| {
+    ///     opts.mode.is_latex().then(|| P::raw(r"\ell"))
+    /// });
+    /// assert_eq!(ell.to_atom().render().latex().to_string(), r"\ell");
+    /// ```
     pub fn raw(source: impl Into<String>) -> Self {
         Self::Raw(source.into())
     }
-    /// Reference the argument at a zero-based index. For example,
-    /// `Self::arg(1)` selects `b` from `f(a,b,c)` and falls back to ordinary
-    /// printing for `f(a)`.
+
+    /// Show the argument at a zero-based index using its own notation.
+    /// A missing argument restores ordinary printing for the whole call.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::arg", print = P::arg(1));
+    /// assert_eq!(function!(f, 3, 5, 7).to_string(), "5");
+    /// ```
     pub fn arg(index: usize) -> Self {
         Self::Argument(index)
     }
+
     /// Render argument `index` with a replacement layout. Inside it, [`Self::arg`],
     /// [`Self::index`], [`Self::arguments`] and further `at` calls refer to the
     /// selected child. Its own printer is bypassed, but visible descendants
@@ -301,6 +476,8 @@ impl PrintFragment {
     /// Each selected argument must exist and appear at most once. A missing
     /// argument makes the entire outer template fall back to native notation.
     /// The layout may also be a shared `Arc<PrintFragment>`.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -321,34 +498,99 @@ impl PrintFragment {
     /// Display `0` as `i`, `1` as `j`, and so on through `h`, then `ii`, `ij`, …
     /// Other values keep their usual notation. To show `p(4)` with a numeric
     /// subscript, use `PrintFragment::text("p").subscript(PrintFragment::arg(0))`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::index", print = P::text("p").subscript(P::index(0)));
+    /// assert_eq!(function!(f, 4).to_string(), "p_(m)");
+    /// ```
     pub fn index(argument: usize) -> Self {
         Self::Index(argument)
     }
+
     /// Join all arguments with an operator. Calls with fewer than two
     /// arguments retain their native notation. Use [Self::infix_between]
     /// for two explicit operands.
     /// Defaults recognize relations, sums and powers. Other symbols use
     /// product precedence. Use [InfixOperator] to choose the precedence
     /// and which equal-precedence operands may omit parentheses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::infix", print = P::infix("++"));
+    /// assert_eq!(function!(f, 1, 2, 3).to_string(), "1++2++3");
+    /// ```
     pub fn infix(operator: impl Into<InfixOperator>) -> Self {
         Self::InfixArguments(operator.into())
     }
+
     /// Compose an infix expression from custom operands.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::infix_between", print = P::infix_between(P::arg(1), "/", P::arg(0)));
+    /// assert_eq!(function!(f, 2, 3).to_string(), "3/2");
+    /// ```
     pub fn infix_between(left: Self, operator: impl Into<InfixOperator>, right: Self) -> Self {
         Self::Infix(operator.into(), Box::new(left), Box::new(right))
     }
+
     /// Typeset a stacked fraction where supported, and inline division elsewhere.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::fraction", print = P::fraction(P::arg(0), P::arg(1)));
+    /// assert_eq!(function!(f, 1, 2).to_string(), "1/2");
+    /// ```
     pub fn fraction(numerator: Self, denominator: Self) -> Self {
         Self::Fraction(Box::new(numerator), Box::new(denominator))
     }
 
     /// Display a square root or, with a degree, an indexed root.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::root", print = P::root(P::arg(0), Some(P::text("3"))));
+    /// assert_eq!(function!(f, 8).to_string(), "root(3,8)");
+    /// ```
     pub fn root(radicand: Self, degree: Option<Self>) -> Self {
         Self::Root(Box::new(radicand), degree.map(Box::new))
     }
 
     /// Override the binding strength of a fragment. On an infix expression
     /// this also controls grouping of its operands.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let op = P::infix("⊕").with_precedence(Precedence::Sum);
+    /// let add = symbol!("print_demo::add", print = op);
+    /// let dot = symbol!("print_demo::dot", print = P::infix("·"));
+    /// assert_eq!(function!(dot, function!(add, 1, 2), 3).to_string(), "(1⊕2)·3");
+    /// ```
     pub fn with_precedence(mut self, precedence: Precedence) -> Self {
         match &mut self {
             Self::Infix(op, ..) | Self::InfixArguments(op) => op.precedence = precedence,
@@ -359,17 +601,40 @@ impl PrintFragment {
     }
 
     /// Display all arguments separated by commas, with paging in MathML.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::arguments", print = P::fenced("[", P::arguments(), "]"));
+    /// assert_eq!(function!(f, 1, 2, 3).to_string(), "[1,2,3]");
+    /// ```
     pub fn arguments() -> Self {
         Self::Arguments
     }
+
     /// Show a comma-separated range of arguments. Page numbers are relative
     /// to the range. Child paths always retain their original indices.
     /// You can also select individual arguments outside the range.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::args", print = P::args(1..3));
+    /// assert_eq!(function!(f, 1, 2, 3, 4).to_string(), "2,3");
+    /// ```
     pub fn args(range: impl RangeBounds<usize>) -> Self {
         Self::join(range, ArgumentSeparator::Comma)
     }
 
     /// Display the selected arguments as a product in their original order.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -383,8 +648,17 @@ impl PrintFragment {
         Self::join(range, ArgumentSeparator::Product)
     }
 
-    /// Display a range with a semantic separator, e.g.
-    /// `PrintFragment::join(1.., ArgumentSeparator::Space)`.
+    /// Display a range of arguments separated by commas, spaces or product signs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::join", print = P::join(1.., ArgumentSeparator::Space));
+    /// assert_eq!(function!(f, 1, 2, 3).to_string(), "2 3");
+    /// ```
     pub fn join(range: impl RangeBounds<usize>, separator: ArgumentSeparator) -> Self {
         let start = match range.start_bound() {
             Bound::Unbounded => 0,
@@ -403,25 +677,82 @@ impl PrintFragment {
         }
     }
 
-    /// Juxtapose the fragments in order.
+    /// Place the fragments in order without inserting a separator.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::sequence", print = P::sequence([P::text("Δ"), P::arg(0)]));
+    /// assert_eq!(function!(f, parse!("x")).to_string(), "Δx");
+    /// ```
     pub fn sequence(parts: impl IntoIterator<Item = Self>) -> Self {
         Self::Sequence(parts.into_iter().collect())
     }
+
     /// Surround the body with literal delimiters.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::fenced", print = P::fenced("|", P::arg(0), "|"));
+    /// assert_eq!(function!(f, -3).to_string(), "|-3|");
+    /// ```
     pub fn fenced(open: impl Into<String>, body: Self, close: impl Into<String>) -> Self {
         Self::Fenced(open.into(), Box::new(body), close.into())
     }
-    /// Attach a subscript to this fragment.
+
+    /// Attach a subscript below this base. Use [Self::arg] to keep integer
+    /// values or [Self::index] to turn them into index names. To align two
+    /// scripts in one column, use [Self::scripts].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let p = symbol!("print_demo::p", print = P::text("p").subscript(P::arg(0)));
+    /// let opts = RenderOptions::new().num_sub_as_subscript(true);
+    /// assert_eq!(function!(p, 2).render().with(&opts).to_string(), "p₂");
+    /// ```
     pub fn subscript(self, script: Self) -> Self {
         Self::Subscript(Box::new(self), Box::new(script))
     }
-    /// Attach a superscript to this fragment.
+
+    /// Attach a superscript above this base. Use [Self::scripts] to align it
+    /// with a subscript in the same column.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::superscript", print = P::text("T").superscript(P::arg(0)));
+    /// assert_eq!(function!(f, 2).render().latex().to_string(), "T^{2}");
+    /// ```
     pub fn superscript(self, script: Self) -> Self {
         Self::Superscript(Box::new(self), Box::new(script))
     }
 
     /// Align a lower and an upper script in the same column. Chaining
     /// [Self::subscript] and [Self::superscript] instead nests the scripts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let f = symbol!("print_demo::scripts", print = P::text("T").scripts("i", "j"));
+    /// assert_eq!(f.to_atom().render().latex().to_string(), "T_{i}^{j}");
+    /// ```
     pub fn scripts(self, lower: impl Into<Self>, upper: impl Into<Self>) -> Self {
         Self::Scripts(
             Box::new(self),
@@ -431,17 +762,39 @@ impl PrintFragment {
     }
 
     /// Place this fragment above the baseline in [Self::indices].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let layout = P::text("T").indices([P::arg(0).upper()]).unwrap();
+    /// assert_eq!(layout, P::tensor("T", "^").unwrap());
+    /// ```
     pub fn upper(self) -> TensorIndex {
         TensorIndex::Upper(self)
     }
 
     /// Place this fragment below the baseline in [Self::indices].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let layout = P::text("T").indices([P::arg(0).lower()]).unwrap();
+    /// assert_eq!(layout, P::tensor("T", "_").unwrap());
+    /// ```
     pub fn lower(self) -> TensorIndex {
         TensorIndex::Lower(self)
     }
 
     /// Attach one index per argument in order. In a callback you can choose
     /// upper or lower positions based on the arguments of the current call.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -486,6 +839,8 @@ impl PrintFragment {
     /// Attach ordered indices to the right of this fragment. Use
     /// [ScriptPair::both] to align two scripts in a single column.
     ///
+    /// # Examples
+    ///
     /// ```
     /// use symbolica::prelude::*;
     /// use PrintFragment as P;
@@ -504,6 +859,8 @@ impl PrintFragment {
     /// Attach columns on either side in left-to-right order. Each column
     /// holds a lower script, an upper script, or both. Empty sides are allowed,
     /// provided there is at least one column in total.
+    ///
+    /// # Examples
     ///
     /// ```
     /// use symbolica::prelude::*;
@@ -547,6 +904,8 @@ impl PrintFragment {
     /// and _ for a lower index. Numeric arguments retain their values.
     /// See [Self::positions] for typed positions and [Self::indices] for explicit indices.
     ///
+    /// # Examples
+    ///
     /// ```
     /// use symbolica::prelude::*;
     /// let r = symbol!("example::riemann", print = PrintFragment::tensor("R", "^___").unwrap());
@@ -575,6 +934,17 @@ impl PrintFragment {
     }
 
     /// Use explicit fragments for reordered, named, or composed tensor indices.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let layout = P::tensor_with_indices("g", "__", [P::index(1), P::index(0)]).unwrap();
+    /// let g = symbol!("print_demo::metric", print = layout);
+    /// assert_eq!(function!(g, 0, 1).to_string(), "g_(j,i)");
+    /// ```
     pub fn tensor_with_indices(
         base: impl Into<Self>,
         positions: &str,
@@ -598,13 +968,35 @@ impl PrintFragment {
             .checked_multiscripts(Box::default(), slots.into_boxed_slice())
     }
 
-    /// Check the template structure independently of any expression.
+    /// Check the layout without applying it to an expression. This catches
+    /// errors such as duplicate argument references.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let repeated = P::sequence([P::arg(0), P::arg(0)]);
+    /// assert!(repeated.validate().is_err());
+    /// ```
     pub fn validate(&self) -> Result<(), &'static str> {
         self.check().map(|_| ())
     }
 
     /// Check the template and all argument references, including nested
     /// `at` scopes. Extra arguments may intentionally be hidden.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// use PrintFragment as P;
+    ///
+    /// let second = P::arg(1);
+    /// assert!(second.validate_for(parse!("pair(1,2)").as_view()).is_ok());
+    /// assert!(second.validate_for(parse!("pair(1)").as_view()).is_err());
+    /// ```
     pub fn validate_for(&self, atom: AtomView<'_>) -> Result<(), &'static str> {
         if !self.check_for(Some(atom))?.arity().fits(atom) {
             return Err("missing display argument");

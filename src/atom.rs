@@ -3416,7 +3416,7 @@ impl AtomView<'_> {
 /// println!("{}", a.render().mathematica());
 /// println!("{}", a.render().file());
 /// let options = RenderOptions::new().color_builtin_symbols(true);
-/// println!("{}", a.render_with(&options));
+/// println!("{}", a.render().with(&options));
 /// ```
 #[must_use]
 #[derive(Clone)]
@@ -4378,7 +4378,7 @@ macro_rules! tag {
 /// let dot = symbol!("vectors::dot"; Symmetric, Linear; print = P::infix("·"));
 /// let expr = function!(dot, function!(p, 1), function!(p, 2));
 /// let opts = RenderOptions::new().num_sub_as_subscript(true);
-/// assert_eq!(expr.render_with(&opts).to_string(), "𝐩₁·𝐩₂");
+/// assert_eq!(expr.render().with(&opts).to_string(), "𝐩₁·𝐩₂");
 /// ```
 ///
 /// You can also set `print` to a template after parsing a symbol. The

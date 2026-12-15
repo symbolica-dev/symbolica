@@ -562,7 +562,7 @@ fn precedence_flows_through_aliases_and_callbacks_once() {
         (RenderOptions::latex(), r"(1\oplus 2)\cdot 3"),
         (RenderOptions::typst(), "(1⊕2) dot 3"),
     ] {
-        assert_eq!(expr.render_with(&opts).to_string(), expected);
+        assert_eq!(expr.render().with(&opts).to_string(), expected);
         assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
     }
     let html = expr.render().mathml().to_string();
@@ -651,7 +651,7 @@ fn writer_failure_stops_before_rendering_children() {
             RenderOptions::typst(),
         ] {
             VISITS.store(0, Ordering::Relaxed);
-            let printer = expr.render_with(&opts);
+            let printer = expr.render().with(&opts);
             assert!(write!(Stop, "{printer}").is_err());
             assert_eq!(VISITS.load(Ordering::Relaxed), 0);
             assert_eq!(printer.to_string(), "[x]");
@@ -667,7 +667,7 @@ fn writer_failure_stops_before_rendering_children() {
         (RenderOptions::typst(), "K_(x)(x)"),
     ] {
         VISITS.store(0, Ordering::Relaxed);
-        let printer = expr.render_with(&opts);
+        let printer = expr.render().with(&opts);
         assert!(write!(Stop, "{printer}").is_err());
         assert_eq!(VISITS.load(Ordering::Relaxed), 0);
         assert_eq!(printer.to_string(), expected);
@@ -688,8 +688,8 @@ fn native_and_custom_radicals_share_notation() {
     ] {
         for opts in [RenderOptions::latex(), RenderOptions::typst()] {
             assert_eq!(
-                custom.render_with(&opts).to_string(),
-                native.render_with(&opts).to_string()
+                custom.render().with(&opts).to_string(),
+                native.render().with(&opts).to_string()
             );
         }
     }
@@ -1073,7 +1073,7 @@ fn at_preflights_nested_shapes_for_shared_layouts() {
         let expr = function!(f, 9, parse!(bad));
         for options in [PrintOptions::new(), PrintOptions::mathml()] {
             assert!(flat(expr.as_view(), &options, &PrintState::new()).is_none());
-            let text = expr.render_with(&options.into()).to_string();
+            let text = expr.render().with(&options.into()).to_string();
             assert!(!text.contains("prefix"), "{text}");
             assert!(text.contains("project"), "{text}");
         }
@@ -1140,7 +1140,8 @@ fn ordered_factor_ranges_keep_endpoints_and_factor_precedence() {
     assert_eq!(value.render().latex().to_string(), "[(a+b) c]_{1}^{2}");
     assert_eq!(value.render().typst().to_string(), "[(a+b) c]_(1)^(2)");
     let html = value
-        .render_with(&RenderOptions::mathml().multiplication_operator('·'))
+        .render()
+        .with(&RenderOptions::mathml().multiplication_operator('·'))
         .to_string();
     assert!(html.contains("&#x2062;"), "{html}");
     assert_eq!(html.matches(">(</mo>").count(), 1, "{html}");
@@ -1495,15 +1496,17 @@ fn structured_plain_output_honors_color_and_script_settings() {
         .color_mode(ColorMode::Never);
     for (n, expected) in [(0, "[T⁰]"), (-12, "[T⁻¹²]")] {
         let expr = function!(f, n);
-        assert_eq!(expr.render_with(&plain).to_string(), expected);
+        assert_eq!(expr.render().with(&plain).to_string(), expected);
         let colored = expr
-            .render_with(&plain.clone().color_mode(ColorMode::Always))
+            .render()
+            .with(&plain.clone().color_mode(ColorMode::Always))
             .to_string();
         assert!(colored.contains("\x1b[") && colored.contains(&expected[1..expected.len() - 1]));
     }
     assert_eq!(
         function!(f, 2)
-            .render_with(&plain.num_exp_as_superscript(false))
+            .render()
+            .with(&plain.num_exp_as_superscript(false))
             .to_string(),
         "[T^(2)]"
     );

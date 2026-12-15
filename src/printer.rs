@@ -1,7 +1,7 @@
 //! Format expressions, polynomials, series and matrices as text or typeset mathematics.
 //!
 //! Use [`RenderExt::render`] for a preset, or pass [`RenderOptions`] to
-//! [`RenderExt::render_with`] to share settings across values.
+//! [`Rendered::with`] to share settings across values.
 //!
 //! ```
 //! use symbolica::prelude::*;
@@ -11,7 +11,7 @@
 //! println!("{expr}");
 //! assert_eq!(expr.render().latex().to_string(), "x^{2}");
 //! let opts = RenderOptions::new().num_exp_as_superscript(true);
-//! assert_eq!(poly.render_with(&opts).to_string(), "x²");
+//! assert_eq!(poly.render().with(&opts).to_string(), "x²");
 //! ```
 //!
 //! - To change how a symbol looks for one printer, use [`Render::with_print`].
@@ -2896,7 +2896,8 @@ mod test {
             assert_eq!(
                 format!(
                     "{}",
-                    a.render_with(&RenderOptions::new().color_mode(color_mode))
+                    a.render()
+                        .with(&RenderOptions::new().color_mode(color_mode))
                 ),
                 expected
             );

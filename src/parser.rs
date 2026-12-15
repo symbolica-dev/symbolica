@@ -2300,7 +2300,7 @@ mod test {
                 if explicit {
                     options = options.multiplication_operator('*');
                 }
-                let text = atom.render_with(&options).to_string();
+                let text = atom.render().with(&options).to_string();
                 for eager in [true, false] {
                     let parsed = Atom::parse(
                         &text,

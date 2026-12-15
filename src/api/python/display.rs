@@ -17,7 +17,7 @@ mod paging;
 
 pub(super) trait PythonDisplay: crate::printer::RenderExt {
     fn display_text(&self, options: &PrintOptions) -> String {
-        self.render_with(&options.clone().into()).to_string()
+        self.render().with(&options.clone().into()).to_string()
     }
 
     fn display_page(&self, options: &PrintOptions, page: &MathMlPageOptions<'_>) -> MathMlPage {

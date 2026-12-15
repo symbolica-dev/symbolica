@@ -2,7 +2,7 @@
 //!
 //! Use these types when implementing a ring or callback that accepts
 //! explicit settings and an initial state. To display values in Symbolica,
-//! use `value.render()` or `value.render_with(&options)`.
+//! use `value.render()` or `value.render().with(&options)`.
 use super::{ColorMode, PrintMode, PrintUserData, PrinterOrder, TERMINAL_OUTPUT};
 use crate::domains::{Ring, SelfRing};
 use ahash::HashMap;

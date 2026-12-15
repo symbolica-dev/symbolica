@@ -106,7 +106,7 @@ pub trait SelfRing: Clone + PartialEq + Eq + Hash + InternalOrdering + Debug + D
         f: &mut W,
     ) -> Result<bool, Error>;
 
-    #[deprecated(note = "use .render_with(&options).to_string() in Symbolica")]
+    #[deprecated(note = "use .render().with(&options).to_string() in Symbolica")]
     fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
         opts.format_value(self, state)
     }

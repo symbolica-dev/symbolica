@@ -158,6 +158,7 @@ def test_infix_with_styled_identifiers_and_named_indices():
     assert '<mi mathvariant="bold">p</mi>' in numeric(0).to_mathml(preserve_letters=True)
     p = S(name(), print=bold_p.subscript(Print.index(0)))
     dot = S(name(), print=Print.infix("·"))
+    assert str(dot(numeric(1), numeric(2))) == "𝐩₁·𝐩₂"
     expr = dot(p(0), p(1))
     assert expr.format() == "𝐩_(i)·𝐩_(j)"
     assert expr.format(mode=PrintMode.Latex) == r"\mathbf{p}_{i}\cdot \mathbf{p}_{j}"

@@ -1746,7 +1746,7 @@ pub trait AtomCore: private::Sealed + Sized {
 
     /// Format the atom using [`PrintOptions`]. Use [`crate::printer::RenderExt`]
     /// to choose a preset or reuse a set of [`crate::printer::RenderOptions`].
-    #[deprecated(note = "use `value.render()` or `value.render_with(&options)` instead")]
+    #[deprecated(note = "use `value.render()` or `value.render().with(&options)` instead")]
     fn printer(&self, opts: PrintOptions) -> AtomPrinter<'_> {
         AtomPrinter::new_with_options(self.as_atom_view(), opts)
     }

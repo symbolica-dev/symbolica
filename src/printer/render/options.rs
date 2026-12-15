@@ -5,7 +5,7 @@ use std::borrow::Cow;
 ///
 /// Start with [`Self::new`] for plain text, or choose a preset such as
 /// [`Self::latex`] or [`Self::typst`]. Adjust individual settings before
-/// passing the options to [`RenderExt::render_with`] or [`Render::new`].
+/// passing the options to [`Rendered::with`] or [`Render::new`].
 /// Later settings override earlier ones. For example, `.layout(layout).max_terms(5)`
 /// keeps the wrapping and indentation from `layout` and shows up to five terms.
 ///
@@ -17,7 +17,7 @@ use std::borrow::Cow;
 ///     .layout(layout)
 ///     .num_exp_as_superscript(true)
 ///     .multiplication_operator('·');
-/// assert_eq!(parse!("2*x^3").render_with(&options).to_string(), "2·x³");
+/// assert_eq!(parse!("2*x^3").render().with(&options).to_string(), "2·x³");
 /// ```
 #[derive(Clone, Debug)]
 #[must_use]
