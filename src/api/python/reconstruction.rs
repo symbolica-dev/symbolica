@@ -51,13 +51,13 @@ pub mod errors {
          `progress`, has two attributes:\n\n\
          - `kind`: the reason, a str that names the variant of the Rust \
          `ReconstructionError`: \"probe_limit\", \"attempt_limit\", \"time_limit\", \
-         \"prime_limit\", \"degree_limit\", \"no_values\", \"not_a_polynomial\", \
+         \"prime_limit\", \"bad_prime_limit\", \"interrupted\", \"degree_limit\", \"no_values\", \"not_a_polynomial\", \
          \"stopped\" (by `progress`) or \"unusable_prime\" (over a finite field).\n\
          - `stats`: for a raised error, the work of the call until it failed, as a dict \
          in the form that `return_stats=True` returns, also without `return_stats`; None for \
          the entries of a list, whose work is in `output_stats`.\n\n\
          Invalid settings raise ValueError instead, and an exception raised by the black box \
-         or by `progress` is re-raised unchanged."
+         or by either callback is re-raised unchanged."
     );
 
     /// The ReconstructionError class, with the attributes `kind` and `stats`
@@ -207,6 +207,7 @@ pub struct Settings {
     pub max_probes: Option<i64>,
     pub max_attempts: Option<i64>,
     pub verification_primes: i64,
+    pub max_bad_primes: i64,
     pub verify_on_image_primes: bool,
     pub max_primes: Option<i64>,
     pub max_time: Option<f64>,
@@ -225,6 +226,7 @@ pub struct Settings {
     /// `progress(info)`; a truthy return value stops the call (see
     /// [`Reconstructor::on_progress`]).
     pub progress: Option<Py<PyAny>>,
+    pub interrupt_check: Option<Py<PyAny>>,
     /// Recorded answers of the black box, an iterable of
     /// `(prime, point, value)` tuples (see [`replay_samples`]).
     pub replay: Option<Py<PyAny>>,
@@ -235,13 +237,16 @@ impl Settings {
     /// `Expression.reconstruct_numbers`: the defaults of the functions for
     /// the settings that a number ignores (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
+    #[allow(clippy::too_many_arguments)]
     pub fn number(
         verification_primes: i64,
+        max_bad_primes: i64,
         max_primes: Option<i64>,
         max_time: Option<f64>,
         n_cores: i64,
         lookahead: &str,
         progress: Option<Py<PyAny>>,
+        interrupt_check: Option<Py<PyAny>>,
         replay: Option<Py<PyAny>>,
     ) -> Self {
         Self {
@@ -254,6 +259,7 @@ impl Settings {
             max_probes: None,
             max_attempts: None,
             verification_primes,
+            max_bad_primes,
             max_primes,
             max_time,
             degree_race: true,
@@ -266,6 +272,7 @@ impl Settings {
             n_cores,
             lookahead: lookahead.to_owned(),
             progress,
+            interrupt_check,
             replay,
         }
     }
@@ -282,18 +289,27 @@ impl Settings {
         self.lookahead == "speculative"
     }
 
-    /// Take the progress callable out of the settings.
+    /// Validate both callbacks before reading replay data.
     ///
     /// # Errors
     ///
     /// A `TypeError` when it is not callable.
-    fn take_progress(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        match self.progress.take() {
-            Some(progress) if !progress.bind(py).is_callable() => Err(
-                exceptions::PyTypeError::new_err("progress must be callable as progress(info)"),
-            ),
-            progress => Ok(progress),
+    fn validate_callbacks(&self, py: Python<'_>) -> PyResult<()> {
+        if let Some(check) = &self.interrupt_check
+            && !check.bind(py).is_callable()
+        {
+            return Err(exceptions::PyTypeError::new_err(
+                "interrupt_check must be callable as interrupt_check()",
+            ));
         }
+        if let Some(progress) = &self.progress
+            && !progress.bind(py).is_callable()
+        {
+            return Err(exceptions::PyTypeError::new_err(
+                "progress must be callable as progress(info)",
+            ));
+        }
+        Ok(())
     }
 
     /// Take the samples of `replay` out of the settings, for
@@ -370,6 +386,7 @@ impl Settings {
                 self.verification_primes,
                 usize_max,
             )?)
+            .max_bad_primes(bounded("max_bad_primes", self.max_bad_primes, usize_max)?)
             .verify_on_image_primes(self.verify_on_image_primes)
             .degree_race(self.degree_race)
             .degree_race_limit(
@@ -752,6 +769,8 @@ fn error_kind<E>(error: &ReconstructionError<E>) -> &'static str {
         ReconstructionError::ProbeLimit => "probe_limit",
         ReconstructionError::AttemptLimit => "attempt_limit",
         ReconstructionError::TimeLimit => "time_limit",
+        ReconstructionError::Interrupted => "interrupted",
+        ReconstructionError::BadPrimeLimit => "bad_prime_limit",
         ReconstructionError::Stopped => "stopped",
         ReconstructionError::PrimeLimit => "prime_limit",
         ReconstructionError::DegreeLimit => "degree_limit",
@@ -826,13 +845,15 @@ where
     let batch = settings.batch;
     let speculative = settings.speculative();
     let threaded = settings.threaded::<T>();
-    let progress = settings.take_progress(py)?;
+    settings.validate_callbacks(py)?;
+    let progress = settings.progress.take();
+    let interrupt_check = settings.interrupt_check.take();
     let replay = settings.take_replay(py, false, T::NUMBER)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
-    let (mut reconstructor, progress_error) =
-        with_progress(reconstructor, progress, wrap, threaded);
+    let (mut reconstructor, callback_error) =
+        with_callbacks(reconstructor, progress, interrupt_check, wrap, threaded);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -850,7 +871,7 @@ where
                 })
             }))
         });
-        if let Some(error) = take_error(&progress_error).or(failure) {
+        if let Some(error) = take_error(&callback_error).or(failure) {
             return Err(error);
         }
         result
@@ -864,7 +885,7 @@ where
             evaluate(py, black_box, T::NUMBER, field, point, function_value)
         })
     };
-    if let Some(error) = take_error(&progress_error) {
+    if let Some(error) = take_error(&callback_error) {
         return Err(error);
     }
     let stats = reconstructor.stats().clone();
@@ -910,13 +931,15 @@ where
     let batch = settings.batch;
     let speculative = settings.speculative();
     let threaded = settings.threaded::<T>();
-    let progress = settings.take_progress(py)?;
+    settings.validate_callbacks(py)?;
+    let progress = settings.progress.take();
+    let interrupt_check = settings.interrupt_check.take();
     let replay = settings.take_replay(py, true, T::NUMBER)?;
     let reconstructor = settings
         .reconstructor::<T>(ring, black_box, variables)?
         .replay(replay);
-    let (mut reconstructor, progress_error) =
-        with_progress(reconstructor, progress, wrap, threaded);
+    let (mut reconstructor, callback_error) =
+        with_callbacks(reconstructor, progress, interrupt_check, wrap, threaded);
     let result = if batch {
         let black_box = black_box.clone().unbind();
         let mut failure = None;
@@ -934,7 +957,7 @@ where
                 })
             }))
         });
-        if let Some(error) = take_error(&progress_error).or(failure) {
+        if let Some(error) = take_error(&callback_error).or(failure) {
             return Err(error);
         }
         result
@@ -948,7 +971,7 @@ where
             evaluate(py, black_box, T::NUMBER, field, point, function_values)
         })
     };
-    if let Some(error) = take_error(&progress_error) {
+    if let Some(error) = take_error(&callback_error) {
         return Err(error);
     }
     let stats = reconstructor.stats().clone();
@@ -967,12 +990,12 @@ where
 /// The conversion of a result to its Python class.
 pub type Wrap<T> = fn(Python<'_>, T) -> PyResult<Py<PyAny>>;
 
-/// The exception that the progress callback raised, kept until the call
+/// The exception that a progress or cancellation callback raised, kept until the call
 /// returns.
-type ProgressError = Arc<Mutex<Option<PyErr>>>;
+type CallbackError = Arc<Mutex<Option<PyErr>>>;
 
-/// The exception that the progress callback raised, if any.
-fn take_error(error: &ProgressError) -> Option<PyErr> {
+/// The exception that a progress or cancellation callback raised, if any.
+fn take_error(error: &CallbackError) -> Option<PyErr> {
     error.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
@@ -988,20 +1011,41 @@ fn take_error(error: &ProgressError) -> Option<PyErr> {
 /// The callable runs with the GIL, which the batched path takes again for
 /// it.
 ///
+/// The optional `interrupt_check` takes no arguments and can run on a
+/// worker. Both callbacks preserve the first exception for the caller.
+///
 /// With `check_signals`, the callback also stops the call for a signal,
 /// such as the KeyboardInterrupt of Ctrl-C, which it keeps in the slot: the
 /// black box of a number on several threads is not called on this thread,
 /// which alone handles signals, so the check runs after each prime instead.
-fn with_progress<T>(
+fn with_callbacks<T>(
     reconstructor: Reconstructor<T>,
     progress: Option<Py<PyAny>>,
+    interrupt_check: Option<Py<PyAny>>,
     wrap: Wrap<T>,
     check_signals: bool,
-) -> (Reconstructor<T>, ProgressError)
+) -> (Reconstructor<T>, CallbackError)
 where
     T: ReconstructionOutput + Clone + 'static,
 {
-    let error = ProgressError::default();
+    let error = CallbackError::default();
+    let mut reconstructor = reconstructor;
+    if let Some(check) = interrupt_check {
+        let slot = error.clone();
+        reconstructor = reconstructor.interrupt_check(move || {
+            Python::attach(
+                |py| match check.bind(py).call0().and_then(|v| v.is_truthy()) {
+                    Ok(stop) => stop,
+                    Err(exception) => {
+                        slot.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .get_or_insert(exception);
+                        true
+                    }
+                },
+            )
+        });
+    }
     if progress.is_none() && !check_signals {
         return (reconstructor, error);
     }
@@ -1091,6 +1135,7 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
         factor_hypotheses,
         denominator_fallbacks,
         candidate_refutations,
+        inconsistent_primes,
         unused_probes,
         batches,
         replayed_probes,
@@ -1105,6 +1150,7 @@ fn stats_dict<'py>(py: Python<'py>, stats: &ReconstructionStats) -> PyResult<Bou
             .collect::<Vec<_>>(),
     )?;
     dict.set_item("used_primes", used_primes)?;
+    dict.set_item("inconsistent_primes", inconsistent_primes)?;
     for (name, value) in [
         ("probes", probes),
         ("poles", poles),
@@ -1304,6 +1350,7 @@ macro_rules! reconstruct_stubs {
                     "progress",
                     "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
                 ),
+                stub_param!("interrupt_check", "typing.Callable[[], bool] | None" = "None"),
                 stub_param!(
                     "replay",
                     "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
@@ -1340,6 +1387,7 @@ macro_rules! reconstruct_stubs {
                     "progress",
                     "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
                 ),
+                stub_param!("interrupt_check", "typing.Callable[[], bool] | None" = "None"),
                 stub_param!(
                     "replay",
                     "typing.Iterable[typing.Sequence[typing.Any]] | None" = "None"
@@ -1494,6 +1542,11 @@ progress: Callable[[dict[str, Any]], Any] | None
     raised by `progress` stops it as well, and is re-raised unchanged. A
     `progress` that returns a falsy value changes neither the result nor
     the calls of the black box.
+interrupt_check: Callable[[], bool] | None
+    Optional cancellation check, called between steps and before black-box
+    calls, including on worker threads. A truthy result interrupts the whole
+    call with error kind "interrupted". For example, pass `event.is_set`.
+    Use `progress` to stop at phase boundaries and keep finished results.
 replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
@@ -1596,6 +1649,11 @@ progress: Callable[[dict[str, Any]], Any] | None
     exception raised by `progress` stops it as well, and is re-raised
     unchanged. A `progress` that returns a falsy value changes neither the
     results nor the calls of the black box.
+interrupt_check: Callable[[], bool] | None
+    Optional cancellation check, called between steps and before black-box
+    calls, including on worker threads. A truthy result interrupts the whole
+    call with error kind "interrupted". For example, pass `event.is_set`.
+    Use `progress` to stop at phase boundaries and keep finished results.
 replay: Iterable[Sequence[Any]] | None
     Answers of the black box recorded during earlier calls, to resume a
     call that was interrupted or crashed without evaluating its points again
@@ -1795,6 +1853,12 @@ verification_primes: int
     The number of distinct fresh primes at which the same candidate must
     agree before acceptance (default 1). Must be positive. Each prime counts
     towards `max_primes`.
+max_bad_primes: int
+    Allow this many inconsistent images per output (default 0, disabled).
+    Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+    If a verified candidate exceeds the limit, the error kind is
+    "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+    Use `max_primes` to bound attempts when recovery is impossible.
 max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
@@ -1852,7 +1916,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2011,7 +2075,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2109,6 +2173,12 @@ verification_primes: int
     The number of distinct fresh primes at which the same candidate must
     agree before acceptance (default 1). Must be positive. Each prime counts
     towards `max_primes`.
+max_bad_primes: int
+    Allow this many inconsistent images per output (default 0, disabled).
+    Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+    If a verified candidate exceeds the limit, the error kind is
+    "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+    Use `max_primes` to bound attempts when recovery is impossible.
 max_primes: int | None
     The largest number of primes, verification primes included (default:
     no limit). At least 2.
@@ -2157,7 +2227,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2300,7 +2370,7 @@ TypeError
     If the black box is not callable or returns something else than an int
     or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2374,6 +2444,12 @@ verify_on_image_primes: bool
     needed by another function if it exceeds 2^61. Each check still uses
     a fresh prime for that candidate. Set to False to use only dedicated
     verification primes.
+max_bad_primes: int
+    Allow this many inconsistent images per output (default 0, disabled).
+    Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+    If a verified candidate exceeds the limit, the error kind is
+    "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+    Use `max_primes` to bound attempts when recovery is impossible.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2418,7 +2494,7 @@ ValueError
     Also if `n_cores` is above 1 without `batch=True`, or a batch black box
     returns a list of the wrong length (see above).
 ReconstructionError
-    If `max_time` is exceeded, or the black box never returns a list of
+    If interrupted, if `max_time` is exceeded or if the black box never returns a list of
     values; the error is then that of the first function.
     Its `kind` says why, and its `stats` holds the work of the call (see
     ReconstructionError).
@@ -2426,7 +2502,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2582,7 +2658,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2659,6 +2735,12 @@ verify_on_image_primes: bool
     needed by another function if it exceeds 2^61. Each check still uses
     a fresh prime for that candidate. Set to False to use only dedicated
     verification primes.
+max_bad_primes: int
+    Allow this many inconsistent images per output (default 0, disabled).
+    Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+    If a verified candidate exceeds the limit, the error kind is
+    "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+    Use `max_primes` to bound attempts when recovery is impossible.
 max_primes: int | None
     The largest number of primes of the whole call, verification primes
     included (default: no limit). At least 2.
@@ -2683,7 +2765,7 @@ ValueError
     Also if `n_cores` is above 1 without `batch=True`, or a batch black box
     returns a list of the wrong length (see above).
 ReconstructionError
-    If `max_time` is exceeded, or the black box never returns a list of
+    If interrupted, if `max_time` is exceeded or if the black box never returns a list of
     values; the error is then that of the first polynomial.
     Its `kind` says why, and its `stats` holds the work of the call (see
     ReconstructionError).
@@ -2691,7 +2773,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2788,7 +2870,7 @@ TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None (with `batch=True`, a list of them).
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -2887,6 +2969,12 @@ macro_rules! number_keywords_doc {
     The number of distinct fresh primes at which the same candidate must
     agree before acceptance (default 1). Must be positive. Each prime counts
     towards `max_primes`.
+max_bad_primes: int
+    Allow this many inconsistent images per output (default 0, disabled).
+    Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+    If a verified candidate exceeds the limit, the error kind is
+    "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+    Use `max_primes` to bound attempts when recovery is impossible.
 max_primes: int | None
     The largest number of primes, and so of calls of the black box, also with
     `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -2920,7 +3008,12 @@ pub(crate) use number_keywords_doc;
 // `Expression.reconstruct_numbers` (`values`).
 macro_rules! number_replay_doc {
     (value) => {
-        r#"replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
+        r#"interrupt_check: Callable[[], bool] | None
+    Optional cancellation check, called between steps and before black-box
+    calls, including on worker threads. A truthy result interrupts the whole
+    call with error kind "interrupted". For example, pass `event.is_set`.
+    Use `progress` to stop at phase boundaries and keep finished results.
+replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
     Answers of the black box recorded during earlier calls, to resume a call
     that was interrupted or crashed without calling the black box again at
     their primes (default: None). Each entry is a `(prime, value)` tuple or
@@ -2955,7 +3048,12 @@ macro_rules! number_replay_doc {
 "#
     };
     (values) => {
-        r#"replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
+        r#"interrupt_check: Callable[[], bool] | None
+    Optional cancellation check, called between steps and before black-box
+    calls, including on worker threads. A truthy result interrupts the whole
+    call with error kind "interrupted". For example, pass `event.is_set`.
+    Use `progress` to stop at phase boundaries and keep finished results.
+replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
     Answers of the black box recorded during earlier calls, to resume a call
     that was interrupted or crashed without calling the black box again at
     their primes (default: None). Each entry is a `(prime, values)` tuple or
@@ -3066,13 +3164,15 @@ ReconstructionError
     If the reconstruction fails: the black box returned None at 4 primes in
     a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
     reached (all with `kind` "prime_limit"), `max_time` is exceeded
-    ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+    ("time_limit"), a verified lift exceeds `max_bad_primes` ("bad_prime_limit"),
+    `interrupt_check` cancels the call ("interrupted") or `progress` stops it
+    ("stopped"). Its `stats` holds
     the work of the call.
 TypeError
     If the black box is not callable or returns something else than an int
     or None.
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -3163,14 +3263,14 @@ ValueError
     unknown `lookahead` or an invalid entry of `replay`. Also if the black
     box returns lists of different lengths.
 ReconstructionError
-    If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+    If interrupted, if `max_time` is exceeded or if the black box never
     returns a list of values; the error is then that of the first number.
     Its `stats` holds the work of the call.
 TypeError
     If the black box is not callable or returns something else than a list
     of ints or None, or None.
 Exception
-    Any exception raised by the black box or by `progress`, unchanged.
+    Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
 Examples
 --------
@@ -3203,6 +3303,7 @@ reconstruct_stub!(
             "typing.Callable[[int], int | None]"
         ),
         stub_param!("verification_primes", "int" = "1"),
+        stub_param!("max_bad_primes", "int" = "0"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("n_cores", "int" = "1"),
@@ -3213,6 +3314,10 @@ reconstruct_stub!(
         stub_param!(
             "progress",
             "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+        ),
+        stub_param!(
+            "interrupt_check",
+            "typing.Callable[[], bool] | None" = "None"
         ),
         stub_param!(
             "replay",
@@ -3235,6 +3340,7 @@ reconstruct_stub!(
             "typing.Callable[[int], typing.Sequence[int | None] | None]"
         ),
         stub_param!("verification_primes", "int" = "1"),
+        stub_param!("max_bad_primes", "int" = "0"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("n_cores", "int" = "1"),
@@ -3245,6 +3351,10 @@ reconstruct_stub!(
         stub_param!(
             "progress",
             "typing.Callable[[dict[str, typing.Any]], typing.Any] | None" = "None"
+        ),
+        stub_param!(
+            "interrupt_check",
+            "typing.Callable[[], bool] | None" = "None"
         ),
         stub_param!(
             "replay",
@@ -3274,6 +3384,7 @@ reconstruct_stubs!(
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("verification_primes", "int" = "1"),
+        stub_param!("max_bad_primes", "int" = "0"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("degree_race", "bool" = "True"),
@@ -3361,6 +3472,7 @@ reconstruct_stubs!(
         stub_param!("max_probes", "int | None" = "None"),
         stub_param!("max_attempts", "int | None" = "None"),
         stub_param!("verification_primes", "int" = "1"),
+        stub_param!("max_bad_primes", "int" = "0"),
         stub_param!("max_primes", "int | None" = "None"),
         stub_param!("max_time", "float | None" = "None"),
         stub_param!("degree_race", "bool" = "True"),

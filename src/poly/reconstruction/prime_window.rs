@@ -73,8 +73,8 @@ struct Call {
 
 /// What ends a session early, from a worker.
 enum Stop {
-    /// A worker found the deadline passed before a call.
-    TimeLimit,
+    /// A worker detected a timeout or interrupt before a call.
+    Limit(Error),
     /// The oracle panicked: the panic is raised again on the calling thread.
     Panic(Box<dyn Any + Send>),
 }
@@ -103,7 +103,7 @@ impl State {
     /// The error of a request once the session has stopped.
     fn stopped(&self) -> Option<Error> {
         match self.stop.as_ref()? {
-            Stop::TimeLimit => Some(Error::TimeLimit),
+            Stop::Limit(error) => Some(error.clone()),
             Stop::Panic(_) => Some(Error::Stopped),
         }
     }
@@ -364,9 +364,9 @@ where
                     self.stop(&mut state, Stop::Panic(payload));
                     return;
                 }
-                Err(_) => {
+                Err(error) => {
                     state.calls[index].slot = Slot::Waiting;
-                    self.stop(&mut state, Stop::TimeLimit);
+                    self.stop(&mut state, Stop::Limit(error));
                     return;
                 }
             }

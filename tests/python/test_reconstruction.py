@@ -47,6 +47,7 @@ STATS_KEYS = {
     "factor_hypotheses",
     "denominator_fallbacks",
     "candidate_refutations",
+    "inconsistent_primes",
 }
 METHODS = {
     "automatic",
@@ -322,7 +323,7 @@ def test_return_stats():
     assert stats["selected_methods"]
     assert set(stats["selected_methods"]) <= METHODS
     assert all(
-        isinstance(stats[key], int) for key in STATS_KEYS - {"selected_methods", "used_primes"}
+        isinstance(stats[key], int) for key in STATS_KEYS - {"selected_methods", "used_primes", "inconsistent_primes"}
     )
     assert len(stats["used_primes"]) == stats["primes"]
     assert stats["batches"] == stats["unused_probes"] == 0
@@ -1897,3 +1898,75 @@ def test_verify_on_image_primes(cls):
     assert shared["probes"] == separate["probes"] - 6
     assert shared["output_stats"][0]["used_primes"] == shared["used_primes"][:3]
     assert len(set(shared["used_primes"])) == shared["primes"]
+
+
+def test_bad_images_are_counted_per_output_after_verification():
+    seen = []
+
+    def numbers(prime):
+        seen.append(prime)
+        return [11 if len(seen) <= 2 else 7, 3]
+
+    results, stats = Expression.reconstruct_numbers(
+        numbers, verification_primes=2, max_primes=16, max_bad_primes=1, return_stats=True
+    )
+    assert results[0].kind == "bad_prime_limit"
+    assert results[1] == E("3")
+    assert stats["inconsistent_primes"] == seen[:2]
+    assert stats["output_stats"][0]["inconsistent_primes"] == seen[:2]
+    assert not stats["output_stats"][1]["inconsistent_primes"]
+
+    with pytest.raises(ValueError, match="max_bad_primes"):
+        Expression.reconstruct_number(lambda p: 1, max_bad_primes=-1)
+
+
+@pytest.mark.parametrize("cls", [Polynomial, RationalPolynomial])
+def test_recover_one_corrupt_image(cls):
+    first = []
+
+    def oracle(p, point):
+        if not first:
+            first.append(p)
+        return (point[0] + (11 if p == first[0] else 7)) % p
+
+    expected = cls.reconstruct(lambda p, point: (point[0] + 7) % p, [x])
+    result, stats = cls.reconstruct(
+        oracle, [x], max_primes=16, max_bad_primes=1, verification_primes=2, return_stats=True
+    )
+    assert result == expected
+    assert stats["inconsistent_primes"] == first
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_interrupt_within_first_phase(batch):
+    from threading import Event
+
+    stop = Event()
+    reports = []
+
+    def oracle(p, point):
+        stop.set()
+        return point[0]
+
+    with pytest.raises(ReconstructionError) as exc:
+        RationalPolynomial.reconstruct(
+            BatchRecorder(oracle) if batch else oracle,
+            [x],
+            batch=batch,
+            n_cores=2 if batch else 1,
+            progress=reports.append,
+            interrupt_check=stop.is_set,
+        )
+    assert exc.value.kind == "interrupted"
+    assert exc.value.stats["probes"] >= 1
+    assert not reports
+
+
+def test_interrupt_predicate_errors_propagate():
+    def stop():
+        raise LookupError("cancel check failed")
+
+    with pytest.raises(LookupError, match="cancel check failed"):
+        Expression.reconstruct_number(lambda p: 1, n_cores=2, interrupt_check=stop)
+    with pytest.raises(TypeError, match="interrupt_check"):
+        Expression.reconstruct_number(lambda p: 1, interrupt_check=False)

@@ -308,6 +308,7 @@ impl ReconstructionStats {
             factor_hypotheses,
             denominator_fallbacks,
             candidate_refutations,
+            inconsistent_primes,
             unused_probes: _,
             batches: _,
             replayed_probes: _,
@@ -325,6 +326,12 @@ impl ReconstructionStats {
         self.factor_hypotheses += factor_hypotheses;
         self.denominator_fallbacks += denominator_fallbacks;
         self.candidate_refutations += candidate_refutations;
+        if !inconsistent_primes.is_empty() {
+            self.inconsistent_primes
+                .extend_from_slice(inconsistent_primes);
+            self.inconsistent_primes.sort_unstable();
+            self.inconsistent_primes.dedup();
+        }
     }
 
     /// Set the counters of the session from `log`, the oracle calls of the

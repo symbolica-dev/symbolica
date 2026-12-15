@@ -13,5 +13,6 @@ mod number;
 mod outputs;
 mod parallel;
 mod progress;
+mod recovery;
 mod replay;
 mod strategies;

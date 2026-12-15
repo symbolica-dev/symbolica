@@ -1951,7 +1951,7 @@ class ReconstructionError(RuntimeError):
 
     - `kind`: the reason, a str that names the variant of the Rust
       `ReconstructionError`: "probe_limit", "attempt_limit", "time_limit",
-      "prime_limit", "degree_limit", "no_values", "not_a_polynomial", "stopped"
+      "prime_limit", "bad_prime_limit", "interrupted", "degree_limit", "no_values", "not_a_polynomial", "stopped"
       (by `progress`) or "unusable_prime" (over a finite field).
     - `stats`: for a raised error, the work of the call until it failed, as a
       dict in the form that `return_stats=True` returns, also without
@@ -1959,13 +1959,15 @@ class ReconstructionError(RuntimeError):
       `output_stats`.
 
     Invalid settings raise ValueError instead, and an exception raised by the
-    black box or by `progress` is re-raised unchanged.
+    black box or by either callback is re-raised unchanged.
     """
 
     kind: Literal[
         "probe_limit",
         "attempt_limit",
         "time_limit",
+        "interrupted",
+        "bad_prime_limit",
         "prime_limit",
         "degree_limit",
         "no_values",
@@ -1975,7 +1977,7 @@ class ReconstructionError(RuntimeError):
     ] | None
     """
     The reason of the failure: "probe_limit", "attempt_limit", "time_limit",
-    "prime_limit", "degree_limit", "no_values", "not_a_polynomial", "stopped"
+    "prime_limit", "bad_prime_limit", "interrupted", "degree_limit", "no_values", "not_a_polynomial", "stopped"
     or "unusable_prime". None for an instance that Symbolica did not create.
     """
 
@@ -2974,11 +2976,13 @@ class Expression:
         black_box: Callable[[int], int | None],
         *,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> Expression:
@@ -3063,6 +3067,12 @@ class Expression:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3101,6 +3111,11 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the result nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
@@ -3160,13 +3175,15 @@ class Expression:
             If the reconstruction fails: the black box returned None at 4 primes in
             a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
             reached (all with `kind` "prime_limit"), `max_time` is exceeded
-            ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+            ("time_limit"), a verified lift exceeds `max_bad_primes` ("bad_prime_limit"),
+            `interrupt_check` cancels the call ("interrupted") or `progress` stops it
+            ("stopped"). Its `stats` holds
             the work of the call.
         TypeError
             If the black box is not callable or returns something else than an int
             or None.
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -3188,11 +3205,13 @@ class Expression:
         black_box: Callable[[int], int | None],
         *,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[Expression, dict[str, int | list[int] | list[str]]]:
@@ -3277,6 +3296,12 @@ class Expression:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3315,6 +3340,11 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the result nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[tuple[int, int | None] | tuple[int, list[int] | None, int | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
@@ -3374,13 +3404,15 @@ class Expression:
             If the reconstruction fails: the black box returned None at 4 primes in
             a row or raised UnusablePrime at 8 primes in a row, or `max_primes` is
             reached (all with `kind` "prime_limit"), `max_time` is exceeded
-            ("time_limit"), or `progress` stopped it ("stopped"). Its `stats` holds
+            ("time_limit"), a verified lift exceeds `max_bad_primes` ("bad_prime_limit"),
+            `interrupt_check` cancels the call ("interrupted") or `progress` stops it
+            ("stopped"). Its `stats` holds
             the work of the call.
         TypeError
             If the black box is not callable or returns something else than an int
             or None.
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -3402,11 +3434,13 @@ class Expression:
         black_box: Callable[[int], Sequence[int | None] | None],
         *,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[Expression | ReconstructionError]:
@@ -3493,6 +3527,12 @@ class Expression:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3534,6 +3574,11 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
@@ -3589,14 +3634,14 @@ class Expression:
             unknown `lookahead` or an invalid entry of `replay`. Also if the black
             box returns lists of different lengths.
         ReconstructionError
-            If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+            If interrupted, if `max_time` is exceeded or if the black box never
             returns a list of values; the error is then that of the first number.
             Its `stats` holds the work of the call.
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None.
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -3619,11 +3664,13 @@ class Expression:
         black_box: Callable[[int], Sequence[int | None] | None],
         *,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[Expression | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
@@ -3710,6 +3757,12 @@ class Expression:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, and so of calls of the black box, also with
             `n_cores` above 1 (default: no limit). At least 2: one value and one
@@ -3751,6 +3804,11 @@ class Expression:
             and is re-raised unchanged. Once `progress` has stopped the
             reconstruction, it is not called again. A `progress` that returns a
             falsy value changes neither the results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[tuple[int, list[int | None] | None] | tuple[int, list[int] | None, list[int | None] | None]] | None
             Answers of the black box recorded during earlier calls, to resume a call
             that was interrupted or crashed without calling the black box again at
@@ -3806,14 +3864,14 @@ class Expression:
             unknown `lookahead` or an invalid entry of `replay`. Also if the black
             box returns lists of different lengths.
         ReconstructionError
-            If `max_time` is exceeded (`kind` "time_limit"), or the black box never
+            If interrupted, if `max_time` is exceeded or if the black box never
             returns a list of values; the error is then that of the first number.
             Its `stats` holds the work of the call.
         TypeError
             If the black box is not callable or returns something else than a list
             of ints or None, or None.
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -9997,6 +10055,7 @@ class Polynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10005,6 +10064,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> Polynomial:
@@ -10154,6 +10214,12 @@ class Polynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -10214,6 +10280,11 @@ class Polynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -10306,7 +10377,7 @@ class Polynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -10336,6 +10407,7 @@ class Polynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10344,6 +10416,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[Polynomial, dict[str, int | list[int] | list[str]]]:
@@ -10493,6 +10566,12 @@ class Polynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -10553,6 +10632,11 @@ class Polynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -10645,7 +10729,7 @@ class Polynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -10675,6 +10759,7 @@ class Polynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10684,6 +10769,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[Polynomial | ReconstructionError]:
@@ -10809,6 +10895,12 @@ class Polynomial:
             needed by another function if it exceeds 2^61. Each check still uses
             a fresh prime for that candidate. Set to False to use only dedicated
             verification primes.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -10856,6 +10948,11 @@ class Polynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -10941,7 +11038,7 @@ class Polynomial:
             Also if `n_cores` is above 1 without `batch=True`, or a batch black box
             returns a list of the wrong length (see above).
         ReconstructionError
-            If `max_time` is exceeded, or the black box never returns a list of
+            If interrupted, if `max_time` is exceeded or if the black box never returns a list of
             values; the error is then that of the first polynomial.
             Its `kind` says why, and its `stats` holds the work of the call (see
             ReconstructionError).
@@ -10949,7 +11046,7 @@ class Polynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -10979,6 +11076,7 @@ class Polynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -10988,6 +11086,7 @@ class Polynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[Polynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
@@ -11113,6 +11212,12 @@ class Polynomial:
             needed by another function if it exceeds 2^61. Each check still uses
             a fresh prime for that candidate. Set to False to use only dedicated
             verification primes.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -11160,6 +11265,11 @@ class Polynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -11245,7 +11355,7 @@ class Polynomial:
             Also if `n_cores` is above 1 without `batch=True`, or a batch black box
             returns a list of the wrong length (see above).
         ReconstructionError
-            If `max_time` is exceeded, or the black box never returns a list of
+            If interrupted, if `max_time` is exceeded or if the black box never returns a list of
             values; the error is then that of the first polynomial.
             Its `kind` says why, and its `stats` holds the work of the call (see
             ReconstructionError).
@@ -11253,7 +11363,7 @@ class Polynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -12870,6 +12980,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldPolynomial:
@@ -13078,6 +13189,11 @@ class FiniteFieldPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -13170,7 +13286,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -13208,6 +13324,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldPolynomial, dict[str, int | list[int] | list[str]]]:
@@ -13416,6 +13533,11 @@ class FiniteFieldPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -13508,7 +13630,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -13546,6 +13668,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldPolynomial | ReconstructionError]:
@@ -13707,6 +13830,11 @@ class FiniteFieldPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -13801,7 +13929,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -13839,6 +13967,7 @@ class FiniteFieldPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
@@ -14000,6 +14129,11 @@ class FiniteFieldPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -14094,7 +14228,7 @@ class FiniteFieldPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -14471,6 +14605,7 @@ class RationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -14480,6 +14615,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> RationalPolynomial:
@@ -14629,6 +14765,12 @@ class RationalPolynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -14697,6 +14839,11 @@ class RationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -14790,7 +14937,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -14828,6 +14975,7 @@ class RationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -14837,6 +14985,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[RationalPolynomial, dict[str, int | list[int] | list[str]]]:
@@ -14986,6 +15135,12 @@ class RationalPolynomial:
             The number of distinct fresh primes at which the same candidate must
             agree before acceptance (default 1). Must be positive. Each prime counts
             towards `max_primes`.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes, verification primes included (default:
             no limit). At least 2.
@@ -15054,6 +15209,11 @@ class RationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -15147,7 +15307,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -15185,6 +15345,7 @@ class RationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -15197,6 +15358,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[RationalPolynomial | ReconstructionError]:
@@ -15322,6 +15484,12 @@ class RationalPolynomial:
             needed by another function if it exceeds 2^61. Each check still uses
             a fresh prime for that candidate. Set to False to use only dedicated
             verification primes.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -15388,6 +15556,11 @@ class RationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -15474,7 +15647,7 @@ class RationalPolynomial:
             Also if `n_cores` is above 1 without `batch=True`, or a batch black box
             returns a list of the wrong length (see above).
         ReconstructionError
-            If `max_time` is exceeded, or the black box never returns a list of
+            If interrupted, if `max_time` is exceeded or if the black box never returns a list of
             values; the error is then that of the first function.
             Its `kind` says why, and its `stats` holds the work of the call (see
             ReconstructionError).
@@ -15482,7 +15655,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -15553,6 +15726,7 @@ class RationalPolynomial:
         max_probes: int | None = None,
         max_attempts: int | None = None,
         verification_primes: int = 1,
+        max_bad_primes: int = 0,
         max_primes: int | None = None,
         max_time: float | None = None,
         degree_race: bool = True,
@@ -15565,6 +15739,7 @@ class RationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[RationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
@@ -15690,6 +15865,12 @@ class RationalPolynomial:
             needed by another function if it exceeds 2^61. Each check still uses
             a fresh prime for that candidate. Set to False to use only dedicated
             verification primes.
+        max_bad_primes: int
+            Allow this many inconsistent images per output (default 0, disabled).
+            Recovery costs extra arithmetic. Only fresh checks confirm a recovery.
+            If a verified candidate exceeds the limit, the error kind is
+            "bad_prime_limit". Stats list the offending primes in `inconsistent_primes`.
+            Use `max_primes` to bound attempts when recovery is impossible.
         max_primes: int | None
             The largest number of primes of the whole call, verification primes
             included (default: no limit). At least 2.
@@ -15756,6 +15937,11 @@ class RationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -15842,7 +16028,7 @@ class RationalPolynomial:
             Also if `n_cores` is above 1 without `batch=True`, or a batch black box
             returns a list of the wrong length (see above).
         ReconstructionError
-            If `max_time` is exceeded, or the black box never returns a list of
+            If interrupted, if `max_time` is exceeded or if the black box never returns a list of
             values; the error is then that of the first function.
             Its `kind` says why, and its `stats` holds the work of the call (see
             ReconstructionError).
@@ -15850,7 +16036,7 @@ class RationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -16300,6 +16486,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> FiniteFieldRationalPolynomial:
@@ -16516,6 +16703,11 @@ class FiniteFieldRationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -16608,7 +16800,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -16648,6 +16840,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[FiniteFieldRationalPolynomial, dict[str, int | list[int] | list[str]]]:
@@ -16864,6 +17057,11 @@ class FiniteFieldRationalPolynomial:
             raised by `progress` stops it as well, and is re-raised unchanged. A
             `progress` that returns a falsy value changes neither the result nor
             the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -16956,7 +17154,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than an int
             or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -16998,6 +17196,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[False] = False,
     ) -> list[FiniteFieldRationalPolynomial | ReconstructionError]:
@@ -17177,6 +17376,11 @@ class FiniteFieldRationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -17272,7 +17476,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------
@@ -17316,6 +17520,7 @@ class FiniteFieldRationalPolynomial:
         n_cores: int = 1,
         lookahead: Literal["none", "certain", "speculative"] = "certain",
         progress: Callable[[dict[str, Any]], Any] | None = None,
+        interrupt_check: Callable[[], bool] | None = None,
         replay: Iterable[Sequence[Any]] | None = None,
         return_stats: Literal[True],
     ) -> tuple[list[FiniteFieldRationalPolynomial | ReconstructionError], dict[str, int | list[int] | list[str] | list[dict[str, int | list[int] | list[str]]]]]:
@@ -17495,6 +17700,11 @@ class FiniteFieldRationalPolynomial:
             exception raised by `progress` stops it as well, and is re-raised
             unchanged. A `progress` that returns a falsy value changes neither the
             results nor the calls of the black box.
+        interrupt_check: Callable[[], bool] | None
+            Optional cancellation check, called between steps and before black-box
+            calls, including on worker threads. A truthy result interrupts the whole
+            call with error kind "interrupted". For example, pass `event.is_set`.
+            Use `progress` to stop at phase boundaries and keep finished results.
         replay: Iterable[Sequence[Any]] | None
             Answers of the black box recorded during earlier calls, to resume a
             call that was interrupted or crashed without evaluating its points again
@@ -17590,7 +17800,7 @@ class FiniteFieldRationalPolynomial:
             If the black box is not callable or returns something else than a list
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
-            Any exception raised by the black box or by `progress`, unchanged.
+            Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
 
         Examples
         --------

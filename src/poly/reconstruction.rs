@@ -388,12 +388,12 @@
 //! needed by another function, saving a prime setup and often the probes too.
 //!
 //! The call returns one result per function, in order. A function that fails
-//! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`,
+//! with an error of its own (`DegreeLimit`, `NoValues`, `PrimeLimit`, `BadPrimeLimit`,
 //! `NotAPolynomial`, `ProbeLimit` or `AttemptLimit`) has it as its result and
 //! does not stop the others, and so has a function that a
 //! [progress callback](#progress-and-early-results) stopped (`Stopped`). An
 //! error of the whole call ends it for all functions, such as an oracle `Err` at a point that a function uses, a
-//! vector of another length, `UnusablePrime` over `Z_p` or the time limit.
+//! vector of another length, `UnusablePrime` over `Z_p`, an interrupt or the time limit.
 //!
 //! Opt in to [`shared_denominator_group`](Reconstructor::shared_denominator_group)
 //! to use other functions at the same points for univariate interpolation.
@@ -500,9 +500,10 @@
 //! [`max_primes`](Reconstructor::max_primes), with
 //! [`ProbeLimit`](ReconstructionError::ProbeLimit) once it has read
 //! [`max_probes`](Reconstructor::max_probes) primes, or with an error of the
-//! whole call, such as an oracle `Err` at a prime that it reads. An oracle that
-//! is not the reduction of one number never gives a candidate that agrees, so
-//! set `max_primes` or a time limit for a call that must end.
+//! whole call, such as an oracle `Err` at a prime that it reads. With
+//! [bad prime recovery](Reconstructor::max_bad_primes), a verified candidate
+//! can also yield [`BadPrimeLimit`](ReconstructionError::BadPrimeLimit).
+//! Set `max_primes` or a time limit for a call that must end.
 //!
 //! A number has one point per prime, so [`cores(n)`](Reconstructor::cores)
 //! evaluates a plain closure at up to `n` primes at once, each on a worker
@@ -523,7 +524,7 @@
 //! also after an oracle `Err`, and which primes are handed over follows from
 //! the values read, so unlike for functions every lookahead is deterministic:
 //! `probes`, `used_primes` and `unused_probes` depend on the cores and the
-//! lookahead, but not on the timing, except after the time limit. The
+//! lookahead, with timing affecting them only on timeout or interruption. The
 //! result, the error and `output_stats` are those of one core. A
 //! [`BlackBox::with_state`] black box runs one prime at a time, so that one
 //! state is alive at a time: its setup may be the whole computation, with
@@ -756,9 +757,9 @@
 //! differ from that on one core.
 //!
 //! The workers run with the license of the calling thread and check the
-//! [time limit](Reconstructor::max_time) of the call before every oracle call:
-//! the first that finds it passed ends the call once the calls that run on the
-//! other threads have returned. A panic of
+//! [time limit](Reconstructor::max_time) and [interrupt predicate](Reconstructor::interrupt_check)
+//! before every oracle call. On timeout or interruption, calls already
+//! running on other threads can finish. A panic of
 //! the oracle on any thread is raised on the calling thread once every thread
 //! has finished its current call, including a panic at a point evaluated ahead
 //! that the per-point oracle on one core would never reach. Each thread has a
@@ -956,15 +957,21 @@
 //! the oracle gave too few values to accept or reject a candidate, the call fails
 //! with [`PrimeLimit`](ReconstructionError::PrimeLimit), and so it does after
 //! [`MAX_CONSECUTIVE_UNUSABLE_PRIMES`] consecutive primes that the oracle
-//! declared unusable. An oracle whose images
-//! at different primes are not reductions of one function over Q never yields a
-//! stable candidate; only [`max_primes`](Reconstructor::max_primes),
-//! `max_probes` or the time limit stop it. One wrong image is enough: a
-//! black box that returns a corrupted value modulo one prime, for example
-//! after a fault in a computation or a process pool, makes the Chinese
-//! remaindering combine it with every later image, and no candidate verifies
-//! again. So over Q, set `max_primes` or a time limit for a call that must
-//! terminate: each image prime adds about 18 decimal digits to the
+//! declared unusable.
+//!
+//! A corrupted image can prevent a lift from ever verifying because the
+//! Chinese remainder keeps the wrong residue. When an oracle knows that a
+//! prime is unusable it should return [`OracleValue::UnusablePrime`]. For
+//! undetected errors, set [`max_bad_primes`](Reconstructor::max_bad_primes)
+//! to a positive number. Recovery looks for a candidate supported by a
+//! common subset of the retained images, using the same fresh checks as an
+//! ordinary lift. The [statistics](ReconstructionStats::inconsistent_primes)
+//! report the conflicting primes only after verification. If the candidate
+//! is refuted, the original CRT is still available for the next image.
+//!
+//! Recovery can take additional primes and cannot guarantee termination
+//! with an inconsistent oracle. Set `max_primes` or a time limit for a call
+//! that must terminate. Each image prime adds about 18 decimal digits to the
 //! numerators and denominators of the coefficients that can be recovered,
 //! and each candidate requires up to `verification_primes` successful
 //! checks. Allow extra primes for refuted candidates and unusable primes.
@@ -998,9 +1005,11 @@
 //!
 //! The callback stops the call by returning [`ControlFlow::Break`]: the
 //! functions that have finished keep their results, and the others end with
-//! [`ReconstructionError::Stopped`]. An oracle `Err` and the time limit of
-//! [`max_time`](Reconstructor::max_time) stop a call too, but as errors of
-//! the whole call, which returns no results. A callback that never stops
+//! [`ReconstructionError::Stopped`]. For cancellation within a phase,
+//! [`interrupt_check`](Reconstructor::interrupt_check) lets workers poll a
+//! shared flag before each oracle call. An interrupt, an oracle `Err` or the
+//! [time limit](Reconstructor::max_time) stops the whole session without
+//! returning partial results. A progress callback that never stops
 //! changes neither the results nor the points at which the oracle is called.
 //!
 //! ```
@@ -3226,6 +3235,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   skipped, see [`ReconstructionError::PrimeLimit`]);
     /// - [`ReconstructionError::PrimeLimit`] over Q, when the lifting runs out
     ///   of primes;
+    /// - [`ReconstructionError::BadPrimeLimit`] when a verified recovery
+    ///   exceeds [`max_bad_primes`](Self::max_bad_primes);
     /// - [`ReconstructionError::NotAPolynomial`] for a polynomial output whose
     ///   function has a non-constant denominator, unless the method is
     ///   [`PolynomialBma`](ReconstructionMethod::PolynomialBma), which fails
@@ -3234,12 +3245,14 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     ///   [`ReconstructionError::AttemptLimit`] and
     ///   [`ReconstructionError::TimeLimit`] when a limit of the settings
     ///   is reached;
+    /// - [`ReconstructionError::Interrupted`] when [`interrupt_check`](Self::interrupt_check)
+    ///   requests cancellation;
     /// - [`ReconstructionError::Stopped`] when the callback of
     ///   [`on_progress`](Self::on_progress) stopped the call before the
     ///   function finished.
     ///
     /// A [`Rational`] number fails only with the errors of the whole call,
-    /// `PrimeLimit` and `ProbeLimit` (see
+    /// `PrimeLimit`, `BadPrimeLimit`, `Stopped` and `ProbeLimit` (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)).
     ///
     /// Over a prime field the call terminates also without limits. An
@@ -3337,7 +3350,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     fn call_settings(&self, threads: usize) -> Settings {
         Settings {
             cores: self.settings.cores.min(threads),
-            deadline: Deadline::start(self.settings.max_time),
+            deadline: self.settings.deadline.start(self.settings.max_time),
             replay: self.call_replay(),
             ..self.settings.clone()
         }
@@ -3369,7 +3382,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         // in that order, so no point is announced ahead.
         let settings = Settings {
             lookahead: Lookahead::None,
-            deadline: Deadline::start(self.settings.max_time),
+            deadline: self.settings.deadline.start(self.settings.max_time),
             replay: self.call_replay(),
             ..self.settings.clone()
         };
@@ -3381,7 +3394,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                 })
             },
             settings.replay.clone(),
-            settings.deadline,
+            settings.deadline.clone(),
         );
         let results = self.run_session(&mut values, &settings);
         drop(values);
@@ -3534,6 +3547,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// - [`ReconstructionError::BatchValues`] when a [`BlackBox::batched`] oracle
     ///   returned too few or too many value vectors for a batch;
     /// - [`ReconstructionError::TimeLimit`] when the time limit has passed;
+    /// - [`ReconstructionError::Interrupted`] when [`interrupt_check`](Self::interrupt_check)
+    ///   requests cancellation;
     /// - when the oracle never returned a value vector, so that the number of
     ///   functions is unknown, the error that ended the reconstruction of the
     ///   first function, such as [`ReconstructionError::NoValues`] over a
@@ -3545,12 +3560,12 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// that the output hints name when they use it, and meet an oracle `Err`
     /// at a point that they use. When several functions meet such an error,
     /// the call reports that of the function with the lowest index, also on
-    /// several [`cores`](Self::cores), whatever the timing. The time limit
-    /// stops every function at once.
+    /// several [`cores`](Self::cores), whatever the timing. A timeout or
+    /// interruption stops every function at once.
     ///
     /// Otherwise each function has its own result: the function, or the error
     /// of its reconstruction, as [`reconstruct`](Self::reconstruct) describes
-    /// them (`DegreeLimit`, `NoValues`, `PrimeLimit`, `NotAPolynomial`,
+    /// them (`DegreeLimit`, `NoValues`, `PrimeLimit`, `BadPrimeLimit`, `NotAPolynomial`,
     /// `ProbeLimit`, `AttemptLimit`, and `Stopped` for the functions that had
     /// not finished when the callback of [`on_progress`](Self::on_progress)
     /// stopped the call). One function that fails does not stop the others.
@@ -3678,7 +3693,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         let settings = Settings {
             multiple: true,
             lookahead: Lookahead::None,
-            deadline: Deadline::start(self.settings.max_time),
+            deadline: self.settings.deadline.start(self.settings.max_time),
             replay: self.call_replay(),
             ..self.settings.clone()
         };
@@ -3691,7 +3706,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             },
             settings.replay.clone(),
             settings.last_hinted_output(),
-            settings.deadline,
+            settings.deadline.clone(),
         );
         let results = self.run_session(&mut values, &settings);
         drop(values);
@@ -3848,6 +3863,23 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
     /// [`max_primes`](Self::max_primes).
     pub fn verification_primes(mut self, primes: usize) -> Self {
         self.settings.verification_primes = primes;
+        self
+    }
+
+    /// Allow up to this many inconsistent images in the CRT of each output
+    /// over Q (default 0, recovery disabled). Ignored over a prime field.
+    ///
+    /// Try to recover from corrupted residues when a lift stalls. The same
+    /// set of primes must work for all coefficients of an output. Recovery
+    /// costs extra arithmetic and may need additional good images. Every
+    /// candidate still needs [fresh verification](Self::verification_primes).
+    /// If a verified recovery needs more exclusions than allowed, that
+    /// output fails with [`ReconstructionError::BadPrimeLimit`].
+    ///
+    /// A change of support still restarts the CRT. Set [`max_primes`](Self::max_primes)
+    /// to bound the work if the oracle may never yield a consistent lift.
+    pub fn max_bad_primes(mut self, limit: usize) -> Self {
+        self.settings.max_bad_primes = limit;
         self
     }
 
@@ -4030,8 +4062,26 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
         self
     }
 
+    /// Interrupt the entire session with [`ReconstructionError::Interrupted`]
+    /// when `check` returns true. This is polled at the same boundaries as
+    /// [`max_time`](Self::max_time), including on workers before oracle calls.
+    /// Calls already in progress may finish. Keep the check cheap, for example
+    /// by reading an atomic flag. The closure can be called concurrently.
+    ///
+    /// To stop at phase boundaries while keeping completed outputs, return
+    /// [`ControlFlow::Break`] from [`on_progress`](Self::on_progress) instead.
+    /// In either case the oracle can record completed probes for [replay](Self::replay).
+    pub fn interrupt_check<F>(mut self, check: F) -> Self
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        self.settings.deadline.interrupt = Some(Arc::new(check));
+        self
+    }
+
     /// Report the progress of each call to `callback`, which can also stop
-    /// the call (default: no callback).
+    /// the call (default: no callback). For cancellation within a phase see
+    /// [`interrupt_check`](Self::interrupt_check).
     ///
     /// The callback is called on the calling thread, between the steps of
     /// the reconstruction, never per oracle call:
@@ -4632,7 +4682,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             threads,
             lanes,
             store,
-            settings.deadline,
+            settings.deadline.clone(),
             answer,
             |values| self.session_outcome(values, settings),
         );
@@ -4671,7 +4721,7 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
             outputs,
             settings.last_hinted_output(),
             settings.replay.clone(),
-            settings.deadline,
+            settings.deadline.clone(),
             answer,
             |values| self.session_outcome(values, settings),
         );
@@ -4712,7 +4762,8 @@ impl<T: ReconstructionOutput> Reconstructor<T> {
                 })
                 .collect()
         };
-        let mut values = store::BatchedOracle::new(&mut answers, store, lanes, settings.deadline);
+        let mut values =
+            store::BatchedOracle::new(&mut answers, store, lanes, settings.deadline.clone());
         let results = self.run_session(&mut values, settings);
         let failure = values.failure();
         drop(values);
@@ -4815,6 +4866,7 @@ struct Settings {
     seed: u64,
     verification_points: usize,
     verification_primes: usize,
+    max_bad_primes: usize,
     verify_on_image_primes: bool,
     initial_degree_bound: u16,
     max_degree: Option<u16>,
@@ -4823,10 +4875,7 @@ struct Settings {
     max_attempts: Option<usize>,
     max_primes: Option<usize>,
     max_time: Option<Duration>,
-    /// The moment at which the call ends with [`Error::TimeLimit`], fixed
-    /// from `max_time` when the call starts (see
-    /// [`Reconstructor::call_settings`]); none in the settings of a
-    /// reconstructor.
+    /// Shared cancellation predicate and the deadline set at call start.
     deadline: Deadline,
     degree_race: bool,
     degree_race_limit: Option<u16>,
@@ -4891,6 +4940,7 @@ impl Default for Settings {
             seed: DEFAULT_SEED,
             verification_points: 3,
             verification_primes: 1,
+            max_bad_primes: 0,
             verify_on_image_primes: true,
             initial_degree_bound: 128,
             max_degree: None,
@@ -4924,12 +4974,22 @@ impl Default for Settings {
     }
 }
 
-/// The deadline of a call with a [`Reconstructor::max_time`], or none. It is
-/// fixed when the call starts and copied to every place that checks it: the
-/// oracles of the session, the worker threads and the steps of the
-/// reconstruction. Without a time limit no check reads the clock.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Deadline(Option<Instant>);
+/// Call-wide time limit and optional cancellation predicate. Only the time
+/// limit is reset when starting another call.
+#[derive(Clone, Default)]
+struct Deadline {
+    end: Option<Instant>,
+    interrupt: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl fmt::Debug for Deadline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Deadline")
+            .field("end", &self.end)
+            .field("interrupt", &self.interrupt.is_some())
+            .finish()
+    }
+}
 
 impl Deadline {
     /// The deadline of a call that starts now and may take `max_time`. A
@@ -4937,7 +4997,7 @@ impl Deadline {
     /// `wasm32-unknown-unknown` has no clock: there the call has no deadline,
     /// and the validation of the settings rejects a time limit before the
     /// oracle is called (see `Settings::validate_ranges`).
-    fn start(max_time: Option<Duration>) -> Self {
+    fn start(&self, max_time: Option<Duration>) -> Self {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let deadline = max_time.and_then(|limit| Instant::now().checked_add(limit));
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -4945,13 +5005,37 @@ impl Deadline {
             let _ = max_time;
             None
         };
-        Self(deadline)
+        let mut limits = Self {
+            end: deadline,
+            interrupt: None,
+        };
+        if let Some(check) = &self.interrupt {
+            use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+            // A worker may observe a transient request while evaluating
+            // ahead. Remember it for the whole call, including the final
+            // check, without carrying it into another call or clone.
+            let cancelled = AtomicBool::new(false);
+            let check = check.clone();
+            limits.interrupt = Some(Arc::new(move || {
+                if cancelled.load(Relaxed) {
+                    return true;
+                }
+                if check() {
+                    cancelled.store(true, Relaxed);
+                    return true;
+                }
+                false
+            }));
+        }
+        limits
     }
 
-    /// Fail with [`Error::TimeLimit`] once the deadline has passed.
-    fn check(self) -> Result<()> {
-        match self.0 {
+    /// Check both limits at the same safe points.
+    fn check(&self) -> Result<()> {
+        match self.end {
             Some(deadline) if Instant::now() >= deadline => Err(Error::TimeLimit),
+            _ if self.interrupt.as_ref().is_some_and(|check| check()) => Err(Error::Cancelled),
             _ => Ok(()),
         }
     }
@@ -5280,6 +5364,10 @@ pub struct ReconstructionStats {
     /// Over Q, rational function candidates rejected by a mismatch at a
     /// verification prime. An inconclusive check is not a refutation.
     pub candidate_refutations: usize,
+    /// Retained CRT primes contradicted by an independently verified recovery,
+    /// including one that exceeded [`max_bad_primes`](Reconstructor::max_bad_primes).
+    /// The call reports the sorted union across its outputs.
+    pub inconsistent_primes: Vec<u64>,
     /// Points that a [`BlackBox::batched`] oracle, or the threads of several
     /// [cores](Reconstructor::cores), evaluated before a function asked for
     /// them and that no function then used, because the attempt that
@@ -5295,8 +5383,8 @@ pub struct ReconstructionStats {
     /// up to `cores - 1` with either lookahead (see
     /// [Rational numbers](crate::poly::reconstruction#rational-numbers)). The
     /// count follows from the cores, the lookahead and the primes read, also
-    /// with `Speculative` and after an oracle `Err`; only the time limit or
-    /// a panic makes it depend on the timing.
+    /// with `Speculative` and after an oracle `Err`. A timeout, interrupt or
+    /// panic can make it depend on the timing.
     pub unused_probes: usize,
     /// Calls of a [`BlackBox::batched`] oracle; zero for a per-point oracle and in
     /// [`Reconstructor::output_stats`].
@@ -5356,6 +5444,11 @@ pub enum ReconstructionError<E = Infallible> {
     /// The time limit of [`max_time`](Reconstructor::max_time) has passed.
     /// It ends the whole call, for all functions.
     TimeLimit,
+    /// The [interrupt check](Reconstructor::interrupt_check) stopped the session.
+    Interrupted,
+    /// A verified candidate contradicts more retained images than allowed
+    /// by [`max_bad_primes`](Reconstructor::max_bad_primes).
+    BadPrimeLimit,
     /// The callback of [`on_progress`](Reconstructor::on_progress) returned
     /// [`ControlFlow::Break`] before this function finished. With
     /// [`reconstruct_multiple`](Reconstructor::reconstruct_multiple), the
@@ -5432,6 +5525,8 @@ impl<E> fmt::Display for ReconstructionError<E> {
             Self::ProbeLimit => f.write_str("reconstruction reached its probe limit"),
             Self::AttemptLimit => f.write_str("reconstruction reached its attempt limit"),
             Self::TimeLimit => f.write_str("reconstruction reached its time limit"),
+            Self::Interrupted => f.write_str("reconstruction was interrupted"),
+            Self::BadPrimeLimit => f.write_str("too many inconsistent prime images"),
             Self::Stopped => f.write_str("reconstruction was stopped by its progress callback"),
             Self::PrimeLimit => f.write_str(
                 "reconstruction over Q ran out of primes: the prime limit was reached, \
@@ -5489,6 +5584,8 @@ impl<E> ReconstructionError<E> {
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
             Self::TimeLimit => ReconstructionError::TimeLimit,
+            Self::Interrupted => ReconstructionError::Interrupted,
+            Self::BadPrimeLimit => ReconstructionError::BadPrimeLimit,
             Self::Stopped => ReconstructionError::Stopped,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
@@ -5643,6 +5740,8 @@ enum Error {
     ProbeLimit,
     AttemptLimit,
     TimeLimit,
+    Cancelled,
+    BadPrimeLimit,
     PrimeLimit,
     DegreeLimit,
     NoValues,
@@ -5692,8 +5791,8 @@ impl Error {
     /// Whether the error ends the whole call, not only the reconstruction of
     /// the output that met it: the oracle failed or answered inconsistently
     /// and must not be called again, there is nothing to reconstruct, a hint
-    /// names an output that does not exist, or the time limit, which all
-    /// outputs share, has passed.
+    /// names an output that does not exist, or a timeout or interrupt
+    /// stopped the call.
     fn ends_session(&self) -> bool {
         // An unusable prime ends every output's work at that prime; over Q
         // the round driver catches it and moves on to the next prime.
@@ -5701,6 +5800,7 @@ impl Error {
             self,
             Self::Oracle
                 | Self::TimeLimit
+                | Self::Cancelled
                 | Self::UnusablePrime
                 | Self::OutputCount { .. }
                 | Self::NoOutputs
@@ -5733,6 +5833,8 @@ impl Error {
             Self::ProbeLimit => ReconstructionError::ProbeLimit,
             Self::AttemptLimit => ReconstructionError::AttemptLimit,
             Self::TimeLimit => ReconstructionError::TimeLimit,
+            Self::Cancelled => ReconstructionError::Interrupted,
+            Self::BadPrimeLimit => ReconstructionError::BadPrimeLimit,
             Self::Interrupted => ReconstructionError::Stopped,
             Self::PrimeLimit => ReconstructionError::PrimeLimit,
             Self::DegreeLimit => ReconstructionError::DegreeLimit,
