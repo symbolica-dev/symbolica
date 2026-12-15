@@ -1,5 +1,5 @@
 use super::*;
-use crate::domains::Field;
+use crate::domains::{Field, factorized_rational_polynomial::FactorizedRationalPolynomial};
 use crate::poly::univariate::{IsolatedRoot, RootLocation, UnivariatePolynomial};
 
 /// Proven location of an isolated root relative to the coordinate axes.
@@ -8410,6 +8410,183 @@ impl PythonNumberFieldPolynomial {
     }
 }
 
+// Keep the two Python entry points consistent, converting to expressions
+// only after division in the appropriate coefficient field.
+enum RationalSeriesInput<'a> {
+    Plain(Cow<'a, RationalPolynomial<Z>>),
+    Factorized(Cow<'a, FactorizedRationalPolynomial<Z>>),
+}
+
+impl RationalSeriesInput<'_> {
+    fn variables(&self) -> &[PolyVariable] {
+        match self {
+            Self::Plain(p) => p.get_variables(),
+            Self::Factorized(p) => p.get_variables(),
+        }
+    }
+
+    fn series(
+        mut self,
+        x: PolyVariable,
+        point: Atom,
+        depth: i64,
+        depth_denom: i64,
+        depth_is_absolute: bool,
+    ) -> PyResult<PythonSeries> {
+        use crate::poly::series::{SeriesDepth, SeriesOperationError};
+        if depth_denom <= 0 {
+            return Err(exceptions::PyValueError::new_err(
+                "depth_denom must be positive",
+            ));
+        }
+        let depth = if depth_is_absolute {
+            SeriesDepth::absolute((depth, depth_denom))
+        } else {
+            SeriesDepth::relative((depth, depth_denom))
+        };
+        let var = self
+            .variables()
+            .iter()
+            .position(|v| v == &x)
+            .unwrap_or_else(|| {
+                // A constant may have no entry for the expansion variable.
+                let index = self.variables().len();
+                match &mut self {
+                    Self::Plain(p) => {
+                        let p = p.to_mut();
+                        p.numerator.add_variable(&x);
+                        p.denominator.add_variable(&x);
+                    }
+                    Self::Factorized(p) => {
+                        let p = p.to_mut();
+                        p.numerator.add_variable(&x);
+                        for (d, _) in &mut p.denominators {
+                            d.add_variable(&x);
+                        }
+                    }
+                }
+                index
+            });
+        let error = |e: SeriesOperationError| exceptions::PyValueError::new_err(e.to_string());
+        if let Ok(value) = Rational::try_from(&point) {
+            let result = match &self {
+                Self::Plain(p) => p.series(var, value, depth.clone()),
+                Self::Factorized(p) => p.series(var, value, depth.clone()),
+            };
+            match result {
+                Ok(s) => {
+                    return Ok(PythonSeries {
+                        series: s.into_atom_series(Atom::num),
+                    });
+                }
+                Err(SeriesOperationError::NotUnivariateIn(_)) => (),
+                Err(e) => return Err(error(e)),
+            }
+        }
+        // Conversion can hide a dependence on x inside another formal
+        // polynomial variable, such as sin(x).
+        let variable = x.to_atom();
+        if point.contains(&variable) {
+            return Err(error(SeriesOperationError::VariableExpansionPoint(x)));
+        }
+        for (i, v) in self.variables().iter().enumerate() {
+            if i != var
+                && let PolyVariable::Function(_, f) | PolyVariable::Power(f) = v
+                && f.contains(&variable)
+                && match &self {
+                    Self::Plain(p) => p.depends_on(i),
+                    Self::Factorized(p) => p.depends_on(i),
+                }
+            {
+                return Err(exceptions::PyValueError::new_err(format!(
+                    "Polynomial variable {v} depends on {x}"
+                )));
+            }
+        }
+        let invalid_point =
+            |e| exceptions::PyValueError::new_err(format!("Invalid expansion point: {e}"));
+        let series = match self {
+            Self::Plain(p) => {
+                let point = point
+                    .try_to_rational_polynomial(&Q, &Z, None)
+                    .map_err(invalid_point)?;
+                p.series_with_parameters(var, &point, depth)
+                    .map_err(error)?
+                    .into_atom_series(|c| c.to_expression())
+            }
+            Self::Factorized(p) => {
+                let point = point
+                    .try_to_factorized_rational_polynomial(&Q, &Z, None)
+                    .map_err(invalid_point)?;
+                p.series_with_parameters(var, &point, depth)
+                    .map_err(error)?
+                    .into_atom_series(|c| c.to_expression())
+            }
+        };
+        Ok(PythonSeries { series })
+    }
+}
+
+/// A rational polynomial with a factorized denominator, created by
+/// `Expression.to_factorized_rational_polynomial()`.
+#[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
+#[pyclass(
+    from_py_object,
+    name = "FactorizedRationalPolynomial",
+    module = "symbolica.core"
+)]
+#[derive(Clone)]
+pub struct PythonFactorizedRationalPolynomial {
+    pub poly: FactorizedRationalPolynomial<Z>,
+}
+
+#[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
+#[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
+#[pymethods]
+impl PythonFactorizedRationalPolynomial {
+    pub fn __repr__(&self) -> String {
+        self.poly
+            .format_string(&PLAIN_PRINT_OPTIONS, PrintState::new())
+    }
+
+    pub fn __str__(&self) -> String {
+        self.poly
+            .format_string(&DEFAULT_PRINT_OPTIONS, PrintState::new())
+    }
+
+    /// Get the polynomial variables in their internal order.
+    pub fn get_variables(&self) -> Vec<PolyVariable> {
+        self.poly.get_variables().to_vec()
+    }
+
+    /// Convert to an expression, preserving the denominator factors.
+    pub fn to_expression(&self) -> PythonExpression {
+        self.poly.to_expression().into()
+    }
+
+    /// Like `RationalPolynomial.series`, keeping the denominator factorized.
+    #[pyo3(signature = (x, expansion_point, depth, depth_denom = 1, depth_is_absolute = true))]
+    pub fn series(
+        &self,
+        x: PolyVariable,
+        expansion_point: ConvertibleToExpression,
+        depth: i64,
+        depth_denom: i64,
+        depth_is_absolute: bool,
+        py: Python<'_>,
+    ) -> PyResult<PythonSeries> {
+        detach(py, || {
+            RationalSeriesInput::Factorized(Cow::Borrowed(&self.poly)).series(
+                x,
+                expansion_point.to_expression().expr,
+                depth,
+                depth_denom,
+                depth_is_absolute,
+            )
+        })
+    }
+}
+
 /// A Symbolica rational polynomial.
 #[cfg_attr(feature = "python_stubgen", gen_stub_pyclass)]
 #[pyclass(
@@ -8839,6 +9016,31 @@ impl PythonRationalPolynomial {
 
         Ok(Self {
             poly: self.poly.derivative(x),
+        })
+    }
+
+    /// Expand in `x` about an exact rational number or rational function
+    /// independent of `x`, treating other variables as parameters.
+    /// The depth `depth / depth_denom` includes the specified power for an
+    /// absolute depth, or counts from the lowest power for a relative depth.
+    #[pyo3(signature = (x, expansion_point, depth, depth_denom = 1, depth_is_absolute = true))]
+    pub fn series(
+        &self,
+        x: PolyVariable,
+        expansion_point: ConvertibleToExpression,
+        depth: i64,
+        depth_denom: i64,
+        depth_is_absolute: bool,
+        py: Python<'_>,
+    ) -> PyResult<PythonSeries> {
+        detach(py, || {
+            RationalSeriesInput::Plain(Cow::Borrowed(&self.poly)).series(
+                x,
+                expansion_point.to_expression().expr,
+                depth,
+                depth_denom,
+                depth_is_absolute,
+            )
         })
     }
 

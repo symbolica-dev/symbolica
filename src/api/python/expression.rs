@@ -8385,6 +8385,23 @@ impl PythonExpression {
         Ok(PythonRationalPolynomial { poly })
     }
 
+    /// Convert to a rational polynomial with a factorized denominator.
+    /// The optional `vars` list sets the variable order.
+    #[pyo3(signature = (vars = None))]
+    pub fn to_factorized_rational_polynomial(
+        &self,
+        vars: Option<Vec<PolyVariable>>,
+        py: Python<'_>,
+    ) -> PyResult<PythonFactorizedRationalPolynomial> {
+        let vars = vars.filter(|v| !v.is_empty()).map(Arc::new);
+        let poly = detach(py, || {
+            self.expr
+                .try_to_factorized_rational_polynomial(&Q, &Z, vars)
+        })
+        .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+        Ok(PythonFactorizedRationalPolynomial { poly })
+    }
+
     /// Return an iterator over the pattern `self` matching to `lhs`.
     /// Restrictions on the pattern can be supplied through `cond`.
     ///

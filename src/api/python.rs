@@ -691,6 +691,7 @@ pub fn create_symbolica_module<'a, 'b>(
     m.add_class::<PythonFiniteFieldPolynomial>()?;
     m.add_class::<PythonNumberFieldPolynomial>()?;
     m.add_class::<PythonRationalPolynomial>()?;
+    m.add_class::<PythonFactorizedRationalPolynomial>()?;
     m.add_class::<PythonFiniteFieldRationalPolynomial>()?;
     m.add_class::<PythonMatrix>()?;
     m.add_class::<PythonNumericalIntegrator>()?;

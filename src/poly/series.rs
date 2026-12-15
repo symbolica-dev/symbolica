@@ -35,6 +35,8 @@ use super::{
     univariate::{PadeApproximant, UnivariatePolynomial},
 };
 
+mod rational;
+
 /// Errors that can occur during series expansion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesError {
@@ -951,6 +953,27 @@ impl<F: Ring> Series<F> {
             .iter()
             .enumerate()
             .map(|(i, c)| (self.get_exponent(i), c))
+    }
+
+    /// Convert the point and coefficients together, preserving the precision
+    /// and the variable of a series computed over an exact coefficient field.
+    #[cfg(any(feature = "python_api", feature = "python_export"))]
+    pub(crate) fn into_atom_series(
+        self,
+        convert: impl Fn(F::Element) -> Atom,
+    ) -> Series<AtomField> {
+        Series {
+            variable: self.variable,
+            expansion_point: convert(self.expansion_point),
+            coefficients: self.coefficients.into_iter().map(convert).collect(),
+            field: AtomField {
+                statistical_zero_test: false,
+                ..Default::default()
+            },
+            shift: self.shift,
+            order: self.order,
+            ramification: self.ramification,
+        }
     }
 
     /// Map the coefficients of the series using a function `f`.
