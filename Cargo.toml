@@ -52,6 +52,8 @@ default = [
 faster_alloc = ["mimalloc"]
 # Use mimalloc with local dynamic TLS for faster allocations.
 faster_alloc_dynamic_tls = ["faster_alloc", "mimalloc/local_dynamic_tls"]
+# Use mimalloc with transparent huge pages disabled by default for the entire Linux process.
+faster_alloc_no_thp = ["faster_alloc", "mimalloc/no_thp"]
 # Use rug for GMP-based integer arithmetic.
 integer-gmp = ["dep:rug", "numerica/integer-gmp"]
 # Use Malachite for integer arithmetic.
@@ -160,7 +162,7 @@ self_cell = "1.2.0"
 serde = { version = "1.0", features = ["derive"], optional = true }
 smallvec = "1.13"
 smartstring = "1.0"
-mimalloc = { package = "rustfs-mimalloc", version = "0.5.4", optional = true }
+mimalloc = { package = "rustfs-mimalloc", version = "0.8.0", optional = true }
 tinyjson = "2.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
