@@ -20,7 +20,8 @@ impl From<PrintOptions> for RenderOptions {
                 color_top_level_sum: o.color_top_level_sum,
                 color_builtin_symbols: o.color_builtin_symbols,
                 bracket_level_colors: o.bracket_level_colors,
-                multiplication_operator: o.multiplication_operator,
+                multiplication_operator: (o.multiplication_operator != '*')
+                    .then_some(o.multiplication_operator),
                 double_star_for_exponentiation: o.double_star_for_exponentiation,
                 function_brackets: o.function_brackets,
                 num_exp_as_superscript: o.num_exp_as_superscript,
@@ -59,7 +60,7 @@ impl RenderOptions {
             color_top_level_sum: self.style.color_top_level_sum,
             color_builtin_symbols: self.style.color_builtin_symbols,
             bracket_level_colors: self.style.bracket_level_colors,
-            multiplication_operator: self.style.multiplication_operator,
+            multiplication_operator: self.style.multiplication_operator.unwrap_or('*'),
             double_star_for_exponentiation: self.style.double_star_for_exponentiation,
             function_brackets: self.style.function_brackets,
             num_exp_as_superscript: self.style.num_exp_as_superscript,

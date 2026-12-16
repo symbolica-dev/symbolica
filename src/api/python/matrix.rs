@@ -584,8 +584,8 @@ impl PythonMatrix {
     ///     Whether matrices should be printed in the pretty multi-line layout.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -611,7 +611,7 @@ impl PythonMatrix {
             fill_indented_lines = true,
             pretty_matrix = true,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -630,7 +630,7 @@ impl PythonMatrix {
         fill_indented_lines: bool,
         pretty_matrix: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -688,7 +688,7 @@ impl PythonMatrix {
             fill_indented_lines = true,
             pretty_matrix = true,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -707,7 +707,7 @@ impl PythonMatrix {
         fill_indented_lines: bool,
         pretty_matrix: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -722,7 +722,7 @@ impl PythonMatrix {
         font_size: Option<f64>,
     ) -> PyResult<PythonFormattedOutput> {
         let options = display::print_options(
-            mode,
+            mode.for_display(mathml),
             max_line_length,
             indentation,
             fill_indented_lines,
@@ -747,8 +747,7 @@ impl PythonMatrix {
         )
         .pretty_matrix(pretty_matrix);
         let this = Self::snapshot(slf)?;
-        if display::uses_mathml(&options, mathml) {
-            let options = options.mode(PrintMode::MathML);
+        if options.mode.is_mathml() {
             return display::matrix::formatted(this, options, page_size, font_size);
         }
         display::page_size(page_size)?;

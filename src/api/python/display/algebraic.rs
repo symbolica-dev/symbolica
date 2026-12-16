@@ -32,21 +32,18 @@ pub(in crate::api::python) fn viewer<T: AlgebraicMathMl + PythonDisplay + Send +
         .into_python(py)
 }
 
-/// The `formatted` output of an algebraic value: native MathML when
-/// [`super::uses_mathml`], else highlighted text in the requested print mode.
+/// Render an algebraic value as native MathML or highlighted text.
 pub(in crate::api::python) fn formatted_with_options<
     T: AlgebraicMathMl + PythonDisplay + Send + Sync + 'static,
 >(
     value: T,
     options: RenderOptions,
-    mathml: bool,
     size: Option<usize>,
     font_size: Option<f64>,
 ) -> PyResult<PythonFormattedOutput> {
     let size = super::page_size(size)?;
     let font_size = super::font_size(font_size)?;
-    if super::uses_mathml(&options, mathml) {
-        let options = options.mode(PrintMode::MathML);
+    if options.mode.is_mathml() {
         return formatted(value, options, size, font_size);
     }
     Ok(super::text_output(&options, |options| {
@@ -81,12 +78,7 @@ pub(in crate::api::python) fn formatted<
                 page.end,
                 page.total
             ),
-            FormattedOutputBackend::Text => value.display_text(
-                &options
-                    .clone()
-                    .mode(PrintMode::Symbolica)
-                    .color_mode(ColorMode::Never),
-            ),
+            FormattedOutputBackend::Text => value.display_text(&super::text_fallback(&options)),
             FormattedOutputBackend::Latex => unreachable!(),
         }))
     })

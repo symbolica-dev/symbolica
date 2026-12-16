@@ -2059,8 +2059,8 @@ impl PythonTransformer {
     ///     Whether rational polynomials should be printed explicitly as numerator and denominator.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -2092,7 +2092,7 @@ impl PythonTransformer {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -2117,7 +2117,7 @@ impl PythonTransformer {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -4690,8 +4690,8 @@ impl PythonExpression {
     ///     Whether rational polynomials should be printed explicitly as numerator and denominator.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -4735,7 +4735,7 @@ impl PythonExpression {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -4754,7 +4754,7 @@ impl PythonExpression {
         bracket_level_colors=[244, 25, 97, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60], \
         print_ring=True, symmetric_representation_for_finite_field=False, \
         explicit_rational_polynomial=False, number_thousands_separator=None, \
-        multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
+        multiplication_operator=None, double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
         show_namespaces=False, hide_namespace=None, include_attributes=False, custom_print_mode=None, *, print=None, strict=False, color=None, num_sub_as_subscript=True, printer_order='scoped_first')"
     )]
@@ -4774,7 +4774,7 @@ impl PythonExpression {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -4860,7 +4860,7 @@ impl PythonExpression {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -4877,7 +4877,7 @@ impl PythonExpression {
         bracket_level_colors=[244, 25, 97, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60], \
         print_ring=True, symmetric_representation_for_finite_field=False, \
         explicit_rational_polynomial=False, number_thousands_separator=None, \
-        multiplication_operator='\\u00b7', double_star_for_exponentiation=False, \
+        multiplication_operator=None, double_star_for_exponentiation=False, \
         function_brackets=('(', ')'), num_exp_as_superscript=True, precision=None, \
         show_namespaces=False, hide_namespace=None, include_attributes=False, \
         custom_print_mode=None, *, mathml=True, page_size=None, font_size=None, print=None, strict=False, num_sub_as_subscript=True, printer_order='scoped_first')"
@@ -4898,7 +4898,7 @@ impl PythonExpression {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -4920,7 +4920,7 @@ impl PythonExpression {
             return Err(exceptions::PyTypeError::new_err("print must be callable"));
         }
         let options = display::print_options(
-            mode,
+            mode.for_display(mathml),
             max_line_length,
             indentation,
             fill_indented_lines,
@@ -4946,9 +4946,7 @@ impl PythonExpression {
         .num_sub_as_subscript(num_sub_as_subscript)
         .printer_order(Self::printer_order(printer_order)?);
 
-        if matches!(mode, PythonPrintMode::MathML)
-            || (mathml && matches!(mode, PythonPrintMode::Symbolica))
-        {
+        if options.mode.is_mathml() {
             return display::formatted(py, slf, options, page_size, font_size, print, strict);
         }
         Ok(PythonFormattedOutput::lazy(move |py, backend| {
@@ -5071,9 +5069,10 @@ impl PythonExpression {
     /// for a bounded, interactive preview. A print callback may return a
     /// Print layout, trusted MathML source or None to delegate. With strict=True,
     /// a rejected template raises ValueError instead of falling back.
+    /// Multiplication is implicit by default. Set multiplication_operator="×" to show a cross.
     /// Set preserve_letters=True to keep the original letters and put styling in mathvariant.
     /// Set printer_order='registered_first' to let symbol printers delegate to print.
-    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, preserve_letters=false, print=None, strict=false, printer_order="scoped_first"))]
+    #[pyo3(signature = (*, max_nodes=1_000_000, max_bytes=16_777_216, max_depth=64, show_namespaces=false, preserve_letters=false, multiplication_operator=None, print=None, strict=false, printer_order="scoped_first"))]
     pub fn to_mathml(
         &self,
         py: Python<'_>,
@@ -5082,6 +5081,7 @@ impl PythonExpression {
         max_depth: usize,
         show_namespaces: bool,
         preserve_letters: bool,
+        multiplication_operator: Option<char>,
         #[gen_stub(override_type(type_repr = "typing.Callable[..., str | Print | None] | None"))]
         print: Option<Py<PyAny>>,
         strict: bool,
@@ -5095,6 +5095,7 @@ impl PythonExpression {
             .preserve_letters(preserve_letters)
             .strict(strict);
         let opts = RenderOptions::mathml()
+            .multiplication_operator(multiplication_operator)
             .printer_order(Self::printer_order(printer_order)?)
             .hide_all_namespaces(!show_namespaces);
         let atom = self.expr.as_view();

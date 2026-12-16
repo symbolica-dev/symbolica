@@ -43,7 +43,7 @@ impl<E> RenderSession<'_, E> {
     pub(super) fn times(&mut self) -> fmt::Result {
         if self.options.mode.is_mathml() {
             self.out
-                .write_str("<mo>⁢</mo><mspace width=\"thinmathspace\"/>")
+                .write_str(&self.options.style.mathml_product(false))
         } else {
             AtomPrinter::multiplication(&mut self.out, self.options)
         }
@@ -249,6 +249,6 @@ impl<E> RenderSession<'_, E> {
     }
 
     pub(super) fn finish_product(&mut self, start: usize, end: usize, total: usize) -> fmt::Result {
-        self.finish_range(start, end, total, "<mo>⁢</mo>")
+        self.finish_range(start, end, total, &self.options.style.mathml_product(false))
     }
 }

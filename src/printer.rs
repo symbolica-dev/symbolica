@@ -542,7 +542,7 @@ impl<'a> AtomPrinter<'a> {
         if opts.mode.is_latex() || opts.mode.is_typst() {
             f.write_char(' ')
         } else {
-            f.write_char(opts.style.multiplication_operator)
+            f.write_char(opts.style.multiplication_operator.unwrap_or('*'))
         }
     }
 

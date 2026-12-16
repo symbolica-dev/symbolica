@@ -483,6 +483,16 @@ impl<'a, 'r> Renderer<'a, 'r> {
     }
 }
 
+impl StyleOptions {
+    pub(super) fn mathml_product(&self, numeric_pair: bool) -> std::borrow::Cow<'static, str> {
+        match self.multiplication_operator {
+            None if numeric_pair => "<mo>·</mo>".into(),
+            None => "<mo>&#x2062;</mo><mspace width=\"0.167em\"/>".into(),
+            Some(op) => Renderer::operator(op.encode_utf8(&mut [0; 4])),
+        }
+    }
+}
+
 impl Renderer<'_, '_> {
     pub(super) fn surround(mut body: String, open: &str, close: &str) -> String {
         // Reuse the buffer accumulated while rendering a long sequence.
@@ -1508,9 +1518,9 @@ impl Renderer<'_, '_> {
                 "<mspace width=\"0.167em\"/>".to_owned()
             }
             Separator::Standard(ArgumentSeparator::Product) => {
-                self.product_separator(false).into_owned()
+                self.opts.style.mathml_product(false).into_owned()
             }
-            Separator::Infix(op) => Self::token("mo", &op.symbol),
+            Separator::Infix(op) => Self::operator(&op.symbol).into_owned(),
         };
         let mut previous_numeric = false;
         let mut end = start;
@@ -1620,12 +1630,8 @@ impl Renderer<'_, '_> {
             let between = match atom {
                 AtomView::Add(_) if wrap || expanded_sum => "<mo form=\"infix\">+</mo>",
                 AtomView::Add(_) => "<mo>+</mo>",
-                _ if ordered
-                    && numeric
-                    && previous_numeric
-                    && self.opts.style.multiplication_operator == '·' =>
-                {
-                    "<mo>·</mo>"
+                _ if ordered && numeric && previous_numeric => {
+                    &self.opts.style.mathml_product(true)
                 }
                 _ => &join,
             };
@@ -1802,11 +1808,13 @@ impl Renderer<'_, '_> {
         )
     }
 
-    fn product_separator(&self, numeric_pair: bool) -> std::borrow::Cow<'static, str> {
-        if self.opts.style.multiplication_operator == '·' && !numeric_pair {
-            "<mo>&#x2062;</mo><mspace width=\"0.167em\"/>".into()
-        } else {
-            Self::token("mo", &self.opts.style.multiplication_operator.to_string()).into()
+    fn operator(text: &str) -> std::borrow::Cow<'static, str> {
+        // ASCII '*' sits above the math axis. Use the centered asterisk operator.
+        match text {
+            "*" | "∗" => "<mo>∗</mo>".into(),
+            "·" => "<mo>·</mo>".into(),
+            "×" => "<mo>×</mo>".into(),
+            _ => Self::token("mo", text).into(),
         }
     }
 
@@ -2025,7 +2033,7 @@ impl Renderer<'_, '_> {
                 }
                 let numeric = leading.starts_with("<mn>");
                 if i > 0 && !result.ends_with("<mo>−</mo>") {
-                    result.push_str(&self.product_separator(previous_numeric && numeric));
+                    result.push_str(&self.opts.style.mathml_product(previous_numeric && numeric));
                 }
                 if leading_sign && i == 0 {
                     result.push_str("<mo>−</mo>");
@@ -3532,10 +3540,7 @@ mod tests {
         // Small products use the same scalar spacing as their inline form.
         let short = crate::parse!("x*y")
             .as_view()
-            .render_mathml_page(
-                &PrintOptions::new().multiplication_operator('·'),
-                &MathMlPageOptions::new(),
-            )
+            .render_mathml_page(&PrintOptions::new(), &MathMlPageOptions::new())
             .html();
         assert_eq!(short.matches("data-symbolica-factor").count(), 2);
         assert!(short.contains("<mo>&#x2062;</mo>"), "{short}");

@@ -34,7 +34,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -338,7 +338,7 @@ impl PythonSeries {
                 false,
                 false,
                 None,
-                '·',
+                None,
                 false,
                 ('(', ')'),
                 true,
@@ -392,8 +392,8 @@ impl PythonSeries {
     ///     Whether rational polynomials should be printed explicitly as numerator and denominator.
     /// number_thousands_separator: str | None
     ///     The separator inserted between groups of digits in printed integers.
-    /// multiplication_operator: str
-    ///     The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+    /// multiplication_operator: str | None
+    ///     Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
     /// double_star_for_exponentiation: bool
     ///     Whether exponentiation should be printed as `**` instead of `^`.
     /// function_brackets: tuple[str, str]
@@ -427,7 +427,7 @@ impl PythonSeries {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -452,7 +452,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -513,7 +513,7 @@ impl PythonSeries {
             symmetric_representation_for_finite_field = false,
             explicit_rational_polynomial = false,
             number_thousands_separator = None,
-            multiplication_operator = '·',
+            multiplication_operator = None,
             double_star_for_exponentiation = false,
             function_brackets = ('(',')'),
             num_exp_as_superscript = true,
@@ -538,7 +538,7 @@ impl PythonSeries {
         symmetric_representation_for_finite_field: bool,
         explicit_rational_polynomial: bool,
         number_thousands_separator: Option<char>,
-        multiplication_operator: char,
+        multiplication_operator: Option<char>,
         double_star_for_exponentiation: bool,
         function_brackets: (char, char),
         num_exp_as_superscript: bool,
@@ -554,7 +554,7 @@ impl PythonSeries {
         display::algebraic::formatted_with_options(
             self.series.clone(),
             display::print_options(
-                mode,
+                mode.for_display(mathml),
                 max_line_length,
                 indentation,
                 fill_indented_lines,
@@ -577,7 +577,6 @@ impl PythonSeries {
                 max_terms,
                 custom_print_mode,
             ),
-            mathml,
             page_size,
             font_size,
         )

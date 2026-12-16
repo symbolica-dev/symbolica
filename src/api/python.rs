@@ -1667,6 +1667,7 @@ fn append_python_callable_fingerprint(
     callable: &Bound<'_, PyAny>,
     out: &mut Vec<u8>,
     depth: usize,
+    printer: bool,
 ) -> PyResult<()> {
     if depth > 16 {
         return append_python_identity(callable, out);
@@ -1680,7 +1681,11 @@ fn append_python_callable_fingerprint(
         append_fingerprint_part(out, b"__globals__");
         if let Some(globals) = callable.getattr_opt("__globals__")? {
             out.push(1);
-            append_python_identity(&globals, out)?;
+            if printer && let Ok(dict) = globals.cast_exact::<PyDict>() {
+                PythonPrinter::append_globals(code, dict, out)?;
+            } else {
+                append_python_identity(&globals, out)?;
+            }
         } else {
             out.push(0);
         }
@@ -1697,7 +1702,12 @@ fn append_python_callable_fingerprint(
     ) {
         out.push(b'M');
         let mut function_fingerprint = Vec::new();
-        append_python_callable_fingerprint(&function, &mut function_fingerprint, depth + 1)?;
+        append_python_callable_fingerprint(
+            &function,
+            &mut function_fingerprint,
+            depth + 1,
+            printer,
+        )?;
         append_fingerprint_part(out, &function_fingerprint);
         append_python_identity(&instance, out)?;
         return Ok(());
@@ -1710,7 +1720,7 @@ fn append_python_callable_fingerprint(
 
 fn python_callable_fingerprint(callable: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     let mut out = Vec::new();
-    append_python_callable_fingerprint(callable, &mut out, 0)?;
+    append_python_callable_fingerprint(callable, &mut out, 0, false)?;
     Ok(out)
 }
 
@@ -1720,6 +1730,45 @@ struct PythonPrinter {
 }
 
 impl PythonPrinter {
+    fn fingerprint(callable: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let mut out = Vec::new();
+        append_python_callable_fingerprint(callable, &mut out, 0, true)?;
+        Ok(out)
+    }
+
+    // A notebook can recreate the globals dict on each run. A simple layout
+    // such as lambda p: p.map_base(Print.hat) only needs the same type aliases.
+    // Keep namespace identity for nested code, builtins and stateful globals.
+    fn append_globals(
+        code: &Bound<'_, PyCode>,
+        globals: &Bound<'_, PyDict>,
+        out: &mut Vec<u8>,
+    ) -> PyResult<()> {
+        let constants = code.getattr("co_consts")?;
+        if constants
+            .cast::<PyTuple>()?
+            .iter()
+            .any(|v| v.is_instance_of::<PyCode>())
+        {
+            return append_python_identity(globals.as_any(), out);
+        }
+        let builtins = code.py().import("builtins")?.dict();
+        let mut aliases = Vec::new();
+        for name in code.getattr("co_names")?.cast::<PyTuple>()?.iter() {
+            match globals.get_item(&name)? {
+                Some(value) if value.is_instance_of::<PyType>() => {
+                    append_fingerprint_part(&mut aliases, name.extract::<String>()?.as_bytes());
+                    append_python_identity(&value, &mut aliases)?;
+                }
+                None if !builtins.contains(&name)? => {}
+                _ => return append_python_identity(globals.as_any(), out),
+            }
+        }
+        out.push(b'T');
+        append_fingerprint_part(out, &aliases);
+        Ok(())
+    }
+
     fn new(py: Python<'_>, function: &Py<PyAny>) -> Self {
         // Inspect once when binding the callback. Retrying a failed callback
         // with a different signature can repeat user side effects.
@@ -1825,7 +1874,7 @@ impl PythonPrintDefinition {
         } else if value.is_callable() {
             Ok(Self::Callback(
                 value.clone().unbind(),
-                python_callable_fingerprint(value)?,
+                PythonPrinter::fingerprint(value)?,
             ))
         } else {
             Err(exceptions::PyTypeError::new_err(

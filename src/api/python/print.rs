@@ -598,7 +598,7 @@ impl PythonPrint {
                 "transform must be callable",
             ));
         }
-        let key = python_callable_fingerprint(transform)?;
+        let key = PythonPrinter::fingerprint(transform)?;
         let transform = transform.clone().unbind();
         Self::checked(PrintFragment::map_arg_with_key(
             index,

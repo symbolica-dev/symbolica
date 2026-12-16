@@ -198,6 +198,30 @@ def test_math_styles(style, letter, glyph, latex):
     assert f'<mi mathvariant="normal">{glyph}</mi>' in html
 
 
+def test_mathml_product_defaults_and_overrides():
+    x, y = S("x", "y")
+    product = x * y
+    assert product.format() == "x·y"
+    assert "<mo>&#x2062;</mo>" in product.to_mathml()
+    assert "<mo>&#x2062;</mo>" in product.format(mode=PrintMode.MathML)
+    for op in ("·", "×", "∗", "*"):
+        expected = "<mo>∗</mo>" if op == "*" else f"<mo>{op}</mo>"
+        assert expected in product.to_mathml(multiplication_operator=op)
+        assert expected in product.format(mode=PrintMode.MathML, multiplication_operator=op)
+    dot = S(name(), print=Print.infix("·"))
+    html = (2 * dot(x, y)).to_mathml(multiplication_operator="×")
+    assert "<mo>×</mo>" in html and "<mo>·</mo>" in html
+
+
+def test_mathml_centers_multiplication_asterisks():
+    x, y = S("x", "y")
+    for expr in (S(name(), print=Print.infix("*"))(x, y),
+                 S(name(), print=Print.infix("*", Print.arg(0), Print.arg(1)))(x, y)):
+        assert expr.format(multiplication_operator="*") == "x*y"
+        assert "<mo>∗</mo>" in expr.to_mathml()
+        assert "<mo>∗</mo>" in expr.format(mode=PrintMode.MathML, multiplication_operator="*")
+
+
 def test_variadic_infix_and_explicit_binary_operands():
     a, b, c = S("a", "b", "c")
     n = name()
@@ -1190,6 +1214,29 @@ def test_map_arg_registration_can_be_repeated():
     assert register() == register()
     with pytest.raises(TypeError, match="different display template"):
         S(symbol, print=Print.map_arg(0, lambda child: child.map_base(Print.bar)))
+
+
+def test_repeated_printers_in_fresh_notebook_namespaces():
+    symbol, wrapper = name(), name()
+
+    def run():
+        # Each run gets fresh globals, just as in a new marimo session.
+        namespace = {"P": Print}
+        label = eval("lambda atom, ctx: P.text('p').subscript(P.arg(0))", namespace)
+        slash = eval("lambda child: child.map_base(P.slashed)", namespace)
+        p = S(symbol, print=label)
+        return S(wrapper, print=Print.map_arg(0, slash))(p(1))
+
+    assert run().format() == run().format() == "slashed(p)₁"
+
+    def register(label):
+        callback = eval("lambda atom, ctx: P.text(label)", {"P": Print, "label": label})
+        return S(dependent, print=callback)
+
+    dependent = name()
+    assert register("a").format() == "a"
+    with pytest.raises(TypeError, match="new print function"):
+        register("b")
 
 
 def test_context_callback_and_nested_page():

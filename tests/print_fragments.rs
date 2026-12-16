@@ -1139,10 +1139,7 @@ fn ordered_factor_ranges_keep_endpoints_and_factor_precedence() {
     assert_eq!(value.to_string(), "[(a+b)*c]_(1)^(2)");
     assert_eq!(value.render().latex().to_string(), "[(a+b) c]_{1}^{2}");
     assert_eq!(value.render().typst().to_string(), "[(a+b) c]_(1)^(2)");
-    let html = value
-        .render()
-        .with(&RenderOptions::mathml().multiplication_operator('·'))
-        .to_string();
+    let html = value.render().mathml().to_string();
     assert!(html.contains("&#x2062;"), "{html}");
     assert_eq!(html.matches(">(</mo>").count(), 1, "{html}");
     let product = symbol!("range_tests::product", print = P::factors(1..));

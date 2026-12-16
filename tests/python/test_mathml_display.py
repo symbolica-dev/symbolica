@@ -171,6 +171,15 @@ class MathMLDisplayTests(unittest.TestCase):
         finally:
             viewer.close()
 
+    def test_explicit_product_in_previews(self):
+        for value in (E("2*x"), P("2*x"), E("2*x").series(S("x"), 0, 3)):
+            with self.subTest(value=value):
+                viewer = value.formatted(multiplication_operator="·").mathml_viewer()
+                try:
+                    self.assertIn("<mo>·</mo>", viewer.page()["html"])
+                finally:
+                    viewer.close()
+
     def test_adjacent_numeric_custom_fragments_keep_a_separator(self):
         expression = E("1")
         for index in range(10):
@@ -186,6 +195,7 @@ class MathMLDisplayTests(unittest.TestCase):
                 node.text for node in root.iter() if node.tag.rsplit("}", 1)[-1] == "mo"
             ]
             self.assertEqual(operators.count("·"), 9)
+            self.assertEqual(expression.to_mathml().count("<mo>·</mo>"), 9)
             self.assertEqual(bytes(expression.__getstate__()), original)
         finally:
             viewer.close()

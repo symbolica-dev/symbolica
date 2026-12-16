@@ -4879,7 +4879,7 @@ class Expression:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -4950,8 +4950,8 @@ class Expression:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -5002,7 +5002,7 @@ class Expression:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -5063,8 +5063,8 @@ class Expression:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -5149,6 +5149,7 @@ class Expression:
         max_depth: int = 64,
         show_namespaces: bool = False,
         preserve_letters: bool = False,
+        multiplication_operator: str | None = None,
         print: Callable[..., str | Print | None] | None = None,
         strict: bool = False,
         printer_order: Literal["scoped_first", "registered_first"] = "scoped_first",
@@ -5157,6 +5158,7 @@ class Expression:
 
         Limits count rendered expression visits, UTF-8 bytes, and nesting
         levels (up to 64). With strict=True a rejected layout raises ValueError.
+        Multiplication is implicit by default. Set multiplication_operator="×" to show a cross.
         Set preserve_letters=True to keep the original letters and put styling in mathvariant.
         """
 
@@ -9055,7 +9057,7 @@ class Transformer:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -9098,8 +9100,8 @@ class Transformer:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -9399,7 +9401,7 @@ class Series:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -9439,8 +9441,8 @@ class Series:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -9493,7 +9495,7 @@ class Series:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -9544,8 +9546,8 @@ class Series:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -10069,7 +10071,7 @@ class Polynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -10117,8 +10119,8 @@ class Polynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -10152,7 +10154,7 @@ class Polynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -10203,8 +10205,8 @@ class Polynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -12327,7 +12329,7 @@ class NumberFieldPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -12378,8 +12380,8 @@ class NumberFieldPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -12448,7 +12450,7 @@ class NumberFieldPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -12495,8 +12497,8 @@ class NumberFieldPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -13093,7 +13095,7 @@ class FiniteFieldPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -13144,8 +13146,8 @@ class FiniteFieldPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -13214,7 +13216,7 @@ class FiniteFieldPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -13261,8 +13263,8 @@ class FiniteFieldPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -15191,7 +15193,7 @@ class RationalPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -15242,8 +15244,8 @@ class RationalPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -17083,7 +17085,7 @@ class FiniteFieldRationalPolynomial:
         symmetric_representation_for_finite_field: bool = False,
         explicit_rational_polynomial: bool = False,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -17134,8 +17136,8 @@ class FiniteFieldRationalPolynomial:
             Whether rational polynomials should be printed explicitly as numerator and denominator.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -18930,7 +18932,7 @@ class Matrix:
         fill_indented_lines: bool = True,
         pretty_matrix=True,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "*",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -18958,8 +18960,8 @@ class Matrix:
             Whether matrices should be printed in the pretty multi-line layout.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]
@@ -19026,7 +19028,7 @@ class Matrix:
         fill_indented_lines: bool = True,
         pretty_matrix: bool = True,
         number_thousands_separator: str | None = None,
-        multiplication_operator: str = "·",
+        multiplication_operator: str | None = None,
         double_star_for_exponentiation: bool = False,
         function_brackets: tuple[str, str] = ("(", ")"),
         num_exp_as_superscript: bool = True,
@@ -19063,8 +19065,8 @@ class Matrix:
             Whether matrices should be printed in the pretty multi-line layout.
         number_thousands_separator: str | None
             The separator inserted between groups of digits in printed integers.
-        multiplication_operator: str
-            The string used to print multiplication. LaTeX and Typst use implicit multiplication.
+        multiplication_operator: str | None
+            Defaults to '·' in text and implicit multiplication in MathML. LaTeX and Typst always use implicit multiplication.
         double_star_for_exponentiation: bool
             Whether exponentiation should be printed as `**` instead of `^`.
         function_brackets: tuple[str, str]

@@ -159,8 +159,9 @@ option_group! {
         /// ANSI color indices for successive levels of nested brackets.
         /// Use `None` to leave brackets uncolored.
         bracket_level_colors: Option<[u8; 16]> => into,
-        /// Character between factors in text output, for example `*` or `·`.
-        multiplication_operator: char,
+        /// Character between factors. By default text uses `*` and MathML uses implicit
+        /// multiplication, with a dot between adjacent numbers. LaTeX and Typst ignore this setting.
+        multiplication_operator: Option<char> => into,
         /// Write powers as `x**2` instead of `x^2`.
         double_star_for_exponentiation: bool,
         /// Opening and closing characters around function arguments.
@@ -213,7 +214,7 @@ impl RenderOptions {
                 bracket_level_colors: Some([
                     244, 25, 97, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60,
                 ]),
-                multiplication_operator: '*',
+                multiplication_operator: None,
                 double_star_for_exponentiation: false,
                 function_brackets: ('(', ')'),
                 num_exp_as_superscript: false,

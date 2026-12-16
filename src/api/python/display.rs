@@ -154,7 +154,6 @@ pub(super) fn get_mathml_font_size() -> Option<f64> {
 pub(super) fn default_options() -> RenderOptions {
     RenderOptions::new()
         .mode(PrintMode::MathML)
-        .multiplication_operator('·')
         .num_exp_as_superscript(true)
         .max_terms(Some(100))
 }
@@ -447,7 +446,7 @@ pub(super) fn print_options(
     symmetric_representation_for_finite_field: bool,
     explicit_rational_polynomial: bool,
     number_thousands_separator: Option<char>,
-    multiplication_operator: char,
+    multiplication_operator: Option<char>,
     double_star_for_exponentiation: bool,
     function_brackets: (char, char),
     num_exp_as_superscript: bool,
@@ -459,8 +458,9 @@ pub(super) fn print_options(
     custom_print_mode: Option<HashMap<String, PythonPrintUserData>>,
 ) -> RenderOptions {
     use crate::printer::IntegerFormat;
+    let mode: PrintMode = mode.into();
     let mut options = RenderOptions::new()
-        .mode(mode.into())
+        .mode(mode)
         .max_line_length(max_line_length)
         .indentation(indentation)
         .fill_indented_lines(fill_indented_lines)
@@ -473,7 +473,7 @@ pub(super) fn print_options(
         .symmetric_finite_field(symmetric_representation_for_finite_field)
         .explicit_rational_polynomial(explicit_rational_polynomial)
         .thousands_separator(number_thousands_separator)
-        .multiplication_operator(multiplication_operator)
+        .multiplication_operator(multiplication_operator.or((!mode.is_mathml()).then_some('·')))
         .double_star_for_exponentiation(double_star_for_exponentiation)
         .function_brackets(function_brackets)
         .num_exp_as_superscript(num_exp_as_superscript)
@@ -494,10 +494,22 @@ pub(super) fn print_options(
     options
 }
 
-/// Whether `formatted` renders native MathML: an explicit MathML mode, or the
-/// default Symbolica mode unless `mathml=False`.
-pub(super) fn uses_mathml(options: &RenderOptions, mathml: bool) -> bool {
-    options.mode.is_mathml() || (mathml && options.mode.is_symbolica())
+impl PythonPrintMode {
+    pub(super) fn for_display(self, mathml: bool) -> Self {
+        if mathml && self == Self::Symbolica {
+            Self::MathML
+        } else {
+            self
+        }
+    }
+}
+
+fn text_fallback(options: &RenderOptions) -> RenderOptions {
+    options
+        .clone()
+        .mode(PrintMode::Symbolica)
+        .multiplication_operator(options.style.multiplication_operator.unwrap_or('·'))
+        .color_mode(ColorMode::Never)
 }
 
 /// The highlighted text output of `formatted`, for print modes other than
@@ -638,7 +650,7 @@ pub(super) fn formatted(
                 page.end, page.total
             ),
             FormattedOutputBackend::Text => expression.render_text(py,
-                &options.clone().mode(PrintMode::Symbolica).color_mode(ColorMode::Never),
+                &text_fallback(&options),
                 print.as_ref(), strict,
             )?,
             FormattedOutputBackend::Latex => unreachable!(),

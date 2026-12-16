@@ -138,11 +138,14 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         if text.len() > self.markup_limit() {
             return Err(fmt::Error);
         }
-        self.write(&Renderer::token("mo", text))
+        self.write(&Renderer::operator(text))
     }
 
     fn delimiter(&mut self, text: &str) -> fmt::Result {
-        self.operator(text)
+        if text.len() > self.markup_limit() {
+            return Err(fmt::Error);
+        }
+        self.write(&Renderer::token("mo", text))
     }
 
     fn argument(&mut self, i: usize, slot: view::Slot, parent: Parent) -> fmt::Result {
