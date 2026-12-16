@@ -1,0 +1,24 @@
+name = "SymbolicaCAPI"
+uuid = "7c0e5f0b-3f0d-4c36-9c55-5a4d1f6f2b61"
+version = "0.1.0"
+
+[deps]
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+
+[weakdeps]
+TermInterface = "8ea1fca8-c5ef-4a55-8b96-4e9afe9c9a3c"
+
+[extensions]
+SymbolicaCAPITermInterfaceExt = "TermInterface"
+
+[compat]
+Libdl = "1"
+TermInterface = "2"
+julia = "1.10"
+
+[extras]
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["LinearAlgebra", "Test"]

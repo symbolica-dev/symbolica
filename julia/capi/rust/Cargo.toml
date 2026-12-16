@@ -1,0 +1,32 @@
+[package]
+name = "symbolica-capi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Typed, panic-safe C ABI for Symbolica, consumed by SymbolicaCAPI.jl"
+
+# Stand-alone workspace: builds never contend with the root workspace.
+[workspace]
+
+[lib]
+name = "symbolica_capi"
+crate-type = ["cdylib"]
+
+[dependencies]
+self_cell = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+symbolica = { path = "../../..", default-features = false, features = [
+    "integer-malachite",
+    "float-astro",
+    "native_code_generation",
+    "tracing_max_level_info",
+] }
+
+[profile.release]
+# Unwinding is required: every entry point converts panics into error codes.
+panic = "unwind"
+
+[patch.crates-io]
+numerica = { path = "../../../lib/numerica" }
+graphica = { path = "../../../lib/graphica" }
