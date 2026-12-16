@@ -11,6 +11,7 @@ pub trait RenderExt: for<'r> Printable<RenderSession<'r>> + Sized {
         Rendered {
             value: self,
             options: &DEFAULT,
+            initial: Frame::ROOT,
         }
     }
 }
@@ -25,6 +26,7 @@ impl<T: for<'r> Printable<RenderSession<'r>>> RenderExt for T {}
 pub struct Rendered<'a, T> {
     value: &'a T,
     options: &'a RenderOptions,
+    initial: Frame,
 }
 
 macro_rules! presets {
@@ -55,6 +57,21 @@ impl<'a, T> Rendered<'a, T> {
     /// ```
     pub fn with(self, options: &'a RenderOptions) -> Self {
         Self { options, ..self }
+    }
+
+    /// Set the position of this value in a larger formula.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let x = parse!("x+y");
+    /// assert_eq!(x.render().in_role(PrintRole::PowerBase).to_string(), "(x+y)");
+    /// ```
+    pub fn in_role(self, role: PrintRole) -> Self {
+        Self {
+            initial: self.initial.in_role(role),
+            ..self
+        }
     }
 
     presets! {
@@ -90,8 +107,8 @@ impl<T: RenderExt> fmt::Display for Rendered<'_, T> {
         if let Some(align) = f.align() {
             render.options.to_mut().layout.terms_on_new_line = align == fmt::Alignment::Right;
         }
-        let state = PrintState::from_fmt(f);
-        let frame = Frame::nested(state, Parent::native(state));
+        let mut frame = self.initial.clone();
+        frame.position.signed = f.sign_plus();
         render
             .write_in(self.value, f, frame)
             .map(|_| ())

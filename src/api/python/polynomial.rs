@@ -644,7 +644,7 @@ impl PythonPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -2458,7 +2458,7 @@ impl PythonFiniteFieldPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -4018,7 +4018,7 @@ impl PythonPrimeTwoPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -5099,7 +5099,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -6272,7 +6272,7 @@ impl PythonGaloisFieldPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -7405,7 +7405,7 @@ impl PythonNumberFieldPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -8431,11 +8431,11 @@ pub struct PythonFactorizedRationalPolynomial {
 #[pymethods]
 impl PythonFactorizedRationalPolynomial {
     pub fn __repr__(&self) -> String {
-        PLAIN_PRINT_OPTIONS.format_value(&self.poly, PrintState::new())
+        self.poly.display_text(&PLAIN_PRINT_OPTIONS)
     }
 
     pub fn __str__(&self) -> String {
-        DEFAULT_PRINT_OPTIONS.format_value(&self.poly, PrintState::new())
+        self.poly.display_text(&DEFAULT_PRINT_OPTIONS)
     }
 
     /// Get the polynomial variables in their internal order.
@@ -8718,7 +8718,7 @@ impl PythonRationalPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -9520,7 +9520,7 @@ impl PythonFiniteFieldRationalPolynomial {
             "...".to_string()
         } else {
             self.poly.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)

@@ -2153,7 +2153,8 @@ impl PythonTransformer {
                 max_terms,
                 custom_print_mode,
             )
-            .color_mode(ColorMode::Auto),
+            .color_mode(ColorMode::Auto)
+            .into_legacy(),
         ))
     }
 
@@ -3398,26 +3399,28 @@ impl PythonExpression {
     pub(super) fn render_text(
         &self,
         py: Python<'_>,
-        options: &PrintOptions,
+        options: &RenderOptions,
         print: Option<&Py<PyAny>>,
         strict: bool,
     ) -> PyResult<String> {
         if print.is_none() && !strict {
-            return Ok(self.expr.display_text(options));
+            return Ok(self.expr.render().with(options).to_string());
         }
         if print.is_some_and(|f| !f.bind(py).is_callable()) {
             return Err(exceptions::PyTypeError::new_err("print must be callable"));
         }
-        self.expr
-            .as_view()
-            .try_format_with_printer(options, strict, |a, o, s| match print {
-                Some(function) => call_print_function(py, function, a, o, s),
+        let printer = print.map(|f| PythonPrinter::new(py, f));
+        Render::borrowed(options)
+            .strict(strict)
+            .with_try_print(|a, ctx| match &printer {
+                Some(f) => f.call(py, a, ctx),
                 None => Ok(None),
             })
+            .format(&self.expr)
             .map_err(Self::print_error)
     }
 
-    fn print_error(error: crate::printer::PrintError<PyErr>) -> PyErr {
+    pub(super) fn print_error(error: crate::printer::PrintError<PyErr>) -> PyErr {
         match error {
             crate::printer::PrintError::Callback(err) => err,
             other => exceptions::PyValueError::new_err(other.to_string()),
@@ -3525,7 +3528,7 @@ impl PythonExpression {
     /// print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
     ///     Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
     ///     Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-    ///     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+    ///     Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
     ///     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     ///     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
     ///     Values replace the entire variable or function call verbatim. Missing modes use default printing.
@@ -4433,15 +4436,6 @@ impl PythonExpression {
 
     /// Parse a Symbolica expression from a string.
     ///
-    /// Parameters
-    /// ----------
-    /// input: str
-    ///     An input string. UTF-8 characters are allowed.
-    /// mode: ParseMode
-    ///     The parsing mode to use. Use `ParseMode.Mathematica` to parse Mathematica expressions.
-    /// default_namespace: str
-    ///     The default namespace to use when parsing symbols.
-    ///
     /// Examples
     /// --------
     /// >>> e = E('x^2+y+y*4')
@@ -4452,6 +4446,15 @@ impl PythonExpression {
     /// >>> print(e)
     ///
     /// `cos(test::x)(2+3i)`
+    ///
+    /// Parameters
+    /// ----------
+    /// input: str
+    ///     An input string. UTF-8 characters are allowed.
+    /// mode: ParseMode
+    ///     The parsing mode to use. Use `ParseMode.Mathematica` to parse Mathematica expressions.
+    /// default_namespace: str
+    ///     The default namespace to use when parsing symbols.
     ///
     /// Raises
     /// ------
@@ -4531,11 +4534,12 @@ impl PythonExpression {
 
     /// Convert the expression into a human-readable string.
     pub fn __str__(&self) -> PyResult<String> {
-        Ok(self.expr.display_text(&PrintOptions {
-            max_terms: Some(100),
-            num_exp_as_superscript: *crate::printer::TERMINAL_OUTPUT,
-            ..(*DEFAULT_PRINT_OPTIONS).clone()
-        }))
+        Ok(self.expr.display_text(
+            &DEFAULT_PRINT_OPTIONS
+                .clone()
+                .max_terms(100)
+                .num_exp_as_superscript(*crate::printer::TERMINAL_OUTPUT),
+        ))
     }
 
     /// Convert the expression into a bounded native MathML representation.
@@ -4608,7 +4612,7 @@ impl PythonExpression {
             "...".to_string()
         } else {
             self.expr.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)
@@ -4956,7 +4960,7 @@ impl PythonExpression {
                     .map(Some),
                 FormattedOutputBackend::Html => {
                     if opts.mode.is_symbolica() {
-                        opts.color_mode = ColorMode::Always;
+                        opts.style.color_mode = ColorMode::Always;
                     }
                     let text = expr.render_text(py, &opts, print.as_ref(), strict)?;
                     Ok(Some(
@@ -4964,17 +4968,13 @@ impl PythonExpression {
                     ))
                 }
                 FormattedOutputBackend::Latex => {
-                    let latex = PrintOptions {
-                        max_line_length,
-                        max_terms,
-                        precision,
-                        include_attributes,
-                        hide_all_namespaces: opts.hide_all_namespaces,
-                        hide_namespace: opts.hide_namespace,
-                        printer_order: opts.printer_order,
-                        custom_print_mode: opts.custom_print_mode,
-                        ..(*LATEX_PRINT_OPTIONS).clone()
-                    };
+                    let latex = RenderOptions::latex()
+                        .max_line_length(max_line_length)
+                        .max_terms(max_terms)
+                        .precision(precision)
+                        .namespaces(opts.namespaces)
+                        .printer_order(opts.printer_order)
+                        .custom_print_mode(opts.custom_print_mode);
                     expr.render_text(py, &latex, print.as_ref(), strict)
                         .map(Self::wrap_latex_body)
                         .map(Some)
@@ -5023,14 +5023,10 @@ impl PythonExpression {
         strict: bool,
         printer_order: &str,
     ) -> PyResult<String> {
-        let options = PrintOptions {
-            max_line_length,
-            max_terms: Some(100),
-            printer_order: Self::printer_order(printer_order)?,
-            hide_all_namespaces: true,
-            hide_namespace: None,
-            ..(*LATEX_PRINT_OPTIONS).clone()
-        };
+        let options = RenderOptions::latex()
+            .max_line_length(max_line_length)
+            .max_terms(100)
+            .printer_order(Self::printer_order(printer_order)?);
         self.render_text(py, &options, print.as_ref(), strict)
             .map(Self::wrap_latex_body)
     }
@@ -5063,12 +5059,9 @@ impl PythonExpression {
         strict: bool,
         printer_order: &str,
     ) -> PyResult<String> {
-        let options = PrintOptions {
-            printer_order: Self::printer_order(printer_order)?,
-            hide_all_namespaces: !show_namespaces,
-            hide_namespace: None,
-            ..PrintOptions::typst()
-        };
+        let options = RenderOptions::typst()
+            .printer_order(Self::printer_order(printer_order)?)
+            .hide_all_namespaces(!show_namespaces);
         self.render_text(py, &options, print.as_ref(), strict)
     }
 
@@ -5101,22 +5094,19 @@ impl PythonExpression {
             .max_depth(max_depth)
             .preserve_letters(preserve_letters)
             .strict(strict);
-        let opts = PrintOptions {
-            printer_order: Self::printer_order(printer_order)?,
-            hide_all_namespaces: !show_namespaces,
-            ..PrintOptions::mathml()
-        };
+        let opts = RenderOptions::mathml()
+            .printer_order(Self::printer_order(printer_order)?)
+            .hide_all_namespaces(!show_namespaces);
         let atom = self.expr.as_view();
         if let Some(function) = print {
             if !function.bind(py).is_callable() {
                 return Err(exceptions::PyTypeError::new_err("print must be callable"));
             }
-            // Python callbacks receive the full state, including bracket and indentation levels.
-            #[allow(deprecated)]
-            let result = atom.render_mathml_with_printer(&opts, &limits, |a, o, s| {
-                call_print_function(py, &function, a, o, s)
-            });
-            result.map_err(Self::print_error)
+            let printer = PythonPrinter::new(py, &function);
+            Render::new(opts)
+                .with_try_print(|a, ctx| printer.call(py, a, ctx))
+                .mathml(&atom, &limits)
+                .map_err(Self::print_error)
         } else {
             crate::printer::Render::new(opts)
                 .mathml(&atom, &limits)
@@ -5446,6 +5436,17 @@ impl PythonExpression {
     /// are assumed independent unless identical, which can give false nonzero
     /// results for identities involving those functions.
     ///
+    /// Examples
+    /// --------
+    /// >>> E('(x+1)^2-x^2-2*x-1').check_zero()
+    /// True
+    /// >>> E('sin(x)^2+cos(x)^2-1').check_zero()
+    /// True
+    /// >>> E('x').check_zero()
+    /// False
+    /// >>> E('log(2)+log(3)-log(6)').check_zero() is None
+    /// True
+    ///
     /// Parameters
     /// ----------
     /// finite_field_samples: int, optional
@@ -5463,17 +5464,6 @@ impl PythonExpression {
     ///     Interpret finite floating coefficients as their exact stored values
     ///     (default: False), including in function arguments and exponents.
     ///     This ignores their rounding uncertainty and cannot recover lost accuracy.
-    ///
-    /// Examples
-    /// --------
-    /// >>> E('(x+1)^2-x^2-2*x-1').check_zero()
-    /// True
-    /// >>> E('sin(x)^2+cos(x)^2-1').check_zero()
-    /// True
-    /// >>> E('x').check_zero()
-    /// False
-    /// >>> E('log(2)+log(3)-log(6)').check_zero() is None
-    /// True
     #[pyo3(signature = (*, finite_field_samples = 5, numerical_samples = 5, max_precision = 1024, exact_fallback = true, treat_floats_as_exact = false))]
     pub fn check_zero(
         &self,
@@ -9830,7 +9820,7 @@ normalization : Transformer | Callable[[Expression], Expression] | None
 print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
     Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
     Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-    The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+    Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
     Values replace the entire variable or function call verbatim. Missing modes use default printing.

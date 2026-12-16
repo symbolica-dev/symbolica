@@ -11,7 +11,6 @@ pub struct MathMlLimits {
     pub(in crate::printer) max_depth: usize,
     pub(in crate::printer) strict: bool,
     preserve_letters: bool,
-    pub(in crate::printer) initial_state: PrintState,
 }
 
 impl Default for MathMlLimits {
@@ -35,7 +34,6 @@ impl MathMlLimits {
             max_depth: 64,
             strict: false,
             preserve_letters: false,
-            initial_state: PrintState::new(),
         }
     }
 
@@ -52,11 +50,6 @@ impl MathMlLimits {
     /// Limit nesting to at most `n` levels. The maximum supported value is 64.
     pub const fn max_depth(mut self, n: usize) -> Self {
         self.max_depth = n;
-        self
-    }
-    /// Specify where the expression appears when embedding it in a larger formula.
-    pub const fn initial_state(mut self, state: PrintState) -> Self {
-        self.initial_state = state;
         self
     }
     /// Keep the original letters of styled identifiers and put the style
@@ -111,60 +104,15 @@ impl Renderer<'_, '_> {
 }
 
 impl AtomView<'_> {
-    /// Export a complete MathML element, without viewer markers or truncation.
-    #[deprecated(note = "use Render::mathml")]
-    pub fn render_mathml(
-        self,
-        options: &PrintOptions,
-        limits: &MathMlLimits,
-    ) -> Result<String, PrintError> {
-        Render::new(options.clone()).mathml(&self, limits)
-    }
-
-    /// Customize symbol notation for this export. Return `Ok(None)` to keep
-    /// the usual notation or `Err(e)` to stop the export with [`PrintError::Callback`].
-    #[deprecated(note = "use Render::with_try_print and Render::mathml")]
-    pub fn render_mathml_with_printer<R: Into<PrintOutput>, E>(
-        self,
-        options: &PrintOptions,
-        limits: &MathMlLimits,
-        mut printer: impl FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<R>, E>,
-    ) -> Result<String, PrintError<E>> {
-        let mut error = None;
-        let mut callback = |a: AtomView<'_>, o: &PrintOptions, s: &PrintState| {
-            printer(a, o, s).map(|v| v.map(Into::into)).map_err(|e| {
-                error = Some(e);
-                MathMlAborted
-            })
-        };
-        let mut inner = *limits;
-        inner.max_bytes = limits.body_bytes()?;
-        let opts = RenderOptions::from(options.clone())
-            .into_mathml()
-            .into_legacy();
-        self.export_mathml_body(&opts, &mut inner, Some(Scoped::Layout(&mut callback)))
-            .map(|body| Renderer::surround(body, MATH_OPEN, MATH_CLOSE))
-            .map_err(|err| match error {
-                Some(e) => PrintError::Callback(e),
-                None => err,
-            })
-    }
-
     pub(in crate::printer) fn export_mathml_body<E>(
         self,
-        opts: &PrintOptions,
+        opts: &RenderOptions,
+        state: Frame,
         limits: &mut MathMlLimits,
-        printer: Option<Scoped<'_>>,
+        printer: MathMlScope<'_>,
     ) -> Result<String, PrintError<E>> {
-        let mut renderer = Renderer::new(
-            opts,
-            limits.initial_state,
-            MathMlLayout::DETAILED,
-            1,
-            &[],
-            None,
-            printer,
-        );
+        let mut renderer =
+            Renderer::new(opts, state, MathMlLayout::DETAILED, 1, &[], None, printer);
         // Interactive reservations and estimates do not apply to export.
         renderer.nodes = usize::MAX;
         renderer.bytes = usize::MAX;

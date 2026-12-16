@@ -643,9 +643,8 @@ impl PythonMatrix {
     ) -> PyResult<String> {
         // do not hold a borrow while printing, as print functions of symbols may change
         // this matrix
-        Ok(Self::snapshot(slf)?.matrix.display_text(&PrintOptions {
-            pretty_matrix,
-            ..display::print_options(
+        Ok(Self::snapshot(slf)?.matrix.display_text(
+            &display::print_options(
                 mode,
                 max_line_length,
                 indentation,
@@ -669,8 +668,9 @@ impl PythonMatrix {
                 max_terms,
                 custom_print_mode,
             )
-            .color_mode(ColorMode::Auto)
-        }))
+            .pretty_matrix(pretty_matrix)
+            .color_mode(ColorMode::Auto),
+        ))
     }
 
     /// Convert the matrix into a rich display object, with tunable settings.
@@ -721,39 +721,34 @@ impl PythonMatrix {
         page_size: Option<usize>,
         font_size: Option<f64>,
     ) -> PyResult<PythonFormattedOutput> {
-        let options = PrintOptions {
-            pretty_matrix,
-            ..display::print_options(
-                mode,
-                max_line_length,
-                indentation,
-                fill_indented_lines,
-                false,
-                false,
-                false,
-                None,
-                false,
-                false,
-                false,
-                number_thousands_separator,
-                multiplication_operator,
-                double_star_for_exponentiation,
-                function_brackets,
-                num_exp_as_superscript,
-                precision,
-                show_namespaces,
-                hide_namespace,
-                include_attributes,
-                max_terms,
-                custom_print_mode,
-            )
-        };
+        let options = display::print_options(
+            mode,
+            max_line_length,
+            indentation,
+            fill_indented_lines,
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            number_thousands_separator,
+            multiplication_operator,
+            double_star_for_exponentiation,
+            function_brackets,
+            num_exp_as_superscript,
+            precision,
+            show_namespaces,
+            hide_namespace,
+            include_attributes,
+            max_terms,
+            custom_print_mode,
+        )
+        .pretty_matrix(pretty_matrix);
         let this = Self::snapshot(slf)?;
         if display::uses_mathml(&options, mathml) {
-            let options = PrintOptions {
-                mode: PrintMode::MathML,
-                ..options
-            };
+            let options = options.mode(PrintMode::MathML);
             return display::matrix::formatted(this, options, page_size, font_size);
         }
         display::page_size(page_size)?;
@@ -869,7 +864,7 @@ impl PythonMatrix {
             "...".to_string()
         } else {
             Self::snapshot(slf)?.matrix.display_text(
-                &PrintOptions::new()
+                &RenderOptions::new()
                     .max_line_length(Some(80))
                     .multiplication_operator('·')
                     .num_exp_as_superscript(true)

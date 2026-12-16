@@ -58,8 +58,8 @@ use crate::{
     parser::{ParseSettings, Token},
     poly::series::Series,
     printer::{
-        AnsiWrap, CustomPrint, Parent, PrintFragment, PrintFunction, PrintOutput,
-        RegisteredDisplay, RenderExt, StructuredPrintFunction,
+        AnsiWrap, CustomPrint, PrintFragment, PrintFunction, PrintOutput, RegisteredDisplay,
+        RenderExt,
         legacy::{PrintOptions, PrintState},
     },
     state::{CustomFunctionDefinitionKeys, RecycledAtom, State, StateMap, SymbolData, Workspace},
@@ -1075,13 +1075,17 @@ impl SymbolBuilder {
     /// Return verbatim output for the selected format, or `None` for default printing.
     /// For a template with pageable arguments, use [Self::with_display].
     pub fn with_print_function(
-        mut self,
+        self,
         print_function: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<String>
         + Send
         + Sync
         + 'static,
     ) -> Self {
-        self.print_function = Some((Box::new(print_function) as PrintFunction).into());
+        self.with_custom_print(CustomPrint::Flat(Box::new(print_function)))
+    }
+
+    pub(crate) fn with_custom_print(mut self, print: CustomPrint) -> Self {
+        self.print_function = Some(print);
         self.custom_function_keys.print = None;
         self
     }
@@ -1094,64 +1098,37 @@ impl SymbolBuilder {
         self
     }
 
-    /// Choose a display template for each use of the symbol, or return `None`
-    /// to keep its usual notation. Use [`Self::with_display`] for a fixed
-    /// template or [`Self::with_print_output`] to reuse layouts across calls.
-    pub fn with_structured_print_function(
-        self,
-        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintFragment>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.with_print_output(callback)
-    }
-
-    /// Choose a symbol's appearance based on the output format or its position
-    /// in an expression. Return `None` to keep the usual notation.
-    /// The same callback can be passed to `symbol!("name", print = |atom, ctx| ...)`.
-    pub fn with_context_print<R: Into<PrintOutput>>(
-        mut self,
-        callback: impl Fn(AtomView, crate::printer::PrintContext<'_>) -> Option<R>
-        + Send
-        + Sync
-        + 'static,
-    ) -> Self {
-        self.print_function = Some(CustomPrint::contextual(move |a, ctx| {
-            callback(a, ctx).map(Into::into)
-        }));
-        self.custom_function_keys.print = None;
-        self
-    }
-
     /// Choose a layout at print time, or return `None` for native notation.
+    /// The callback receives the atom and its [`PrintContext`](crate::printer::PrintContext).
     /// Return a [`PrintFragment`], `&'static PrintFragment`, or `Arc<PrintFragment>`.
     /// Use [`PrintOutput`] to mix these in a single callback.
     ///
+    /// # Examples
     /// ```
     /// use std::sync::LazyLock;
     /// use symbolica::{atom::SymbolBuilder, printer::PrintFragment as P, wrap_symbol};
     ///
     /// static BRACKETS: LazyLock<P> = LazyLock::new(|| P::fenced("[", P::arg(0), "]"));
     /// let f = SymbolBuilder::new(wrap_symbol!("example::bracket"))
-    ///     .with_print_output(|_, opts, _| opts.mode.is_latex().then(|| &*BRACKETS))
+    ///     .with_print_output(|_, ctx| ctx.mode().is_latex().then(|| &*BRACKETS))
     ///     .build().unwrap();
     /// ```
     pub fn with_print_output<R: Into<PrintOutput>>(
-        mut self,
-        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<R> + Send + Sync + 'static,
+        self,
+        callback: impl Fn(AtomView, crate::printer::PrintContext<'_>) -> Option<R>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
-        self.print_function = Some(CustomPrint::structured(move |a, o, s| {
-            callback(a, o, s).map(Into::into)
-        }));
-        self.custom_function_keys.print = None;
-        self
+        self.with_custom_print(CustomPrint::layout(move |a, ctx, _| {
+            callback(a, ctx).map(Into::into)
+        }))
     }
 
     #[cfg(any(feature = "python_api", feature = "python_export"))]
-    pub(crate) fn with_keyed_structured_print_function(
+    pub(crate) fn with_keyed_context_print(
         self,
-        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput>
+        callback: impl Fn(AtomView, crate::printer::PrintContext<'_>) -> Option<PrintOutput>
         + Send
         + Sync
         + 'static,
@@ -1160,20 +1137,6 @@ impl SymbolBuilder {
         let mut builder = self.with_print_output(callback);
         builder.custom_function_keys.print = Some(key);
         builder
-    }
-
-    #[cfg(any(feature = "python_api", feature = "python_export"))]
-    pub(crate) fn with_keyed_print_function(
-        mut self,
-        print_function: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<String>
-        + Send
-        + Sync
-        + 'static,
-        key: Vec<u8>,
-    ) -> Self {
-        self.print_function = Some((Box::new(print_function) as PrintFunction).into());
-        self.custom_function_keys.print = Some(key);
-        self
     }
 
     /// Add a derivative function.
@@ -1860,7 +1823,7 @@ impl Symbol {
     /// Whether the symbol can be exported without losing registered callbacks.
     /// Display templates do not affect this flag.
     pub fn is_exportable(&self) -> bool {
-        !self.has_semantic_callbacks() && self.get_print_function().is_none()
+        !self.has_semantic_callbacks() && self.get_global_data().custom_print.is_none()
     }
 
     fn install_display(self, display: RegisteredDisplay) -> Result<(), &'static str> {
@@ -1896,24 +1859,47 @@ impl Symbol {
         self.get_global_data().custom_series.as_deref()
     }
 
-    /// Get the callback that chooses this symbol's display template, if any.
-    /// For a fixed template, use [`Self::get_display`].
-    pub fn get_print_output(self) -> Option<&'static StructuredPrintFunction> {
-        self.get_global_data()
-            .custom_print
-            .as_ref()?
-            .structured
-            .as_deref()
+    /// Ask the registered printer for its layout without invoking a render-local callback.
+    /// Returns `None` when the symbol uses ordinary notation.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// fn label(_: AtomView<'_>, ctx: PrintContext<'_>) -> Option<PrintFragment> {
+    ///     ctx.is_script().then(|| PrintFragment::text("i"))
+    /// }
+    /// let x = symbol!("context_demo::x", print = label);
+    /// let opts = RenderOptions::new();
+    /// let ctx = PrintContext::new(&opts).with_role(PrintRole::Subscript);
+    /// assert!(x.print_output(Atom::var(x).as_view(), ctx).is_some());
+    /// ```
+    pub fn print_output(
+        self,
+        atom: AtomView<'_>,
+        ctx: crate::printer::PrintContext<'_>,
+    ) -> Option<PrintOutput> {
+        if atom.get_symbol() != Some(self) {
+            return None;
+        }
+        let data = self.get_global_data();
+        if let Some(callback) = &data.custom_print {
+            return callback.call(atom, ctx, &Default::default());
+        }
+        data.display
+            .get()?
+            .resolve(atom)
+            .ok()
+            .map(PrintOutput::Borrowed)
     }
 
     /// Get a callback that formats this symbol as a string, if one is registered.
-    /// Use [`Self::get_print_output`] when you need to inspect the layout or
+    /// Use [`Self::print_output`] when you need to inspect the layout or
     /// page through its arguments in MathML.
     pub fn get_print_function(&self) -> Option<&'static PrintFunction> {
         self.get_global_data()
             .custom_print
             .as_ref()
-            .map(|p| &p.flat)
+            .map(CustomPrint::flat)
     }
 
     /// Get the custom evaluation function of the symbol, if any.
@@ -2270,13 +2256,18 @@ impl Symbol {
         state: PrintState,
         f: &mut W,
     ) -> Result<(), std::fmt::Error> {
-        self.format_with_custom(opts, state, true, f)
+        self.format_with_custom(
+            &opts.clone().into(),
+            crate::printer::Frame::from_legacy(state),
+            true,
+            f,
+        )
     }
 
     pub(crate) fn format_with_custom<W: std::fmt::Write>(
         &self,
-        opts: &PrintOptions,
-        state: PrintState,
+        opts: &crate::printer::RenderOptions,
+        state: crate::printer::Frame,
         with_custom: bool,
         f: &mut W,
     ) -> Result<(), std::fmt::Error> {
@@ -2287,10 +2278,10 @@ impl Symbol {
             && self.write_display(
                 InlineVar::new(*self).as_view(),
                 opts,
-                state,
-                Parent::native(state),
+                state.clone(),
+                state.position.binding(),
                 f,
-                &mut crate::printer::FlatScope::default(),
+                &mut crate::printer::PrintCache::default().flat(),
             )?
         {
             return Ok(());
@@ -2310,7 +2301,7 @@ impl Symbol {
                 Symbol::LOG_ID => f.write_str("\\log"),
                 _ => {
                     f.write_str(name)?;
-                    if !opts.hide_all_namespaces {
+                    if !opts.namespaces.hide_all_namespaces {
                         f.write_fmt(format_args!("_{{\\tiny \text{{{namespace}}}}}"))
                     } else {
                         Ok(())
@@ -2326,9 +2317,9 @@ impl Symbol {
                 Symbol::EXP_ID => f.write_str("exp"),
                 Symbol::LOG_ID => f.write_str("log"),
                 _ => {
-                    if opts.hide_all_namespaces && name.chars().count() == 1 {
+                    if opts.namespaces.hide_all_namespaces && name.chars().count() == 1 {
                         f.write_str(name)
-                    } else if !opts.hide_all_namespaces {
+                    } else if !opts.namespaces.hide_all_namespaces {
                         f.write_char('"')?;
                         f.write_fmt(format_args!("{}::{}", namespace, name))?;
                         f.write_char('"')
@@ -2340,23 +2331,26 @@ impl Symbol {
                 }
             }
         } else {
-            if (!opts.hide_all_namespaces || opts.include_attributes)
+            if (!opts.namespaces.hide_all_namespaces || opts.namespaces.include_attributes)
                 && !State::is_fixed_builtin(*self)
-                && (opts.hide_namespace.as_deref() != Some(namespace) || opts.include_attributes)
+                && (opts.namespaces.hide_namespace.as_deref() != Some(namespace)
+                    || opts.namespaces.include_attributes)
             {
-                if opts.color_namespace && opts.mode.is_symbolica() {
+                if opts.namespaces.color_namespace && opts.mode.is_symbolica() {
                     f.write_fmt(format_args!(
                         "{}",
                         AnsiWrap::new(namespace)
                             .dimmed()
                             .italic()
-                            .color_mode(opts.color_mode)
+                            .color_mode(opts.style.color_mode)
                     ))?;
 
-                    if opts.include_attributes {
+                    if opts.namespaces.include_attributes {
                         f.write_fmt(format_args!(
                             "{}",
-                            AnsiWrap::new("::{").dimmed().color_mode(opts.color_mode)
+                            AnsiWrap::new("::{")
+                                .dimmed()
+                                .color_mode(opts.style.color_mode)
                         ))?;
                         let mut first = true;
                         for (x, t) in self.get_attributes_tuple_str() {
@@ -2364,13 +2358,15 @@ impl Symbol {
                                 if !first {
                                     f.write_fmt(format_args!(
                                         "{}",
-                                        AnsiWrap::new(",").dimmed().color_mode(opts.color_mode)
+                                        AnsiWrap::new(",")
+                                            .dimmed()
+                                            .color_mode(opts.style.color_mode)
                                     ))?;
                                 }
                                 first = false;
                                 f.write_fmt(format_args!(
                                     "{}",
-                                    AnsiWrap::new(x).dimmed().color_mode(opts.color_mode)
+                                    AnsiWrap::new(x).dimmed().color_mode(opts.style.color_mode)
                                 ))?;
                             }
                         }
@@ -2380,26 +2376,34 @@ impl Symbol {
                                 if !first {
                                     f.write_fmt(format_args!(
                                         "{}",
-                                        AnsiWrap::new(",").dimmed().color_mode(opts.color_mode)
+                                        AnsiWrap::new(",")
+                                            .dimmed()
+                                            .color_mode(opts.style.color_mode)
                                     ))?;
                                 }
                                 first = false;
                                 f.write_fmt(format_args!(
                                     "{}",
-                                    AnsiWrap::new(tag).dimmed().color_mode(opts.color_mode)
+                                    AnsiWrap::new(tag)
+                                        .dimmed()
+                                        .color_mode(opts.style.color_mode)
                                 ))?;
                             }
                         }
 
                         f.write_fmt(format_args!(
                             "{}",
-                            AnsiWrap::new("}").dimmed().color_mode(opts.color_mode)
+                            AnsiWrap::new("}")
+                                .dimmed()
+                                .color_mode(opts.style.color_mode)
                         ))?;
                     }
 
                     f.write_fmt(format_args!(
                         "{}",
-                        AnsiWrap::new("::").dimmed().color_mode(opts.color_mode)
+                        AnsiWrap::new("::")
+                            .dimmed()
+                            .color_mode(opts.style.color_mode)
                     ))?;
                 } else {
                     if opts.mode.is_mathematica() {
@@ -2420,7 +2424,7 @@ impl Symbol {
                         f.write_fmt(format_args!("{namespace}::"))?;
                     }
 
-                    if opts.mode.is_symbolica() && opts.include_attributes {
+                    if opts.mode.is_symbolica() && opts.namespaces.include_attributes {
                         f.write_str("{")?;
                         let mut first = true;
                         for (x, t) in self.get_attributes_tuple_str() {
@@ -2448,15 +2452,20 @@ impl Symbol {
                 }
             }
 
-            if opts.mode.is_symbolica() && opts.color_builtin_symbols && name.ends_with('_') {
+            if opts.mode.is_symbolica() && opts.style.color_builtin_symbols && name.ends_with('_') {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::cyan(name).italic().color_mode(opts.color_mode)
+                    AnsiWrap::cyan(name)
+                        .italic()
+                        .color_mode(opts.style.color_mode)
                 ))
-            } else if opts.mode.is_symbolica() && opts.color_builtin_symbols && self.is_builtin() {
+            } else if opts.mode.is_symbolica()
+                && opts.style.color_builtin_symbols
+                && self.is_builtin()
+            {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::purple(name).color_mode(opts.color_mode)
+                    AnsiWrap::purple(name).color_mode(opts.style.color_mode)
                 ))
             } else if opts.mode.is_mathematica() {
                 let ascii_name = self.get_stripped_ascii_name().unwrap_or(name);
@@ -4563,7 +4572,7 @@ macro_rules! symbol_set_attr {
         $crate::symbol_set_attr!(@context $b, move |$a,$ctx| $($rest)+);
     };
     (@context $b:ident, $value:expr $(, $($tail:tt)+)?) => {
-        $b = $b.with_context_print($value);
+        $b = $b.with_print_output($value);
         $($crate::symbol_set_attr!(@list $b, $($tail)+);)?
     };
     (@list $b:ident, print = move | $($rest:tt)+) => {

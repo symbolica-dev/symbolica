@@ -123,6 +123,8 @@ impl PrintFragment {
         | Self::Superscript(b, _)
         | Self::Scripts(b, _, _)
         | Self::MultiScripts { base: b, .. }
+        | Self::WithCustomRole(_, b)
+        | Self::WithRole(_, b)
         | Self::WithPrecedence(_, b)
         | Self::Head(b) = base
         {
@@ -204,6 +206,10 @@ impl PrintFragment {
         let script = Box::new(script);
         match (self, lower) {
             (Head(body), _) => Head(Box::new(body.set_script(*script, lower))),
+            (WithCustomRole(role, body), _) => {
+                WithCustomRole(role, Box::new(body.set_script(*script, lower)))
+            }
+            (WithRole(role, body), _) => WithRole(role, Box::new(body.set_script(*script, lower))),
             (WithPrecedence(p, body), _) => {
                 WithPrecedence(p, Box::new(body.set_script(*script, lower)))
             }

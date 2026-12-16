@@ -89,6 +89,46 @@ fn only_trivial_fractions_forward_the_unit_context() {
     assert_eq!(Render::default().format(&rp).unwrap(), "1/(1+u)");
 }
 
+#[test]
+fn variable_layout_checks_are_shared_only_within_one_render() {
+    let x = symbol!("page_parts::cached");
+    let p = poly(&Z, x, [(1.into(), 1), (1.into(), 2)]);
+    let label = Arc::new(PrintFragment::text("x"));
+    let mut counts = vec![];
+    let mut render = plain().with_print(|_, _| {
+        counts.push(Arc::weak_count(&label));
+        Some(label.clone())
+    });
+    render.format(&p).unwrap();
+    render.mathml_page(&p, &Page::new()).unwrap();
+    render.mathml(&p, &Limits::new()).unwrap();
+    drop(render);
+    assert_eq!(counts, [0, 1, 0, 1, 0, 1]);
+    assert_eq!(Arc::weak_count(&label), 0);
+}
+
+#[test]
+fn quotient_pages_skip_the_other_operand() {
+    let (x, y) = symbol!("page_parts::x", "page_parts::y");
+    let q = RationalPolynomial {
+        numerator: poly(&Z, x, [(1.into(), 1)]),
+        denominator: poly(&Z, y, [(1.into(), 0), (1.into(), 1), (1.into(), 2)]),
+    };
+    let mut seen = vec![];
+    let mut render = plain().with_print(|a, ctx| {
+        seen.push((a.get_symbol().unwrap(), ctx.depth()));
+        None::<PrintFragment>
+    });
+    let opts = Page::new().start(1).limit(1);
+    assert!(render.mathml_page_at(&q, &[2], &opts).unwrap().is_none());
+    let page = render.mathml_page_at(&q, &[1], &opts).unwrap().unwrap();
+    assert_eq!((page.start, page.end, page.total), (1, 2, 3));
+    assert!(page.markers[0].path.is_empty());
+    assert!(page.body().contains("data-symbolica-flow"));
+    drop(render);
+    assert_eq!(seen, [(y, 3)]);
+}
+
 fn matrix() -> Matrix<PolynomialRing<AtomField>> {
     let r = AtomField::new();
     let x = symbol!("tower::v");
@@ -352,6 +392,12 @@ fn dense_and_sparse_polynomials_can_alternate_in_a_tower() {
     let page = render.mathml_page(&q, &opts).unwrap();
     let paths: Vec<_> = page.markers.into_iter().map(|m| m.path).collect();
     assert_eq!(paths, [vec![0, 0, 0, 0], vec![0, 0], vec![]]);
+    let inner = render
+        .mathml_page_at(&q, &[0, 0, 0, 0], &opts.start(1))
+        .unwrap()
+        .unwrap();
+    assert_eq!((inner.start, inner.end, inner.total), (1, 2, 2));
+    assert!(inner.body().contains("<mi>x</mi>"));
     let expansions = [
         MathMlExpansion::new(vec![0, 0], 2),
         MathMlExpansion::new(vec![0, 0, 0, 0], 2),
@@ -759,4 +805,138 @@ fn factored_and_partial_fractions_keep_their_factors_and_callbacks() {
     assert!(m.contains("<mi>X</mi>"), "{m}");
     let page = render.mathml_page(&value, &Page::new().limit(1)).unwrap();
     assert_eq!((page.end, page.total), (1, 2));
+}
+
+#[test]
+fn layout_context_is_independent_of_grouping() {
+    use PrintFragment as P;
+    fn label(_: AtomView<'_>, ctx: PrintContext<'_>) -> Option<P> {
+        Some(P::text(match ctx.role() {
+            PrintRole::ScriptBase if !ctx.is_script() => "B",
+            PrintRole::Subscript if ctx.script_depth() == 1 => "L",
+            PrintRole::Superscript if ctx.script_depth() == 1 => "U",
+            PrintRole::Term
+                if ctx.is_script()
+                    && ctx.custom_role() == Some("trace")
+                    && ctx.has_role("outer")
+                    && ctx.has_accent(Accent::Slashed)
+                    && ctx.accent() == Some(Accent::Hat) =>
+            {
+                "I"
+            }
+            PrintRole::Argument if ctx.depth() == 1 && ctx.has_accent(Accent::Bar) => "V",
+            PrintRole::Argument if ctx.depth() == 1 => "A",
+            PrintRole::Numerator => "N",
+            PrintRole::Denominator => "D",
+            PrintRole::PowerBase => "P",
+            PrintRole::Exponent => "E",
+            _ => "X",
+        }))
+    }
+    let native = symbol!("positions::bar", print = P::Native.bar());
+    let indices = symbol!(
+        "positions::index",
+        print = P::text("x").subscript(P::arguments())
+    );
+    let x = symbol!("positions::x", print = label);
+    let y = Atom::var(x);
+    let t = symbol!(
+        "positions::t",
+        print = P::arg(0).scripts(P::arg(1), P::arg(2))
+    );
+    let f = symbol!("positions::f", print = P::fraction(P::arg(0), P::arg(1)));
+    let g = symbol!(
+        "positions::g",
+        print = P::text("T")
+            .subscript(
+                P::arg(0)
+                    .hat()
+                    .slashed()
+                    .in_role(PrintRole::Custom("trace"))
+            )
+            .in_role(PrintRole::Custom("outer"))
+    );
+    let opts = RenderOptions::new();
+    let ctx = PrintContext::new(&opts).with_role(PrintRole::PowerBase);
+    let flat = x.get_print_function().unwrap();
+    assert_eq!(
+        flat(y.as_view(), &PrintOptions::new(), &PrintState::new()).as_deref(),
+        Some("X")
+    );
+    assert!(matches!(
+        f.print_output(function!(f, y, y).as_view(), ctx),
+        Some(PrintOutput::Borrowed(_))
+    ));
+    assert!(
+        matches!(x.print_output(y.as_view(), ctx), Some(PrintOutput::Owned(p)) if p == P::text("P"))
+    );
+    assert_eq!(
+        y.render()
+            .in_role(PrintRole::PowerBase)
+            .in_role(PrintRole::Custom("outer"))
+            .latex()
+            .to_string(),
+        "P"
+    );
+    assert_eq!(
+        Atom::num(1)
+            .render()
+            .in_role(PrintRole::Coefficient)
+            .to_string(),
+        "1"
+    );
+    for (expr, expected) in [
+        (parse!("positions::f_native(positions::x)"), "A"),
+        (function!(native, y), "V"),
+        (function!(indices, y, y), "L"),
+        (function!(t, y, y, y), "BLU"),
+        (function!(f, y, y), "ND"),
+        (function!(g, parse!("positions::x+1")), "I"),
+        (parse!("positions::x^positions::x"), "PE"),
+        (parse!("1/positions::x"), "D"),
+    ] {
+        let mut render = plain();
+        for output in [
+            expr.to_string(),
+            expr.render().latex().to_string(),
+            expr.render().typst().to_string(),
+            render.mathml(&expr, &Limits::new()).unwrap(),
+            render
+                .mathml_page(&expr, &Page::new())
+                .unwrap()
+                .body()
+                .to_owned(),
+        ] {
+            for c in expected.chars() {
+                assert!(output.contains(c), "{c} missing from {output}");
+            }
+        }
+    }
+}
+
+#[test]
+fn markers_restore_enclosing_notation() {
+    use PrintFragment as P;
+    use symbolica::printer::mathml::{MathMlCursorCache, MathMlLayout};
+    let f = symbol!("resume::f", print = P::text("F").subscript(P::arg(0).bar()));
+    let expr = function!(f, parse!("a+b+c+d+e+f+g+h+i+j+k+l+m+n"));
+    let cache = MathMlCursorCache::new(expr.as_view());
+    let request = Page::new().limit(1).layout(MathMlLayout::COMPACT);
+    let first = plain()
+        .mathml_page_cached(expr.as_view(), &request, &cache)
+        .unwrap();
+    let marker = &first.markers[0];
+    assert_eq!(marker.path, [0]);
+    let inner = cache.locate(&marker.path).unwrap();
+    let mut render = plain().at_marker(marker).with_print(|_, ctx| {
+        assert_eq!(
+            (ctx.role(), ctx.depth(), ctx.script_depth(), ctx.accent()),
+            (PrintRole::Term, 2, 1, Some(Accent::Bar))
+        );
+        Some(P::text("index"))
+    });
+    let page = render
+        .mathml_page_cached(inner, &request.start(marker.start), &cache)
+        .unwrap();
+    assert!(page.body().contains("index"));
 }

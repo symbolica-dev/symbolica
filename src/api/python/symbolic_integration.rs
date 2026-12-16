@@ -45,7 +45,7 @@ impl PythonIntegrationStep {
             .unwrap_or_else(|| "Transformation".to_owned())
     }
 
-    fn format_equation(&self, options: &PrintOptions) -> String {
+    fn format_equation(&self, options: &RenderOptions) -> String {
         format!(
             "{} = {}",
             self.input.display_text(options),
@@ -156,7 +156,7 @@ impl PythonIntegrationStep {
         };
         let heading = crate::printer::AnsiHtmlFormatter::escape_html(&heading);
         let equation = self.format_equation(
-            &PrintOptions::new()
+            &RenderOptions::new()
                 .max_line_length(Some(80))
                 .multiplication_operator('·')
                 .num_exp_as_superscript(true)

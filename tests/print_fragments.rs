@@ -84,10 +84,10 @@ fn builder_accepts_mixed_print_outputs() {
     static THIRD: P = P::Argument(2);
     let first = Arc::new(P::arg(0));
     let mixed = SymbolBuilder::new(wrap_symbol!("display_tests::mixed"))
-        .with_print_output(move |_, opts, _| {
-            Some(if opts.mode.is_latex() {
+        .with_print_output(move |_, ctx| {
+            Some(if ctx.mode().is_latex() {
                 PrintOutput::Owned(P::arg(1))
-            } else if opts.mode.is_mathml() {
+            } else if ctx.mode().is_mathml() {
                 PrintOutput::Borrowed(&THIRD)
             } else {
                 PrintOutput::Shared(first.clone())
@@ -119,7 +119,7 @@ fn python_print_shares_its_layout_with_rust_callbacks() {
         layout
     });
     let f = SymbolBuilder::new(wrap_symbol!("display_tests::python_layout"))
-        .with_print_output(move |_, _, _| Some(layout.clone()))
+        .with_print_output(move |_, _| Some(layout.clone()))
         .build()
         .unwrap();
     assert_eq!(function!(f, 2, 6).to_string(), "6");
@@ -1218,19 +1218,19 @@ fn scoped_layouts_page_in_original_coordinates_and_delegate() {
     let layout = Arc::new(P::fenced("[", P::args(2..), "]").subscript(P::arg(0)));
     let label = Arc::new(P::text("new"));
     let mut calls = Vec::new();
-    let result = expr
-        .as_view()
-        .render_mathml_page_with_printer(&opts, &page, &cache, &mut |atom, _, _| {
+    let result = Render::default()
+        .with_print(|atom, _| {
             let symbol = atom.get_symbol().unwrap();
             calls.push(symbol);
-            Ok(if symbol == head {
+            if symbol == head {
                 Some(layout.clone())
             } else if symbol == alias {
                 Some(label.clone())
             } else {
                 None
-            })
+            }
         })
+        .mathml_page_cached(expr.as_view(), &page, &cache)
         .unwrap();
     assert_eq!(calls, [head, alias]);
     assert_eq!((result.start, result.end, result.total), (1, 2, 3));
@@ -1244,21 +1244,19 @@ fn scoped_layouts_page_in_original_coordinates_and_delegate() {
             .html()
             .contains("default")
     );
-    let aborted =
-        expr.as_view()
-            .render_mathml_page_with_printer(&opts, &page, &cache, &mut |atom, _, _| {
-                if atom.get_symbol() == Some(head) {
-                    Ok(Some(P::args(2..)))
-                } else {
-                    Err(MathMlAborted)
-                }
-            });
-    assert!(aborted.is_err());
-    let fallback = expr
-        .as_view()
-        .render_mathml_page_with_printer(&opts, &page, &cache, &mut |_, _, _| {
-            Ok(Some(P::args(9..)))
+    let aborted = Render::default()
+        .with_try_print(|atom, _| {
+            if atom.get_symbol() == Some(head) {
+                Ok(Some(P::args(2..)))
+            } else {
+                Err(MathMlAborted)
+            }
         })
+        .mathml_page_cached(expr.as_view(), &page, &cache);
+    assert!(matches!(aborted, Err(PrintError::Callback(MathMlAborted))));
+    let fallback = Render::default()
+        .with_print(|_, _| Some(P::args(9..)))
+        .mathml_page_cached(expr.as_view(), &page, &cache)
         .unwrap();
     assert!(fallback.html().contains("default"));
 }
@@ -1362,35 +1360,39 @@ fn scoped_flat_overrides_descend_through_native_and_registered_layouts() {
     let alias = Arc::new(P::text("k"));
     let mut seen = Vec::new();
     for (opts, expected) in [
-        (PrintOptions::new(), "[k]^2"),
-        (PrintOptions::latex(), "[k]^{2}"),
-        (PrintOptions::typst(), "[k]^2"),
+        (RenderOptions::new(), "[k]^2"),
+        (RenderOptions::latex(), "[k]^{2}"),
+        (RenderOptions::typst(), "[k]^2"),
     ] {
         seen.clear();
-        let result = expr.as_view().format_with_printer(&opts, |a, _, _| {
-            seen.push(a.get_symbol().unwrap());
-            (a.get_symbol() == Some(x)).then(|| alias.clone())
-        });
+        let result = Render::new(opts)
+            .with_print(|a, _| {
+                seen.push(a.get_symbol().unwrap());
+                (a.get_symbol() == Some(x)).then(|| alias.clone())
+            })
+            .format(&expr)
+            .unwrap();
         assert_eq!(result, expected);
         assert_eq!(seen, [f, x]);
     }
     assert_eq!(expr.to_string(), "[old]^2");
     assert_eq!(
-        expr.as_view()
-            .try_format_with_printer(&PrintOptions::new(), true, |a, _, _| {
+        Render::default()
+            .strict(true)
+            .with_try_print(|a, _| {
                 if a.get_symbol() == Some(x) {
                     Err("stop")
                 } else {
                     Ok(None::<P>)
                 }
-            }),
+            })
+            .format(&expr),
         Err(PrintError::Callback("stop"))
     );
-    let err = expr
-        .as_view()
-        .try_format_with_printer(&PrintOptions::new(), true, |a, _, _| {
-            Ok::<_, ()>((a.get_symbol() == Some(x)).then(|| P::arg(0)))
-        })
+    let err = Render::default()
+        .strict(true)
+        .with_print(|a, _| (a.get_symbol() == Some(x)).then(|| P::arg(0)))
+        .format(&expr)
         .unwrap_err();
     let PrintError::Rejected(rejection) = err else {
         panic!()
@@ -1423,7 +1425,7 @@ fn validation_and_rejections_are_distinct_from_paging() {
     assert!(page.check_prints().is_ok());
     let limits = symbolica::printer::mathml::MathMlLimits::new();
     assert!(matches!(
-        expr.as_view().render_mathml(&opts, &limits.strict(true)),
+        Render::default().mathml(&expr, &limits.strict(true)),
         Err(PrintError::Rejected(_))
     ));
 }
@@ -1431,13 +1433,13 @@ fn validation_and_rejections_are_distinct_from_paging() {
 #[test]
 fn complete_mathml_has_explicit_limits_and_no_page_boundaries() {
     use symbolica::printer::mathml::MathMlLimits;
-    let opts = PrintOptions::mathml().max_terms(Some(1));
+    let mut render = Render::new(RenderOptions::mathml().max_terms(Some(1)));
     let limits = MathMlLimits::new();
     let f = symbol!("scope_export::f", print = P::infix("⊗"));
     let g = symbol!("scope_export::g");
     let expr = function!(g, f.call_args((0..700).map(Atom::num)));
     let view = expr.as_view();
-    let html = view.render_mathml(&opts, &limits).unwrap();
+    let html = render.mathml(&view, &limits).unwrap();
     assert!(html.starts_with("<math ") && html.ends_with("</math>"));
     assert!(
         !html.contains('⋯')
@@ -1447,40 +1449,34 @@ fn complete_mathml_has_explicit_limits_and_no_page_boundaries() {
     assert_eq!(html.matches("<mo>⊗</mo>").count(), 699);
     assert!(html.contains("<mn>699</mn>"));
     assert_eq!(
-        view.render_mathml(&opts, &limits.max_bytes(html.len()))
-            .unwrap(),
+        render.mathml(&view, &limits.max_bytes(html.len())).unwrap(),
         html
     );
     assert_eq!(
-        view.render_mathml(&opts, &limits.max_bytes(html.len() - 1)),
+        render.mathml(&view, &limits.max_bytes(html.len() - 1)),
         Err(PrintError::ByteLimit)
     );
     assert_eq!(
-        view.render_mathml(&opts, &limits.max_nodes(701)),
+        render.mathml(&view, &limits.max_nodes(701)),
         Err(PrintError::NodeLimit)
     );
     assert_eq!(
-        view.render_mathml(&opts, &limits.max_depth(2)),
+        render.mathml(&view, &limits.max_depth(2)),
         Err(PrintError::DepthLimit)
     );
     assert_eq!(
-        view.render_mathml_with_printer(&opts, &limits, |_, _, _| Err::<Option<P>, _>("abort")),
+        render
+            .with_try_print(|_, _| Err::<Option<P>, _>("abort"))
+            .mathml(&view, &limits),
         Err(PrintError::Callback("abort"))
     );
     let long = Arc::new(P::text("λ".repeat(3000)));
-    let html = view
-        .render_mathml_with_printer(&opts, &limits, |a, _, _| {
-            Ok::<_, ()>((a.get_symbol() == Some(f)).then(|| long.clone()))
-        })
-        .unwrap();
+    let mut render =
+        Render::default().with_print(|a, _| (a.get_symbol() == Some(f)).then(|| long.clone()));
+    let html = render.mathml(&view, &limits).unwrap();
     assert_eq!(html.matches('λ').count(), 3000);
-    let page = view
-        .render_mathml_page_with_printer(
-            &opts,
-            &MathMlPageOptions::new(),
-            &MathMlCursorCache::new(view),
-            &mut |a, _, _| Ok((a.get_symbol() == Some(f)).then(|| long.clone())),
-        )
+    let page = render
+        .mathml_page(&view, &MathMlPageOptions::new())
         .unwrap();
     assert_eq!(page.check_prints().unwrap_err().path, [0]);
 }
@@ -1515,29 +1511,27 @@ fn structured_plain_output_honors_color_and_script_settings() {
 #[test]
 fn complete_mathml_charges_inline_slots_and_preserves_arithmetic() {
     use symbolica::printer::mathml::MathMlLimits;
-    let opts = PrintOptions::mathml();
     let limits = MathMlLimits::new();
     let f = symbol!("scope_export::indexed", print = P::at(0, P::index(0)));
     let expr = function!(f, parse!("g(2)"));
     assert_eq!(
-        expr.as_view().render_mathml(&opts, &limits.max_depth(2)),
+        Render::default().mathml(&expr, &limits.max_depth(2)),
         Err(PrintError::DepthLimit)
     );
     assert_eq!(
-        expr.as_view().render_mathml(&opts, &limits.max_nodes(2)),
+        Render::default().mathml(&expr, &limits.max_nodes(2)),
         Err(PrintError::NodeLimit)
     );
-    let body = expr
-        .as_view()
-        .render_mathml(&opts, &limits.max_nodes(3))
+    let body = Render::default()
+        .mathml(&expr, &limits.max_nodes(3))
         .unwrap();
     assert!(body.contains("<mi>k</mi>") && !body.contains("data-symbolica-path"));
     let expr = parse!("(1+x)/(y+z)");
-    let html = expr.as_view().render_mathml(&opts, &limits).unwrap();
+    let html = Render::default().mathml(&expr, &limits).unwrap();
     assert!(html.contains("<mfrac") && html.contains("<mi>z</mi>"));
     assert_eq!(
-        expr.as_view()
-            .render_mathml(&opts, &limits.max_bytes(html.len()))
+        Render::default()
+            .mathml(&expr, &limits.max_bytes(html.len()))
             .unwrap(),
         html
     );
@@ -1546,7 +1540,7 @@ fn complete_mathml_charges_inline_slots_and_preserves_arithmetic() {
 #[test]
 fn derivative_notation_preserves_children_and_scoped_heads() {
     use symbolica::printer::mathml::MathMlLimits;
-    let opts = PrintOptions::new().num_exp_as_superscript(true);
+    let opts = RenderOptions::new().num_exp_as_superscript(true);
     let limits = MathMlLimits::new().strict(true);
     let h = symbol!("H");
     for (src, expected) in [
@@ -1557,16 +1551,10 @@ fn derivative_notation_preserves_children_and_scoped_heads() {
         ("der(1/2,f,x)", "der(1/2,f,x)"),
     ] {
         let expr = parse!(src);
-        let layout =
-            |a: AtomView<'_>| (a.get_symbol() == Some(h)).then(|| P::fenced("[", P::arg(0), "]"));
-        let view = expr.as_view();
-        assert_eq!(
-            view.format_with_printer(&opts, |a, _, _| layout(a)),
-            expected
-        );
-        let html = view
-            .render_mathml_with_printer(&opts, &limits, |a, _, _| Ok::<_, ()>(layout(a)))
-            .unwrap();
+        let mut render = Render::new(opts.clone())
+            .with_print(|a, _| (a.get_symbol() == Some(h)).then(|| P::fenced("[", P::arg(0), "]")));
+        assert_eq!(render.format(&expr).unwrap(), expected);
+        let html = render.mathml(&expr, &limits).unwrap();
         assert!(html.contains("<mi>der</mi>"), "{html}");
         assert_eq!(
             html.matches("<mi>T</mi>").count(),
@@ -1574,30 +1562,26 @@ fn derivative_notation_preserves_children_and_scoped_heads() {
         );
         assert_eq!(html.contains("<mo>[</mo>"), expected.contains('['));
         assert_eq!(
-            view.render_mathml_page(&opts, &MathMlPageOptions::new())
+            render
+                .mathml_page(&expr, &MathMlPageOptions::new())
+                .unwrap()
                 .total,
             3
         );
     }
 
     let expr = parse!("der(1,H,x)");
-    let view = expr.as_view();
-    let alias = |a: AtomView<'_>| (a.get_symbol() == Some(h)).then(|| P::text("K"));
-    assert_eq!(
-        view.format_with_printer(&opts, |a, _, _| alias(a)),
-        "K⁽¹⁾(x)"
-    );
-    let html = view
-        .render_mathml_with_printer(&opts, &limits, |a, _, _| Ok::<_, ()>(alias(a)))
-        .unwrap();
+    let mut render =
+        Render::new(opts).with_print(|a, _| (a.get_symbol() == Some(h)).then(|| P::text("K")));
+    assert_eq!(render.format(&expr).unwrap(), "K⁽¹⁾(x)");
+    let html = render.mathml(&expr, &limits).unwrap();
     assert!(
         html.contains("<msup>") && html.contains("<mi>K</mi>"),
         "{html}"
     );
-    let err = view
-        .render_mathml_with_printer(&opts, &limits, |a, _, _| {
-            Ok::<_, ()>((a.get_symbol() == Some(h)).then(|| P::arg(2)))
-        })
+    let err = Render::default()
+        .with_print(|a, _| (a.get_symbol() == Some(h)).then(|| P::arg(2)))
+        .mathml(&expr, &limits)
         .unwrap_err();
     assert!(matches!(err, PrintError::Rejected(r) if r.path == [1]));
 }
@@ -1606,54 +1590,34 @@ fn derivative_notation_preserves_children_and_scoped_heads() {
 fn mathml_sum_children_inherit_their_immediate_context() {
     use symbolica::printer::mathml::MathMlLimits;
     let expr = parse!("g(f(x)+y)");
-    let view = expr.as_view();
-    let opts = PrintOptions::mathml();
-    let state = PrintState {
-        level: 7,
-        in_product: true,
-        ..PrintState::new()
-    };
-    let mut seen = Vec::new();
-    view.render_mathml_with_printer(
-        &opts,
-        &MathMlLimits::new().initial_state(state),
-        |_, _, s| {
-            seen.push((s.level, s.in_product, s.in_sum));
-            Ok::<_, ()>(None::<P>)
-        },
-    )
-    .unwrap();
-    seen.sort();
-    assert_eq!(
-        seen,
-        [
-            (7, true, false),
-            (9, false, true),
-            (9, false, true),
-            (10, false, false)
-        ]
-    );
-    seen.clear();
-    view.render_mathml_page_with_printer(
-        &opts,
-        &MathMlPageOptions::new(),
-        &MathMlCursorCache::new(view),
-        &mut |_, _, s| {
-            seen.push((s.level, s.in_product, s.in_sum));
-            Ok(None::<P>)
-        },
-    )
-    .unwrap();
-    seen.sort();
-    assert_eq!(
-        seen,
-        [
-            (0, false, false),
-            (2, false, true),
-            (2, false, true),
-            (3, false, false)
-        ]
-    );
+    for paged in [false, true] {
+        let mut seen = Vec::new();
+        {
+            let mut render = Render::default()
+                .in_role(PrintRole::Factor)
+                .with_print(|_, ctx| {
+                    seen.push((ctx.depth(), ctx.role()));
+                    None::<P>
+                });
+            if paged {
+                render
+                    .mathml_page(&expr, &MathMlPageOptions::new())
+                    .unwrap();
+            } else {
+                render.mathml(&expr, &MathMlLimits::new()).unwrap();
+            }
+        }
+        seen.sort_by_key(|&(depth, _)| depth);
+        assert_eq!(
+            seen,
+            [
+                (0, PrintRole::Factor),
+                (2, PrintRole::Term),
+                (2, PrintRole::Term),
+                (3, PrintRole::Argument)
+            ]
+        );
+    }
 }
 
 #[test]
@@ -1689,7 +1653,7 @@ fn registered_first_preserves_structured_output_and_delegates_once() {
         .with_print_output({
             let calls = calls.clone();
             let layout = layout.clone();
-            move |a, _, _| {
+            move |a, _| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 matches!(a, AtomView::Fun(_)).then(|| layout.clone())
             }
@@ -1697,20 +1661,16 @@ fn registered_first_preserves_structured_output_and_delegates_once() {
         .build()
         .unwrap();
     let atom = function!(head, 1);
-    let opts = PrintOptions::new().printer_order(PrinterOrder::RegisteredFirst);
-    let callback = head.get_print_output().unwrap();
-    let Some(PrintOutput::Shared(output)) = callback(atom.as_view(), &opts, &PrintState::new())
+    let opts = RenderOptions::new().printer_order(PrinterOrder::RegisteredFirst);
+    let Some(PrintOutput::Shared(output)) =
+        head.print_output(atom.as_view(), PrintContext::new(&opts))
     else {
         panic!("expected the original shared layout")
     };
     assert!(Arc::ptr_eq(&output, &layout));
-    let html = atom
-        .as_view()
-        .render_mathml_with_printer(
-            &opts,
-            &MathMlLimits::new().strict(true),
-            |_, _, _| -> Result<Option<P>, ()> { panic!("already handled") },
-        )
+    let html = Render::new(opts.clone())
+        .with_print(|_, _| -> Option<P> { panic!("already handled") })
+        .mathml(&atom, &MathMlLimits::new().strict(true))
         .unwrap();
     assert!(html.contains(&"L".repeat(5000)));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -1718,14 +1678,17 @@ fn registered_first_preserves_structured_output_and_delegates_once() {
     let var = parse!("order_tests::custom");
     for options in [
         opts.clone(),
-        PrintOptions::mathml().printer_order(PrinterOrder::RegisteredFirst),
+        RenderOptions::mathml().printer_order(PrinterOrder::RegisteredFirst),
     ] {
         calls.store(0, Ordering::Relaxed);
         let mut scoped = 0;
-        let result = var.as_view().format_with_printer(&options, |_, _, _| {
-            scoped += 1;
-            None::<P>
-        });
+        let result = Render::new(options)
+            .with_print(|_, _| {
+                scoped += 1;
+                None::<P>
+            })
+            .format(&var)
+            .unwrap();
         assert!(result.contains("custom"));
         assert_eq!((calls.load(Ordering::Relaxed), scoped), (1, 1));
     }
@@ -1748,7 +1711,8 @@ fn oversized_raw_layouts_fall_back_to_pageable_arguments() {
     assert_eq!(page.markers[0].start, 2);
     assert!(page.body().contains("<mn>1</mn>"));
     assert!(
-        view.render_mathml(&opts, &MathMlLimits::new().strict(true))
+        Render::default()
+            .mathml(&view, &MathMlLimits::new().strict(true))
             .unwrap()
             .contains(&"x".repeat(5000))
     );
@@ -1772,26 +1736,21 @@ fn map_arg_uses_the_selected_child_layout_once_without_mutating_it() {
     assert_eq!(expr.to_string(), "hat(p)_(j)");
     assert_eq!(child.to_string(), "p_(j)");
     let mut called = 0;
-    let local = |a: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+    let local = |a: AtomView<'_>, _: PrintContext<'_>| {
         (a.get_symbol() == Some(p)).then(|| {
             called += 1;
             P::text("q").superscript(P::arg(0))
         })
     };
     assert_eq!(
-        expr.as_view()
-            .format_with_printer(&PrintOptions::new(), local),
+        Render::default().with_print(local).format(&expr).unwrap(),
         "hat(q)^(1)"
     );
     assert_eq!(called, 1);
     let opts = PrintOptions::mathml().printer_order(PrinterOrder::RegisteredFirst);
-    let html = expr
-        .as_view()
-        .render_mathml_with_printer(
-            &opts,
-            &MathMlLimits::new().strict(true),
-            |_, _, _| -> Result<Option<P>, ()> { panic!("already handled") },
-        )
+    let html = Render::new(opts.clone())
+        .with_print(|_, _| -> Option<P> { panic!("already handled") })
+        .mathml(&expr, &MathMlLimits::new().strict(true))
         .unwrap();
     assert!(
         html.contains("<msub>") && html.contains("<mover") && html.contains("<mi>j</mi>"),
@@ -1808,12 +1767,13 @@ fn mapped_native_children_keep_paths_and_budget_without_redispatch() {
     let inner = h.call_args((0..100).map(Atom::num));
     let expr = function!(outer, &inner);
     let mut calls = 0;
-    let result = expr
-        .as_view()
-        .format_with_printer(&PrintOptions::new(), |a, _, _| {
+    let result = Render::default()
+        .with_print(|a, _| {
             calls += usize::from(a.get_symbol() == Some(h));
             None::<P>
-        });
+        })
+        .format(&expr)
+        .unwrap();
     assert!(result.starts_with("hat(h(0,1,2,"));
     assert_eq!(calls, 1);
     let math = PrintOptions::mathml();
@@ -1825,12 +1785,11 @@ fn mapped_native_children_keep_paths_and_budget_without_redispatch() {
     assert_eq!(page.markers[0].path, [0]);
     let limits = MathMlLimits::new().strict(true);
     assert_eq!(
-        expr.as_view().render_mathml(&math, &limits.max_nodes(101)),
+        Render::default().mathml(&expr, &limits.max_nodes(101)),
         Err(PrintError::NodeLimit)
     );
-    let full = expr
-        .as_view()
-        .render_mathml(&math, &limits.max_nodes(102))
+    let full = Render::default()
+        .mathml(&expr, &limits.max_nodes(102))
         .unwrap();
     assert!(full.contains("<mn>99</mn>"));
     assert!(!full.contains("data-symbolica-marker"));
@@ -1899,9 +1858,8 @@ fn mapped_native_grouping_depends_on_the_transformed_layout() {
     );
     let sum = parse!("x+y");
     let math = |head| {
-        function!(head, &sum)
-            .as_view()
-            .render_mathml(&PrintOptions::mathml(), &MathMlLimits::new())
+        Render::default()
+            .mathml(&function!(head, &sum), &MathMlLimits::new())
             .unwrap()
     };
     assert!(math(identity).contains(">(</mo>"));

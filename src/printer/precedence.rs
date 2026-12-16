@@ -1,9 +1,8 @@
 //! Binding rules shared by flat output and the pageable MathML renderer.
-use super::legacy::PrintState;
 use super::*;
 
 /// Binding strength, from weakest to strongest.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub enum Precedence {
     /// A list or source whose internal structure is unknown.
     Lowest,
@@ -99,7 +98,7 @@ impl<T: Into<String>> From<T> for InfixOperator {
 /// Carry the surrounding operator down to the first fragment that has a
 /// binding of its own. An argument may itself be a callback. Resolving it
 /// only when rendered preserves callback order and page limits.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Parent {
     Free,
     Sum,
@@ -111,18 +110,6 @@ pub(crate) enum Parent {
 }
 
 impl Parent {
-    pub(crate) fn native(state: PrintState) -> Self {
-        if state.in_exp_base {
-            Self::Power
-        } else if state.in_product || state.in_exp {
-            Self::Product
-        } else if state.in_sum {
-            Self::Sum
-        } else {
-            Self::Free
-        }
-    }
-
     pub(crate) fn groups(self, precedence: Precedence) -> bool {
         use Precedence::*;
         match self {

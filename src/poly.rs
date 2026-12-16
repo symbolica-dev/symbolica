@@ -36,7 +36,6 @@ use crate::domains::rational::Rational;
 use crate::domains::rational_polynomial::{FromNumeratorAndDenominator, RationalPolynomial};
 use crate::domains::{EuclideanDomain, Ring};
 use crate::parser::{Operator, Token};
-use crate::printer::legacy::{PrintOptions, PrintState};
 use crate::state::Workspace;
 
 use self::factor::Factorize;
@@ -934,22 +933,27 @@ impl PolyVariable {
         }
     }
 
-    pub(crate) fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
+    pub(crate) fn label(&self, opts: &crate::printer::RenderOptions) -> String {
         match self {
             // File output historically uses bare polynomial variable names.
-            PolyVariable::Symbol(v) if opts.lossless_floats && !opts.mode.is_mathml() => {
+            PolyVariable::Symbol(v) if opts.numbers.lossless_floats && !opts.mode.is_mathml() => {
                 v.get_stripped_name().to_owned()
             }
             PolyVariable::Symbol(v) => {
                 let mut text = String::new();
-                v.format(opts, state, &mut text).unwrap();
+                v.format_with_custom(opts, crate::printer::Frame::ROOT, false, &mut text)
+                    .unwrap();
                 text
             }
             PolyVariable::Temporary(t) if opts.mode.is_mathml() => {
                 format!("<msub><mi>T</mi><mn>{t}</mn></msub>")
             }
             PolyVariable::Temporary(t) => format!("_TMP_{}", *t),
-            PolyVariable::Function(_, a) | PolyVariable::Power(a) => opts.format_value(a, state),
+            PolyVariable::Function(_, a) | PolyVariable::Power(a) => {
+                crate::printer::RenderExt::render(a.as_ref())
+                    .with(opts)
+                    .to_string()
+            }
         }
     }
 

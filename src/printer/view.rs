@@ -68,11 +68,33 @@ pub(super) enum PrintFragmentView<'a> {
 
 use PrintFragmentView as View;
 
+impl Script {
+    fn role(self) -> PrintRole {
+        match self {
+            Self::Sub => PrintRole::Subscript,
+            _ => PrintRole::Superscript,
+        }
+    }
+}
+
 /// Output operations that depend on the destination. The traversal owns
 /// operand order, binding and script placement. A slot can be rendered now
 /// or reserved for the MathML page renderer.
 pub(super) trait Backend {
     const MATHML: bool;
+    fn frame(&mut self) -> &mut Frame;
+    fn scoped(&mut self, frame: Frame, f: impl FnOnce(&mut Self) -> fmt::Result) -> fmt::Result {
+        let old = std::mem::replace(self.frame(), frame);
+        let result = f(self);
+        *self.frame() = old;
+        result
+    }
+
+    fn placed(&mut self, role: PrintRole, child: Child<'_>, parent: Parent) -> fmt::Result {
+        let frame = self.frame().clone().placed(role);
+        self.scoped(frame, |out| out.child(child, parent))
+    }
+
     fn mode(&self) -> PrintMode;
     fn atom(&self) -> AtomView<'_>;
     fn write(&mut self, s: &str) -> fmt::Result;
@@ -138,7 +160,7 @@ pub(super) trait Backend {
             "_"
         })?;
         self.delimiter("(")?;
-        self.fragment(part, Parent::Free)?;
+        self.placed(kind.role(), Child::Template(part), Parent::Free)?;
         self.delimiter(")")
     }
 
@@ -146,14 +168,14 @@ pub(super) trait Backend {
     fn script(&mut self, base: Child<'_>, kind: Script, script: Child<'_>) -> fmt::Result {
         let d = kind.delimiters(self.mode());
         self.token(d.open)?;
-        self.child(base, Parent::Script)?;
+        self.placed(PrintRole::ScriptBase, base, Parent::Script)?;
         if self.mode().is_symbolica()
             && let Child::Template(part) = script
         {
             return self.plain_script(kind, part);
         }
         self.token(d.between)?;
-        self.child(script, Parent::Free)?;
+        self.placed(kind.role(), script, Parent::Free)?;
         self.token(d.close)
     }
 
@@ -195,6 +217,11 @@ pub(super) trait Backend {
             P::Argument(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Plain)), parent),
             P::Index(i) => self.render(View::Leaf(Child::Argument(*i, Slot::Named)), parent),
             P::Head(part) => self.head(part, parent),
+            P::WithCustomRole(name, part) => {
+                let frame = self.frame().clone().named(name.clone());
+                self.scoped(frame, |out| out.fragment(part, parent))
+            }
+            P::WithRole(role, part) => self.placed(*role, Template(part), parent),
             P::Native => self.native(parent),
             P::MapArg(i, transform) => self.map_arg(*i, transform, parent),
             P::At(i, layout) => self.at(*i, layout, parent),
@@ -320,11 +347,11 @@ pub(super) trait Backend {
                     )
                 };
                 self.write(d.open)?;
-                self.fragment(num, left)?;
+                self.placed(PrintRole::Numerator, Child::Template(num), left)?;
                 if !Self::MATHML {
                     self.write(d.between)?;
                 }
-                self.fragment(den, right)?;
+                self.placed(PrintRole::Denominator, Child::Template(den), right)?;
                 self.write(d.close)?;
             }
             View::Root(body, degree) => {
@@ -347,7 +374,8 @@ pub(super) trait Backend {
             View::Accent(kind, body) => {
                 let (open, close) = kind.delimiters(mode, body);
                 self.write(open)?;
-                self.fragment(body, Parent::Free)?;
+                let frame = self.frame().clone().decorated(kind);
+                self.scoped(frame, |out| out.fragment(body, Parent::Free))?;
                 self.write(close)?;
             }
             View::Sequence(parts) => self.row(|out| {
@@ -356,8 +384,8 @@ pub(super) trait Backend {
                     use PrintFragment::{Fenced, Raw};
                     if mode.is_typst()
                         && i != 0
-                        && !matches!(part, Raw(_) | Fenced(..))
-                        && !matches!(parts[i - 1], Raw(_) | Fenced(..))
+                        && !matches!(part.visible_content(), Raw(_) | Fenced(..))
+                        && !matches!(parts[i - 1].visible_content(), Raw(_) | Fenced(..))
                     {
                         out.write(" ")?;
                     }
@@ -385,7 +413,7 @@ pub(super) trait Backend {
             })?,
             View::Script(base, kind, script) => self.script(base, kind, script)?,
             View::Scripts(base, lower, upper) if mode.is_symbolica() => {
-                self.fragment(base, Parent::Script)?;
+                self.placed(PrintRole::ScriptBase, Child::Template(base), Parent::Script)?;
                 self.plain_script(Script::Sub, lower)?;
                 self.plain_script(Script::Super, upper)?;
             }
@@ -396,11 +424,11 @@ pub(super) trait Backend {
                     _ => ("", "_(", ")^(", ")"),
                 };
                 self.token(start)?;
-                self.fragment(base, Parent::Script)?;
+                self.placed(PrintRole::ScriptBase, Child::Template(base), Parent::Script)?;
                 self.token(sub)?;
-                self.fragment(lower, Parent::Free)?;
+                self.placed(PrintRole::Subscript, Child::Template(lower), Parent::Free)?;
                 self.token(sup)?;
-                self.fragment(upper, Parent::Free)?;
+                self.placed(PrintRole::Superscript, Child::Template(upper), Parent::Free)?;
                 self.write(end)?;
             }
             View::MultiScripts(base, left, right) => self.multiscripts(base, left, right)?,
@@ -439,7 +467,7 @@ pub(super) trait Backend {
         let mode = self.mode();
         if Self::MATHML {
             self.write("<mmultiscripts>")?;
-            self.fragment(base, Parent::Script)?;
+            self.placed(PrintRole::ScriptBase, Child::Template(base), Parent::Script)?;
             // MathML places prescripts after postscripts. Both lists keep
             // their reading order, with a placeholder for each missing script.
             for (is_left, side) in [(false, right), (true, left)] {
@@ -452,9 +480,12 @@ pub(super) trait Backend {
                 for run in ScriptPair::runs(side) {
                     let context = Self::index_context(run.len(), mode);
                     for pair in run {
-                        for part in pair.parts() {
+                        for (role, part) in [PrintRole::Subscript, PrintRole::Superscript]
+                            .into_iter()
+                            .zip(pair.parts())
+                        {
                             if let Some(part) = part {
-                                self.fragment(part, context)?;
+                                self.placed(role, Child::Template(part), context)?;
                             } else {
                                 self.write("<none/>")?;
                             }
@@ -472,7 +503,7 @@ pub(super) trait Backend {
             if mode.is_typst() {
                 self.write("attach(")?;
                 if prescripts.peek().is_none() {
-                    self.fragment(base, Parent::Script)?;
+                    self.placed(PrintRole::ScriptBase, Child::Template(base), Parent::Script)?;
                 } else {
                     self.write("\"\"")?;
                 }
@@ -486,7 +517,7 @@ pub(super) trait Backend {
             }
         }
         if !mode.is_typst() || left.is_empty() {
-            self.fragment(base, Parent::Script)?;
+            self.placed(PrintRole::ScriptBase, Child::Template(base), Parent::Script)?;
         }
         for (i, run) in ScriptPair::runs(right).enumerate() {
             if i != 0 {
@@ -546,7 +577,7 @@ pub(super) trait Backend {
             if i != 0 {
                 self.write(separator)?;
             }
-            self.fragment(column.first(), context)?;
+            self.placed(kind.role(), Child::Template(column.first()), context)?;
         }
         // An aligned column is always a run of one.
         if let ScriptPair::Both { upper, .. } = &run[0] {
@@ -555,7 +586,7 @@ pub(super) trait Backend {
                 PrintMode::Typst if typst_left => ", tl: ",
                 _ => ")^(",
             })?;
-            self.fragment(upper, Parent::Free)?;
+            self.placed(PrintRole::Superscript, Child::Template(upper), Parent::Free)?;
         }
         if mode.is_symbolica() {
             self.delimiter(")")?;

@@ -10,7 +10,10 @@ use crate::domains::integer::Integer;
 use crate::domains::{
     InternalOrdering, Ring, RingOps, SampleableRing, Set, UniformlySampleableRing,
 };
-use crate::printer::legacy::{PrintOptions, PrintState};
+use crate::printer::{
+    NumberOptions, NumberState, Printed,
+    legacy::{PrintOptions, PrintState},
+};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 use avx2 as backend;
@@ -478,19 +481,36 @@ impl<const N: usize> Ring for Zp64Lanes<N> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if state.in_sum {
-            f.write_char('+')?;
-        }
+        self.write_element(element, &NumberOptions::from(opts), state.into(), f)
+            .map(|v| v.suppressed_unit)
+    }
+}
 
-        f.write_char('[')?;
-        for (i, x) in element.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            opts.write_element(&self.field, &FiniteFieldElement(*x), PrintState::new(), f)?;
+impl<const N: usize> Zp64Lanes<N> {
+    pub(crate) fn write_element(
+        &self,
+        value: &Zp64LaneElement<N>,
+        opts: &NumberOptions,
+        state: NumberState,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Printed<()>, std::fmt::Error> {
+        if state.suppress_one && self.is_one(value) {
+            return state.write_unit(false, out);
         }
-        f.write_char(']')?;
-        Ok(false)
+        if state.signed {
+            out.write_char('+')?;
+        }
+        out.write_char('[')?;
+        for i in 0..N {
+            if i != 0 {
+                out.write_str(", ")?;
+            }
+            self.field()
+                .representative(&value.lane(i), opts.symmetric_finite_field)
+                .write_integer(opts, NumberState::default(), out)?;
+        }
+        out.write_char(']')?;
+        Ok(Printed::shown(()))
     }
 }
 

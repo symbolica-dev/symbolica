@@ -19,6 +19,7 @@ impl Custom {
 /// For a user template, stage just the markup and slots to check the budget
 /// before asking the renderer for any children.
 struct MathMl<'a, 'b, 'p, 'r> {
+    child: Frame,
     atom: AtomView<'a>,
     path: &'b mut Vec<usize>,
     direct: Option<(&'b mut Renderer<'p, 'r>, usize)>,
@@ -35,6 +36,7 @@ struct MathMl<'a, 'b, 'p, 'r> {
 // Store only the relative scope during staging. Typical nested paths
 // fit inline without allocating per operand.
 struct Pending {
+    child: Frame,
     offset: usize,
     scope: smallvec::SmallVec<[u16; 4]>,
     target: Target,
@@ -70,6 +72,7 @@ impl MathMl<'_, '_, '_, '_> {
 
     fn defer(&mut self, target: Target, parent: Parent) {
         self.slots.push(Pending {
+            child: self.child.clone(),
             offset: self.markup.len(),
             scope: self.path[self.base_depth..]
                 .iter()
@@ -83,6 +86,9 @@ impl MathMl<'_, '_, '_, '_> {
 
 impl Backend for MathMl<'_, '_, '_, '_> {
     const MATHML: bool = true;
+    fn frame(&mut self) -> &mut Frame {
+        &mut self.child
+    }
     fn mode(&self) -> PrintMode {
         PrintMode::MathML
     }
@@ -153,7 +159,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
                 self.path,
                 depth,
                 &mut None,
-                renderer.state_at(depth),
+                self.child.clone(),
                 parent,
             );
             self.path.pop();
@@ -207,6 +213,8 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         self.visit_inline_child()?;
         let outer = self.atom;
         self.atom = f.get(index);
+        let prev = self.child.clone();
+        self.child = self.child.child(PrintRole::Argument);
         self.path.push(index);
         let open = if self.export.is_some() {
             self.write("<mrow>")
@@ -221,6 +229,7 @@ impl Backend for MathMl<'_, '_, '_, '_> {
         // A failed staging pass must leave the path intact for native fallback.
         self.path.pop();
         self.atom = outer;
+        self.child = prev;
         result
     }
 
@@ -262,36 +271,9 @@ impl Backend for MathMl<'_, '_, '_, '_> {
     }
 }
 
-impl Dispatch for (&mut Renderer<'_, '_>, &mut Vec<usize>) {
-    type Error = MathMlAborted;
-    fn context(&self) -> Option<PrintContext<'_>> {
-        match &self.0.semantic {
-            Some(Scoped::Context(ctx, _)) => Some(*ctx),
-            _ => None,
-        }
-    }
-    fn checks(&mut self) -> &mut LayoutChecks {
-        &mut self.0.checks
-    }
-    fn has_scoped(&self) -> bool {
-        !matches!(self.0.semantic, None | Some(Scoped::Context(_, None)))
-    }
-    fn scoped(
-        &mut self,
-        atom: AtomView<'_>,
-        opts: &PrintOptions,
-        state: &PrintState,
-        parent: Parent,
-    ) -> Result<Option<PrintOutput>, MathMlAborted> {
-        match self.0.semantic.as_mut().unwrap() {
-            Scoped::Context(ctx, callback) => {
-                callback.as_mut().unwrap()(atom, ctx.at(*state, parent))
-            }
-            Scoped::Legacy(f) => {
-                f(atom, opts, state).map(|s| s.map(|raw| PrintFragment::raw(raw).into()))
-            }
-            Scoped::Layout(f) => f(atom, opts, state),
-        }
+impl<'r> Dispatch<'r, MathMlAborted> for (&mut Renderer<'_, 'r>, &mut Vec<usize>) {
+    fn printers(&mut self) -> &mut MathMlScope<'r> {
+        &mut self.0.printers
     }
     fn reject_layout(
         &mut self,
@@ -319,6 +301,7 @@ impl Renderer<'_, '_> {
         };
         let notation = notation::notation(f.get_symbol())?;
         let mut output = MathMl {
+            child: self.state.child(PrintRole::Argument),
             atom,
             path,
             export: None,
@@ -340,7 +323,7 @@ impl Renderer<'_, '_> {
         &mut self,
         atom: AtomView<'_>,
         path: &mut Vec<usize>,
-        state: PrintState,
+        state: Frame,
         parent: Parent,
         page: (usize, usize),
         edit: Option<&PrintTransform>,
@@ -384,9 +367,10 @@ impl Renderer<'_, '_> {
         while let PrintFragment::Head(inner) = fragment {
             fragment = inner;
         }
-        let raw = matches!(fragment, PrintFragment::Raw(_));
+        let raw = matches!(fragment.content(), PrintFragment::Raw(_));
         let tagged = self.export.is_none() && if raw { scoped } else { depth != 0 };
         let mut template = MathMl {
+            child: self.state.child(PrintRole::Argument),
             atom,
             markup: if tagged {
                 Self::open_tagged(path, 0)
@@ -403,7 +387,7 @@ impl Renderer<'_, '_> {
         if tagged && !raw {
             template.markup.push_str("<mrow>");
         }
-        let staged = match fragment {
+        let staged = match fragment.content() {
             PrintFragment::Raw(text) if text.len() > template.markup_limit() => Err(fmt::Error),
             PrintFragment::Raw(text) if !scoped && parent.groups_raw() => {
                 Self::write_fence(&mut template.markup, text);
@@ -470,7 +454,11 @@ impl Renderer<'_, '_> {
                 matches!(parent, Parent::Operand(..)) && matches!(slot.parent, Parent::Operand(..));
             self.with_sibling_budget(slots_left.len(), chained, |renderer| match slot.target {
                 Target::Native => {
-                    body.push_str(&renderer.native_operand(local, path, slot.parent));
+                    let mut state = slot.child;
+                    state.position.depth -= 1;
+                    renderer.with_state(state, |r| {
+                        body.push_str(&r.native_operand(local, path, slot.parent))
+                    });
                 }
                 Target::Child(i, edit) => {
                     let AtomView::Fun(f) = local else {
@@ -483,7 +471,7 @@ impl Renderer<'_, '_> {
                         path,
                         child_depth,
                         &mut None,
-                        renderer.state_at(child_depth),
+                        slot.child,
                         slot.parent,
                         edit.as_ref(),
                     ));
@@ -499,15 +487,28 @@ impl Renderer<'_, '_> {
                     } else {
                         (0, renderer.nested_limit)
                     };
-                    let (args, next) = renderer.sequence_inner(
-                        local,
-                        path,
-                        path.len(),
-                        first + relative,
-                        limit,
-                        slot.parent,
-                        Some(&selection),
-                    );
+                    // A continuation inside at() reopens the selected function.
+                    // Preserve the enclosing layout even when the slot itself
+                    // supplied the subscript, accent or named role.
+                    let owner = if slot.scope.is_empty() {
+                        renderer.state.clone()
+                    } else {
+                        let mut frame = slot.child.clone();
+                        frame.position.depth -= 1;
+                        frame.position.role = PrintRole::Argument;
+                        frame
+                    };
+                    let (args, next) = renderer.with_state(owner, |r| {
+                        r.sequence_inner(
+                            local,
+                            path,
+                            path.len(),
+                            first + relative,
+                            limit,
+                            slot.parent,
+                            Some((&selection, slot.child)),
+                        )
+                    });
                     body.push_str(&args);
                     if slot.scope.is_empty() {
                         page = Some(((next - first).max(1), len.max(1)));
@@ -525,17 +526,26 @@ impl Renderer<'_, '_> {
 pub(crate) fn format_fragment(
     fragment: &PrintFragment,
     atom: AtomView<'_>,
-    opts: &PrintOptions,
-    state: PrintState,
+    opts: &RenderOptions,
+    state: Frame,
 ) -> Option<String> {
-    let limit = opts.max_terms.unwrap_or(500);
-    let mut renderer = Renderer::new(opts, state, MathMlLayout::DETAILED, limit, &[], None, None);
+    let limit = opts.layout.max_terms.unwrap_or(500);
+    let mut cache = PrintCache::default();
+    let mut renderer = Renderer::new(
+        opts,
+        state.clone(),
+        MathMlLayout::DETAILED,
+        limit,
+        &[],
+        None,
+        cache.scope(None),
+    );
     let body = renderer
         .render_layout(
             fragment,
             atom,
             &mut vec![],
-            Parent::native(state),
+            state.position.binding(),
             (0, limit),
             false,
         )?

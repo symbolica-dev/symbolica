@@ -49,14 +49,14 @@ mod fragment;
 pub use fragment::{ApplyPrint, PrintSpec};
 pub use fragment::{
     ArgumentSeparator, IndexPosition, PrintFragment, PrintOutput, PrintTransform, ScriptPair,
-    StructuredPrintFunction, TensorIndex,
+    TensorIndex,
 };
 pub(crate) use fragment::{CustomPrint, LayoutChecks, RegisteredDisplay};
 mod render;
 pub use render::*;
 mod scoped;
-use scoped::Dispatch;
-pub(crate) use scoped::FlatScope;
+use scoped::{Dispatch, PrintScope};
+pub(crate) use scoped::{FlatScope, PrintCache};
 pub use scoped::{PrintError, PrintRejection};
 mod layout;
 pub use layout::Accent;
@@ -455,8 +455,8 @@ macro_rules! define_formatters {
             fn fmt_output<W: std::fmt::Write>(
                 &self,
                 f: &mut W,
-                print_opts: &legacy::PrintOptions,
-                print_state: legacy::PrintState,
+                print_opts: &RenderOptions,
+                print_state: Frame,
                 scope: &mut FlatScope<'_>,
             ) -> Result<bool, Error>;
         })+
@@ -505,25 +505,53 @@ impl<'a> AtomPrinter<'a> {
         AtomPrinter { atom, print_opts }
     }
 
-    /// Write the separator between two factors of a product. LaTeX and Typst
-    /// use implicit multiplication, as in typeset mathematics.
-    pub fn format_multiplication<W: std::fmt::Write>(
+    /// Write a multiplication sign with the original formatting settings.
+    pub fn format_multiplication<W: fmt::Write>(
         f: &mut W,
         opts: &legacy::PrintOptions,
+    ) -> fmt::Result {
+        Self::multiplication(f, &opts.clone().into())
+    }
+
+    /// Write a bracket with the original formatting settings.
+    pub fn format_bracket<W: fmt::Write>(
+        bracket: char,
+        f: &mut W,
+        opts: &legacy::PrintOptions,
+        state: legacy::PrintState,
+    ) -> fmt::Result {
+        Self::bracket(bracket, f, &opts.clone().into(), &Frame::from_legacy(state))
+    }
+
+    /// Format integer digits with the original formatting settings.
+    pub fn format_digits<W: fmt::Write>(
+        s: String,
+        opts: &legacy::PrintOptions,
+        state: &legacy::PrintState,
+        f: &mut W,
+    ) -> fmt::Result {
+        Self::digits(s, &opts.clone().into(), &Frame::from_legacy(*state), f)
+    }
+
+    /// Write the separator between two factors of a product. LaTeX and Typst
+    /// use implicit multiplication, as in typeset mathematics.
+    pub(crate) fn multiplication<W: std::fmt::Write>(
+        f: &mut W,
+        opts: &RenderOptions,
     ) -> fmt::Result {
         if opts.mode.is_latex() || opts.mode.is_typst() {
             f.write_char(' ')
         } else {
-            f.write_char(opts.multiplication_operator)
+            f.write_char(opts.style.multiplication_operator)
         }
     }
 
     /// Write a bracket using the selected output format and bracket color.
-    pub fn format_bracket<W: std::fmt::Write>(
+    pub(crate) fn bracket<W: std::fmt::Write>(
         bracket: char,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: &Frame,
     ) -> fmt::Result {
         if opts.mode.is_latex() {
             return if bracket == '(' {
@@ -535,12 +563,12 @@ impl<'a> AtomPrinter<'a> {
             };
         }
 
-        if let Some(bracket_colors) = opts.bracket_level_colors {
+        if let Some(bracket_colors) = opts.style.bracket_level_colors {
             f.write_fmt(format_args!(
                 "{}",
                 AnsiWrap::new(bracket.encode_utf8(&mut [0; 4]))
-                    .color(bracket_colors[print_state.bracket_level.min(15) as usize])
-                    .color_mode(opts.color_mode)
+                    .color(bracket_colors[print_state.position.bracket_level.min(15) as usize])
+                    .color_mode(opts.style.color_mode)
             ))?;
         } else {
             f.write_char(bracket)?;
@@ -551,15 +579,15 @@ impl<'a> AtomPrinter<'a> {
     // None means a compact Unicode superscript. Defer the integer check
     // until the output actually supports compact scripts.
     pub(crate) fn exponent_delimiters(
-        opts: &legacy::PrintOptions,
+        opts: &RenderOptions,
         integer: impl FnOnce() -> bool,
     ) -> Option<(&'static str, &'static str)> {
-        if opts.mode.is_symbolica() && opts.num_exp_as_superscript && integer() {
+        if opts.mode.is_symbolica() && opts.style.num_exp_as_superscript && integer() {
             None
         } else if opts.mode.is_latex() {
             let d = Script::Super.delimiters(opts.mode);
             Some((d.between, d.close))
-        } else if opts.mode.is_sympy() || opts.double_star_for_exponentiation {
+        } else if opts.mode.is_sympy() || opts.style.double_star_for_exponentiation {
             Some(("**", ""))
         } else {
             Some(("^", ""))
@@ -568,16 +596,17 @@ impl<'a> AtomPrinter<'a> {
 
     fn exponent<W: fmt::Write>(
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut state: Frame,
         integer: impl FnOnce() -> bool,
-        value: impl FnOnce(&mut W, legacy::PrintState) -> fmt::Result,
+        value: impl FnOnce(&mut W, Frame) -> fmt::Result,
     ) -> fmt::Result {
         let delimiters = Self::exponent_delimiters(opts, integer);
-        state.in_exp_base = false;
-        state.suppress_one = false;
-        state.superscript = delimiters.is_none();
-        state.in_exp = !state.superscript && !opts.mode.is_latex();
+        state = state.placed(PrintRole::Exponent);
+        state.position.parent = Parent::Free;
+        state.position.unit = false;
+        state.position.superscript = delimiters.is_none();
+        state.position.exponent = !state.position.superscript && !opts.mode.is_latex();
         if let Some((open, _)) = delimiters {
             f.write_str(open)?;
         }
@@ -592,8 +621,8 @@ impl<'a> AtomPrinter<'a> {
 
     pub(crate) fn rational_exponent<W: fmt::Write>(
         e: &Rational,
-        opts: &legacy::PrintOptions,
-        state: legacy::PrintState,
+        opts: &RenderOptions,
+        state: Frame,
         f: &mut W,
     ) -> fmt::Result {
         Self::exponent(
@@ -602,27 +631,27 @@ impl<'a> AtomPrinter<'a> {
             state,
             || e.is_integer(),
             |f, state| {
-                if state.superscript {
+                if state.position.superscript {
                     Script::Super.write_integer(&e.numerator_ref().to_string(), f)
                 } else {
-                    opts.write_value(e, state, f).map(|_| ())
+                    opts.write_printable(e, state, f).map(|_| ())
                 }
             },
         )
     }
 
     /// Format an integer. Input must be digits only.
-    pub fn format_digits<W: std::fmt::Write>(
+    pub(crate) fn digits<W: std::fmt::Write>(
         s: String,
-        opts: &legacy::PrintOptions,
-        print_state: &legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: &Frame,
         f: &mut W,
     ) -> fmt::Result {
-        if print_state.superscript && opts.mode.is_symbolica() {
+        if print_state.position.superscript && opts.mode.is_symbolica() {
             return Script::Super.write_integer(&s, f);
         }
 
-        NumberOptions::from(opts).write_digits(&s, f)
+        opts.numbers.write_digits(&s, f)
     }
 }
 
@@ -657,6 +686,18 @@ impl Default for CanonicalOrderingSettings {
 }
 
 impl CanonicalOrderingSettings {
+    fn write_symbol(&self, symbol: Symbol, out: &mut String) {
+        let mut opts = RenderOptions::file()
+            .include_attributes(self.include_attributes)
+            .hide_all_namespaces(!self.include_namespace && !self.include_attributes);
+        if self.include_namespace && !self.include_attributes {
+            opts.namespaces.hide_namespace = self.hide_namespace.map(std::borrow::Cow::Borrowed);
+        }
+        symbol
+            .format_with_custom(&opts, Frame::ROOT, false, out)
+            .unwrap();
+    }
+
     /// Create canonical ordering settings with default values.
     pub fn new() -> Self {
         Self::default()
@@ -699,17 +740,19 @@ impl AtomView<'_> {
         opts: &legacy::PrintOptions,
         print_state: legacy::PrintState,
     ) -> Result<bool, Error> {
+        let options = RenderOptions::from(opts.clone());
+        let frame = Frame::from_legacy(print_state);
         if opts.mode.is_mathml() {
-            return self.format_mathml(fmt, opts, print_state);
+            return self.format_mathml(fmt, &options, frame);
         }
-        self.format_scoped(fmt, opts, print_state, &mut FlatScope::default())
+        self.format_scoped(fmt, &options, frame, &mut PrintCache::default().flat())
     }
 
     fn format_scoped<W: fmt::Write>(
         &self,
         fmt: &mut W,
-        opts: &legacy::PrintOptions,
-        print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         match self {
@@ -727,8 +770,8 @@ impl AtomView<'_> {
     fn format_operand<W: fmt::Write>(
         self,
         out: &mut W,
-        opts: &legacy::PrintOptions,
-        state: legacy::PrintState,
+        opts: &RenderOptions,
+        state: Frame,
         parent: Parent,
         scope: &mut FlatScope<'_>,
     ) -> fmt::Result {
@@ -742,13 +785,13 @@ impl AtomView<'_> {
             _ => {
                 let wrap = parent.groups_native(self, opts.mode);
                 if wrap && opts.mode.is_symbolica() {
-                    AtomPrinter::format_bracket('(', out, opts, state)?;
+                    AtomPrinter::bracket('(', out, opts, &state)?;
                 } else if wrap {
                     out.write_char('(')?;
                 }
-                self.format_scoped(out, opts, state, scope)?;
+                self.format_scoped(out, opts, state.clone(), scope)?;
                 if wrap && opts.mode.is_symbolica() {
-                    AtomPrinter::format_bracket(')', out, opts, state)?;
+                    AtomPrinter::bracket(')', out, opts, &state)?;
                 } else if wrap {
                     out.write_char(')')?;
                 }
@@ -913,75 +956,9 @@ impl AtomView<'_> {
 
         match self {
             AtomView::Num(_) => write!(out, "{}", self.render().file()).unwrap(),
-            AtomView::Var(v) => {
-                if settings.include_attributes {
-                    v.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions::full(),
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                } else if settings.include_namespace {
-                    v.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions {
-                                hide_namespace: settings
-                                    .hide_namespace
-                                    .map(std::borrow::Cow::Borrowed),
-                                ..legacy::PrintOptions::file()
-                            },
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                } else {
-                    v.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions::file_no_namespace(),
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                }
-            }
+            AtomView::Var(v) => settings.write_symbol(v.get_symbol(), out),
             AtomView::Fun(f) => {
-                if settings.include_attributes {
-                    f.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions::full(),
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                } else if settings.include_namespace {
-                    f.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions {
-                                hide_namespace: settings
-                                    .hide_namespace
-                                    .map(std::borrow::Cow::Borrowed),
-                                ..legacy::PrintOptions::file()
-                            },
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                } else {
-                    f.get_symbol()
-                        .format_with_custom(
-                            &legacy::PrintOptions::file_no_namespace(),
-                            legacy::PrintState::default(),
-                            false,
-                            out,
-                        )
-                        .unwrap();
-                }
+                settings.write_symbol(f.get_symbol(), out);
                 out.push('(');
 
                 let mut args = vec![];
@@ -1093,7 +1070,7 @@ impl AtomView<'_> {
     }
 
     /// Estimate the length of the string representation of the atom, for use in deciding when to split terms onto new lines.
-    fn estimate_char_length(&self, opts: &legacy::PrintOptions) -> usize {
+    fn estimate_char_length(&self, opts: &RenderOptions) -> usize {
         match self {
             AtomView::Num(n) => match n.get_coeff_view() {
                 CoefficientView::Natural(num, den, num_i, den_i) => {
@@ -1130,7 +1107,7 @@ impl AtomView<'_> {
                 _ => self.get_byte_size(),
             },
             AtomView::Var(v) => {
-                if !opts.hide_all_namespaces {
+                if !opts.namespaces.hide_all_namespaces {
                     v.get_symbol().get_name().len()
                 } else {
                     v.get_symbol().get_stripped_name().len()
@@ -1138,7 +1115,7 @@ impl AtomView<'_> {
             }
             AtomView::Fun(f) => {
                 let mut len = 2;
-                if !opts.hide_all_namespaces {
+                if !opts.namespaces.hide_all_namespaces {
                     len += f.get_symbol().get_name().len();
                 } else {
                     len += f.get_symbol().get_stripped_name().len();
@@ -1200,11 +1177,17 @@ impl FormattedPrintVar for VarView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        self.format_in(f, opts, print_state, Parent::native(print_state), scope)
+        self.format_in(
+            f,
+            opts,
+            print_state.clone(),
+            print_state.position.binding(),
+            scope,
+        )
     }
 
     fn fmt_debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
@@ -1216,19 +1199,19 @@ impl VarView<'_> {
     fn format_in<W: fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: Frame,
         parent: Parent,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        if print_state.in_sum {
-            if print_state.top_level_add_child
+        if print_state.position.signed {
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_char('+')?;
@@ -1236,7 +1219,7 @@ impl VarView<'_> {
         }
 
         let id = self.get_symbol();
-        if !id.write_display(self.as_view(), opts, print_state, parent, f, scope)? {
+        if !id.write_display(self.as_view(), opts, print_state.clone(), parent, f, scope)? {
             id.format_with_custom(opts, print_state, false, f)?;
         }
         Ok(false)
@@ -1251,8 +1234,8 @@ impl FormattedPrintNum for NumView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         _scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         let d = self.get_coeff_view();
@@ -1263,55 +1246,55 @@ impl FormattedPrintNum for NumView<'_> {
                 r.is_negative() && ri.is_zero() || ri.is_negative() && r.is_zero()
             }
             _ => false,
-        } && print_state.in_sum;
+        } && print_state.position.signed;
 
-        print_state.superscript &= match d {
+        print_state.position.superscript &= match d {
             CoefficientView::Natural(_, d, ni, _) => d == 1 && ni == 0,
             CoefficientView::Large(r, ri) => r.to_rat().is_integer() && ri.is_zero(),
             _ => false,
         };
 
         if global_negative {
-            if print_state.top_level_add_child
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("-").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("-").color_mode(opts.style.color_mode)
                 ))?;
-            } else if print_state.superscript {
+            } else if print_state.position.superscript {
                 f.write_char('⁻')?;
             } else {
                 f.write_char('-')?;
             }
 
-            print_state.in_sum = false;
-        } else if print_state.in_sum {
-            if print_state.top_level_add_child
+            print_state.position.signed = false;
+        } else if print_state.position.signed {
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_char('+')?;
             }
 
-            print_state.in_sum = false;
+            print_state.position.signed = false;
         }
 
         // Ordinary integer coefficients and exponents need neither a pair
         // of rationals nor the grouping rules for complex numbers.
         if let CoefficientView::Natural(n, 1, 0, _) = d
             && (n >= 0 || global_negative)
-            && !print_state.superscript
-            && opts.number_thousands_separator.is_none()
+            && !print_state.position.superscript
+            && opts.numbers.thousands_separator.is_none()
         {
             let magnitude = n.unsigned_abs();
-            if print_state.suppress_one && magnitude == 1 {
+            if print_state.position.unit && magnitude == 1 {
                 return Ok(true);
             }
             write!(f, "{magnitude}")?;
@@ -1319,8 +1302,8 @@ impl FormattedPrintNum for NumView<'_> {
         }
 
         let i_str = if opts.mode.is_symbolica()
-            && opts.color_builtin_symbols
-            && AnsiWrap::<&str>::should_colorize_with_mode(opts.color_mode)
+            && opts.style.color_builtin_symbols
+            && AnsiWrap::<&str>::should_colorize_with_mode(opts.style.color_mode)
         {
             "\u{1b}\u{5b}\u{33}\u{35}\u{6d}\u{1d456}\u{1b}\u{5b}\u{30}\u{6d}"
         } else if opts.mode.is_mathematica() {
@@ -1336,13 +1319,13 @@ impl FormattedPrintNum for NumView<'_> {
             imag: Rational,
             global_negative: bool,
             i_str: &str,
-            print_state: legacy::PrintState,
+            print_state: Frame,
             f: &mut W,
-            opts: &legacy::PrintOptions,
+            opts: &RenderOptions,
         ) -> Result<bool, Error> {
             if imag.is_zero()
                 && real.denominator_ref().is_one()
-                && print_state.suppress_one
+                && print_state.position.unit
                 && (real.numerator_ref().is_one() || *real.numerator_ref() == -1)
             {
                 if *real.numerator_ref() == -1 && !global_negative {
@@ -1351,15 +1334,16 @@ impl FormattedPrintNum for NumView<'_> {
                 return Ok(true);
             }
 
-            let need_paren =
-                (print_state.in_product || print_state.in_exp || print_state.in_exp_base)
-                    && (!real.is_zero() && !imag.is_zero())
-                    || print_state.in_exp_base
-                        && (real.is_negative() || !imag.is_zero() || !real.is_integer())
-                    || print_state.in_exp && (!real.is_integer() || !imag.is_zero());
+            let need_paren = (print_state.position.product()
+                || print_state.position.exponent
+                || print_state.position.power_base())
+                && (!real.is_zero() && !imag.is_zero())
+                || print_state.position.power_base()
+                    && (real.is_negative() || !imag.is_zero() || !real.is_integer())
+                || print_state.position.exponent && (!real.is_integer() || !imag.is_zero());
 
             if need_paren {
-                AtomPrinter::format_bracket('(', f, opts, print_state)?;
+                AtomPrinter::bracket('(', f, opts, &print_state)?;
             }
 
             let suppress_imaginary_one =
@@ -1369,18 +1353,18 @@ impl FormattedPrintNum for NumView<'_> {
                 opts.mode.is_typst() && !imag.is_integer() && !suppress_imaginary_one;
 
             if !opts.mode.is_latex()
-                && (opts.number_thousands_separator.is_some() || print_state.superscript)
+                && (opts.numbers.thousands_separator.is_some() || print_state.position.superscript)
             {
                 if !real.is_zero() || imag.is_zero() {
                     if !global_negative && real.is_negative() {
-                        if print_state.superscript {
+                        if print_state.position.superscript {
                             f.write_char('⁻')?;
                         } else {
                             f.write_char('-')?;
                         }
                     }
 
-                    AtomPrinter::format_digits(
+                    AtomPrinter::digits(
                         real.numerator_ref().abs().to_string(),
                         opts,
                         &print_state,
@@ -1388,7 +1372,7 @@ impl FormattedPrintNum for NumView<'_> {
                     )?;
                     if !real.is_integer() {
                         f.write_char('/')?;
-                        AtomPrinter::format_digits(
+                        AtomPrinter::digits(
                             real.denominator_ref().to_string(),
                             opts,
                             &print_state,
@@ -1409,7 +1393,7 @@ impl FormattedPrintNum for NumView<'_> {
                         f.write_char('(')?;
                     }
                     if !suppress_imaginary_one {
-                        AtomPrinter::format_digits(
+                        AtomPrinter::digits(
                             imag.numerator_ref().abs().to_string(),
                             opts,
                             &print_state,
@@ -1422,7 +1406,7 @@ impl FormattedPrintNum for NumView<'_> {
                     }
                     if !imag.is_integer() {
                         f.write_char('/')?;
-                        AtomPrinter::format_digits(
+                        AtomPrinter::digits(
                             imag.denominator_ref().to_string(),
                             opts,
                             &print_state,
@@ -1488,7 +1472,7 @@ impl FormattedPrintNum for NumView<'_> {
             }
 
             if need_paren {
-                AtomPrinter::format_bracket(')', f, opts, print_state)?;
+                AtomPrinter::bracket(')', f, opts, &print_state)?;
             }
 
             Ok(false)
@@ -1503,9 +1487,9 @@ impl FormattedPrintNum for NumView<'_> {
             }
             CoefficientView::Float(r, i) => {
                 if i.is_zero() {
-                    opts.write_value(&r.to_float(), print_state, f)
+                    opts.write_printable(&r.to_float(), print_state, f)
                 } else {
-                    opts.write_value(&Complex::new(r.to_float(), i.to_float()), print_state, f)
+                    opts.write_printable(&Complex::new(r.to_float(), i.to_float()), print_state, f)
                 }
             }
             CoefficientView::Large(r, i) => {
@@ -1539,7 +1523,7 @@ impl FormattedPrintNum for NumView<'_> {
                         f.write_char('∞')?;
                     }
                 } else {
-                    print_state.in_product = true;
+                    print_state.position.parent = Parent::Product;
                     print_complex_rational(
                         real,
                         imag,
@@ -1553,7 +1537,7 @@ impl FormattedPrintNum for NumView<'_> {
                     if opts.mode.is_latex() {
                         f.write_str(" \\infty")?;
                     } else {
-                        AtomPrinter::format_multiplication(f, opts)?;
+                        AtomPrinter::multiplication(f, opts)?;
                         f.write_str(if opts.mode.is_typst() {
                             "infinity"
                         } else {
@@ -1574,7 +1558,7 @@ impl FormattedPrintNum for NumView<'_> {
             }
             CoefficientView::RationalPolynomial(p) => {
                 f.write_char('[')?;
-                opts.write_value(&p.deserialize(), print_state, f)?;
+                opts.write_printable(&p.deserialize(), print_state, f)?;
                 f.write_char(']').map(|_| false)
             }
         }
@@ -1589,24 +1573,24 @@ impl FormattedPrintMul for MulView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        let add_paren = print_state.in_exp || print_state.in_exp_base;
+        let add_paren = print_state.position.exponent || print_state.position.power_base();
         if add_paren {
-            if print_state.in_sum {
-                print_state.in_sum = false;
+            if print_state.position.signed {
+                print_state.position.signed = false;
                 f.write_char('+')?;
             }
 
-            AtomPrinter::format_bracket('(', f, opts, print_state)?;
-            print_state.in_exp = false;
-            print_state.in_exp_base = false;
-            print_state.bracket_level += 1;
+            AtomPrinter::bracket('(', f, opts, &print_state)?;
+            print_state.position.exponent = false;
+            print_state.position.parent = Parent::Free;
+            print_state.position.bracket_level += 1;
         }
 
-        print_state.in_product = true;
+        print_state.position.parent = Parent::Product;
 
         let mut num_count = 0;
         let mut den_count = 0;
@@ -1629,7 +1613,7 @@ impl FormattedPrintMul for MulView<'_> {
 
             if den_count > 0 {
                 if self.get_nargs() - den_count == 1 {
-                    print_state.in_product = false;
+                    print_state.position.parent = Parent::Free;
                 }
 
                 true
@@ -1641,8 +1625,8 @@ impl FormattedPrintMul for MulView<'_> {
         };
 
         if stacked_fraction {
-            if print_state.in_sum {
-                print_state.in_sum = false;
+            if print_state.position.signed {
+                print_state.position.signed = false;
                 f.write_char('+')?;
             }
 
@@ -1654,7 +1638,7 @@ impl FormattedPrintMul for MulView<'_> {
         let mut skip_num = false;
         if let Some(AtomView::Num(n)) = self.iter().next() {
             // suppress one if there is another factor in the numerator
-            print_state.suppress_one = self.iter().skip(1).any(|x| {
+            print_state.position.unit = self.iter().skip(1).any(|x| {
                 if let AtomView::Pow(p) = x {
                     let (_, e) = p.get_base_exp();
                     if let AtomView::Num(n) = e
@@ -1666,42 +1650,42 @@ impl FormattedPrintMul for MulView<'_> {
                 }
                 true
             });
-            first = n.fmt_output(f, opts, print_state, scope)?;
-            print_state.suppress_one = false;
+            first = n.fmt_output(f, opts, print_state.clone(), scope)?;
+            print_state.position.unit = false;
             skip_num = true;
             num_count += 1;
-        } else if print_state.in_sum {
-            if print_state.top_level_add_child
+        } else if print_state.position.signed {
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_char('+')?;
             }
         }
 
-        print_state.top_level_add_child = false;
-        print_state.level += 1;
-        print_state.in_sum = false;
+        print_state.position.descend(PrintRole::Factor);
+        print_state.position.signed = false;
 
-        let global_split = if !opts.fill_indented_lines
-            && let Some(max) = opts.max_line_length
+        let global_split = if !opts.layout.fill_indented_lines
+            && let Some(max) = opts.layout.max_line_length
         {
             self.get_byte_size() > max + max / 2
                 || self.as_view().estimate_char_length(opts)
-                    + print_state.indentation_level as usize * opts.indentation
+                    + print_state.position.indentation_level as usize * opts.layout.indentation
                     > max
         } else {
             false
         };
 
         let mut last_factor_has_brackets = false;
-        let old_ident_level = print_state.indentation_level;
-        let mut char_count = print_state.indentation_level as usize * opts.indentation;
+        let old_ident_level = print_state.position.indentation_level;
+        let mut char_count =
+            print_state.position.indentation_level as usize * opts.layout.indentation;
         let mut den_char_count = 0;
         let mut count = 0; //if skip_num { 1 } else { 0 };
         let mut was_split = false;
@@ -1715,7 +1699,7 @@ impl FormattedPrintMul for MulView<'_> {
                 {
                     den_count += 1;
 
-                    if opts.fill_indented_lines && opts.max_line_length.is_some() {
+                    if opts.layout.fill_indented_lines && opts.layout.max_line_length.is_some() {
                         den_char_count += x.estimate_char_length(opts);
                     }
                     continue;
@@ -1724,51 +1708,59 @@ impl FormattedPrintMul for MulView<'_> {
 
             num_count += 1;
 
-            let (local_split, arg_char_len, arg_splits_with_brackets) = if opts.fill_indented_lines
-                && let Some(max) = opts.max_line_length
-            {
-                let arg_char_len = x.estimate_char_length(opts);
-                (
-                    char_count + arg_char_len > max,
-                    arg_char_len,
-                    matches!(x, AtomView::Fun(_) | AtomView::Add(_))
-                        && arg_char_len + print_state.indentation_level as usize * opts.indentation
-                            > max,
-                )
-            } else {
-                (false, 0, false)
-            };
+            let (local_split, arg_char_len, arg_splits_with_brackets) =
+                if opts.layout.fill_indented_lines
+                    && let Some(max) = opts.layout.max_line_length
+                {
+                    let arg_char_len = x.estimate_char_length(opts);
+                    (
+                        char_count + arg_char_len > max,
+                        arg_char_len,
+                        matches!(x, AtomView::Fun(_) | AtomView::Add(_))
+                            && arg_char_len
+                                + print_state.position.indentation_level as usize
+                                    * opts.layout.indentation
+                                > max,
+                    )
+                } else {
+                    (false, 0, false)
+                };
 
             if global_split || local_split {
                 if count >= 1 {
-                    print_state.indentation_level = old_ident_level + 1;
+                    print_state.position.indentation_level = old_ident_level + 1;
                 }
 
                 if count > 0 && !last_factor_has_brackets {
                     f.write_char('\n')?;
 
-                    for _ in 0..print_state.indentation_level as usize * opts.indentation {
+                    for _ in
+                        0..print_state.position.indentation_level as usize * opts.layout.indentation
+                    {
                         f.write_char(' ')?;
                     }
 
                     was_split = true;
-                    char_count = print_state.indentation_level as usize * opts.indentation + 1;
+                    char_count = print_state.position.indentation_level as usize
+                        * opts.layout.indentation
+                        + 1;
                 }
             }
 
             // if the current arg ends with a bracket on a new line, reset the char count of the current line
             last_factor_has_brackets = arg_splits_with_brackets;
             if last_factor_has_brackets {
-                char_count = print_state.indentation_level as usize * opts.indentation + 1;
+                char_count =
+                    print_state.position.indentation_level as usize * opts.layout.indentation + 1;
             } else {
                 char_count += arg_char_len;
             }
 
             if !first {
-                AtomPrinter::format_multiplication(f, opts)?;
+                AtomPrinter::multiplication(f, opts)?;
             }
 
-            x.format_scoped(f, opts, print_state, scope)?;
+            x.format_scoped(f, opts, print_state.clone(), scope)?;
 
             first = false;
             count += 1;
@@ -1779,34 +1771,37 @@ impl FormattedPrintMul for MulView<'_> {
                 f.write_char('1')?;
             }
 
-            print_state.in_product = true;
+            print_state.position.parent = Parent::Product;
 
             if stacked_fraction {
                 f.write_str(fraction.between)?;
                 if den_count == 1 {
-                    print_state.in_product = false;
+                    print_state.position.parent = Parent::Free;
                 }
             }
 
             // always do a global check on the args to see if we need to put
             // the division on a new line
             if (global_split
-                || opts.fill_indented_lines
-                    && if let Some(max) = opts.max_line_length {
+                || opts.layout.fill_indented_lines
+                    && if let Some(max) = opts.layout.max_line_length {
                         char_count + den_char_count > max
                     } else {
                         false
                     })
                 && count >= 1
             {
-                print_state.indentation_level = old_ident_level + 1;
+                print_state.position.indentation_level = old_ident_level + 1;
 
                 f.write_char('\n')?;
-                for _ in 0..print_state.indentation_level as usize * opts.indentation {
+                for _ in
+                    0..print_state.position.indentation_level as usize * opts.layout.indentation
+                {
                     f.write_char(' ')?;
                 }
 
-                char_count = print_state.indentation_level as usize * opts.indentation + 2;
+                char_count =
+                    print_state.position.indentation_level as usize * opts.layout.indentation + 2;
             } else {
                 char_count += 2;
             }
@@ -1816,8 +1811,8 @@ impl FormattedPrintMul for MulView<'_> {
             }
 
             if !opts.mode.is_latex() && !opts.mode.is_typst() && den_count > 1 {
-                AtomPrinter::format_bracket('(', f, opts, print_state)?;
-                print_state.bracket_level += 1;
+                AtomPrinter::bracket('(', f, opts, &print_state)?;
+                print_state.position.bracket_level += 1;
             }
 
             count = 0;
@@ -1830,54 +1825,57 @@ impl FormattedPrintMul for MulView<'_> {
                         && let CoefficientView::Natural(num, den, 0, 1) = n.get_coeff_view()
                         && num < 0
                     {
-                        let (local_split, arg_char_len, arg_splits_with_brackets) = if opts
-                            .fill_indented_lines
-                            && let Some(max) = opts.max_line_length
-                        {
-                            let arg_char_len = x.estimate_char_length(opts);
-                            (
-                                char_count + arg_char_len > max,
-                                arg_char_len,
-                                matches!(x, AtomView::Fun(_) | AtomView::Add(_))
-                                    && arg_char_len
-                                        + print_state.indentation_level as usize * opts.indentation
-                                        > max,
-                            )
-                        } else {
-                            (false, 0, false)
-                        };
+                        let (local_split, arg_char_len, arg_splits_with_brackets) =
+                            if opts.layout.fill_indented_lines
+                                && let Some(max) = opts.layout.max_line_length
+                            {
+                                let arg_char_len = x.estimate_char_length(opts);
+                                (
+                                    char_count + arg_char_len > max,
+                                    arg_char_len,
+                                    matches!(x, AtomView::Fun(_) | AtomView::Add(_))
+                                        && arg_char_len
+                                            + print_state.position.indentation_level as usize
+                                                * opts.layout.indentation
+                                            > max,
+                                )
+                            } else {
+                                (false, 0, false)
+                            };
 
                         if global_split || local_split {
                             if count >= 1 {
-                                print_state.indentation_level = old_ident_level + 2;
+                                print_state.position.indentation_level = old_ident_level + 2;
                             }
 
                             if count > 0 && !last_factor_has_brackets {
                                 f.write_char('\n')?;
 
-                                for _ in
-                                    0..print_state.indentation_level as usize * opts.indentation
+                                for _ in 0..print_state.position.indentation_level as usize
+                                    * opts.layout.indentation
                                 {
                                     f.write_char(' ')?;
                                 }
 
                                 was_split = true;
-                                char_count =
-                                    print_state.indentation_level as usize * opts.indentation + 1;
+                                char_count = print_state.position.indentation_level as usize
+                                    * opts.layout.indentation
+                                    + 1;
                             }
                         }
 
                         // if the current arg ends with a bracket on a new line, reset the char count of the current line
                         last_factor_has_brackets = arg_splits_with_brackets;
                         if last_factor_has_brackets {
-                            char_count =
-                                print_state.indentation_level as usize * opts.indentation + 1;
+                            char_count = print_state.position.indentation_level as usize
+                                * opts.layout.indentation
+                                + 1;
                         } else {
                             char_count += arg_char_len;
                         }
 
                         if !first {
-                            AtomPrinter::format_multiplication(f, opts)?;
+                            AtomPrinter::multiplication(f, opts)?;
                         }
 
                         count += 1;
@@ -1885,9 +1883,14 @@ impl FormattedPrintMul for MulView<'_> {
 
                         let exp = Rational::new(num, den).neg();
 
-                        let mut new_print_state = print_state;
-                        new_print_state.in_exp_base = !exp.is_one();
-                        b.format_scoped(f, opts, new_print_state, scope)?;
+                        let mut new_print_state = print_state.clone();
+                        if exp.is_one() {
+                            new_print_state.position.descend(PrintRole::Denominator);
+                        } else {
+                            new_print_state.position.descend(PrintRole::PowerBase);
+                            new_print_state.position.parent = Parent::Power;
+                        }
+                        b.format_scoped(f, opts, new_print_state.clone(), scope)?;
 
                         if exp.is_one() {
                             continue;
@@ -1899,8 +1902,8 @@ impl FormattedPrintMul for MulView<'_> {
             }
 
             if !opts.mode.is_latex() && !opts.mode.is_typst() && den_count > 1 {
-                print_state.bracket_level -= 1;
-                AtomPrinter::format_bracket(')', f, opts, print_state)?;
+                print_state.position.bracket_level -= 1;
+                AtomPrinter::bracket(')', f, opts, &print_state)?;
             }
 
             if stacked_fraction {
@@ -1910,15 +1913,17 @@ impl FormattedPrintMul for MulView<'_> {
 
         if add_paren {
             if was_split {
-                print_state.indentation_level -= 1;
+                print_state.position.indentation_level -= 1;
                 f.write_char('\n')?;
-                for _ in 0..print_state.indentation_level as usize * opts.indentation {
+                for _ in
+                    0..print_state.position.indentation_level as usize * opts.layout.indentation
+                {
                     f.write_char(' ')?;
                 }
             }
 
-            print_state.bracket_level -= 1;
-            AtomPrinter::format_bracket(')', f, opts, print_state)?;
+            print_state.position.bracket_level -= 1;
+            AtomPrinter::bracket(')', f, opts, &print_state)?;
         }
         Ok(false)
     }
@@ -1955,13 +1960,14 @@ impl<'a> FunView<'a> {
         opts: &legacy::PrintOptions,
         print_state: legacy::PrintState,
     ) -> Result<bool, Error> {
+        let print_state = Frame::from_legacy(print_state);
         self.format_in(
             custom_head,
             f,
-            opts,
-            print_state,
-            Parent::native(print_state),
-            &mut FlatScope::default(),
+            &opts.clone().into(),
+            print_state.clone(),
+            print_state.position.binding(),
+            &mut PrintCache::default().flat(),
         )
     }
 
@@ -1969,31 +1975,31 @@ impl<'a> FunView<'a> {
         &self,
         custom_head: Option<&str>,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         parent: Parent,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        if print_state.in_sum {
-            if print_state.top_level_add_child
+        if print_state.position.signed {
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_char('+')?;
             }
 
-            print_state.in_sum = false;
+            print_state.position.signed = false;
         }
 
         let id = self.get_symbol();
 
         if custom_head.is_none()
-            && id.write_display(self.as_view(), opts, print_state, parent, f, scope)?
+            && id.write_display(self.as_view(), opts, print_state.clone(), parent, f, scope)?
         {
             return Ok(false);
         }
@@ -2005,49 +2011,42 @@ impl<'a> FunView<'a> {
         &self,
         custom_head: Option<&str>,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         parent: Parent,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         let id = self.get_symbol();
         if opts.mode.is_symbolica()
-            && opts.num_exp_as_superscript
+            && opts.style.num_exp_as_superscript
             && let Some((count, head)) = self.derivative_head()
         {
-            let child = print_state.step(false, false, false, false);
-            head.format_operand(f, opts, child, Parent::DerivativeHead, scope)?;
+            let child = print_state.child(PrintRole::Argument);
+            head.format_operand(f, opts, child.clone(), Parent::DerivativeHead, scope)?;
             let mut arg_iter = self.iter();
             f.write_char('⁽')?;
-            let superscript_state = legacy::PrintState {
-                superscript: true,
-                ..child
-            };
+            let mut superscript_state = child.placed(PrintRole::Superscript);
+            superscript_state.position.superscript = true;
             for (i, order) in arg_iter.by_ref().take(count).enumerate() {
                 if i > 0 {
                     f.write_char('˒')?;
                 }
-                order.format_scoped(f, opts, superscript_state, scope)?;
+                order.format_scoped(f, opts, superscript_state.clone(), scope)?;
             }
             f.write_char('⁾')?;
 
             arg_iter.next(); // skip function name
 
-            if print_state.bracket_level == 0 {
-                print_state.bracket_level = 1;
+            if print_state.position.bracket_level == 0 {
+                print_state.position.bracket_level = 1;
             }
 
-            let brackets = opts.function_brackets;
+            let brackets = opts.style.function_brackets;
 
-            AtomPrinter::format_bracket(brackets.0, f, opts, print_state)?;
-            print_state.bracket_level += 1;
-            print_state.top_level_add_child = false;
-            print_state.level += 1;
-            print_state.in_sum = false;
-            print_state.in_product = false;
-            print_state.in_exp = false;
-            print_state.in_exp_base = false;
-            print_state.suppress_one = false;
+            AtomPrinter::bracket(brackets.0, f, opts, &print_state)?;
+            print_state.position.bracket_level += 1;
+            print_state = print_state.child(PrintRole::Argument);
+            print_state.position.top_level_add_child = false;
 
             let mut first = true;
             for arg in arg_iter {
@@ -2055,11 +2054,11 @@ impl<'a> FunView<'a> {
                     f.write_char(',')?;
                 }
                 first = false;
-                arg.format_scoped(f, opts, print_state, scope)?;
+                arg.format_scoped(f, opts, print_state.clone(), scope)?;
             }
 
-            print_state.bracket_level -= 1;
-            AtomPrinter::format_bracket(brackets.1, f, opts, print_state)?;
+            print_state.position.bracket_level -= 1;
+            AtomPrinter::bracket(brackets.1, f, opts, &print_state)?;
             return Ok(false);
         }
 
@@ -2068,8 +2067,8 @@ impl<'a> FunView<'a> {
             && (opts.mode.is_latex() || opts.mode.is_typst())
             && let Some(notation) = notation::notation(id)
         {
-            let mut state = print_state;
-            state.bracket_level = state.bracket_level.max(1);
+            let mut state = print_state.clone();
+            state.position.bracket_level = state.position.bracket_level.max(1);
             let mut output = fragment::Flat::new(self.as_view(), opts, state, f, scope);
             if let Some(result) = output.builtin(notation, *self, parent) {
                 result?;
@@ -2082,63 +2081,61 @@ impl<'a> FunView<'a> {
             f.write_str(custom_head)?;
         } else if opts.mode.is_typst() {
             f.write_str("op(")?;
-            id.format_with_custom(opts, print_state, false, f)?;
+            id.format_with_custom(opts, print_state.clone(), false, f)?;
             f.write_str(")")?;
         } else {
-            id.format_with_custom(opts, print_state, false, f)?;
+            id.format_with_custom(opts, print_state.clone(), false, f)?;
         }
 
-        if print_state.bracket_level == 0 {
+        if print_state.position.bracket_level == 0 {
             // the first level is only for top level products
-            print_state.bracket_level = 1;
+            print_state.position.bracket_level = 1;
         }
 
-        let brackets = opts.function_brackets;
+        let brackets = opts.style.function_brackets;
 
         if opts.mode.is_latex() {
             f.write_str("\\!\\left(")?;
         } else if opts.mode.is_mathematica() {
             f.write_char('[')?;
         } else {
-            AtomPrinter::format_bracket(brackets.0, f, opts, print_state)?;
+            AtomPrinter::bracket(brackets.0, f, opts, &print_state)?;
         }
 
-        print_state.bracket_level += 1;
+        print_state.position.bracket_level += 1;
 
-        print_state.top_level_add_child = false;
-        print_state.level += 1;
-        print_state.in_sum = false;
-        print_state.in_product = false;
-        print_state.in_exp = false;
-        print_state.in_exp_base = false;
-        print_state.suppress_one = false;
+        print_state = print_state.child(PrintRole::Argument);
+        print_state.position.top_level_add_child = false;
 
         let iter = self.iter();
 
-        let global_split = if !opts.fill_indented_lines
-            && let Some(max) = opts.max_line_length
+        let global_split = if !opts.layout.fill_indented_lines
+            && let Some(max) = opts.layout.max_line_length
         {
             self.get_byte_size() > max + max / 2
                 || self.as_view().estimate_char_length(opts)
-                    + print_state.indentation_level as usize * opts.indentation
+                    + print_state.position.indentation_level as usize * opts.layout.indentation
                     > max
         } else {
             false
         };
 
-        let old_ident_level = print_state.indentation_level;
+        let old_ident_level = print_state.position.indentation_level;
 
         // Only the line-filling algorithm needs the estimated head width.
-        let fill_width = opts.max_line_length.filter(|_| opts.fill_indented_lines);
+        let fill_width = opts
+            .layout
+            .max_line_length
+            .filter(|_| opts.layout.fill_indented_lines);
         let mut char_count = if fill_width.is_some() {
-            print_state.indentation_level as usize * opts.indentation
+            print_state.position.indentation_level as usize * opts.layout.indentation
                 + InlineVar::new(id).as_view().estimate_char_length(opts)
         } else {
             0
         };
 
         if global_split {
-            print_state.indentation_level += 1;
+            print_state.position.indentation_level += 1;
         }
 
         let mut was_split = false;
@@ -2160,7 +2157,7 @@ impl<'a> FunView<'a> {
                     && arg_index == (self.get_nargs() - 1) / 2
                 {
                     f.write_str("][")?;
-                    x.format_scoped(f, opts, print_state, scope)?;
+                    x.format_scoped(f, opts, print_state.clone(), scope)?;
                     f.write_str("][")?;
                     first = true;
                     continue;
@@ -2170,7 +2167,8 @@ impl<'a> FunView<'a> {
                     && let AtomView::Fun(fun) = x
                 {
                     f.write_str("][")?;
-                    fun.get_symbol().format(opts, print_state, f)?;
+                    fun.get_symbol()
+                        .format_with_custom(opts, print_state.clone(), true, f)?;
                     f.write_str("][")?;
 
                     first = true;
@@ -2181,7 +2179,7 @@ impl<'a> FunView<'a> {
                             first = false;
                         }
 
-                        x2.format_scoped(f, opts, print_state, scope)?;
+                        x2.format_scoped(f, opts, print_state.clone(), scope)?;
                     }
                     continue;
                 }
@@ -2196,7 +2194,9 @@ impl<'a> FunView<'a> {
                 (
                     char_count + arg_char_len > max,
                     arg_char_len,
-                    print_state.indentation_level as usize * opts.indentation + arg_char_len > max,
+                    print_state.position.indentation_level as usize * opts.layout.indentation
+                        + arg_char_len
+                        > max,
                 )
             } else {
                 (false, 0, false)
@@ -2204,7 +2204,7 @@ impl<'a> FunView<'a> {
 
             if !opts.mode.is_mathematica() {
                 if !global_split && local_split {
-                    print_state.indentation_level = old_ident_level + 1;
+                    print_state.position.indentation_level = old_ident_level + 1;
                 }
 
                 if local_split && first {
@@ -2215,15 +2215,16 @@ impl<'a> FunView<'a> {
 
                 if global_split || (local_split && (!first || !arg_split)) {
                     f.write_char('\n')?;
-                    for _ in 0..print_state.indentation_level {
-                        for _ in 0..opts.indentation {
+                    for _ in 0..print_state.position.indentation_level {
+                        for _ in 0..opts.layout.indentation {
                             f.write_char(' ')?;
                         }
                     }
 
                     was_split = true;
 
-                    char_count = print_state.indentation_level as usize * opts.indentation;
+                    char_count =
+                        print_state.position.indentation_level as usize * opts.layout.indentation;
                 }
 
                 char_count += arg_char_len;
@@ -2231,24 +2232,24 @@ impl<'a> FunView<'a> {
 
             first = false;
 
-            x.format_scoped(f, opts, print_state, scope)?;
+            x.format_scoped(f, opts, print_state.clone(), scope)?;
         }
 
         if was_split {
-            print_state.indentation_level -= 1;
+            print_state.position.indentation_level -= 1;
             f.write_char('\n')?;
-            for _ in 0..print_state.indentation_level as usize * opts.indentation {
+            for _ in 0..print_state.position.indentation_level as usize * opts.layout.indentation {
                 f.write_char(' ')?;
             }
         }
 
-        print_state.bracket_level -= 1;
+        print_state.position.bracket_level -= 1;
         if opts.mode.is_latex() {
             f.write_str("\\right)")?;
         } else if opts.mode.is_mathematica() {
             f.write_char(']')?;
         } else {
-            AtomPrinter::format_bracket(brackets.1, f, opts, print_state)?;
+            AtomPrinter::bracket(brackets.1, f, opts, &print_state)?;
         }
 
         Ok(false)
@@ -2259,16 +2260,16 @@ impl FormattedPrintFn for FunView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
         self.format_in(
             None,
             f,
             opts,
-            print_state,
-            Parent::native(print_state),
+            print_state.clone(),
+            print_state.position.binding(),
             scope,
         )
     }
@@ -2282,42 +2283,38 @@ impl FormattedPrintPow for PowView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        if print_state.in_sum {
+        if print_state.position.signed {
             if opts.mode.is_symbolica()
-                && print_state.top_level_add_child
-                && opts.color_top_level_sum
+                && print_state.position.top_level_add_child
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{}",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_char('+')?;
             }
         }
 
-        let mut add_paren = print_state.in_exp_base; // right associative
+        let mut add_paren = print_state.position.power_base(); // right associative
         if add_paren {
-            AtomPrinter::format_bracket('(', f, opts, print_state)?;
-            print_state.in_exp = false;
-            print_state.in_exp_base = false;
-            print_state.bracket_level += 1;
+            AtomPrinter::bracket('(', f, opts, &print_state)?;
+            print_state.position.exponent = false;
+            print_state.position.parent = Parent::Free;
+            print_state.position.bracket_level += 1;
         }
 
         let b = self.get_base();
         let e = self.get_exp();
 
-        print_state.top_level_add_child = false;
-        print_state.level += 1;
-        print_state.in_sum = false;
-        print_state.in_product = false;
-        print_state.suppress_one = false;
-
-        print_state.in_exp_base = true;
+        print_state = print_state
+            .child(PrintRole::PowerBase)
+            .with_parent(Parent::Power);
 
         let fraction = Delimiters::fraction(opts.mode);
         // handle n-th roots
@@ -2328,11 +2325,11 @@ impl FormattedPrintPow for PowView<'_> {
             let abs_num = r.numerator().abs();
             let has_pow = abs_num != 1;
             if r < 0 {
-                if print_state.in_exp && !add_paren {
+                if print_state.position.exponent && !add_paren {
                     add_paren = true;
-                    AtomPrinter::format_bracket('(', f, opts, print_state)?;
-                    print_state.in_exp = false;
-                    print_state.bracket_level += 1;
+                    AtomPrinter::bracket('(', f, opts, &print_state)?;
+                    print_state.position.exponent = false;
+                    print_state.position.bracket_level += 1;
                 }
 
                 f.write_str(fraction.open)?;
@@ -2340,26 +2337,26 @@ impl FormattedPrintPow for PowView<'_> {
                 f.write_str(fraction.between)?;
             }
 
-            print_state.in_exp_base = false;
+            print_state.position.parent = Parent::Free;
             let indexed = *r.denominator_ref() != 2;
             let root = Delimiters::root(opts.mode, indexed);
             f.write_str(root.open)?;
             if indexed {
-                opts.write_value(r.denominator_ref(), print_state, f)?;
+                opts.write_printable(r.denominator_ref(), print_state.clone(), f)?;
                 f.write_str(root.between)?;
             }
-            b.format_scoped(f, opts, print_state, scope)?;
+            b.format_scoped(f, opts, print_state.clone(), scope)?;
             f.write_str(root.close)?;
 
             if has_pow {
                 if opts.mode.is_latex() {
                     f.write_str("^{")?;
-                    opts.write_value(&abs_num, print_state, f)?;
+                    opts.write_printable(&abs_num, print_state.clone(), f)?;
                     f.write_char('}')?;
                 } else {
                     f.write_char('^')?;
-                    print_state.in_exp = true;
-                    opts.write_value(&abs_num, print_state, f)?;
+                    print_state.position.exponent = true;
+                    opts.write_printable(&abs_num, print_state.clone(), f)?;
                 }
             }
 
@@ -2372,40 +2369,43 @@ impl FormattedPrintPow for PowView<'_> {
                 && let CoefficientView::Natural(num, den, 0, 1) = n.get_coeff_view()
                 && num < 0
             {
-                if print_state.in_exp && !add_paren {
+                if print_state.position.exponent && !add_paren {
                     add_paren = true;
-                    AtomPrinter::format_bracket('(', f, opts, print_state)?;
-                    print_state.in_exp = false;
-                    print_state.bracket_level += 1;
+                    AtomPrinter::bracket('(', f, opts, &print_state)?;
+                    print_state.position.exponent = false;
+                    print_state.position.bracket_level += 1;
                 }
 
                 let exp = Rational::new(num, den).neg();
 
-                if !fraction.open.is_empty() {
-                    print_state.in_exp_base = !exp.is_one();
-                    f.write_str(fraction.open)?;
+                if exp.is_one() {
+                    print_state.position.role = PrintRole::Denominator;
+                    if !fraction.open.is_empty() {
+                        print_state.position.parent = Parent::Free;
+                    }
                 }
+                f.write_str(fraction.open)?;
                 f.write_char('1')?;
                 f.write_str(fraction.between)?;
 
-                b.format_scoped(f, opts, print_state, scope)?;
+                b.format_scoped(f, opts, print_state.clone(), scope)?;
 
-                print_state.in_exp_base = false;
+                print_state.position.parent = Parent::Free;
 
                 if !exp.is_one() {
-                    AtomPrinter::rational_exponent(&exp, opts, print_state, f)?;
+                    AtomPrinter::rational_exponent(&exp, opts, print_state.clone(), f)?;
                 }
 
                 if !fraction.close.is_empty() {
                     f.write_str(fraction.close)?;
                 }
             } else {
-                b.format_scoped(f, opts, print_state, scope)?;
+                b.format_scoped(f, opts, print_state.clone(), scope)?;
 
                 AtomPrinter::exponent(
                     f,
                     opts,
-                    print_state,
+                    print_state.clone(),
                     || matches!(e, AtomView::Num(n) if n.get_coeff_view().is_integer()),
                     |f, state| e.format_scoped(f, opts, state, scope).map(|_| ()),
                 )?;
@@ -2413,8 +2413,8 @@ impl FormattedPrintPow for PowView<'_> {
         }
 
         if add_paren {
-            print_state.bracket_level -= 1;
-            AtomPrinter::format_bracket(')', f, opts, print_state)?;
+            print_state.position.bracket_level -= 1;
+            AtomPrinter::bracket(')', f, opts, &print_state)?;
         }
 
         Ok(false)
@@ -2429,104 +2429,113 @@ impl FormattedPrintAdd for AddView<'_> {
     fn fmt_output<W: std::fmt::Write>(
         &self,
         f: &mut W,
-        opts: &legacy::PrintOptions,
-        mut print_state: legacy::PrintState,
+        opts: &RenderOptions,
+        mut print_state: Frame,
         scope: &mut FlatScope<'_>,
     ) -> Result<bool, Error> {
-        print_state.top_level_add_child = print_state.level == 0;
-        print_state.level += 1;
-        print_state.suppress_one = false;
+        print_state.position.descend(PrintRole::Term);
+        print_state.position.unit = false;
 
-        let add_paren = print_state.in_product || print_state.in_exp || print_state.in_exp_base;
+        let add_paren = print_state.position.product()
+            || print_state.position.exponent
+            || print_state.position.power_base();
         if add_paren {
-            if print_state.in_sum {
+            if print_state.position.signed {
                 if opts.mode.is_symbolica()
-                    && print_state.top_level_add_child
-                    && opts.color_top_level_sum
+                    && print_state.position.top_level_add_child
+                    && opts.style.color_top_level_sum
                 {
                     f.write_fmt(format_args!(
                         "{}",
-                        AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                        AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                     ))?;
                 } else {
                     f.write_char('+')?;
                 }
             }
 
-            print_state.in_sum = false;
-            print_state.in_product = false;
-            print_state.in_exp = false;
-            print_state.in_exp_base = false;
+            print_state.position.signed = false;
+            print_state.position.parent = Parent::Free;
+            print_state.position.exponent = false;
 
             if opts.mode.is_latex() {
                 f.write_str("\\left(")?;
             } else {
-                AtomPrinter::format_bracket('(', f, opts, print_state)?;
+                AtomPrinter::bracket('(', f, opts, &print_state)?;
             }
 
-            print_state.bracket_level += 1;
+            print_state.position.bracket_level += 1;
         }
 
-        let global_split = print_state.top_level_add_child && opts.terms_on_new_line
-            || if !opts.fill_indented_lines
-                && let Some(max) = opts.max_line_length
+        print_state.position.parent = Parent::Sum;
+        let global_split = print_state.position.top_level_add_child
+            && opts.layout.terms_on_new_line
+            || if !opts.layout.fill_indented_lines
+                && let Some(max) = opts.layout.max_line_length
             {
                 self.get_byte_size() > max + max / 2
                     || self.as_view().estimate_char_length(opts)
-                        + print_state.indentation_level as usize * opts.indentation
+                        + print_state.position.indentation_level as usize * opts.layout.indentation
                         > max
             } else {
                 false
             };
 
-        let old_ident_level = print_state.indentation_level;
+        let old_ident_level = print_state.position.indentation_level;
         let mut last_arg_splits_with_brackets = false;
         let mut count = 0;
-        let mut char_count = print_state.indentation_level as usize * opts.indentation;
+        let mut char_count =
+            print_state.position.indentation_level as usize * opts.layout.indentation;
         let mut was_split = false;
         for x in self.iter() {
-            if let Some(max_terms) = opts.max_terms
+            if let Some(max_terms) = opts.layout.max_terms
                 && (opts.mode.is_symbolica() || opts.mode.is_latex() || opts.mode.is_typst())
                 && count >= max_terms
             {
                 break;
             }
 
-            let (local_split, arg_char_len, arg_splits_with_brackets) = if opts.fill_indented_lines
-                && let Some(max) = opts.max_line_length
-            {
-                let arg_char_len = x.estimate_char_length(opts);
-                (
-                    char_count + arg_char_len > max,
-                    arg_char_len,
-                    matches!(x, AtomView::Fun(_))
-                        && arg_char_len + print_state.indentation_level as usize * opts.indentation
-                            > max,
-                )
-            } else {
-                (false, 0, false)
-            };
+            let (local_split, arg_char_len, arg_splits_with_brackets) =
+                if opts.layout.fill_indented_lines
+                    && let Some(max) = opts.layout.max_line_length
+                {
+                    let arg_char_len = x.estimate_char_length(opts);
+                    (
+                        char_count + arg_char_len > max,
+                        arg_char_len,
+                        matches!(x, AtomView::Fun(_))
+                            && arg_char_len
+                                + print_state.position.indentation_level as usize
+                                    * opts.layout.indentation
+                                > max,
+                    )
+                } else {
+                    (false, 0, false)
+                };
 
             if global_split || local_split {
                 if count >= 1 {
-                    print_state.indentation_level = old_ident_level + 1;
+                    print_state.position.indentation_level = old_ident_level + 1;
                 }
 
                 if count > 0 && !last_arg_splits_with_brackets {
-                    if opts.mode.is_latex() && print_state.top_level_add_child {
+                    if opts.mode.is_latex() && print_state.position.top_level_add_child {
                         f.write_str("\\\\\n")?;
                     } else {
                         f.write_char('\n')?;
                     }
 
-                    if print_state.top_level_add_child && opts.terms_on_new_line {
+                    if print_state.position.top_level_add_child && opts.layout.terms_on_new_line {
                         char_count = 0; // do not indent top-level sum
                     } else {
-                        for _ in 0..print_state.indentation_level as usize * opts.indentation {
+                        for _ in 0..print_state.position.indentation_level as usize
+                            * opts.layout.indentation
+                        {
                             f.write_char(' ')?;
                         }
 
-                        char_count = print_state.indentation_level as usize * opts.indentation;
+                        char_count = print_state.position.indentation_level as usize
+                            * opts.layout.indentation;
                     }
 
                     was_split = true;
@@ -2534,35 +2543,38 @@ impl FormattedPrintAdd for AddView<'_> {
             }
 
             if matches!(x, AtomView::Fun(_) | AtomView::Var(_)) {
-                x.format_operand(f, opts, print_state, Parent::Sum, scope)?;
+                x.format_operand(f, opts, print_state.clone(), Parent::Sum, scope)?;
             } else {
-                x.format_scoped(f, opts, print_state, scope)?;
+                x.format_scoped(f, opts, print_state.clone(), scope)?;
             }
 
             last_arg_splits_with_brackets = arg_splits_with_brackets;
             if last_arg_splits_with_brackets {
-                char_count = print_state.indentation_level as usize * opts.indentation + 1;
+                char_count =
+                    print_state.position.indentation_level as usize * opts.layout.indentation + 1;
             } else {
                 char_count += arg_char_len;
             }
 
-            print_state.in_sum = true;
+            print_state.position.signed = true;
             count += 1;
         }
 
         if count == 0 && count < self.get_nargs() {
             f.write_str("...")?;
-        } else if opts.max_terms.is_some() && count < self.get_nargs() {
-            if was_split || print_state.top_level_add_child && opts.terms_on_new_line {
+        } else if opts.layout.max_terms.is_some() && count < self.get_nargs() {
+            if was_split
+                || print_state.position.top_level_add_child && opts.layout.terms_on_new_line
+            {
                 f.write_char('\n')?;
             }
-            if print_state.top_level_add_child
+            if print_state.position.top_level_add_child
                 && opts.mode.is_symbolica()
-                && opts.color_top_level_sum
+                && opts.style.color_top_level_sum
             {
                 f.write_fmt(format_args!(
                     "{0}...",
-                    AnsiWrap::yellow("+").color_mode(opts.color_mode)
+                    AnsiWrap::yellow("+").color_mode(opts.style.color_mode)
                 ))?;
             } else {
                 f.write_str("+...")?;
@@ -2570,11 +2582,13 @@ impl FormattedPrintAdd for AddView<'_> {
         }
 
         if add_paren {
-            print_state.bracket_level -= 1;
+            print_state.position.bracket_level -= 1;
             if was_split {
-                print_state.indentation_level -= 1;
+                print_state.position.indentation_level -= 1;
                 f.write_char('\n')?;
-                for _ in 0..print_state.indentation_level as usize * opts.indentation {
+                for _ in
+                    0..print_state.position.indentation_level as usize * opts.layout.indentation
+                {
                     f.write_char(' ')?;
                 }
             }
@@ -2582,7 +2596,7 @@ impl FormattedPrintAdd for AddView<'_> {
             if opts.mode.is_latex() {
                 f.write_str("\\right)")?;
             } else {
-                AtomPrinter::format_bracket(')', f, opts, print_state)?;
+                AtomPrinter::bracket(')', f, opts, &print_state)?;
             }
         }
         Ok(false)

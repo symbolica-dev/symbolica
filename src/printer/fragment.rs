@@ -4,7 +4,7 @@ use super::*;
 use crate::atom::SymbolBuilder;
 use std::{
     ops::{Bound, RangeBounds},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 mod transform;
@@ -84,6 +84,10 @@ pub enum PrintFragment {
     Root(Box<Self>, Option<Box<Self>>),
     /// Explicit outward precedence for an otherwise opaque composition.
     WithPrecedence(Precedence, Box<Self>),
+    /// Apply a role to the enclosed layout without changing its binding strength.
+    WithRole(PrintRole, Box<Self>),
+    /// A named context inherited by all enclosed arguments.
+    WithCustomRole(Arc<str>, Box<Self>),
     /// Render the native comma-separated, pageable argument list.
     Arguments,
     /// A half-open range of arguments, with an optional exclusive end.
@@ -215,6 +219,24 @@ impl From<&str> for PrintFragment {
 }
 
 impl PrintFragment {
+    // Look through roles only when inspecting shape. Rendering must still
+    // visit each wrapper so callbacks see the full context.
+    pub(super) fn content(&self) -> &Self {
+        let mut part = self;
+        while let Self::WithRole(_, inner) | Self::WithCustomRole(_, inner) = part {
+            part = inner;
+        }
+        part
+    }
+
+    pub(super) fn visible_content(&self) -> &Self {
+        let mut part = self.content();
+        while let Self::Head(inner) | Self::WithPrecedence(_, inner) = part {
+            part = inner.content();
+        }
+        part
+    }
+
     /// Construct a literal identifier.
     ///
     /// # Examples
@@ -512,6 +534,27 @@ impl PrintFragment {
         Self::Index(argument)
     }
 
+    /// Tell child printers which position the fragment occupies.
+    /// A custom role is visible to descendants through [PrintContext::has_role].
+    /// Use [PrintContext::custom_role] for the nearest name.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let x = symbol!("context_demo::momentum", print = |_, ctx| {
+    ///     (ctx.custom_role() == Some("trace")).then(|| PrintFragment::text("p"))
+    /// });
+    /// let layout = PrintFragment::arg(0).in_role(PrintRole::Custom("trace"));
+    /// let t = symbol!("context_demo::trace", print = layout);
+    /// assert_eq!(function!(t, Atom::var(x)).to_string(), "p");
+    /// ```
+    pub fn in_role(self, role: PrintRole) -> Self {
+        match role {
+            PrintRole::Custom(name) => Self::WithCustomRole(name.into(), Box::new(self)),
+            _ => Self::WithRole(role, Box::new(self)),
+        }
+    }
+
     /// Join all arguments with an operator. Calls with fewer than two
     /// arguments retain their native notation. Use [Self::infix_between]
     /// for two explicit operands.
@@ -592,7 +635,13 @@ impl PrintFragment {
     /// assert_eq!(function!(dot, function!(add, 1, 2), 3).to_string(), "(1⊕2)·3");
     /// ```
     pub fn with_precedence(mut self, precedence: Precedence) -> Self {
-        match &mut self {
+        let mut part = &mut self;
+        while let Self::WithRole(_, inner) | Self::WithCustomRole(_, inner) | Self::Head(inner) =
+            part
+        {
+            part = inner;
+        }
+        match part {
             Self::Infix(op, ..) | Self::InfixArguments(op) => op.precedence = precedence,
             Self::WithPrecedence(p, _) => *p = precedence,
             _ => return Self::WithPrecedence(precedence, Box::new(self)),
@@ -1087,9 +1136,12 @@ impl PrintFragment {
                         0
                     });
                 }
-                Head(body) | Accent(_, body) | WithPrecedence(_, body) | Fenced(_, body, _) => {
-                    visit(body, depth + 1, nodes, slots, atom)?
-                }
+                Head(body)
+                | WithCustomRole(_, body)
+                | WithRole(_, body)
+                | Accent(_, body)
+                | WithPrecedence(_, body)
+                | Fenced(_, body, _) => visit(body, depth + 1, nodes, slots, atom)?,
                 Sequence(parts) => {
                     for p in parts {
                         visit(p, depth + 1, nodes, slots, atom)?;
@@ -1133,17 +1185,17 @@ impl PrintFragment {
     pub(crate) fn format_checked(
         &self,
         atom: AtomView<'_>,
-        opts: &PrintOptions,
-        state: PrintState,
+        opts: &RenderOptions,
+        state: Frame,
     ) -> Option<String> {
         let mut out = String::new();
         self.write_to(
             atom,
             opts,
-            state,
-            Parent::native(state),
+            state.clone(),
+            state.position.binding(),
             &mut out,
-            &mut FlatScope::default(),
+            &mut PrintCache::default().flat(),
         )
         .ok()?
         .then_some(out)
@@ -1154,8 +1206,8 @@ impl PrintFragment {
     pub(crate) fn write_to<W: fmt::Write>(
         &self,
         atom: AtomView<'_>,
-        opts: &PrintOptions,
-        state: PrintState,
+        opts: &RenderOptions,
+        state: Frame,
         parent: Parent,
         out: &mut W,
         scope: &mut FlatScope<'_>,
@@ -1174,8 +1226,8 @@ impl PrintFragment {
 
 pub(super) struct Flat<'a, 'w, 's, W> {
     atom: AtomView<'a>,
-    opts: &'w PrintOptions,
-    child: PrintState,
+    opts: &'w RenderOptions,
+    child: Frame,
     out: &'w mut W,
     scope: &'w mut FlatScope<'s>,
 }
@@ -1183,18 +1235,13 @@ pub(super) struct Flat<'a, 'w, 's, W> {
 impl<'a, 'w, 's, W: fmt::Write> Flat<'a, 'w, 's, W> {
     pub(super) fn new(
         atom: AtomView<'a>,
-        opts: &'w PrintOptions,
-        state: PrintState,
+        opts: &'w RenderOptions,
+        state: Frame,
         out: &'w mut W,
         scope: &'w mut FlatScope<'s>,
     ) -> Self {
-        let child = PrintState {
-            level: state.level.saturating_add(1),
-            bracket_level: state.bracket_level.saturating_add(1),
-            indentation_level: state.indentation_level,
-            top_level_add_child: false,
-            ..PrintState::new()
-        };
+        let mut child = state.child(PrintRole::Argument);
+        child.position.bracket_level = state.position.bracket_level.saturating_add(1);
         Flat {
             atom,
             opts,
@@ -1208,12 +1255,22 @@ impl<'a, 'w, 's, W: fmt::Write> Flat<'a, 'w, 's, W> {
         // The current symbol was already resolved. Only descendants dispatch again.
         match atom {
             AtomView::Fun(f) => f
-                .format_native(None, self.out, self.opts, self.child, parent, self.scope)
+                .format_native(
+                    None,
+                    self.out,
+                    self.opts,
+                    self.child.clone(),
+                    parent,
+                    self.scope,
+                )
                 .map(|_| ()),
-            AtomView::Var(v) => v
-                .get_symbol()
-                .format_with_custom(self.opts, self.child, false, self.out),
-            other => other.format_operand(self.out, self.opts, self.child, parent, self.scope),
+            AtomView::Var(v) => {
+                v.get_symbol()
+                    .format_with_custom(self.opts, self.child.clone(), false, self.out)
+            }
+            other => {
+                other.format_operand(self.out, self.opts, self.child.clone(), parent, self.scope)
+            }
         }
     }
 
@@ -1260,6 +1317,7 @@ fn script_integer(
 ) -> Option<(smartstring::alias::String, bool)> {
     use PrintFragment::*;
     let mut digits = smartstring::alias::String::new();
+    let part = part.content();
     match part {
         Text(s) => {
             let unsigned = s.strip_prefix('-').unwrap_or(s);
@@ -1268,6 +1326,7 @@ fn script_integer(
             }
             digits.push_str(s);
         }
+        WithPrecedence(_, inner) => return script_integer(atom, inner),
         Head(inner) => return script_integer(atom, inner).map(|(n, _)| (n, true)),
         At(i, layout) => {
             let AtomView::Fun(f) = atom else { return None };
@@ -1313,14 +1372,17 @@ impl fmt::Write for HeadWriter<'_> {
     }
 }
 
-fn color_heads(opts: &PrintOptions) -> bool {
+fn color_heads(opts: &RenderOptions) -> bool {
     opts.mode.is_symbolica()
-        && opts.color_builtin_symbols
-        && AnsiWrap::<&str>::should_colorize_with_mode(opts.color_mode)
+        && opts.style.color_builtin_symbols
+        && AnsiWrap::<&str>::should_colorize_with_mode(opts.style.color_mode)
 }
 
 impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
     const MATHML: bool = false;
+    fn frame(&mut self) -> &mut Frame {
+        &mut self.child
+    }
 
     fn mode(&self) -> PrintMode {
         self.opts.mode
@@ -1354,7 +1416,7 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
 
     fn delimiter(&mut self, s: &str) -> fmt::Result {
         if self.opts.mode.is_symbolica() && matches!(s, "(" | ")" | "[" | "]" | "{" | "}" | "|") {
-            AtomPrinter::format_bracket(s.chars().next().unwrap(), self.out, self.opts, self.child)
+            AtomPrinter::bracket(s.chars().next().unwrap(), self.out, self.opts, &self.child)
         } else if matches!(s, "(" | ")" | "[" | "]" | "|") {
             self.out.write_str(s)
         } else {
@@ -1384,11 +1446,15 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
                 _ => self.literal(op, false)?,
             }
         } else if opts.mode.is_symbolica()
-            && opts.color_top_level_sum
-            && self.child.level == 1
+            && opts.style.color_top_level_sum
+            && self.child.position.depth == 1
             && matches!(op, "+" | "-" | "−")
         {
-            write!(out, "{}", AnsiWrap::yellow(op).color_mode(opts.color_mode))?;
+            write!(
+                out,
+                "{}",
+                AnsiWrap::yellow(op).color_mode(opts.style.color_mode)
+            )?;
         } else {
             out.write_str(op)?;
         }
@@ -1404,7 +1470,7 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
         Flat {
             atom: self.atom,
             opts: self.opts,
-            child: self.child,
+            child: self.child.clone(),
             out: &mut HeadWriter(self.out),
             scope: self.scope,
         }
@@ -1418,8 +1484,8 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
         parts: impl ExactSizeIterator<Item = &'p PrintFragment>,
     ) -> Result<bool, fmt::Error> {
         let enabled = match kind {
-            Script::Sub => self.opts.num_sub_as_subscript,
-            Script::Super => self.opts.num_exp_as_superscript,
+            Script::Sub => self.opts.style.num_sub_as_subscript,
+            Script::Super => self.opts.style.num_exp_as_superscript,
             _ => false,
         };
         if !enabled || !self.opts.mode.is_symbolica() {
@@ -1471,10 +1537,10 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
             return self.literal(&name, false);
         }
         if matches!(parent, Parent::Free) {
-            arg.format_scoped(self.out, self.opts, self.child, self.scope)
+            arg.format_scoped(self.out, self.opts, self.child.clone(), self.scope)
                 .map(|_| ())
         } else {
-            arg.format_operand(self.out, self.opts, self.child, parent, self.scope)
+            arg.format_operand(self.out, self.opts, self.child.clone(), parent, self.scope)
         }
     }
 
@@ -1487,11 +1553,11 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
             arg.get_symbol(),
             arg,
             self.opts,
-            self.child,
+            self.child.clone(),
             parent,
             Some(transform),
             |scope, part, _| {
-                Flat::new(arg, self.opts, self.child, self.out, scope)
+                Flat::new(arg, self.opts, self.child.clone(), self.out, scope)
                     .fragment(part, parent)
                     .map(Some)
             },
@@ -1503,15 +1569,25 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
     }
 
     fn native(&mut self, parent: Parent) -> fmt::Result {
-        self.native_operand(self.atom, parent)
+        // Native notation reuses the current node, including its accents.
+        self.child.position.depth -= 1;
+        let result = self.native_operand(self.atom, parent);
+        self.child.position.depth += 1;
+        result
     }
 
     fn at(&mut self, index: usize, layout: &PrintFragment, parent: Parent) -> fmt::Result {
         let AtomView::Fun(f) = self.atom else {
             unreachable!()
         };
-        Flat::new(f.get(index), self.opts, self.child, self.out, self.scope)
-            .fragment(layout, parent)
+        Flat::new(
+            f.get(index),
+            self.opts,
+            self.child.clone(),
+            self.out,
+            self.scope,
+        )
+        .fragment(layout, parent)
     }
 
     fn infix_arguments(&mut self, op: &InfixOperator, len: usize) -> fmt::Result {
@@ -1525,7 +1601,7 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
             arg.format_operand(
                 self.out,
                 self.opts,
-                self.child,
+                self.child.clone(),
                 op.operand(i, len),
                 self.scope,
             )?;
@@ -1559,16 +1635,19 @@ impl<W: fmt::Write> Backend for Flat<'_, '_, '_, W> {
                     {
                         self.operator("·")?
                     }
-                    ArgumentSeparator::Product => {
-                        AtomPrinter::format_multiplication(self.out, self.opts)?
-                    }
+                    ArgumentSeparator::Product => AtomPrinter::multiplication(self.out, self.opts)?,
                 }
             }
             previous_numeric = matches!(arg, AtomView::Num(_));
             // Native arithmetic is already grouped by format_operand. Only
             // the callbacks themselves need the surrounding product flag.
-            let mut state = self.child;
-            state.in_product = product && arg.get_symbol().is_some();
+            let mut state = self.child.clone();
+            if product {
+                state.position.role = PrintRole::Factor;
+                if arg.get_symbol().is_some() {
+                    state.position.parent = Parent::Product;
+                }
+            }
             arg.format_operand(self.out, self.opts, state, parent, self.scope)?;
         }
         Ok(())
@@ -1686,57 +1765,63 @@ impl RegisteredDisplay {
     }
 }
 
-/// A symbol callback that returns a display template or `None` to keep the usual notation.
-pub type StructuredPrintFunction =
-    dyn Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput> + Send + Sync;
+type LayoutCallback =
+    dyn Fn(AtomView, PrintContext<'_>, &LegacyOptions) -> Option<PrintOutput> + Send + Sync;
 
-type ContextualPrint = dyn Fn(AtomView, PrintContext<'_>) -> Option<PrintOutput> + Send + Sync;
-
-pub(crate) struct CustomPrint {
-    pub(crate) contextual: Option<Arc<ContextualPrint>>,
-    pub(crate) flat: PrintFunction,
-    pub(crate) structured: Option<Arc<StructuredPrintFunction>>,
+pub(crate) enum CustomPrint {
+    Flat(PrintFunction),
+    Layout {
+        callback: Arc<LayoutCallback>,
+        flat: OnceLock<PrintFunction>,
+    },
 }
 
 impl From<PrintFunction> for CustomPrint {
-    fn from(flat: PrintFunction) -> Self {
-        Self {
-            contextual: None,
-            flat,
-            structured: None,
-        }
+    fn from(f: PrintFunction) -> Self {
+        Self::Flat(f)
     }
 }
 
 impl CustomPrint {
-    pub(crate) fn contextual(
-        f: impl Fn(AtomView, PrintContext<'_>) -> Option<PrintOutput> + Send + Sync + 'static,
-    ) -> Self {
-        let f = Arc::new(f);
-        let legacy = f.clone();
-        let mut result =
-            Self::structured(move |a, o, s| legacy(a, PrintContext::legacy(&o.clone().into(), *s)));
-        result.contextual = Some(f);
-        result
-    }
-
-    pub(crate) fn structured(
-        callback: impl Fn(AtomView, &PrintOptions, &PrintState) -> Option<PrintOutput>
+    pub(crate) fn layout(
+        callback: impl Fn(AtomView, PrintContext<'_>, &LegacyOptions) -> Option<PrintOutput>
         + Send
         + Sync
         + 'static,
     ) -> Self {
-        let callback = Arc::new(callback);
-        let structured = Some(callback.clone() as Arc<StructuredPrintFunction>);
-        Self {
-            contextual: None,
-            flat: Box::new(move |a, o, s| {
-                callback(a, o, s)?
-                    .resolve(a, &mut LayoutChecks::default())
-                    .ok()?
-                    .format_checked(a, o, *s)
+        Self::Layout {
+            callback: Arc::new(callback),
+            flat: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn call(
+        &self,
+        atom: AtomView<'_>,
+        ctx: PrintContext<'_>,
+        compat: &LegacyOptions,
+    ) -> Option<PrintOutput> {
+        match self {
+            Self::Layout { callback, .. } => callback(atom, ctx, compat),
+            Self::Flat(f) => f(atom, compat.get(ctx.options()), &ctx.legacy_state())
+                .map(|s| PrintFragment::raw(s).into()),
+        }
+    }
+
+    pub(crate) fn flat(&self) -> &PrintFunction {
+        match self {
+            Self::Flat(f) => f,
+            Self::Layout { callback, flat } => flat.get_or_init(|| {
+                let callback = callback.clone();
+                Box::new(move |a, o, s| {
+                    let options = o.clone().into();
+                    let ctx = PrintContext::legacy(&options, *s);
+                    callback(a, ctx, &LegacyOptions::default())?
+                        .resolve(a, &mut LayoutChecks::default())
+                        .ok()?
+                        .format_checked(a, &options, Frame::from_legacy(*s))
+                })
             }),
-            structured,
         }
     }
 }
@@ -1767,8 +1852,18 @@ where
 }
 
 #[doc(hidden)]
-pub trait ApplyPrint {
+pub trait ApplyPrint<Signature = ()> {
     fn apply(self, builder: SymbolBuilder) -> SymbolBuilder;
+}
+
+impl<F, R> ApplyPrint<(PrintContext<'static>,)> for PrintSpec<F>
+where
+    F: Fn(AtomView, PrintContext<'_>) -> Option<R> + Send + Sync + 'static,
+    R: Into<PrintOutput>,
+{
+    fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
+        builder.with_print_output(self.0)
+    }
 }
 
 impl<F, R> ApplyPrint for PrintSpec<F>
@@ -1777,7 +1872,9 @@ where
     R: Into<PrintOutput>,
 {
     fn apply(self, builder: SymbolBuilder) -> SymbolBuilder {
-        builder.with_print_output(self.0)
+        builder.with_custom_print(CustomPrint::layout(move |a, ctx, compat| {
+            (self.0)(a, compat.get(ctx.options()), &ctx.legacy_state()).map(Into::into)
+        }))
     }
 }
 

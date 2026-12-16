@@ -1,19 +1,20 @@
 //! Format values with a common set of options and custom symbol names.
-use super::legacy::{PrintOptions, PrintState};
+mod compat;
 use super::*;
 use crate::domains::Ring;
 use mathml::{MathMlLimits, MathMlMarker, MathMlPage, MathMlPageOptions};
-use std::{borrow::Cow, convert::Infallible};
+use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 mod options;
 pub use options::*;
 mod algebra;
-pub(crate) use algebra::AlgebraicSource;
+pub(crate) use compat::{AlgebraicSource, LegacyOptions};
 mod backend;
 pub use backend::SymbolicPrinter;
 mod display;
 mod fraction;
 mod matrix;
+mod operations;
 pub use display::{RenderExt, Rendered};
 
 const PLUS: &str = "<mo form=\"infix\">+</mo>";
@@ -41,6 +42,7 @@ pub(super) type ContextCallback<'a, E> =
 /// ```
 pub struct Render<'a, E = Infallible> {
     options: Cow<'a, RenderOptions>,
+    pub(crate) initial: Frame,
     strict: bool,
     callback: Option<Box<ContextCallback<'a, E>>>,
 }
@@ -52,10 +54,11 @@ impl Default for Render<'static> {
 }
 
 impl Render<'static> {
-    /// Create a printer from [`RenderOptions`] or [`PrintOptions`].
+    /// Create a printer with the given [`RenderOptions`].
     pub fn new(options: impl Into<RenderOptions>) -> Self {
         Self {
             options: Cow::Owned(options.into()),
+            initial: Frame::ROOT,
             strict: false,
             callback: None,
         }
@@ -63,19 +66,54 @@ impl Render<'static> {
 }
 
 impl<'a> Render<'a> {
-    fn borrowed(options: &'a RenderOptions) -> Self {
+    pub(crate) fn borrowed(options: &'a RenderOptions) -> Self {
         Self {
             options: Cow::Borrowed(options),
+            initial: Frame::ROOT,
             strict: false,
             callback: None,
         }
     }
 }
 
-impl<E> Render<'_, E> {
+impl<'opts, E> Render<'opts, E> {
     /// The settings used by [`Self::format`] and [`Self::write_to`].
     pub fn options(&self) -> &RenderOptions {
         &self.options
+    }
+
+    /// Format a value as it would appear in the given position.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let mut r = Render::default().in_role(PrintRole::Factor);
+    /// assert_eq!(r.format(&parse!("a+b")).unwrap(), "(a+b)");
+    /// ```
+    pub fn in_role(mut self, role: PrintRole) -> Self {
+        self.initial = self.initial.in_role(role);
+        self
+    }
+
+    /// Resume an omitted expression with its original role, depth and enclosing accents.
+    /// Use the marker path to locate the expression in its cursor cache.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::{prelude::*, printer::mathml::{MathMlCursorCache, MathMlPageOptions}};
+    /// let e = parse!("x+y+z");
+    /// let cache = MathMlCursorCache::new(e.as_view());
+    /// let page = MathMlPageOptions::new().limit(1);
+    /// let first = Render::default().mathml_page(&e, &page).unwrap();
+    /// let m = &first.markers[0];
+    /// let value = cache.locate(&m.path).unwrap();
+    /// let next = Render::default().at_marker(m)
+    ///     .mathml_page_cached(value, &page.start(m.start), &cache).unwrap();
+    /// assert_eq!(next.start, 1);
+    /// ```
+    pub fn at_marker(mut self, marker: &MathMlMarker) -> Self {
+        self.initial = marker.frame.clone();
+        self
     }
 
     /// When enabled, return [`PrintError::Rejected`] if a layout cannot be
@@ -100,7 +138,10 @@ impl<E> Render<'_, E> {
     pub fn with_print<'a, T: Into<PrintOutput>>(
         self,
         mut callback: impl FnMut(AtomView<'_>, PrintContext<'_>) -> Option<T> + 'a,
-    ) -> Render<'a> {
+    ) -> Render<'a>
+    where
+        'opts: 'a,
+    {
         self.with_try_print(move |a, ctx| Ok(callback(a, ctx)))
     }
 
@@ -109,9 +150,13 @@ impl<E> Render<'_, E> {
     pub fn with_try_print<'a, T: Into<PrintOutput>, Err>(
         self,
         mut callback: impl FnMut(AtomView<'_>, PrintContext<'_>) -> Result<Option<T>, Err> + 'a,
-    ) -> Render<'a, Err> {
+    ) -> Render<'a, Err>
+    where
+        'opts: 'a,
+    {
         Render {
-            options: Cow::Owned(self.options.into_owned()),
+            options: self.options,
+            initial: self.initial,
             strict: self.strict,
             callback: Some(Box::new(move |a, ctx| {
                 callback(a, ctx).map(|x| x.map(Into::into))
@@ -123,10 +168,9 @@ impl<E> Render<'_, E> {
         callback: &'s mut Option<Box<ContextCallback<'_, E>>>,
         strict: bool,
         options: &'s RenderOptions,
-        opts: &'s PrintOptions,
         out: &'s mut dyn fmt::Write,
     ) -> RenderSession<'s, E> {
-        let mut session = RenderSession::new(options, opts, out);
+        let mut session = RenderSession::new(options, out);
         session.callback = callback
             .as_deref_mut()
             .map(|f| f as &mut ContextCallback<'_, E>);
@@ -153,7 +197,7 @@ impl<E> Render<'_, E> {
     where
         T: for<'r> Printable<RenderSession<'r, E>>,
     {
-        self.write_in(value, out, Frame::ROOT).map(|_| ())
+        self.write_in(value, out, self.initial.clone()).map(|_| ())
     }
 
     fn write_in<T>(
@@ -171,8 +215,7 @@ impl<E> Render<'_, E> {
             out.write_str(&preview.fragment())?;
             return Ok(printed);
         }
-        let opts = self.options.legacy();
-        let mut session = Self::session(&mut self.callback, self.strict, &self.options, &opts, out);
+        let mut session = Self::session(&mut self.callback, self.strict, &self.options, out);
         session.frame = frame;
         value.print_to(&mut session)
     }
@@ -202,8 +245,38 @@ impl<E> Render<'_, E> {
     where
         T: for<'r> Printable<RenderSession<'r, E>>,
     {
-        self.page_in(page, Frame::ROOT, |p| value.print_to(p))
+        self.page_in(page, self.initial.clone(), |p| value.print_to(p))
             .map(|(page, _)| page)
+    }
+
+    /// Open a child page by its structural path. An empty path selects the
+    /// whole value. For a quotient, `[0]` selects the numerator and `[1]`
+    /// selects the denominator. The returned marker paths and expansions
+    /// are relative to the selection. Unknown paths return `Ok(None)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::{prelude::*, printer::mathml::MathMlPageOptions};
+    /// let x = symbol!("page_at::x");
+    /// let q = RationalPolynomial {
+    ///     numerator: parse!("1").to_polynomial::<_, u8>(&Z, [x]),
+    ///     denominator: parse!("1+page_at::x").to_polynomial::<_, u8>(&Z, [x]),
+    /// };
+    /// let request = MathMlPageOptions::new().limit(1);
+    /// let page = Render::default().mathml_page_at(&q, &[1], &request).unwrap().unwrap();
+    /// assert_eq!((page.end, page.total), (1, 2));
+    /// ```
+    pub fn mathml_page_at<T>(
+        &mut self,
+        value: &T,
+        path: &[usize],
+        page: &MathMlPageOptions<'_>,
+    ) -> Result<Option<MathMlPage>, PrintError<E>>
+    where
+        T: for<'r> Printable<RenderSession<'r, E>>,
+    {
+        self.page_at(page, self.initial.clone(), path, |p| value.print_to(p))
+            .map(|result| result.map(|(page, _)| page))
     }
 
     /// Browse an expression with the current custom printer. Reuse the same
@@ -214,7 +287,7 @@ impl<E> Render<'_, E> {
         page: &MathMlPageOptions<'_>,
         cursors: &mathml::MathMlCursorCache<'_>,
     ) -> Result<MathMlPage, PrintError<E>> {
-        self.page_in(page, Frame::ROOT, |p| {
+        self.page_in(page, self.initial.clone(), |p| {
             p.expression_cached(atom, Some(cursors))
         })
         .map(|(page, _)| page)
@@ -226,15 +299,30 @@ impl<E> Render<'_, E> {
         frame: Frame,
         print: impl FnOnce(&mut RenderSession<'_, E>) -> Result<Printed<()>, PrintError<E>>,
     ) -> Result<(MathMlPage, Printed<()>), PrintError<E>> {
+        self.page_at(page, frame, &[], print)
+            .map(|r| r.expect("the root is always present"))
+    }
+
+    fn page_at(
+        &mut self,
+        page: &MathMlPageOptions<'_>,
+        frame: Frame,
+        selection: &[usize],
+        print: impl FnOnce(&mut RenderSession<'_, E>) -> Result<Printed<()>, PrintError<E>>,
+    ) -> Result<Option<(MathMlPage, Printed<()>)>, PrintError<E>> {
         let mut out = String::new();
-        let (options, opts) = self.options.for_mathml();
-        let mut session = Self::session(&mut self.callback, self.strict, &options, &opts, &mut out);
+        let options = self.options.as_ref().clone().into_mathml();
+        let mut session = Self::session(&mut self.callback, self.strict, &options, &mut out);
         session.frame = frame;
+        session.selection = selection;
         session.preview(*page);
         let printed = print(&mut session)?;
+        if !session.selection.is_empty() {
+            return Ok(None);
+        }
         let mut result = session.result;
         result.body = out;
-        Ok((result, printed))
+        Ok(Some((result, printed)))
     }
 
     /// Export the complete value as a `<math>` element using this printer's
@@ -245,15 +333,14 @@ impl<E> Render<'_, E> {
         T: for<'r> Printable<RenderSession<'r, E>>,
     {
         let mut out = String::new();
-        let (options, opts) = self.options.for_mathml();
+        let options = self.options.as_ref().clone().into_mathml();
         let mut session = Self::session(
             &mut self.callback,
             self.strict || limits.strict,
             &options,
-            &opts,
             &mut out,
         );
-        session.frame = Frame::nested(limits.initial_state, Parent::native(limits.initial_state));
+        session.frame = self.initial.clone();
         session.limits = Some(*limits);
         session.out.remaining = limits.body_bytes()?;
         session.nodes = limits.max_nodes;
@@ -270,78 +357,190 @@ impl<E> Render<'_, E> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    role: PrintRole,
-    parent: Parent,
-    signed: bool,
-    unit: bool,
-    depth: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Position {
+    pub(crate) role: PrintRole,
+    pub(crate) parent: Parent,
+    pub(crate) signed: bool,
+    pub(crate) unit: bool,
+    pub(crate) depth: usize,
+    pub(super) script_depth: usize,
+    pub(super) accent: Option<Accent>,
+    pub(super) accents: u16,
+    pub(crate) exponent: bool,
+    pub(crate) top_level_add_child: bool,
+    pub(crate) superscript: bool,
+    pub(crate) bracket_level: u16,
+    pub(crate) indentation_level: u16,
 }
 
-impl Frame {
+// Only entering a named role allocates. Descendants and continuation markers
+// share the immutable chain, and callbacks borrow it for the duration of the call.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RoleScope {
+    name: Arc<str>,
+    outer: Option<Arc<Self>>,
+}
+
+impl RoleScope {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self), |s| s.outer.as_deref()).map(|s| s.name.as_ref())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Frame {
+    pub(crate) position: Position,
+    roles: Option<Arc<RoleScope>>,
+}
+
+impl From<Position> for Frame {
+    fn from(position: Position) -> Self {
+        Self {
+            position,
+            roles: None,
+        }
+    }
+}
+
+impl Default for Frame {
+    fn default() -> Self {
+        Self::ROOT
+    }
+}
+
+impl Position {
     const ROOT: Self = Self {
         role: PrintRole::Root,
         parent: Parent::Free,
         signed: false,
         unit: false,
         depth: 0,
+        script_depth: 0,
+        accent: None,
+        accents: 0,
+        exponent: false,
+        top_level_add_child: true,
+        superscript: false,
+        bracket_level: 0,
+        indentation_level: 0,
     };
 
-    fn nested(s: PrintState, parent: Parent) -> Self {
-        let role = if s.in_exp_base {
-            PrintRole::PowerBase
-        } else if s.in_exp || s.superscript {
-            PrintRole::Exponent
-        } else if matches!(parent, Parent::Script) {
-            PrintRole::Script
-        } else if s.suppress_one {
-            PrintRole::Coefficient
-        } else if s.in_product || matches!(parent, Parent::Product) {
-            PrintRole::Factor
-        } else if s.in_sum || matches!(parent, Parent::Sum) {
-            PrintRole::Term
-        } else if s.level == 0 {
-            PrintRole::Root
-        } else {
-            PrintRole::Argument
-        };
-        Self {
-            role,
-            parent,
-            signed: s.in_sum,
-            unit: s.suppress_one,
-            depth: s.level as usize,
+    fn initial(role: PrintRole) -> Self {
+        let mut position = Self::ROOT;
+        position.place(role);
+        position.parent = Self::parent_for(role);
+        position.exponent = role == PrintRole::Exponent;
+        position
+    }
+
+    fn parent_for(role: PrintRole) -> Parent {
+        match role {
+            PrintRole::Factor | PrintRole::Coefficient => Parent::Product,
+            PrintRole::PowerBase => Parent::Power,
+            PrintRole::ScriptBase => Parent::Script,
+            PrintRole::Term => Parent::Sum,
+            _ => Parent::Free,
         }
     }
 
-    fn child(self, role: PrintRole) -> Self {
-        Self {
+    fn place(&mut self, role: PrintRole) {
+        self.role = role;
+        if matches!(
             role,
-            depth: self.depth + 1,
-            ..Self::ROOT
+            PrintRole::Script | PrintRole::Subscript | PrintRole::Superscript | PrintRole::Exponent
+        ) {
+            self.script_depth += 1;
         }
+    }
+
+    // Native operators can consume the parent's sign and grouping after
+    // entering a child. A fresh child starts with neither.
+    pub(crate) fn descend(&mut self, role: PrintRole) {
+        self.top_level_add_child = self.depth == 0 && role == PrintRole::Term;
+        self.depth += 1;
+        self.place(role);
+    }
+}
+
+impl Frame {
+    pub(crate) const ROOT: Self = Self {
+        position: Position::ROOT,
+        roles: None,
+    };
+
+    fn in_role(mut self, role: PrintRole) -> Self {
+        if let PrintRole::Custom(name) = role {
+            return self.named(name.into());
+        }
+        self.position = Position::initial(role);
+        self
+    }
+
+    pub(crate) fn placed(mut self, role: PrintRole) -> Self {
+        if let PrintRole::Custom(name) = role {
+            return self.named(name.into());
+        }
+        self.position.place(role);
+        self
+    }
+
+    pub(crate) fn with_parent(mut self, parent: Parent) -> Self {
+        self.position.parent = parent;
+        self
+    }
+
+    pub(crate) fn named(mut self, name: Arc<str>) -> Self {
+        self.roles = Some(Arc::new(RoleScope {
+            name,
+            outer: self.roles,
+        }));
+        self
+    }
+
+    pub(crate) fn decorated(mut self, accent: Accent) -> Self {
+        self.position.accent = Some(accent);
+        self.position.accents |= 1 << accent as u8;
+        self
+    }
+
+    pub(crate) fn child(&self, role: PrintRole) -> Self {
+        let mut child = self.clone();
+        let p = &mut child.position;
+        p.parent = Parent::Free;
+        p.signed = false;
+        p.unit = false;
+        p.exponent = role == PrintRole::Exponent;
+        p.superscript = false;
+        if let PrintRole::Custom(name) = role {
+            p.descend(PrintRole::Argument);
+            return child.named(name.into());
+        }
+        p.descend(role);
+        child
+    }
+}
+
+impl Position {
+    pub(crate) fn binding(&self) -> Parent {
+        match self.parent {
+            Parent::Free if self.exponent => Parent::Product,
+            Parent::Free if self.signed => Parent::Sum,
+            parent => parent,
+        }
+    }
+    pub(crate) fn power_base(&self) -> bool {
+        matches!(self.parent, Parent::Power | Parent::Script)
+    }
+    pub(crate) fn product(&self) -> bool {
+        matches!(self.parent, Parent::Product)
     }
 
     #[inline]
-    fn number_state(self) -> NumberState {
+    fn number_state(&self) -> NumberState {
         NumberState {
             signed: self.signed,
             suppress_one: self.unit,
-        }
-    }
-
-    #[inline]
-    fn legacy(self) -> PrintState {
-        PrintState {
-            level: self.depth.min(u16::MAX as usize) as u16,
-            in_sum: self.signed,
-            suppress_one: self.unit,
-            in_product: matches!(self.parent, Parent::Product),
-            in_exp_base: matches!(self.parent, Parent::Power),
-            in_exp: self.role == PrintRole::Exponent,
-            top_level_add_child: self.depth <= 1,
-            ..PrintState::new()
         }
     }
 }
@@ -353,17 +552,19 @@ impl Frame {
 /// and escape any text supplied by the user.
 pub struct RenderSession<'a, E = Infallible> {
     options: &'a RenderOptions,
-    opts: &'a PrintOptions,
-    numbers: Option<PrintOptions>,
     out: Output<'a>,
     frame: Frame,
     callback: Option<&'a mut ContextCallback<'a, E>>,
     strict: bool,
     page: Option<MathMlPageOptions<'a>>,
+    selection: &'a [usize],
+    page_depth: usize,
     result: MathMlPage,
     path: Vec<usize>,
     limits: Option<MathMlLimits>,
     nodes: usize,
+    numeric_compat: LegacyOptions,
+    printers: PrintCache,
 }
 
 impl<E> fmt::Write for RenderSession<'_, E> {
@@ -409,32 +610,9 @@ impl fmt::Write for Output<'_> {
 }
 
 impl<'a, E> RenderSession<'a, E> {
-    fn new(
-        options: &'a RenderOptions,
-        opts: &'a PrintOptions,
-        out: &'a mut dyn fmt::Write,
-    ) -> Self {
-        let hex = options.numbers.integer_format == IntegerFormat::HexLarge;
-        let color = opts.color_builtin_symbols
-            && AnsiWrap::<&str>::should_colorize_with_mode(opts.color_mode);
-        let numbers = (opts.mode.is_mathml()
-            || hex != opts.explicit_rational_polynomial
-            || color != opts.color_builtin_symbols)
-            .then(|| {
-                let mut numeric = opts.clone();
-                numeric.explicit_rational_polynomial = hex;
-                numeric.color_builtin_symbols = color;
-                if opts.mode.is_mathml() {
-                    numeric.mode = PrintMode::Symbolica;
-                    numeric.color_mode = ColorMode::Never;
-                    numeric.color_builtin_symbols = false;
-                }
-                numeric
-            });
+    fn new(options: &'a RenderOptions, out: &'a mut dyn fmt::Write) -> Self {
         Self {
             options,
-            opts,
-            numbers,
             out: Output {
                 writer: out,
                 remaining: usize::MAX,
@@ -444,11 +622,30 @@ impl<'a, E> RenderSession<'a, E> {
             callback: None,
             strict: false,
             page: None,
+            selection: &[],
+            page_depth: 0,
             result: MathMlPage::new("", 0, 1, 1),
             path: Vec::new(),
             limits: None,
             nodes: usize::MAX,
+            numeric_compat: Default::default(),
+            printers: PrintCache::default(),
         }
+    }
+
+    // A selected child starts a new page but keeps its depth and notation.
+    fn focus<T>(
+        &mut self,
+        frame: Frame,
+        rest: &'a [usize],
+        print: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.page_depth = frame.position.depth;
+        let outer = std::mem::replace(&mut self.frame, frame);
+        self.selection = rest;
+        let result = print(self);
+        self.frame = outer;
+        result
     }
 
     fn preview(&mut self, page: MathMlPageOptions<'a>) {
@@ -459,11 +656,8 @@ impl<'a, E> RenderSession<'a, E> {
     }
 
     /// The current notation, nesting depth and position within the parent.
-    pub fn context(&self) -> PrintContext<'a> {
-        PrintContext {
-            options: self.options,
-            frame: self.frame,
-        }
+    pub fn context(&self) -> PrintContext<'_> {
+        PrintContext::at(self.options, &self.frame, self.frame.position.parent)
     }
 
     /// Count one composite value against the MathML export limits. Call this
@@ -492,16 +686,10 @@ impl<'a, E> RenderSession<'a, E> {
         print: impl FnOnce(&mut Self) -> Result<T, PrintError<E>>,
     ) -> Result<T, PrintError<E>> {
         let mut frame = self.frame.child(role);
-        frame.parent = match role {
-            PrintRole::Factor | PrintRole::Coefficient => Parent::Product,
-            PrintRole::PowerBase => Parent::Power,
-            PrintRole::Script => Parent::Script,
-            PrintRole::Term => Parent::Sum,
-            _ => Parent::Free,
-        };
+        frame.position.parent = Position::parent_for(role);
         if role == PrintRole::Coefficient {
-            frame.unit = true;
-            frame.signed = self.frame.signed;
+            frame.position.unit = true;
+            frame.position.signed = self.frame.position.signed;
         }
         self.with_frame(index, frame, print)
     }
@@ -516,6 +704,14 @@ impl<'a, E> RenderSession<'a, E> {
         mut item: impl FnMut(&mut Self, usize) -> PrintResult<Self>,
     ) -> PrintResult<Self> {
         self.visit()?;
+        if let Some((&index, rest)) = self.selection.split_first() {
+            if index >= len {
+                return Ok(Printed::shown(()));
+            }
+            return self.focus(self.frame.child(PrintRole::Argument), rest, |p| {
+                item(p, index)
+            });
+        }
         let range = self.range(len);
         let before = self.out.remaining;
         let mut end = range.start;
@@ -572,10 +768,15 @@ impl<'a, E> RenderSession<'a, E> {
         } else {
             0
         };
+        let base = if self.path.is_empty() {
+            page.limit
+        } else {
+            page.limit.min(page.layout.nested_limit())
+        };
         let limit = page
             .expansion(&self.path)
-            .unwrap_or(page.limit)
-            .max(page.limit)
+            .unwrap_or(base)
+            .max(base)
             .clamp(1, 500);
         start..start.saturating_add(limit).min(len)
     }
@@ -587,11 +788,10 @@ impl<'a, E> RenderSession<'a, E> {
 
     fn omission(&mut self, label: &str, start: usize) -> fmt::Result {
         let index = self.result.markers.len();
-        self.result.markers.push(MathMlMarker::new(
-            self.path.clone(),
-            format!("{label} [{}]", index + 1),
-            start,
-        ));
+        let mut marker =
+            MathMlMarker::new(self.path.clone(), format!("{label} [{}]", index + 1), start);
+        marker.frame = self.frame.clone();
+        self.result.markers.push(marker);
         self.out.write_str(&MathMlMarker::token(index))
     }
 
@@ -621,5 +821,19 @@ impl<'a, E> RenderSession<'a, E> {
             }
         }
         Ok(())
+    }
+}
+
+impl RenderOptions {
+    pub(super) fn write_printable<T: RenderExt>(
+        &self,
+        value: &T,
+        frame: Frame,
+        out: &mut impl fmt::Write,
+    ) -> Result<bool, fmt::Error> {
+        Render::borrowed(self)
+            .write_in(value, out, frame)
+            .map(|v| v.suppressed_unit)
+            .map_err(|_| fmt::Error)
     }
 }

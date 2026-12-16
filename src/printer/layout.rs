@@ -102,7 +102,7 @@ impl Delimiters {
 /// A decoration around one complete [print fragment](super::PrintFragment).
 /// Feynman slashes and cancellation use the LaTeX packages `slashed` and
 /// `cancel`, respectively. Plain output spells out the operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Accent {
     Hat,
@@ -125,13 +125,7 @@ impl Accent {
     ) -> (&'static str, &'static str) {
         use super::PrintFragment::{Styled, Text};
         use Accent::*;
-        // Terminal color and binding declarations have no visible width.
-        let mut body = body;
-        while let super::PrintFragment::Head(part) | super::PrintFragment::WithPrecedence(_, part) =
-            body
-        {
-            body = part;
-        }
+        let body = body.visible_content();
         let short =
             matches!(body, Text(s) | Styled(s, _) if !s.is_empty() && s.chars().nth(1).is_none());
         match mode {
@@ -140,11 +134,11 @@ impl Accent {
                 match self {
                     Hat => (OVER, r#"</mrow><mo stretchy="true">ˆ</mo></mover>"#),
                     Tilde => (OVER, r#"</mrow><mo stretchy="true">˜</mo></mover>"#),
-                    Bar => (OVER, r#"</mrow><mo stretchy="false">¯</mo></mover>"#),
+                    Bar => (OVER, r#"</mrow><mo stretchy="false">‾</mo></mover>"#),
                     Vec => (OVER, r#"</mrow><mo stretchy="true">→</mo></mover>"#),
                     Dot => (OVER, r#"</mrow><mo stretchy="false">˙</mo></mover>"#),
                     DDot => (OVER, r#"</mrow><mo stretchy="false">¨</mo></mover>"#),
-                    Overline => (OVER, r#"</mrow><mo stretchy="true">¯</mo></mover>"#),
+                    Overline => (OVER, r#"</mrow><mo stretchy="true">‾</mo></mover>"#),
                     Underline => (
                         r#"<munder accentunder="true"><mrow>"#,
                         r#"</mrow><mo stretchy="true">_</mo></munder>"#,

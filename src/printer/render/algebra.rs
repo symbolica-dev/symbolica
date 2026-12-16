@@ -2,10 +2,7 @@
 use super::*;
 mod quotients;
 use crate::{
-    domains::{
-        rational::Q,
-        rational_polynomial::{RationalPolynomial, RationalPolynomialField},
-    },
+    domains::rational_polynomial::{RationalPolynomial, RationalPolynomialField},
     poly::{
         Exponent, MonomialOrder, PolyVariable, PositiveExponent,
         polynomial::{MultivariatePolynomial, PolynomialRing},
@@ -120,7 +117,7 @@ impl<'s, E> RenderSession<'s, E> {
             return (None, terms(0));
         }
         let count = coefficients.iter().filter(|c| !ring.is_zero(c)).count();
-        let start = self.range(count).start;
+        let start = self.term_range(count).start;
         let slot = if start == 0 || count == coefficients.len() {
             start
         } else if start < count / 2 {
@@ -160,22 +157,6 @@ impl<'s, E> RenderSession<'s, E> {
         )
     }
 
-    fn term_limit(&self) -> usize {
-        match self.options.mode {
-            PrintMode::Symbolica | PrintMode::Latex | PrintMode::Typst => {
-                self.options.layout.max_terms.unwrap_or(usize::MAX)
-            }
-            _ => usize::MAX,
-        }
-    }
-
-    fn ellipsis(&mut self, index: usize, group: bool) -> fmt::Result {
-        if index > 0 || (self.frame.signed && !group) {
-            self.plus()?;
-        }
-        self.out.write_str("...")
-    }
-
     // Sparse polynomials lend an exponent slice. Dense univariates supply
     // their degree as a single-element array. Neither needs a converted copy.
     fn print_terms<'a, R: Ring, X: fmt::Display + Eq, Powers: AsRef<[X]>, I>(
@@ -194,9 +175,10 @@ impl<'s, E> RenderSession<'s, E> {
         if total == 0 {
             return crate::domains::integer::Integer::zero().print_to(self);
         }
-        let annotation =
-            self.frame.depth == 0 && self.opts.print_ring && !ring.has_independent_elements();
-        let range = self.range(total);
+        let annotation = self.frame.position.depth == 0
+            && self.options.print_ring
+            && !ring.has_independent_elements();
+        let range = self.term_range(total);
         let terms = terms_from(range.start);
         let many = total > 1;
         let mut compound = many || annotation;
@@ -208,29 +190,24 @@ impl<'s, E> RenderSession<'s, E> {
             let Some(first) = nonzero.next() else {
                 return emit(ring, value, self);
             };
-            if matches!(self.frame.parent, Parent::Power) {
-                compound = (self.frame.role == PrintRole::PowerBase && *first != one)
+            if matches!(self.frame.position.parent, Parent::Power) {
+                compound = (self.frame.position.role == PrintRole::PowerBase && *first != one)
                     || nonzero.next().is_some()
                     || !ring.is_one(value);
             }
         }
         self.visit()?;
-        let group = compound && matches!(self.frame.parent, Parent::Product | Parent::Power);
-        self.begin_sum(group, many)?;
+        let group =
+            compound && matches!(self.frame.position.parent, Parent::Product | Parent::Power);
         let mut labels = Labels::new(self, variables);
-        let delimiters = AtomPrinter::exponent_delimiters(self.opts, || true);
-        let mut end = range.start;
-        let math = self.opts.mode.is_mathml();
-        let before = self.out.remaining;
-        let limit = self.term_limit();
-        for (i, (coefficient, powers)) in range.clone().zip(terms) {
-            if i == limit {
-                self.ellipsis(i, group)?;
-                break;
-            }
+        let delimiters = AtomPrinter::exponent_delimiters(self.options, || true);
+        self.sum(total, group, many, terms, |p, i, term, before| {
+            let Some((coefficient, powers)) = term else {
+                return Ok(p.domain(ring)?);
+            };
             let powers = powers.as_ref();
             let product = powers.iter().any(|x| *x != zero);
-            self.term(
+            p.term(
                 i,
                 product,
                 group,
@@ -240,7 +217,7 @@ impl<'s, E> RenderSession<'s, E> {
                         if *e == zero {
                             continue;
                         }
-                        if math && p.preview_full(before) {
+                        if p.preview_full(before) {
                             if !omit {
                                 p.times()?;
                             }
@@ -248,51 +225,30 @@ impl<'s, E> RenderSession<'s, E> {
                             break;
                         }
                         let powered = *e != one;
-                        if let Labels::Dense(names) = &labels
+                        let cached = if let Labels::Dense(names) = &labels
                             && let Some(label) = &names[j]
                         {
                             p.out.write_str(label.factor(omit, powered))?;
+                            true
                         } else {
-                            if !omit && !p.opts.mode.is_latex() {
-                                p.times()?;
+                            if !omit {
+                                p.factor_separator()?;
                             }
-                            if math && powered {
-                                p.out.write_str("<msup>")?;
+                            if powered {
+                                p.begin_power()?;
                             }
                             p.variable(&variables[j], powered, j + 1, &mut labels)?;
-                            if powered
-                                && !math
-                                && let Some((open, _)) = delimiters
-                            {
-                                p.out.write_str(open)?;
-                            }
-                        }
+                            false
+                        };
                         omit = false;
                         if powered {
-                            if math {
-                                write!(p.out, "<mn>{e}</mn></msup>")?;
-                            } else if let Some((_, close)) = delimiters {
-                                write!(p.out, "{e}")?;
-                                if !close.is_empty() {
-                                    p.out.write_str(close)?;
-                                }
-                            } else {
-                                Script::Super.write_integer(&e.to_string(), &mut p.out)?;
-                            }
+                            p.integer_power(e, delimiters, cached)?;
                         }
                     }
                     Ok(())
                 },
-            )?;
-            end = i + 1;
-            if self.preview_full(before) {
-                break;
-            }
-        }
-        self.finish_range(range.start, end, total, PLUS)?;
-        self.domain(ring)?;
-        self.end_sum(group)?;
-        Ok(Printed::shown(()))
+            )
+        })
     }
 }
 
@@ -311,15 +267,14 @@ impl<R: Ring> AlgebraicSource for Series<R> {
         emit: impl Fn(&R, &R::Element, &mut RenderSession<'s, E>) -> PrintResult<RenderSession<'s, E>>,
     ) -> PrintResult<RenderSession<'s, E>> {
         p.visit()?;
-        let math = p.opts.mode.is_mathml();
         let ring = self.get_field();
         let offset = self.display_offset();
         let shifted = offset.is_some();
         let mut labels = Labels::new(p, std::slice::from_ref(self.get_vars_ref()));
         let mut power = |p: &mut RenderSession<'s, E>, e: &Rational| -> Result<(), PrintError<E>> {
             let powered = !e.is_one();
-            if math && powered {
-                p.out.write_str("<msup>")?;
+            if powered {
+                p.begin_power()?;
             }
             if shifted {
                 p.fence(true)?;
@@ -327,36 +282,23 @@ impl<R: Ring> AlgebraicSource for Series<R> {
             p.variable(self.get_vars_ref(), !shifted && powered, 1, &mut labels)?;
             if let Some(point) = &offset {
                 let mut offset = p.frame.child(PrintRole::ExpansionPoint);
-                offset.signed = true;
-                offset.parent = Parent::Sum;
+                offset.position.signed = true;
+                offset.position.parent = Parent::Sum;
                 p.with_frame(2, offset, |p| emit(ring, point, p))?;
                 p.fence(false)?;
             }
             if powered {
-                if math {
-                    p.out.write_str("<mrow>")?;
-                    p.child(3, PrintRole::Exponent, |p| Q.print_element(e, p))?;
-                    p.out.write_str("</mrow></msup>")?;
-                } else {
-                    AtomPrinter::rational_exponent(e, p.opts, PrintState::new(), &mut p.out)?;
-                }
+                p.rational_power(3, e)?;
             }
             Ok(())
         };
         let (total, terms) = p.nonzero_terms(ring, self.coefficients());
         let total = total.unwrap_or(usize::MAX);
-        let range = p.range(total);
-        let mut end = range.start;
-        let group = matches!(p.frame.parent, Parent::Product | Parent::Power);
-        p.begin_sum(group, total != 0)?;
-        let before = p.out.remaining;
-        let limit = p.term_limit();
-        for (i, (slot, c)) in range.clone().zip(terms) {
-            if i == limit {
-                p.ellipsis(i, group)?;
-                end = i + 1;
-                break;
-            }
+        let group = matches!(p.frame.position.parent, Parent::Product | Parent::Power);
+        p.sum(total, group, total != 0, terms, |p, i, term, _| {
+            let Some((slot, c)) = term else {
+                return p.order_term(i, total, group, |p| power(p, &self.absolute_order()));
+            };
             let exponent = self.get_exponent(slot);
             let product = !exponent.is_zero();
             p.term(
@@ -370,35 +312,8 @@ impl<R: Ring> AlgebraicSource for Series<R> {
                     }
                     power(p, &exponent)
                 },
-            )?;
-            end = i + 1;
-            if p.preview_full(before) {
-                break;
-            }
-        }
-        p.finish_range(range.start, end.max(1), total.max(1), PLUS)?;
-        if math {
-            p.out.write_str("<mrow>")?;
-        }
-        if end > 0 || (p.frame.signed && !group) {
-            p.plus()?;
-        }
-        let (open, close) = match p.opts.mode {
-            PrintMode::MathML => (
-                "<mi>𝒪</mi><mo>⁡</mo><mrow><mo>(</mo>",
-                "<mo>)</mo></mrow></mrow>",
-            ),
-            PrintMode::Latex => (r"\mathcal{O}\left(", r"\right)"),
-            _ => ("𝒪(", ")"),
-        };
-        p.out.write_str(open)?;
-        let order_index = if p.page.is_some() { total } else { end };
-        p.child(order_index, PrintRole::Argument, |p| {
-            power(p, &self.absolute_order())
-        })?;
-        p.out.write_str(close)?;
-        p.end_sum(group)?;
-        Ok(Printed::shown(()))
+            )
+        })
     }
 }
 
@@ -419,8 +334,8 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for RationalPolynomial<R, X> 
         emit: impl Fn(&R, &R::Element, &mut RenderSession<'s, E>) -> PrintResult<RenderSession<'s, E>>
         + Copy,
     ) -> PrintResult<RenderSession<'s, E>> {
-        if p.opts.explicit_rational_polynomial && !p.opts.mode.is_mathml() {
-            if p.frame.signed {
+        if p.options.explicit_rational_polynomial && !p.options.mode.is_mathml() {
+            if p.frame.position.signed {
                 p.plus()?;
             }
             if self.numerator.is_zero() {
@@ -453,8 +368,6 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for RationalPolynomial<R, X> 
     }
 }
 
-const FLOW: &str = "<mrow data-symbolica-flow=\"\" style=\"display:flex;flex-wrap:wrap;align-items:baseline;max-width:var(--symbolica-wrap-width,100%);row-gap:.45em\">";
-
 // Dense text output reuses variable labels at every term. A page only
 // resolves the labels it needs, even if there are thousands of variables.
 enum Labels {
@@ -472,13 +385,13 @@ struct Label {
 }
 
 impl Label {
-    fn new(v: &PolyVariable, opts: &PrintOptions) -> Self {
+    fn new(v: &PolyVariable, opts: &RenderOptions) -> Self {
         let mut text = String::new();
         if !opts.mode.is_latex() {
-            AtomPrinter::format_multiplication(&mut text, opts).unwrap();
+            AtomPrinter::multiplication(&mut text, opts).unwrap();
         }
         let start = text.len();
-        text.push_str(&v.format_string(opts, PrintState::new()));
+        text.push_str(&v.label(opts));
         let end = text.len();
         if let Some((open, _)) = AtomPrinter::exponent_delimiters(opts, || true) {
             text.push_str(open);
@@ -496,7 +409,7 @@ impl Label {
 impl Labels {
     fn plain(v: &PolyVariable) -> bool {
         matches!(v, PolyVariable::Symbol(s)
-            if s.get_print_function().is_none() && s.get_display().is_none())
+            if s.get_global_data().custom_print.is_none() && s.get_display().is_none())
     }
 
     fn new<E>(p: &RenderSession<'_, E>, vars: &[PolyVariable]) -> Self {
@@ -507,20 +420,20 @@ impl Labels {
         } else {
             Self::Dense(
                 vars.iter()
-                    .map(|v| Self::plain(v).then(|| Label::new(v, p.opts)))
+                    .map(|v| Self::plain(v).then(|| Label::new(v, p.options)))
                     .collect(),
             )
         }
     }
 
     #[inline]
-    fn get(&mut self, index: usize, v: &PolyVariable, opts: &PrintOptions) -> Option<&str> {
+    fn get(&mut self, index: usize, v: &PolyVariable, opts: &RenderOptions) -> Option<&str> {
         match self {
             Self::Dense(labels) => labels[index].as_ref().map(|l| l.factor(true, false)),
             Self::Sparse(labels) if Self::plain(v) => Some(
                 labels
                     .entry(index)
-                    .or_insert_with(|| v.format_string(opts, PrintState::new()))
+                    .or_insert_with(|| v.label(opts))
                     .as_str(),
             ),
             _ => None,
@@ -529,98 +442,6 @@ impl Labels {
 }
 
 impl<E> RenderSession<'_, E> {
-    fn domain<R: Ring>(&mut self, ring: &R) -> fmt::Result {
-        if self.frame.depth == 0 && self.opts.print_ring && !ring.has_independent_elements() {
-            if self.opts.mode.is_mathml() {
-                let mut text = String::new();
-                ring.format_ring(self.numbers.as_ref().unwrap(), PrintState::new(), &mut text)?;
-                self.out.write_str("<mspace width=\".5em\"/>")?;
-                self.out
-                    .write_str(&mathml::Renderer::token("mtext", &text))?;
-            } else {
-                ring.format_ring(self.opts, self.frame.legacy(), &mut self.out)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn times(&mut self) -> fmt::Result {
-        if self.opts.mode.is_mathml() {
-            self.out
-                .write_str("<mo>⁢</mo><mspace width=\"thinmathspace\"/>")
-        } else {
-            AtomPrinter::format_multiplication(&mut self.out, self.opts)
-        }
-    }
-
-    // Parentheses consume the outer sign. The first coefficient inside the
-    // parentheses starts a fresh sum, regardless of the outer product.
-    fn begin_sum(&mut self, group: bool, many: bool) -> fmt::Result {
-        if group {
-            if self.frame.signed {
-                self.plus()?;
-            }
-            self.fence(true)?;
-        } else if self.opts.mode.is_mathml() {
-            self.out.write_str(if self.frame.depth == 0 && many {
-                FLOW
-            } else {
-                "<mrow>"
-            })?;
-        }
-        Ok(())
-    }
-    fn end_sum(&mut self, group: bool) -> fmt::Result {
-        if group {
-            self.fence(false)?;
-        } else if self.opts.mode.is_mathml() {
-            self.out.write_str("</mrow>")?;
-        }
-        Ok(())
-    }
-
-    // A term is a product of a coefficient and zero or more factors. Only
-    // the coefficient can consume a sign or omit its unit. The term itself
-    // supplies a stable path for its coefficient and factors.
-    #[inline(always)]
-    fn term(
-        &mut self,
-        index: usize,
-        product: bool,
-        group: bool,
-        emit: impl FnOnce(&mut Self) -> PrintResult<Self>,
-        factors: impl FnOnce(&mut Self, bool) -> Result<(), PrintError<E>>,
-    ) -> Result<(), PrintError<E>> {
-        let term = self.frame.child(PrintRole::Term);
-        let coefficient = Frame {
-            signed: index > 0 || (self.frame.signed && !group),
-            unit: product,
-            parent: if product {
-                Parent::Product
-            } else {
-                Parent::Sum
-            },
-            ..term.child(PrintRole::Coefficient)
-        };
-        let math = self.opts.mode.is_mathml();
-        if math {
-            self.out.write_str("<mrow>")?;
-        }
-        self.with_frame(index, coefficient, |p| {
-            let omit = p.at_path(0, emit)?.suppressed_unit;
-            if product {
-                p.frame = term;
-                factors(p, omit)?;
-            }
-            Ok(())
-        })?;
-        if math {
-            self.out.write_str("</mrow>")?;
-        }
-        Ok(())
-    }
-
     #[inline]
     fn variable(
         &mut self,
@@ -629,7 +450,7 @@ impl<E> RenderSession<'_, E> {
         index: usize,
         labels: &mut Labels,
     ) -> Result<(), PrintError<E>> {
-        if let Some(label) = labels.get(index - 1, v, self.opts) {
+        if let Some(label) = labels.get(index - 1, v, self.options) {
             self.out.write_str(label)?;
             return Ok(());
         }
@@ -643,7 +464,7 @@ impl<E> RenderSession<'_, E> {
         index: usize,
     ) -> Result<(), PrintError<E>> {
         let mut frame = self.frame.child(PrintRole::Variable);
-        frame.parent = if powered {
+        frame.position.parent = if powered {
             Parent::Power
         } else {
             Parent::Product
@@ -651,10 +472,11 @@ impl<E> RenderSession<'_, E> {
         self.with_frame(index, frame, |p| {
             match v {
                 PolyVariable::Temporary(_) => {
-                    p.out
-                        .write_str(&v.format_string(p.opts, p.frame.legacy()))?;
+                    p.out.write_str(&v.label(p.options))?;
                 }
-                PolyVariable::Symbol(s) if p.opts.lossless_floats && !p.opts.mode.is_mathml() => {
+                PolyVariable::Symbol(s)
+                    if p.options.numbers.lossless_floats && !p.options.mode.is_mathml() =>
+                {
                     p.out.write_str(s.get_stripped_name())?;
                 }
                 PolyVariable::Symbol(s) => {
@@ -669,7 +491,7 @@ impl<E> RenderSession<'_, E> {
                             if matches!(n.get_coeff_view(), CoefficientView::Natural(1, 2, 0, 1))),
                         _ => false,
                     };
-                    let fence = p.opts.mode.is_mathml() && !radical;
+                    let fence = p.options.mode.is_mathml() && !radical;
                     if fence {
                         p.fence(true)?;
                     }
@@ -681,67 +503,5 @@ impl<E> RenderSession<'_, E> {
             }
             Ok(())
         })
-    }
-}
-
-// Display is available for every Ring, including rings that supply only Ring::format.
-struct RingDisplay<'a, T>(&'a T);
-
-impl<'a, T: AlgebraicSource> Printable<RenderSession<'a>> for RingDisplay<'_, T> {
-    fn print_to(&self, p: &mut RenderSession<'a>) -> PrintResult<RenderSession<'a>> {
-        self.0.print_with(p, |ring, value, p| {
-            let state = p.frame.legacy();
-            let suppressed_unit = p.opts.write_element(ring, value, state, &mut p.out)?;
-            Ok(Printed {
-                part: (),
-                suppressed_unit,
-            })
-        })
-    }
-}
-
-// The same traversal accepts either a structural coefficient printer or the
-// original Ring hooks used by Display and downstream rings.
-pub(crate) trait AlgebraicSource: Sized {
-    fn fmt_display(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&RingDisplay(self).render(), f)
-    }
-
-    type Coefficients: Ring;
-
-    fn print_with<'s, E>(
-        &self,
-        p: &mut RenderSession<'s, E>,
-        emit: impl Fn(
-            &Self::Coefficients,
-            &<Self::Coefficients as crate::domains::Set>::Element,
-            &mut RenderSession<'s, E>,
-        ) -> PrintResult<RenderSession<'s, E>>
-        + Copy,
-    ) -> PrintResult<RenderSession<'s, E>>;
-
-    fn legacy_format(
-        &self,
-        opts: &PrintOptions,
-        state: PrintState,
-        out: &mut impl fmt::Write,
-    ) -> Result<bool, fmt::Error> {
-        let frame = Frame::nested(state, Parent::native(state));
-        let value = RingDisplay(self);
-        let options = RenderOptions::from(opts.clone());
-        let printed = if opts.mode.is_mathml() {
-            Render::new(options).write_in(&value, out, frame)
-        } else {
-            let mut session = RenderSession::new(&options, opts, out);
-            session.frame = frame;
-            value.print_to(&mut session)
-        };
-        printed.map(|v| v.suppressed_unit).map_err(|_| fmt::Error)
-    }
-
-    fn legacy_page(&self, opts: &PrintOptions, page: &MathMlPageOptions<'_>) -> Option<MathMlPage> {
-        Render::new(opts.clone())
-            .mathml_page(&RingDisplay(self), page)
-            .ok()
     }
 }

@@ -1,5 +1,5 @@
 //! Kernel-side paging, bounded caches and validation for the shared MathML UI.
-use super::{MathMLMarker, MathMLPage};
+use super::{Frame, MathMLMarker, MathMLPage, MathMLPageRequest, provider::NativePageSource};
 use pyo3::{
     PyTraverseError, PyVisit,
     exceptions::{PyImportError, PyRuntimeError, PyTypeError, PyValueError},
@@ -74,6 +74,7 @@ fn offset(message: &Bound<'_, PyDict>, default: usize) -> PyResult<usize> {
 }
 
 struct Page {
+    frames: Vec<Frame>,
     value: MathMLPage,
     ids: Vec<usize>,
     layout: usize,
@@ -151,6 +152,17 @@ impl Page {
             }
             (page, ids)
         };
+        Self::validated(value.py(), page, ids, layout, size, Vec::new())
+    }
+
+    fn validated(
+        py: Python<'_>,
+        page: MathMLPage,
+        ids: Vec<usize>,
+        layout: usize,
+        size: usize,
+        frames: Vec<Frame>,
+    ) -> PyResult<Self> {
         if page.html.len() > 256 * 1024 {
             return Err(invalid("page MathML must be a string of at most 256 KiB"));
         }
@@ -165,18 +177,19 @@ impl Page {
             return Err(invalid("provider exceeded the requested page size"));
         }
         if page.markers.len() > 1000
+            || (!frames.is_empty() && frames.len() != page.markers.len())
             || ids.len() != page.markers.len()
             || ids.iter().collect::<HashSet<_>>().len() != ids.len()
         {
             return Err(invalid("invalid omission metadata"));
         }
         let result = Self {
+            frames,
             value: page,
             ids,
             layout,
         };
         // Serialize only whitelisted fields; private provider trees never enter widget state.
-        let py = value.py();
         let encoded: String = py
             .import("json")?
             .call_method1("dumps", (result.to_dict(py)?,))?
@@ -217,7 +230,17 @@ impl Page {
 
     fn capability(&self) -> Capability {
         Capability {
-            markers: self.value.markers.clone(),
+            markers: self
+                .value
+                .markers
+                .iter()
+                .enumerate()
+                .map(|(i, marker)| Target {
+                    path: marker.path.clone(),
+                    start: marker.start,
+                    frame: self.frames.get(i).cloned().unwrap_or(Frame::ROOT),
+                })
+                .collect(),
             layout: self.layout,
             next: (self.value.end < self.value.total).then_some(self.value.end),
         }
@@ -244,8 +267,15 @@ impl Pages {
 }
 
 #[derive(Clone)]
+struct Target {
+    path: Vec<usize>,
+    start: usize,
+    frame: Frame,
+}
+
+#[derive(Clone)]
 struct Capability {
-    markers: Vec<MathMLMarker>,
+    markers: Vec<Target>,
     layout: usize,
     next: Option<usize>,
 }
@@ -259,6 +289,7 @@ struct Popup {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 struct Position {
+    frame: Frame,
     path: Vec<usize>,
     start: usize,
     previous: Vec<usize>,
@@ -274,6 +305,7 @@ struct Navigation {
 }
 #[derive(PartialEq, Eq)]
 struct CacheKey {
+    frame: Frame,
     path: Vec<usize>,
     start: usize,
     size: usize,
@@ -304,12 +336,14 @@ impl PythonMathMLViewer {
         &mut self,
         py: Python<'_>,
         path: &[usize],
+        frame: &Frame,
         start: usize,
         size: usize,
         layout: usize,
         expansions: &[(Vec<usize>, usize)],
     ) -> PyResult<Arc<Page>> {
         let key = CacheKey {
+            frame: frame.clone(),
             path: path.to_vec(),
             start,
             size,
@@ -326,18 +360,34 @@ impl PythonMathMLViewer {
             .source
             .as_ref()
             .ok_or_else(|| PyRuntimeError::new_err("This expression viewer is closed"))?;
-        let value = source.call_method1(
-            py,
-            "page",
-            (path.to_vec(), start, size, layout, expansions.to_vec()),
-        )?;
-        let page = Arc::new(Page::from_python(value.bind(py), size, layout)?);
+        let page = Arc::new(
+            if let Ok(native) = source.bind(py).cast::<NativePageSource>() {
+                let request = MathMLPageRequest {
+                    path,
+                    start,
+                    size,
+                    layout,
+                    expansions,
+                };
+                let (value, frames) = native.get().render(py, request, frame)?;
+                let ids = (0..value.markers.len()).collect();
+                Page::validated(py, value, ids, layout, size, frames)?
+            } else {
+                let value = source.call_method1(
+                    py,
+                    "page",
+                    (path.to_vec(), start, size, layout, expansions.to_vec()),
+                )?;
+                Page::from_python(value.bind(py), size, layout)?
+            },
+        );
         // Main pages, hover previews and bounded Show all probes share the same
         // cache. Share immutable pages so hits do not copy their HTML/markers;
         // response dictionaries remain fresh mutable Python objects. Retain
         // only successful, validated renders, with both an entry limit and a
         // byte limit; a large popup cannot multiply retained HTML.
-        let bytes = page.value.html.len()
+        let bytes = page.frames.len() * std::mem::size_of::<Frame>()
+            + page.value.html.len()
             + page.value.kind.len()
             + page.value.unit.len()
             + page
@@ -365,14 +415,15 @@ impl PythonMathMLViewer {
         &mut self,
         py: Python<'_>,
         path: &[usize],
+        frame: &Frame,
         start: usize,
         size: usize,
         expansions: &[(Vec<usize>, usize)],
     ) -> PyResult<Pages> {
-        let main = self.source_page(py, path, start, size, 0, expansions)?;
+        let main = self.source_page(py, path, frame, start, size, 0, expansions)?;
         let mut layouts: Vec<Arc<Page>> = Vec::new();
         for layout in 1..self.layout_count {
-            let candidate = self.source_page(py, path, start, size, layout, expansions)?;
+            let candidate = self.source_page(py, path, frame, start, size, layout, expansions)?;
             let previous = layouts.last().unwrap_or(&main);
             if candidate.value.html != previous.value.html {
                 layouts.push(candidate);
@@ -387,13 +438,21 @@ impl PythonMathMLViewer {
         }
         self.prepare_automatic_preview(py)?;
         let p = self.navigation.position.clone();
-        self.pages(py, &p.path, p.start, p.size, &self.expansions())
+        self.pages(py, &p.path, &p.frame, p.start, p.size, &self.expansions())
     }
 
     fn current_page(&mut self, py: Python<'_>, layout: usize) -> PyResult<Arc<Page>> {
         self.prepare_automatic_preview(py)?;
         let p = self.navigation.position.clone();
-        self.source_page(py, &p.path, p.start, p.size, layout, &self.expansions())
+        self.source_page(
+            py,
+            &p.path,
+            &p.frame,
+            p.start,
+            p.size,
+            layout,
+            &self.expansions(),
+        )
     }
 
     fn selected_current_page(&mut self, py: Python<'_>, layout: usize) -> PyResult<Arc<Page>> {
@@ -407,14 +466,16 @@ impl PythonMathMLViewer {
         // printers may allocate aliases while producing the earlier layouts.
         // Later alternatives need not be rendered just to obtain the selected
         // page's omission capabilities. Warm requests share these cached pages.
-        let mut previous = self.source_page(py, &p.path, p.start, p.size, 0, &expansions)?;
+        let mut previous =
+            self.source_page(py, &p.path, &p.frame, p.start, p.size, 0, &expansions)?;
         if layout == 0 {
             return Ok(previous);
         }
         for index in 1..layout {
-            previous = self.source_page(py, &p.path, p.start, p.size, index, &expansions)?;
+            previous =
+                self.source_page(py, &p.path, &p.frame, p.start, p.size, index, &expansions)?;
         }
-        let page = self.source_page(py, &p.path, p.start, p.size, layout, &expansions)?;
+        let page = self.source_page(py, &p.path, &p.frame, p.start, p.size, layout, &expansions)?;
         // pages() exposes an alternative only when its HTML differs from the
         // preceding layout, including runs of identical omitted alternatives.
         if page.value.html == previous.value.html {
@@ -437,7 +498,7 @@ impl PythonMathMLViewer {
             self.navigation.automatic_product_preview = false;
             return Ok(());
         }
-        let initial = self.source_page(py, &[], 0, p.size, 0, &[])?;
+        let initial = self.source_page(py, &[], &Frame::ROOT, 0, p.size, 0, &[])?;
         let total = initial.value.total;
         if initial.value.kind == "Product" && total > p.size && initial.value.end < total {
             // Factor count is not a display budget. Try one bounded larger
@@ -445,7 +506,7 @@ impl PythonMathMLViewer {
             // allocation limits. Indexed factors can need substantial markup
             // while displaying little text, so judge those costs separately.
             let requested = total.min(500);
-            let candidate = match self.source_page(py, &[], 0, requested, 0, &[]) {
+            let candidate = match self.source_page(py, &[], &Frame::ROOT, 0, requested, 0, &[]) {
                 Ok(candidate) => candidate,
                 // Optional probing must not break an otherwise valid preview.
                 // Keep failures retryable, as with every uncached source error.
@@ -586,7 +647,7 @@ impl PythonMathMLViewer {
         }
     }
 
-    fn target(page: &Capability, message: &Bound<'_, PyDict>) -> PyResult<MathMLMarker> {
+    fn target(page: &Capability, message: &Bound<'_, PyDict>) -> PyResult<Target> {
         let requested = path(&field(message, "value")?)?;
         page.markers
             .iter()
@@ -595,7 +656,7 @@ impl PythonMathMLViewer {
             .ok_or_else(|| invalid("Unknown subexpression"))
     }
 
-    fn expansion_target(&self, target: &MathMLMarker) -> PyResult<()> {
+    fn expansion_target(&self, target: &Target) -> PyResult<()> {
         let prefix = &self.navigation.position.path;
         if !self.supports_expansion {
             return Err(invalid("this source does not support in-place expansion"));
@@ -611,19 +672,22 @@ impl PythonMathMLViewer {
     fn show_all(
         &mut self,
         py: Python<'_>,
-        target: &MathMLMarker,
+        target: &Target,
         total: Option<usize>,
     ) -> PyResult<Option<Navigation>> {
         self.expansion_target(target)?;
         let total = match total.or_else(|| {
             self.cache.iter().rev().find_map(|(key, page, _)| {
-                (key.path == target.path && key.layout == 0 && key.expansions.is_empty())
-                    .then_some(page.value.total)
+                (key.path == target.path
+                    && key.frame == target.frame
+                    && key.layout == 0
+                    && key.expansions.is_empty())
+                .then_some(page.value.total)
             })
         }) {
             Some(total) => total,
             None => {
-                self.source_page(py, &target.path, 0, 1, 0, &[])?
+                self.source_page(py, &target.path, &target.frame, 0, 1, 0, &[])?
                     .value
                     .total
             }
@@ -639,7 +703,7 @@ impl PythonMathMLViewer {
             p.size = 500;
         } else {
             navigation.expanded.insert(target.path.clone(), 500);
-            let complete = self.source_page(py, &target.path, 0, 500, 0, &[])?;
+            let complete = self.source_page(py, &target.path, &target.frame, 0, 500, 0, &[])?;
             if complete.value.start != 0
                 || complete.value.end != total
                 || !complete.value.markers.is_empty()
@@ -660,6 +724,7 @@ impl PythonMathMLViewer {
         let candidate = self.source_page(
             py,
             &p.path,
+            &p.frame,
             p.start,
             p.size,
             0,
@@ -697,6 +762,7 @@ impl PythonMathMLViewer {
             let before = self.source_page(
                 py,
                 &original.path,
+                &original.frame,
                 original.start,
                 original.size,
                 0,
@@ -817,6 +883,7 @@ impl PythonMathMLViewer {
                     .push(self.navigation.position.clone());
                 self.navigation.position = Position {
                     path: target.path,
+                    frame: target.frame,
                     start,
                     previous: if start > 0 { vec![0] } else { Vec::new() },
                     size,
@@ -847,7 +914,7 @@ impl PythonMathMLViewer {
         } else {
             (target.start, self.navigation.position.size.min(5))
         };
-        let pages = self.pages(py, &target.path, start, size, &[])?;
+        let pages = self.pages(py, &target.path, &target.frame, start, size, &[])?;
         let dict = pages.to_dict(py)?;
         dict.set_item("can_collapse", self.can_collapse_target(&target.path))?;
         dict.set_item(
@@ -960,11 +1027,12 @@ impl PythonMathMLViewer {
         font_size: Option<f64>,
         _automatic_product_preview: bool,
     ) -> PyResult<Self> {
-        if !source
-            .bind(py)
-            .getattr("page")
-            .map(|p| p.is_callable())
-            .unwrap_or(false)
+        if !source.bind(py).is_instance_of::<NativePageSource>()
+            && !source
+                .bind(py)
+                .getattr("page")
+                .map(|p| p.is_callable())
+                .unwrap_or(false)
         {
             return Err(PyTypeError::new_err(
                 "source must implement page(path, start, size, layout, expansions)",

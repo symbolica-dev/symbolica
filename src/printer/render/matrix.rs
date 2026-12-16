@@ -26,7 +26,7 @@ impl<'a, E, R: PrintableRing<RenderSession<'a, E>>> Printable<RenderSession<'a, 
 impl<'a, E> RenderSession<'a, E> {
     fn grid<R: PrintableRing<Self>>(&mut self, grid: Grid<'_, R>) -> PrintResult<Self> {
         self.visit()?;
-        if self.frame.signed {
+        if self.frame.position.signed {
             self.plus()?;
         }
         let range = self.range(grid.rows);

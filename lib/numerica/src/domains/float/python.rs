@@ -510,6 +510,11 @@ impl PythonFloat {
     /// 53 bits. The rational is rounded directly without conversion through a
     /// native float. A zero denominator raises ZeroDivisionError.
     ///
+    /// Examples
+    /// --------
+    /// >>> Float.from_ratio(1, 8, precision=100).to_decimal()
+    /// Decimal('0.125')
+    ///
     /// Parameters
     /// ----------
     /// numerator : int
@@ -524,11 +529,6 @@ impl PythonFloat {
     ///     Positive decimal working precision, converted to ceil(decimal_digits *
     ///     log2(10)) bits. Mutually exclusive with precision. If neither option is
     ///     supplied, use 53 bits.
-    ///
-    /// Examples
-    /// --------
-    /// >>> Float.from_ratio(1, 8, precision=100).to_decimal()
-    /// Decimal('0.125')
     #[staticmethod]
     #[pyo3(signature = (numerator, denominator, *, precision=None, decimal_digits=None))]
     fn from_ratio(
@@ -608,17 +608,17 @@ impl PythonFloat {
     /// signed zero, NaN and infinity. Zero digits raises ValueError; negative or
     /// out-of-range integer digits raise OverflowError.
     ///
+    /// Examples
+    /// --------
+    /// >>> Float.from_ratio(1, 3, precision=100).to_decimal(digits=5)
+    /// Decimal('0.33333')
+    ///
     /// Parameters
     /// ----------
     /// digits : int, optional
     ///     Positive number of significant decimal digits per converted value.
     ///     Omitted or None converts the stored binary value exactly; otherwise
     ///     round half-even.
-    ///
-    /// Examples
-    /// --------
-    /// >>> Float.from_ratio(1, 3, precision=100).to_decimal(digits=5)
-    /// Decimal('0.33333')
     #[pyo3(signature = (digits=None))]
     fn to_decimal(&self, py: Python<'_>, digits: Option<u32>) -> PyResult<PythonDecimal> {
         Ok(PythonDecimal(to_decimal(py, &self.0, digits)?.unbind()))
@@ -1451,17 +1451,17 @@ impl PythonComplexFloat {
     /// decimal digits, using round-half-even. Conversion is independent of
     /// Python's global decimal context and preserves signed zero and special values.
     ///
+    /// Examples
+    /// --------
+    /// >>> ComplexFloat("1.25", "-2.5").to_decimal_tuple()
+    /// (Decimal('1.25'), Decimal('-2.5'))
+    ///
     /// Parameters
     /// ----------
     /// digits : int, optional
     ///     Positive number of significant decimal digits per converted value.
     ///     Omitted or None converts the stored binary value exactly; otherwise
     ///     round half-even.
-    ///
-    /// Examples
-    /// --------
-    /// >>> ComplexFloat("1.25", "-2.5").to_decimal_tuple()
-    /// (Decimal('1.25'), Decimal('-2.5'))
     #[pyo3(signature = (digits=None))]
     fn to_decimal_tuple(
         &self,
@@ -1985,6 +1985,11 @@ impl PythonComplexFloat {
     /// 53 bits. The rational is rounded directly without conversion through a
     /// native float. A zero denominator raises ZeroDivisionError.
     ///
+    /// Examples
+    /// --------
+    /// >>> Float.from_ratio(1, 8, precision=100).to_decimal()
+    /// Decimal('0.125')
+    ///
     /// Parameters
     /// ----------
     /// numerator : int
@@ -2000,11 +2005,6 @@ impl PythonComplexFloat {
     ///     Positive decimal working precision, converted to ceil(decimal_digits *
     ///     log2(10)) bits. Mutually exclusive with precision. If neither option is
     ///     supplied, use 53 bits. Applies to both components.
-    ///
-    /// Examples
-    /// --------
-    /// >>> Float.from_ratio(1, 8, precision=100).to_decimal()
-    /// Decimal('0.125')
     #[staticmethod]
     #[pyo3(signature = (numerator, denominator, *, precision=None, decimal_digits=None))]
     fn from_ratio(

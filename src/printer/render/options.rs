@@ -186,44 +186,6 @@ option_group! {
     }
 }
 
-impl From<PrintOptions> for RenderOptions {
-    fn from(o: PrintOptions) -> Self {
-        Self {
-            mode: o.mode,
-            numbers: NumberOptions::from(&o),
-            layout: LayoutOptions {
-                max_line_length: o.max_line_length,
-                indentation: o.indentation,
-                fill_indented_lines: o.fill_indented_lines,
-                terms_on_new_line: o.terms_on_new_line,
-                pretty_matrix: o.pretty_matrix,
-                max_terms: o.max_terms,
-            },
-            style: StyleOptions {
-                color_mode: o.color_mode,
-                color_top_level_sum: o.color_top_level_sum,
-                color_builtin_symbols: o.color_builtin_symbols,
-                bracket_level_colors: o.bracket_level_colors,
-                multiplication_operator: o.multiplication_operator,
-                double_star_for_exponentiation: o.double_star_for_exponentiation,
-                function_brackets: o.function_brackets,
-                num_exp_as_superscript: o.num_exp_as_superscript,
-                num_sub_as_subscript: o.num_sub_as_subscript,
-            },
-            namespaces: NamespaceOptions {
-                hide_namespace: o.hide_namespace,
-                hide_all_namespaces: o.hide_all_namespaces,
-                include_attributes: o.include_attributes,
-                color_namespace: o.color_namespace,
-            },
-            print_ring: o.print_ring,
-            explicit_rational_polynomial: o.explicit_rational_polynomial,
-            printer_order: o.printer_order,
-            custom_print_mode: o.custom_print_mode,
-        }
-    }
-}
-
 impl Default for RenderOptions {
     fn default() -> Self {
         Self::new()
@@ -233,27 +195,77 @@ impl Default for RenderOptions {
 impl RenderOptions {
     /// Use Symbolica text notation with short symbol names, `*` for products and `^` for powers.
     pub fn new() -> Self {
-        PrintOptions::new().into()
+        Self {
+            mode: PrintMode::Symbolica,
+            numbers: NumberOptions::new(),
+            layout: LayoutOptions {
+                max_line_length: None,
+                indentation: 4,
+                fill_indented_lines: true,
+                terms_on_new_line: false,
+                pretty_matrix: false,
+                max_terms: None,
+            },
+            style: StyleOptions {
+                color_mode: ColorMode::Auto,
+                color_top_level_sum: true,
+                color_builtin_symbols: true,
+                bracket_level_colors: Some([
+                    244, 25, 97, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60,
+                ]),
+                multiplication_operator: '*',
+                double_star_for_exponentiation: false,
+                function_brackets: ('(', ')'),
+                num_exp_as_superscript: false,
+                num_sub_as_subscript: false,
+            },
+            namespaces: NamespaceOptions {
+                hide_namespace: None,
+                hide_all_namespaces: true,
+                include_attributes: false,
+                color_namespace: true,
+            },
+            print_ring: true,
+            explicit_rational_polynomial: false,
+            printer_order: PrinterOrder::ScopedFirst,
+            custom_print_mode: Default::default(),
+        }
+    }
+
+    fn uncolored(mode: PrintMode) -> Self {
+        Self::new()
+            .mode(mode)
+            .color_mode(ColorMode::Never)
+            .color_top_level_sum(false)
+            .color_builtin_symbols(false)
+            .color_namespace(false)
+            .bracket_level_colors(None)
     }
     /// Use Unicode powers and indices when standard output is a terminal.
     pub fn for_display() -> Self {
-        PrintOptions::for_display().into()
+        Self::new()
+            .num_exp_as_superscript(*TERMINAL_OUTPUT)
+            .num_sub_as_subscript(*TERMINAL_OUTPUT)
     }
     /// Format values for use in LaTeX math mode.
     pub fn latex() -> Self {
-        PrintOptions::latex().into()
+        Self::uncolored(PrintMode::Latex).multiplication_operator(' ')
     }
     /// Format values for use in Typst math mode.
     pub fn typst() -> Self {
-        PrintOptions::typst().into()
+        Self::uncolored(PrintMode::Typst).multiplication_operator(' ')
     }
     /// Make [`Render::format`] return a MathML preview for embedding inside `<math>`.
     pub fn mathml() -> Self {
-        PrintOptions::mathml().into()
+        Self::new().into_mathml()
     }
     /// Write Symbolica text with namespaces and lossless floating-point literals.
     pub fn file() -> Self {
-        PrintOptions::file().into()
+        Self::uncolored(PrintMode::Symbolica)
+            .print_ring(false)
+            .print_precision(true)
+            .lossless_floats(true)
+            .hide_all_namespaces(false)
     }
     /// Write Symbolica text with short symbol names and lossless floating-point literals.
     pub fn file_no_namespace() -> Self {
@@ -261,11 +273,17 @@ impl RenderOptions {
     }
     /// Use SymPy syntax, including `**` for powers.
     pub fn sympy() -> Self {
-        PrintOptions::sympy().into()
+        Self::file()
+            .mode(PrintMode::Sympy)
+            .double_star_for_exponentiation(true)
     }
     /// Use Mathematica syntax, including square brackets for function calls.
     pub fn mathematica() -> Self {
-        PrintOptions::mathematica().into()
+        Self::uncolored(PrintMode::Mathematica)
+            .multiplication_operator(' ')
+            .function_brackets(('[', ']'))
+            .print_precision(true)
+            .hide_namespace("symbolica")
     }
 
     /// Change the output format while keeping the current styles and delimiters.
@@ -301,13 +319,7 @@ impl RenderOptions {
         self
     }
 
-    pub(super) fn for_mathml(&self) -> (Self, PrintOptions) {
-        let options = self.clone().into_mathml();
-        let opts = options.legacy();
-        (options, opts)
-    }
-
-    pub(in crate::printer) fn into_mathml(mut self) -> Self {
+    pub(crate) fn into_mathml(mut self) -> Self {
         self.mode = PrintMode::MathML;
         self.style.color_mode = ColorMode::Never;
         self.style.color_builtin_symbols = false;
@@ -318,52 +330,13 @@ impl RenderOptions {
         self.numbers.thousands_separator = None;
         self
     }
-
-    // Project once per render, never once per coefficient or callback.
-    pub(super) fn legacy(&self) -> PrintOptions {
-        self.clone().into_legacy()
-    }
-
-    pub(in crate::printer) fn into_legacy(self) -> PrintOptions {
-        PrintOptions {
-            mode: self.mode,
-            printer_order: self.printer_order,
-            max_line_length: self.layout.max_line_length,
-            indentation: self.layout.indentation,
-            fill_indented_lines: self.layout.fill_indented_lines,
-            terms_on_new_line: self.layout.terms_on_new_line,
-            pretty_matrix: self.layout.pretty_matrix,
-            max_terms: self.layout.max_terms,
-            color_mode: self.style.color_mode,
-            color_top_level_sum: self.style.color_top_level_sum,
-            color_builtin_symbols: self.style.color_builtin_symbols,
-            bracket_level_colors: self.style.bracket_level_colors,
-            multiplication_operator: self.style.multiplication_operator,
-            double_star_for_exponentiation: self.style.double_star_for_exponentiation,
-            function_brackets: self.style.function_brackets,
-            num_exp_as_superscript: self.style.num_exp_as_superscript,
-            num_sub_as_subscript: self.style.num_sub_as_subscript,
-            print_ring: self.print_ring,
-            explicit_rational_polynomial: self.explicit_rational_polynomial,
-            symmetric_representation_for_finite_field: self.numbers.symmetric_finite_field,
-            number_thousands_separator: self.numbers.thousands_separator,
-            print_precision: self.numbers.print_precision,
-            lossless_floats: self.numbers.lossless_floats,
-            precision: self.numbers.precision,
-            hide_namespace: self.namespaces.hide_namespace,
-            hide_all_namespaces: self.namespaces.hide_all_namespaces,
-            include_attributes: self.namespaces.include_attributes,
-            color_namespace: self.namespaces.color_namespace,
-            custom_print_mode: self.custom_print_mode,
-        }
-    }
 }
 
 /// How the current value is used in the expression being printed.
 ///
 /// For example, when printing the polynomial `a*x²` in `x`, a callback can
 /// distinguish the coefficient `a` from the variable `x`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PrintRole {
     /// The value passed to the printer.
@@ -391,6 +364,15 @@ pub enum PrintRole {
     Exponent,
     /// A subscript or superscript in a custom layout.
     Script,
+    /// The base carrying a subscript or superscript.
+    ScriptBase,
+    /// A lower index.
+    Subscript,
+    /// An upper index.
+    Superscript,
+    /// Add an application-defined name, for example `"spenso::trace"`.
+    /// Test it with [PrintContext::has_role]. The structural [PrintContext::role] is preserved.
+    Custom(&'static str),
     /// A matrix entry, identified by its zero-based row and column.
     MatrixEntry(usize, usize),
 }
@@ -401,11 +383,64 @@ pub enum PrintRole {
 /// distinguish a standalone symbol from a coefficient, variable or index.
 #[derive(Clone, Copy, Debug)]
 pub struct PrintContext<'a> {
-    pub(super) options: &'a RenderOptions,
-    pub(super) frame: Frame,
+    pub(in crate::printer) options: &'a RenderOptions,
+    pub(in crate::printer) position: Position,
+    roles: Option<&'a Arc<RoleScope>>,
+    direct: Option<&'static str>,
 }
 
 impl<'a> PrintContext<'a> {
+    /// Start at the root of a value with the given settings.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let options = RenderOptions::latex();
+    /// assert_eq!(PrintContext::new(&options).role(), PrintRole::Root);
+    /// ```
+    pub fn new(options: &'a RenderOptions) -> Self {
+        Self {
+            options,
+            position: Position::ROOT,
+            roles: None,
+            direct: None,
+        }
+    }
+
+    /// Set the initial position for a direct call to a symbol printer.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let options = RenderOptions::new();
+    /// let ctx = PrintContext::new(&options).with_role(PrintRole::Subscript);
+    /// assert!(ctx.is_script());
+    /// ```
+    pub fn with_role(mut self, role: PrintRole) -> Self {
+        if let PrintRole::Custom(name) = role {
+            self.direct = Some(name);
+        } else {
+            self.position = Position::initial(role);
+        }
+        self
+    }
+
+    pub(in crate::printer) fn at(
+        options: &'a RenderOptions,
+        state: &'a Frame,
+        parent: Parent,
+    ) -> Self {
+        Self {
+            options,
+            position: Position {
+                parent,
+                ..state.position
+            },
+            roles: state.roles.as_ref(),
+            direct: None,
+        }
+    }
+
     /// The settings in effect for this occurrence of the symbol.
     pub fn options(self) -> &'a RenderOptions {
         self.options
@@ -416,42 +451,91 @@ impl<'a> PrintContext<'a> {
     }
     /// The symbol's position in the surrounding expression.
     pub fn role(self) -> PrintRole {
-        self.frame.role
+        self.position.role
     }
     /// Nesting depth, starting at zero for a standalone value.
     pub fn depth(self) -> usize {
-        self.frame.depth
+        self.position.depth
     }
     /// Whether the symbol appears in an exponent, subscript or superscript.
     pub fn is_script(self) -> bool {
-        matches!(self.role(), PrintRole::Script | PrintRole::Exponent)
+        self.script_depth() != 0
     }
+
+    /// Number of enclosing exponents and indices, including the current one.
+    pub fn script_depth(self) -> usize {
+        self.position.script_depth
+    }
+
+    /// The innermost accent around this occurrence.
+    pub fn accent(self) -> Option<Accent> {
+        self.position.accent
+    }
+
+    /// Whether an enclosing layout applies this accent, including through nested accents.
+    pub fn has_accent(self, accent: Accent) -> bool {
+        self.position.accents & (1 << accent as u8) != 0
+    }
+
+    #[cfg(any(feature = "python_api", feature = "python_export"))]
+    pub(crate) fn accent_mask(self) -> u16 {
+        self.position.accents
+    }
+
+    #[cfg(any(feature = "python_api", feature = "python_export"))]
+    pub(crate) fn role_snapshot(self) -> Option<Arc<RoleScope>> {
+        let outer = self.roles.cloned();
+        match self.direct {
+            Some(name) => Some(Arc::new(RoleScope {
+                name: name.into(),
+                outer,
+            })),
+            None => outer,
+        }
+    }
+
+    /// The nearest application-defined role surrounding this occurrence.
+    pub fn custom_role(self) -> Option<&'a str> {
+        self.custom_roles().next()
+    }
+
+    /// Iterate through custom roles from the innermost to the outermost.
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let options = RenderOptions::new();
+    /// let ctx = PrintContext::new(&options).with_role(PrintRole::Custom("trace"));
+    /// assert_eq!(ctx.custom_roles().next(), Some("trace"));
+    /// ```
+    pub fn custom_roles(self) -> impl Iterator<Item = &'a str> {
+        self.direct
+            .into_iter()
+            .chain(self.roles.into_iter().flat_map(|scope| scope.names()))
+    }
+
+    /// Check for any enclosing custom role. Structural roles remain available via [Self::role].
+    ///
+    /// # Examples
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let options = RenderOptions::new();
+    /// let ctx = PrintContext::new(&options).with_role(PrintRole::Custom("trace"));
+    /// assert!(ctx.has_role("trace"));
+    /// ```
+    pub fn has_role(self, name: &str) -> bool {
+        self.custom_roles().any(|r| r == name)
+    }
+
     /// The binding strength of the surrounding operator, or `None` when
     /// there is no operator to consider for parentheses.
     pub fn parent_precedence(self) -> Option<Precedence> {
-        match self.frame.parent {
+        match self.position.parent {
             Parent::Free => None,
             Parent::Sum => Some(Precedence::Sum),
             Parent::Product => Some(Precedence::Product),
             Parent::Power | Parent::Script | Parent::DerivativeHead => Some(Precedence::Power),
             Parent::Operand(prec, _) => Some(prec),
-        }
-    }
-
-    pub(crate) fn at(self, state: PrintState, parent: Parent) -> Self {
-        if state.level as usize <= self.frame.depth {
-            return self;
-        }
-        Self {
-            options: self.options,
-            frame: Frame::nested(state, parent),
-        }
-    }
-
-    pub(crate) fn legacy(options: &'a RenderOptions, state: PrintState) -> Self {
-        Self {
-            options,
-            frame: Frame::nested(state, Parent::native(state)),
         }
     }
 }

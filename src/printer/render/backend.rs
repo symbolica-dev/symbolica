@@ -61,7 +61,7 @@ impl<E> RenderSession<'_, E> {
 
     pub(super) fn fence(&mut self, open: bool) -> fmt::Result {
         self.out
-            .write_str(match (self.opts.mode.is_mathml(), open) {
+            .write_str(match (self.options.mode.is_mathml(), open) {
                 (true, true) => "<mrow><mo>(</mo>",
                 (true, false) => "<mo>)</mo></mrow>",
                 (false, true) => "(",
@@ -72,11 +72,10 @@ impl<E> RenderSession<'_, E> {
     #[inline(always)]
     fn numeric(
         &mut self,
-        write: impl FnOnce(&PrintOptions, &mut Output<'_>) -> Result<Printed<()>, fmt::Error>,
+        write: impl FnOnce(&mut Output<'_>, &LegacyOptions) -> Result<Printed<()>, fmt::Error>,
     ) -> PrintResult<Self> {
         self.visit()?;
-        let opts = self.numbers.as_ref().unwrap_or(self.opts);
-        if self.opts.mode.is_mathml() {
+        if self.options.mode.is_mathml() {
             let mut text = String::new();
             let mut buffer = Output {
                 writer: &mut text,
@@ -87,12 +86,12 @@ impl<E> RenderSession<'_, E> {
                 }),
                 exceeded: false,
             };
-            let result = write(opts, &mut buffer);
+            let result = write(&mut buffer, &self.numeric_compat);
             if buffer.exceeded {
                 if self.page.is_none() {
                     return Err(PrintError::ByteLimit);
                 }
-                if self.frame.signed {
+                if self.frame.position.signed {
                     self.plus()?;
                 }
                 self.omission("Number exceeds preview size", 0)?;
@@ -100,11 +99,12 @@ impl<E> RenderSession<'_, E> {
             }
             let printed = result?;
             self.frame
+                .position
                 .number_state()
                 .write_mathml(&text, &mut self.out)?;
             Ok(printed)
         } else {
-            Ok(write(opts, &mut self.out)?)
+            Ok(write(&mut self.out, &self.numeric_compat)?)
         }
     }
 
@@ -117,11 +117,18 @@ impl<E> RenderSession<'_, E> {
         atom: AtomView<'_>,
         cursors: Option<&mathml::MathMlCursorCache<'_>>,
     ) -> PrintResult<Self> {
-        let ctx = self.context();
-        let state = self.frame.legacy();
+        if !self.selection.is_empty() {
+            let cache = mathml::MathMlCursorCache::new(atom);
+            let Some(child) = cache.locate(self.selection) else {
+                return Ok(Printed::shown(()));
+            };
+            self.selection = &[];
+            return self.expression_cached(child, Some(&cache));
+        }
+        let state = self.frame.clone();
         let mut error = None;
         let has_callback = self.callback.is_some();
-        if !self.opts.mode.is_mathml() {
+        if !self.options.mode.is_mathml() {
             let mut callback = |a: AtomView<'_>, ctx: PrintContext<'_>| {
                 self.callback.as_mut().unwrap()(a, ctx).map_err(|e| {
                     error = Some(PrintError::Callback(e));
@@ -135,12 +142,10 @@ impl<E> RenderSession<'_, E> {
                 rejected = Some(PrintError::Rejected(PrintRejection { path, reason }));
             };
             let mut scope = FlatScope {
-                context: Some(ctx),
-                contextual: has_callback.then_some(&mut callback),
+                printers: self.printers.scope(has_callback.then_some(&mut callback)),
                 reject: self.strict.then_some(&mut reject),
-                ..Default::default()
             };
-            let result = atom.format_scoped(&mut self.out, self.opts, state, &mut scope);
+            let result = atom.format_scoped(&mut self.out, self.options, state, &mut scope);
             let suppressed_unit =
                 result.map_err(|_| error.or(rejected).unwrap_or(PrintError::Write))?;
             return Ok(Printed {
@@ -148,7 +153,7 @@ impl<E> RenderSession<'_, E> {
                 suppressed_unit,
             });
         }
-        if atom.suppress_mathml_unit(state, &mut self.out)? {
+        if atom.suppress_mathml_unit(state.clone(), &mut self.out)? {
             self.visit()?;
             return Ok(Printed {
                 part: (),
@@ -161,17 +166,13 @@ impl<E> RenderSession<'_, E> {
                 mathml::MathMlAborted
             })
         };
-        let scoped = Some(mathml::Scoped::Context(
-            ctx,
-            has_callback.then_some(&mut callback),
-        ));
+        let scoped = self.printers.scope(has_callback.then_some(&mut callback));
         let body = if let Some(mut limits) = self.limits {
             limits.max_nodes = self.nodes;
             limits.max_bytes = self.out.remaining;
             limits.max_depth = limits.max_depth.min(64).saturating_sub(self.path.len());
-            limits.initial_state = state;
             limits.strict = self.strict;
-            let result = atom.export_mathml_body(self.opts, &mut limits, scoped);
+            let result = atom.export_mathml_body(self.options, state.clone(), &mut limits, scoped);
             self.nodes = limits.max_nodes;
             result.map_err(|e| error.unwrap_or_else(|| self.prefixed_error(e)))?
         } else {
@@ -199,7 +200,13 @@ impl<E> RenderSession<'_, E> {
                     .expansions(&nested);
             }
             let page = atom
-                .render_mathml_page_with_state(self.opts, &request, state, cursors, scoped)
+                .render_mathml_page_with_state(
+                    self.options,
+                    &request,
+                    state.clone(),
+                    cursors,
+                    scoped,
+                )
                 .map_err(|_| error.unwrap_or(PrintError::Write))?;
             self.merge(page)?
         };
@@ -252,6 +259,16 @@ impl<E> Printer for RenderSession<'_, E> {
         self.options.mode
     }
 
+    fn number_layout(&self) -> NumberLayout {
+        let power = self.frame.position.power_base() || self.frame.position.exponent;
+        NumberLayout {
+            group_sum: self.frame.position.product() || power,
+            group_product: power,
+            color: self.options.style.color_builtin_symbols
+                && AnsiWrap::<&str>::should_colorize_with_mode(self.options.style.color_mode),
+        }
+    }
+
     #[inline(always)]
     fn write_number(
         &mut self,
@@ -262,15 +279,15 @@ impl<E> Printer for RenderSession<'_, E> {
         ) -> Result<Printed<()>, fmt::Error>,
     ) -> PrintResult<Self> {
         let options = &self.options.numbers;
-        let state = self.frame.number_state();
-        self.numeric(|_, out| write(options, state, out))
+        let state = self.frame.position.number_state();
+        self.numeric(|out, _| write(options, state, out))
     }
 
     #[inline(always)]
     fn scalar<R: Ring>(&mut self, ring: &R, value: &R::Element) -> PrintResult<Self> {
-        if self.frame.unit && ring.is_one(value) {
+        if self.frame.position.unit && ring.is_one(value) {
             self.visit()?;
-            if self.frame.signed {
+            if self.frame.position.signed {
                 self.plus()?;
             }
             return Ok(Printed {
@@ -278,20 +295,22 @@ impl<E> Printer for RenderSession<'_, E> {
                 suppressed_unit: true,
             });
         }
-        let s = self.frame.legacy();
-        self.numeric(|o, w| {
+        let s = self.frame.clone();
+        let o = self.options;
+        self.numeric(|w, compat| {
             Ok(Printed {
                 part: (),
-                suppressed_unit: o.write_element(ring, value, s, w)?,
+                suppressed_unit: compat.compat_scalar(o, ring, value, s, w)?,
             })
         })
     }
     fn number<T: SelfRing>(&mut self, value: &T) -> PrintResult<Self> {
-        let s = self.frame.legacy();
-        self.numeric(|o, w| {
+        let s = self.frame.clone();
+        let o = self.options;
+        self.numeric(|w, compat| {
             Ok(Printed {
                 part: (),
-                suppressed_unit: o.write_value(value, s, w)?,
+                suppressed_unit: compat.compat_number(o, value, s, w)?,
             })
         })
     }

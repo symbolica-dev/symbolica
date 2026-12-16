@@ -159,6 +159,17 @@ impl<T> Printed<T> {
 /// A value printed by `P`, or the error that stopped printing.
 pub type PrintResult<P> = Result<Printed<<P as Printer>::Part>, <P as Printer>::Error>;
 
+/// Placement and notation of a numeric literal in a larger expression.
+#[derive(Clone, Copy, Default)]
+pub struct NumberLayout {
+    /// Use parentheses around sums, as in `(a+b)*x`.
+    pub group_sum: bool,
+    /// Use parentheses around products, as in `(b*i)^x`.
+    pub group_product: bool,
+    /// Include terminal highlighting on the imaginary unit.
+    pub color: bool,
+}
+
 /// Choose how a printer emits numeric values. Composite values implement
 /// [`Printable`] or [`PrintableRing`] and print their children with the same printer.
 pub trait Printer: Sized {
@@ -170,6 +181,11 @@ pub trait Printer: Sized {
     /// Select the notation for scientific exponents in numeric literals.
     fn number_mode(&self) -> super::PrintMode {
         super::PrintMode::Symbolica
+    }
+
+    /// Choose the grouping and highlighting of compound numeric literals.
+    fn number_layout(&self) -> NumberLayout {
+        NumberLayout::default()
     }
 
     /// Write a numeric literal using the current precision, sign and unit conventions.
@@ -209,7 +225,11 @@ pub trait PrintableRing<P: Printer>: Ring {
     }
 }
 
-impl<P: Printer> PrintableRing<P> for MultiPrecisionIntegerRing {}
+impl<P: Printer> PrintableRing<P> for MultiPrecisionIntegerRing {
+    fn print_element(&self, value: &Self::Element, p: &mut P) -> PrintResult<P> {
+        p.write_number(|_, state, out| self.write_element(value, state, out))
+    }
+}
 impl<P: Printer, T: FiniteFieldWorkspace> PrintableRing<P> for FiniteField<T>
 where
     Self: FiniteFieldCore<T>,
@@ -221,7 +241,11 @@ where
         })
     }
 }
-impl<P: Printer, const N: usize> PrintableRing<P> for Zp64Lanes<N> where Self: Ring {}
+impl<P: Printer, const N: usize> PrintableRing<P> for Zp64Lanes<N> {
+    fn print_element(&self, value: &Self::Element, p: &mut P) -> PrintResult<P> {
+        p.write_number(|opts, state, out| self.write_element(value, opts, state, out))
+    }
+}
 impl<P: Printer, T: Scalar> PrintableRing<P> for FloatField<T>
 where
     Self: Ring<Element = T>,
@@ -232,16 +256,18 @@ where
     }
 }
 
-macro_rules! printable_number {
+macro_rules! printable_complex {
     ($($ty:ty),*) => {$(
         impl<P: Printer> Printable<P> for $ty {
             fn print_to(&self, p: &mut P) -> PrintResult<P> {
-                p.number(self)
+                let mode = p.number_mode();
+                let layout = p.number_layout();
+                p.write_number(|opts, state, out| self.write_complex(opts, mode, layout, state, out))
             }
         }
     )*};
 }
-printable_number!(Complex<Float>, Complex<ErrorPropagatingFloat<Float>>);
+printable_complex!(Complex<Float>, Complex<ErrorPropagatingFloat<Float>>);
 
 impl<P: Printer> Printable<P> for Float {
     fn print_to(&self, p: &mut P) -> PrintResult<P> {

@@ -4084,17 +4084,31 @@ impl Ring for MultiPrecisionIntegerRing {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if state.in_sum {
-            write!(f, "{element:+}")?
-        } else {
-            write!(f, "{element}")?
-        }
-
-        Ok(false)
+        self.write_element(element, state.into(), f)
+            .map(|v| v.suppressed_unit)
     }
 
     fn has_independent_elements(&self) -> bool {
         true
+    }
+}
+
+impl MultiPrecisionIntegerRing {
+    pub(crate) fn write_element(
+        &self,
+        value: &MultiPrecisionInteger,
+        state: NumberState,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Printed<()>, std::fmt::Error> {
+        if state.suppress_one && (value == &1 || value == &-1) {
+            return state.write_unit(value == &-1, out);
+        }
+        if state.signed {
+            write!(out, "{value:+}")?;
+        } else {
+            write!(out, "{value}")?;
+        }
+        Ok(Printed::shown(()))
     }
 }
 

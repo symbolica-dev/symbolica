@@ -52,7 +52,7 @@ impl<'a, E> RenderSession<'a, E> {
         let magnitude = self
             .options
             .mode
-            .fraction_magnitude(self.frame.signed, || negative_magnitude(numerator));
+            .fraction_magnitude(self.frame.position.signed, || negative_magnitude(numerator));
         self.quotient(
             magnitude.is_some(),
             |p| emit(magnitude.as_ref().unwrap_or(numerator), p),
@@ -67,11 +67,19 @@ impl<'a, E> RenderSession<'a, E> {
         denominator: impl FnOnce(&mut RenderSession<'a, E>) -> PrintResult<RenderSession<'a, E>>,
     ) -> PrintResult<RenderSession<'a, E>> {
         self.visit()?;
+        if let Some((&index, rest)) = self.selection.split_first() {
+            return match index {
+                0 => self.focus(self.frame.child(PrintRole::Numerator), rest, numerator),
+                1 => self.focus(self.frame.child(PrintRole::Denominator), rest, denominator),
+                _ => Ok(Printed::shown(())),
+            };
+        }
         self.options.mode.write_quotient(
             self,
-            self.frame.signed,
+            self.frame.position.signed,
             negative,
-            matches!(self.frame.parent, Parent::Power) || self.frame.role == PrintRole::Exponent,
+            matches!(self.frame.position.parent, Parent::Power)
+                || self.frame.position.role == PrintRole::Exponent,
             |p, position| {
                 p.with_frame(
                     0,
@@ -91,15 +99,15 @@ impl<'a, E> RenderSession<'a, E> {
 }
 
 impl Frame {
-    fn operand(self, role: PrintRole, position: Operand) -> Self {
+    fn operand(&self, role: PrintRole, position: Operand) -> Self {
         let mut frame = self.child(role);
         match position {
             Operand::Free => (),
             Operand::Product { signed } => {
-                frame.parent = Parent::Product;
-                frame.signed = signed;
+                frame.position.parent = Parent::Product;
+                frame.position.signed = signed;
             }
-            Operand::Power => frame.parent = Parent::Power,
+            Operand::Power => frame.position.parent = Parent::Power,
         }
         frame
     }

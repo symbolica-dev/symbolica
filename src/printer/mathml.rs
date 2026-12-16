@@ -212,6 +212,7 @@ pub struct MathMlPage {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct MathMlMarker {
+    pub(crate) frame: Frame,
     /// The child-index path from the root to the omitted expression.
     pub path: Vec<usize>,
     /// A human-readable label for the omission.
@@ -225,6 +226,7 @@ impl MathMlMarker {
     pub fn new(path: Vec<usize>, label: impl Into<String>, start: usize) -> Self {
         Self {
             path,
+            frame: Frame::ROOT,
             label: label.into(),
             start,
         }
@@ -332,21 +334,13 @@ impl std::error::Error for MathMlAborted {}
 
 /// A custom printer that may override the MathML of variables and functions.
 ///
-/// Return a MathML fragment without a `<math>` root, or use a [`PrintFragment`]
-/// with [`AtomView::render_mathml_page_with_printer`] to keep arguments
-/// expandable. Return `Ok(None)` to keep the usual notation or
-/// `Err(MathMlAborted)` to stop printing.
-pub type SemanticPrinter<'a, R = String> =
-    dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<R>, MathMlAborted> + 'a;
+/// Return a MathML fragment without a `<math>` root, `Ok(None)` for the usual
+/// notation or `Err(MathMlAborted)` to stop printing. To keep arguments
+/// expandable, use [`Render::with_print`] and [`Render::mathml_page_cached`].
+pub type SemanticPrinter<'a> = dyn FnMut(AtomView<'_>, &PrintOptions, &PrintState) -> Result<Option<String>, MathMlAborted>
+    + 'a;
 
-pub(super) enum Scoped<'r> {
-    Context(
-        PrintContext<'r>,
-        Option<&'r mut render::ContextCallback<'r, MathMlAborted>>,
-    ),
-    Legacy(&'r mut SemanticPrinter<'r>),
-    Layout(&'r mut SemanticPrinter<'r, PrintOutput>),
-}
+type MathMlScope<'r> = PrintScope<'r, MathMlAborted>;
 
 enum Separator {
     Standard(ArgumentSeparator),
@@ -361,8 +355,8 @@ struct SelectedArguments {
 }
 
 pub(super) struct Renderer<'a, 'r> {
-    opts: &'a PrintOptions,
-    state: PrintState,
+    opts: &'a RenderOptions,
+    state: Frame,
     cursors: Option<&'a MathMlCursorCache<'a>>,
     nodes: usize,
     bytes: usize,
@@ -376,8 +370,7 @@ pub(super) struct Renderer<'a, 'r> {
     expansions: &'a [MathMlExpansion],
     multiline_sums: bool,
     markers: Vec<MathMlMarker>,
-    semantic: Option<Scoped<'r>>,
-    checks: LayoutChecks,
+    printers: MathMlScope<'r>,
     probing_compact_tail: bool,
     compact_probe_remaining: usize,
     failed: bool,
@@ -446,13 +439,13 @@ pub(crate) fn visible_cost(fragment: &str, budget: usize) -> usize {
 
 impl<'a, 'r> Renderer<'a, 'r> {
     fn new(
-        opts: &'a PrintOptions,
-        state: PrintState,
+        opts: &'a RenderOptions,
+        state: Frame,
         layout: MathMlLayout,
         limit: usize,
         expansions: &'a [MathMlExpansion],
         cursors: Option<&'a MathMlCursorCache<'a>>,
-        semantic: Option<Scoped<'r>>,
+        printers: MathMlScope<'r>,
     ) -> Self {
         let (nested_limit, depth_limit) = (layout.nested_limit(), layout.depth_limit());
         // Explicit paging/expansion requests may reveal more detail than the
@@ -480,8 +473,7 @@ impl<'a, 'r> Renderer<'a, 'r> {
             expansions,
             multiline_sums: false,
             markers: vec![],
-            semantic,
-            checks: LayoutChecks::default(),
+            printers,
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
@@ -552,9 +544,9 @@ impl Renderer<'_, '_> {
             .map_or(("", text), |v| ("<mo>−</mo>", v));
         let body = if let Some((n, d)) = value.split_once('/')
             && n.chars()
-                .all(|c| c.is_ascii_digit() || Some(c) == self.opts.number_thousands_separator)
+                .all(|c| c.is_ascii_digit() || Some(c) == self.opts.numbers.thousands_separator)
             && d.chars()
-                .all(|c| c.is_ascii_digit() || Some(c) == self.opts.number_thousands_separator)
+                .all(|c| c.is_ascii_digit() || Some(c) == self.opts.numbers.thousands_separator)
         {
             *parts = Some(FractionParts {
                 numerator: Self::row(format!("{sign}{}", Self::token("mn", n))),
@@ -705,7 +697,7 @@ impl Renderer<'_, '_> {
             }
             let mut name = String::new();
             symbol
-                .format_with_custom(self.opts, PrintState::new(), false, &mut name)
+                .format_with_custom(self.opts, Frame::ROOT, false, &mut name)
                 .ok()?;
             // MathML symbol formatting includes tags and escaped entities.
             // Only its displayed text contributes to this cheap estimate.
@@ -767,7 +759,7 @@ impl Renderer<'_, '_> {
         path: &mut Vec<usize>,
         depth: usize,
         start: usize,
-        state: PrintState,
+        state: Frame,
     ) -> Vec<(String, Option<FractionParts>)> {
         if depth == 0 {
             return vec![];
@@ -781,7 +773,7 @@ impl Renderer<'_, '_> {
         path: &mut Vec<usize>,
         depth: usize,
         range: std::ops::Range<usize>,
-        state: PrintState,
+        state: Frame,
     ) -> Vec<(String, Option<FractionParts>)> {
         if self.probing_compact_tail
             || self.compact_probe_remaining == 0
@@ -806,9 +798,10 @@ impl Renderer<'_, '_> {
             let parent = if matches!(atom, AtomView::Add(_)) {
                 Parent::Sum
             } else {
-                Parent::native(state)
+                state.position.binding()
             };
-            let html = self.render_factor(child, path, depth + 1, &mut parts, state, parent);
+            let html =
+                self.render_factor(child, path, depth + 1, &mut parts, state.clone(), parent);
             path.pop();
             if !tail.is_empty() {
                 visible.push_str(if product {
@@ -868,6 +861,7 @@ impl Renderer<'_, '_> {
         };
         let index = self.markers.len();
         self.markers.push(MathMlMarker {
+            frame: self.state.clone(),
             path: path.to_vec(),
             label: format!("Inspect {label} [{}]", index + 1),
             start,
@@ -928,18 +922,21 @@ impl Renderer<'_, '_> {
 
     fn render(&mut self, atom: AtomView<'_>, path: &mut Vec<usize>, depth: usize) -> String {
         let state = self.state_at(depth);
-        self.render_factor(atom, path, depth, &mut None, state, Parent::native(state))
+        self.render_factor(
+            atom,
+            path,
+            depth,
+            &mut None,
+            state.clone(),
+            state.position.binding(),
+        )
     }
 
-    fn state_at(&self, depth: usize) -> PrintState {
+    fn state_at(&self, depth: usize) -> Frame {
         if depth == 0 {
-            return self.state;
-        }
-        PrintState {
-            level: self.state.level.saturating_add(depth as u16),
-            bracket_level: self.state.bracket_level,
-            top_level_add_child: depth == 1,
-            ..PrintState::new()
+            self.state.clone()
+        } else {
+            self.state.child(PrintRole::Argument)
         }
     }
 
@@ -976,7 +973,7 @@ impl Renderer<'_, '_> {
         path: &mut Vec<usize>,
         depth: usize,
         parts: &mut Option<FractionParts>,
-        state: PrintState,
+        state: Frame,
         parent: Parent,
     ) -> String {
         self.render_operand(atom, path, depth, parts, state, parent, None)
@@ -988,12 +985,32 @@ impl Renderer<'_, '_> {
         path: &mut Vec<usize>,
         depth: usize,
         parts: &mut Option<FractionParts>,
-        state: PrintState,
+        state: Frame,
         parent: Parent,
         edit: Option<&PrintTransform>,
     ) -> String {
+        self.with_state(state.with_parent(parent), |renderer| {
+            renderer.render_current(atom, path, depth, parts, edit)
+        })
+    }
+
+    fn with_state<T>(&mut self, state: Frame, render: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.state, state);
+        let result = render(self);
+        self.state = prev;
+        result
+    }
+
+    fn render_current(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        depth: usize,
+        parts: &mut Option<FractionParts>,
+        edit: Option<&PrintTransform>,
+    ) -> String {
         let Some(budget) = &mut self.export else {
-            return self.render_node(atom, path, depth, parts, state, parent, edit);
+            return self.render_node(atom, path, depth, parts, edit);
         };
         if self.failed {
             return String::new();
@@ -1003,7 +1020,7 @@ impl Renderer<'_, '_> {
             return String::new();
         }
         let available = budget.bytes;
-        let body = self.render_node(atom, path, depth, parts, state, parent, edit);
+        let body = self.render_node(atom, path, depth, parts, edit);
         // Children temporarily borrow this subtree's allowance. Charge the
         // assembled result once, including native wrappers and escaped text.
         if let Some(remaining) = available.checked_sub(body.len()) {
@@ -1021,8 +1038,6 @@ impl Renderer<'_, '_> {
         path: &mut Vec<usize>,
         depth: usize,
         parts: &mut Option<FractionParts>,
-        state: PrintState,
-        parent: Parent,
         edit: Option<&PrintTransform>,
     ) -> String {
         if self.failed {
@@ -1042,6 +1057,8 @@ impl Renderer<'_, '_> {
             }
             return self.hole(atom, path);
         }
+        let state = self.state.clone();
+        let parent = state.position.parent;
         if let Some(custom) = self.custom(atom, path, state, parent, (0, self.nested_limit), edit) {
             return custom.body;
         }
@@ -1128,17 +1145,17 @@ impl Renderer<'_, '_> {
             AtomView::Num(_) => {
                 if self
                     .opts
+                    .numbers
                     .precision
                     .is_some_and(|p| p > self.export.as_ref().map_or(MAX_LEAF_BYTES, |b| b.bytes))
                 {
                     return self.hole(atom, path);
                 }
-                let text = atom
-                    .printer(PrintOptions {
-                        mode: PrintMode::Symbolica,
-                        ..self.opts.clone()
-                    })
-                    .to_string();
+                let plain = RenderOptions::new()
+                    .numbers(self.opts.numbers)
+                    .color_mode(ColorMode::Never)
+                    .explicit_rational_polynomial(self.opts.explicit_rational_polynomial);
+                let text = atom.render().with(&plain).to_string();
                 if self.export.is_none() && text.len() > MAX_LEAF_BYTES {
                     return self.hole(atom, path);
                 }
@@ -1169,13 +1186,7 @@ impl Renderer<'_, '_> {
                     let imag = if negative { -imag } else { imag };
                     let scalar = |coefficient| {
                         let scalar = Atom::num(coefficient);
-                        let text = scalar
-                            .as_view()
-                            .printer(PrintOptions {
-                                mode: PrintMode::Symbolica,
-                                ..self.opts.clone()
-                            })
-                            .to_string();
+                        let text = scalar.as_view().render().with(&plain).to_string();
                         self.real_number(&text, &mut None)
                     };
                     let unit = "<mi>𝑖</mi>";
@@ -1206,16 +1217,20 @@ impl Renderer<'_, '_> {
             AtomView::Var(v) => self.name(v.get_symbol()),
             AtomView::Pow(p) => {
                 let (base, exp) = p.get_base_exp();
+                let role = if matches!(exp, AtomView::Num(n)
+                    if matches!(n.get_coeff_view(), CoefficientView::Natural(-1, 1, 0, 1)))
+                {
+                    PrintRole::Denominator
+                } else {
+                    PrintRole::PowerBase
+                };
                 path.push(0);
                 let mut b = self.render_factor(
                     base,
                     path,
                     depth + 1,
                     &mut None,
-                    PrintState {
-                        in_exp_base: true,
-                        ..self.state_at(depth + 1)
-                    },
+                    self.state.child(role),
                     Parent::Power,
                 );
                 path.pop();
@@ -1242,10 +1257,7 @@ impl Renderer<'_, '_> {
                     path,
                     depth + 1,
                     &mut None,
-                    PrintState {
-                        in_exp: true,
-                        ..self.state_at(depth + 1)
-                    },
+                    self.state.child(PrintRole::Exponent),
                     Parent::Product,
                 );
                 path.pop();
@@ -1335,9 +1347,10 @@ impl Renderer<'_, '_> {
         start: usize,
         limit: usize,
         parent: Parent,
-        selected: Option<&SelectedArguments>,
+        selection: Option<(&SelectedArguments, Frame)>,
     ) -> (String, usize) {
         let operand = matches!(parent, Parent::Operand(..));
+        let selected = selection.as_ref().map(|(s, _)| *s);
         let bare_arguments = selected.is_some();
         let first = selected.map_or(0, |s| s.first);
         let total = selected.map_or_else(|| atom.mathml_child_count(), |s| s.total);
@@ -1502,9 +1515,17 @@ impl Renderer<'_, '_> {
         let mut previous_numeric = false;
         let mut end = start;
         let mut tail = vec![].into_iter();
-        let mut child_state = self.state_at(depth + 1);
-        child_state.in_sum = matches!(atom, AtomView::Add(_));
-        child_state.in_product = ordered;
+        let mut child_state =
+            selection.map_or_else(|| self.state_at(depth + 1), |(_, frame)| frame);
+        child_state.position.signed = matches!(atom, AtomView::Add(_));
+        if ordered {
+            child_state.position.parent = Parent::Product;
+            child_state.position.role = PrintRole::Factor;
+        }
+        if child_state.position.signed {
+            child_state.position.role = PrintRole::Term;
+            child_state.position.parent = Parent::Sum;
+        }
         for (i, child) in MathMlChildren::new(atom, start, self.cursors)
             .take((total - start).min(limit + if probe_tail { 4 } else { 0 }))
         {
@@ -1513,7 +1534,7 @@ impl Renderer<'_, '_> {
             }
             if i == start + limit {
                 tail = self
-                    .compact_tail(atom, path, depth, i, child_state)
+                    .compact_tail(atom, path, depth, i, child_state.clone())
                     .into_iter();
             }
             let preview = if i >= start + limit {
@@ -1562,7 +1583,14 @@ impl Renderer<'_, '_> {
                 // Reserve one share for the remaining suffix, never one per operand.
                 let more = (ordered || infix) && i + 1 < total.min(start + limit);
                 let html = self.with_sibling_budget(usize::from(more), false, |renderer| {
-                    renderer.render_factor(child, path, depth + 1, &mut None, child_state, parent)
+                    renderer.render_factor(
+                        child,
+                        path,
+                        depth + 1,
+                        &mut None,
+                        child_state.clone(),
+                        parent,
+                    )
                 });
                 if bare_arguments && parent.groups_native(child, PrintMode::MathML) {
                     Self::fence(html)
@@ -1595,7 +1623,7 @@ impl Renderer<'_, '_> {
                 _ if ordered
                     && numeric
                     && previous_numeric
-                    && self.opts.multiplication_operator == '·' =>
+                    && self.opts.style.multiplication_operator == '·' =>
                 {
                     "<mo>·</mo>"
                 }
@@ -1775,10 +1803,10 @@ impl Renderer<'_, '_> {
     }
 
     fn product_separator(&self, numeric_pair: bool) -> std::borrow::Cow<'static, str> {
-        if self.opts.multiplication_operator == '·' && !numeric_pair {
+        if self.opts.style.multiplication_operator == '·' && !numeric_pair {
             "<mo>&#x2062;</mo><mspace width=\"0.167em\"/>".into()
         } else {
-            Self::token("mo", &self.opts.multiplication_operator.to_string()).into()
+            Self::token("mo", &self.opts.style.multiplication_operator.to_string()).into()
         }
     }
 
@@ -1812,11 +1840,11 @@ impl Renderer<'_, '_> {
         let mut denominator = Vec::new();
         let mut negative = false;
         let mut end = start;
-        let state = PrintState {
-            in_product: true,
-            suppress_one: true,
-            ..self.state_at(depth + 1)
-        };
+        let mut state = self
+            .state
+            .child(PrintRole::Factor)
+            .with_parent(Parent::Product);
+        state.position.unit = true;
         let mut tail = vec![].into_iter();
         let requested_end = start.saturating_add(limit).min(atom.mathml_child_count());
         let mut reserved_tail: Option<std::vec::IntoIter<(String, Option<FractionParts>)>> = None;
@@ -1825,7 +1853,9 @@ impl Renderer<'_, '_> {
                 break;
             }
             if i == start + limit {
-                tail = self.compact_tail(atom, path, depth, i, state).into_iter();
+                tail = self
+                    .compact_tail(atom, path, depth, i, state.clone())
+                    .into_iter();
             }
             let preview = if let Some(tail) = &mut reserved_tail {
                 let Some(fragment) = tail.next() else {
@@ -1874,7 +1904,14 @@ impl Renderer<'_, '_> {
                 parts = preview_parts;
                 html
             } else {
-                self.render_factor(child, path, depth + 1, &mut parts, state, Parent::Product)
+                self.render_factor(
+                    child,
+                    path,
+                    depth + 1,
+                    &mut parts,
+                    state.clone(),
+                    Parent::Product,
+                )
             };
             self.nodes += reserve.0;
             self.bytes += reserve.1;
@@ -1918,8 +1955,13 @@ impl Renderer<'_, '_> {
                     break;
                 }
                 self.budget_exhausted = false;
-                let retained =
-                    self.compact_rendered_tail(atom, path, depth, end..requested_end, state);
+                let retained = self.compact_rendered_tail(
+                    atom,
+                    path,
+                    depth,
+                    end..requested_end,
+                    state.clone(),
+                );
                 if retained.is_empty() {
                     self.budget_exhausted = true;
                     break;
@@ -2080,16 +2122,16 @@ impl<'a> AtomView<'a> {
     pub(super) fn format_mathml<W: std::fmt::Write>(
         self,
         f: &mut W,
-        options: &PrintOptions,
-        state: PrintState,
+        options: &RenderOptions,
+        state: Frame,
     ) -> Result<bool, std::fmt::Error> {
         let page = self
             .render_mathml_page_with_state(
                 options,
-                &MathMlPageOptions::new().limit(options.max_terms.unwrap_or(usize::MAX)),
+                &MathMlPageOptions::new().limit(options.layout.max_terms.unwrap_or(usize::MAX)),
                 state,
                 None,
-                None,
+                PrintCache::default().scope(None),
             )
             .unwrap();
         f.write_str(&page.fragment())?;
@@ -2148,8 +2190,14 @@ impl<'a> AtomView<'a> {
         options: &PrintOptions,
         page: &MathMlPageOptions<'_>,
     ) -> MathMlPage {
-        self.render_mathml_page_with_state(options, page, PrintState::new(), None, None)
-            .unwrap()
+        self.render_mathml_page_with_state(
+            &RenderOptions::from(options.clone()).into_mathml(),
+            page,
+            Frame::ROOT,
+            None,
+            PrintCache::default().scope(None),
+        )
+        .unwrap()
     }
 
     /// Like [`AtomView::render_mathml_page`], reusing the bookmarks in `cursors`
@@ -2162,57 +2210,29 @@ impl<'a> AtomView<'a> {
         cursors: &MathMlCursorCache<'_>,
         semantic: Option<&'r mut SemanticPrinter<'r>>,
     ) -> Result<MathMlPage, MathMlAborted> {
-        self.render_mathml_page_with_state(
-            options,
-            page,
-            PrintState::new(),
-            Some(cursors),
-            semantic.map(Scoped::Legacy),
-        )
-    }
-
-    /// Render a page with a local structured printer. The callback may return a
-    /// [`PrintFragment`], a static reference, an Arc, or a [`PrintOutput`].
-    /// Use [`PrintFragment::raw`] for trusted MathML. Returning `None` or a
-    /// mismatched layout delegates to the symbol's normal notation.
-    ///
-    /// ```
-    /// use symbolica::prelude::*;
-    /// use symbolica::printer::mathml::{MathMlCursorCache, MathMlPageOptions};
-    /// let expr = parse!("chain(i,j,a,b,c)");
-    /// let head = expr.get_symbol();
-    /// let cache = MathMlCursorCache::new(expr.as_view());
-    /// let page = expr.as_view().render_mathml_page_with_printer(
-    ///     &PrintOptions::mathml(), &MathMlPageOptions::new().limit(2), &cache,
-    ///     &mut |atom, _, _| Ok((atom.get_symbol() == head).then(|| PrintFragment::factors(2..))),
-    /// ).unwrap();
-    /// assert_eq!((page.end, page.total), (2, 3));
-    /// ```
-    pub fn render_mathml_page_with_printer<R: Into<PrintOutput>>(
-        self,
-        options: &PrintOptions,
-        page: &MathMlPageOptions<'_>,
-        cursors: &MathMlCursorCache<'_>,
-        printer: &mut SemanticPrinter<'_, R>,
-    ) -> Result<MathMlPage, MathMlAborted> {
-        self.render_mathml_page_with_state(
-            options,
-            page,
-            PrintState::new(),
-            Some(cursors),
-            Some(Scoped::Layout(&mut |a, o, s| {
-                Ok(printer(a, o, s)?.map(Into::into))
-            })),
-        )
+        let options = RenderOptions::from(options.clone()).into_mathml();
+        if let Some(printer) = semantic {
+            let compat = options.legacy();
+            Render::new(options)
+                .with_try_print(|a, ctx| {
+                    printer(a, &compat, &ctx.legacy_state()).map(|r| r.map(PrintFragment::raw))
+                })
+                .mathml_page_cached(self, page, cursors)
+                .map_err(|_| MathMlAborted)
+        } else {
+            Render::new(options)
+                .mathml_page_cached(self, page, cursors)
+                .map_err(|_| MathMlAborted)
+        }
     }
 
     pub(super) fn render_mathml_page_with_state<'r>(
         self,
-        options: &PrintOptions,
+        options: &RenderOptions,
         page: &MathMlPageOptions<'_>,
-        state: PrintState,
+        state: Frame,
         cursors: Option<&MathMlCursorCache<'_>>,
-        semantic: Option<Scoped<'r>>,
+        printers: MathMlScope<'r>,
     ) -> Result<MathMlPage, MathMlAborted> {
         let &MathMlPageOptions {
             start,
@@ -2221,27 +2241,26 @@ impl<'a> AtomView<'a> {
             expansions,
         } = page;
         let atom = self;
-        // An enclosing RenderSession has already normalized its options.
-        let normalized;
-        let opts = if matches!(semantic, Some(Scoped::Context(..))) {
-            options
-        } else {
-            normalized = RenderOptions::from(options.clone())
-                .into_mathml()
-                .into_legacy();
-            &normalized
-        };
-        let mut renderer = Renderer::new(opts, state, layout, limit, expansions, cursors, semantic);
+        let opts = options;
+        let mut renderer = Renderer::new(
+            opts,
+            state.clone(),
+            layout,
+            limit,
+            expansions,
+            cursors,
+            printers,
+        );
         let sequence = matches!(atom, AtomView::Add(_) | AtomView::Mul(_) | AtomView::Fun(_));
         let custom = if matches!(atom, AtomView::Fun(_)) {
-            if renderer.semantic.is_some() && renderer.hard_limit(atom, 0) {
+            if renderer.hard_limit(atom, 0) {
                 Some(Custom::single(renderer.hole(atom, &[])))
             } else {
                 let layout = renderer.custom(
                     atom,
                     &mut vec![],
-                    state,
-                    Parent::native(state),
+                    state.clone(),
+                    state.position.binding(),
                     (start, limit),
                     None,
                 );
@@ -2559,14 +2578,15 @@ mod tests {
         let options = PrintOptions::new();
         let mut calls = 0;
         let fragment = "<msup><mi>g</mi><mi>μ</mi></msup>";
-        let mut semantic = |atom: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+        let mut semantic = |atom: AtomView<'_>, _: PrintContext<'_>| {
             assert_eq!(atom.get_symbol(), Some(target));
             calls += 1;
-            Ok(Some(fragment.to_owned()))
+            Ok(Some(PrintFragment::raw(fragment).into()))
         };
+        let mut cache = PrintCache::default();
         let mut renderer = Renderer {
-            opts: &options,
-            state: PrintState::new(),
+            opts: &options.clone().into(),
+            state: Frame::ROOT,
             cursors: None,
             nodes: 2,
             bytes: MAX_TEXT_BYTES,
@@ -2577,8 +2597,7 @@ mod tests {
             expansions: &[],
             multiline_sums: false,
             markers: vec![],
-            semantic: Some(Scoped::Legacy(&mut semantic)),
-            checks: LayoutChecks::default(),
+            printers: cache.scope(Some(&mut semantic)),
             probing_compact_tail: false,
             compact_probe_remaining: 2,
             failed: false,
@@ -2589,7 +2608,7 @@ mod tests {
         for _ in 0..3 {
             assert!(
                 renderer
-                    .compact_tail(expression.as_view(), &mut vec![], 1, 0, PrintState::new(),)
+                    .compact_tail(expression.as_view(), &mut vec![], 1, 0, Frame::ROOT,)
                     .is_empty()
             );
             assert_eq!(renderer.checkpoint(), before);
@@ -2603,20 +2622,24 @@ mod tests {
         let expression =
             parse!("f(mathml_compact_budget::target(a),mathml_compact_budget::target(b))");
         let mut calls = 0;
-        let mut semantic = |_: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+        let mut semantic = |_: AtomView<'_>, _: PrintContext<'_>| {
             calls += 1;
             Ok(Some(
-                if calls == 1 {
-                    fragment
-                } else {
-                    "<mi>very_wide</mi>"
-                }
-                .to_owned(),
+                PrintFragment::raw(
+                    if calls == 1 {
+                        fragment
+                    } else {
+                        "<mi>very_wide</mi>"
+                    }
+                    .to_owned(),
+                )
+                .into(),
             ))
         };
+        let mut cache = PrintCache::default();
         let mut renderer = Renderer {
-            opts: &options,
-            state: PrintState::new(),
+            opts: &options.clone().into(),
+            state: Frame::ROOT,
             cursors: None,
             nodes: MAX_NODES,
             bytes: MAX_TEXT_BYTES,
@@ -2627,8 +2650,7 @@ mod tests {
             expansions: &[],
             multiline_sums: false,
             markers: vec![],
-            semantic: Some(Scoped::Legacy(&mut semantic)),
-            checks: LayoutChecks::default(),
+            printers: cache.scope(Some(&mut semantic)),
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
@@ -2638,7 +2660,7 @@ mod tests {
         let before = renderer.checkpoint();
         assert!(
             renderer
-                .compact_tail(expression.as_view(), &mut vec![], 1, 0, PrintState::new(),)
+                .compact_tail(expression.as_view(), &mut vec![], 1, 0, Frame::ROOT,)
                 .is_empty()
         );
         assert_eq!(renderer.checkpoint(), before);
@@ -2681,13 +2703,14 @@ mod tests {
             let expression = parse!("mathml_compact_bytes::leaf(mink(4,mu),mink(4,nu))");
             let options = PrintOptions::new();
             let mut calls = 0;
-            let mut semantic = |_: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+            let mut semantic = |_: AtomView<'_>, _: PrintContext<'_>| {
                 calls += 1;
-                Ok(Some(fragment.to_owned()))
+                Ok(Some(PrintFragment::raw(fragment).into()))
             };
+            let mut cache = PrintCache::default();
             let mut renderer = Renderer {
-                opts: &options,
-                state: PrintState::new(),
+                opts: &options.clone().into(),
+                state: Frame::ROOT,
                 cursors: None,
                 nodes: 100,
                 bytes: 512,
@@ -2698,8 +2721,7 @@ mod tests {
                 expansions: &[],
                 multiline_sums: false,
                 markers: vec![],
-                semantic: Some(Scoped::Legacy(&mut semantic)),
-                checks: LayoutChecks::default(),
+                printers: cache.scope(Some(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
@@ -2738,7 +2760,7 @@ mod tests {
             let leaf_cost = fragment.bytes().filter(|c| *c == b'<').count() + 2;
             let options = PrintOptions::new();
             let mut calls = 0;
-            let mut semantic = |atom: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+            let mut semantic = |atom: AtomView<'_>, _: PrintContext<'_>| {
                 assert!(
                     atom.get_symbol()
                         .unwrap()
@@ -2746,11 +2768,12 @@ mod tests {
                         .ends_with(&format!("::{name}"))
                 );
                 calls += 1;
-                Ok(Some(fragment.to_owned()))
+                Ok(Some(PrintFragment::raw(fragment).into()))
             };
+            let mut cache = PrintCache::default();
             let mut renderer = Renderer {
-                opts: &options,
-                state: PrintState::new(),
+                opts: &options.clone().into(),
+                state: Frame::ROOT,
                 cursors: None,
                 nodes: 2 * leaf_cost - 1,
                 bytes: MAX_TEXT_BYTES,
@@ -2761,8 +2784,7 @@ mod tests {
                 expansions: &[],
                 multiline_sums: false,
                 markers: vec![],
-                semantic: Some(Scoped::Legacy(&mut semantic)),
-                checks: LayoutChecks::default(),
+                printers: cache.scope(Some(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
@@ -2796,13 +2818,14 @@ mod tests {
         ] {
             let options = PrintOptions::new();
             let mut calls = 0;
-            let mut semantic = |_: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+            let mut semantic = |_: AtomView<'_>, _: PrintContext<'_>| {
                 calls += 1;
-                Ok(Some(fragment.to_owned()))
+                Ok(Some(PrintFragment::raw(fragment).into()))
             };
+            let mut cache = PrintCache::default();
             let mut renderer = Renderer {
-                opts: &options,
-                state: PrintState::new(),
+                opts: &options.clone().into(),
+                state: Frame::ROOT,
                 cursors: None,
                 nodes,
                 bytes,
@@ -2813,8 +2836,7 @@ mod tests {
                 expansions: &[],
                 multiline_sums: true,
                 markers: vec![],
-                semantic: Some(Scoped::Legacy(&mut semantic)),
-                checks: LayoutChecks::default(),
+                printers: cache.scope(Some(&mut semantic)),
                 probing_compact_tail: false,
                 compact_probe_remaining: MAX_NODES,
                 failed: false,
@@ -2851,14 +2873,15 @@ mod tests {
             for (nodes, bytes) in [(2 * cost - 1, MAX_TEXT_BYTES), (MAX_NODES, byte_limit)] {
                 let options = PrintOptions::new();
                 let mut calls = 0;
-                let mut semantic = |atom: AtomView<'_>, _: &PrintOptions, _: &PrintState| {
+                let mut semantic = |atom: AtomView<'_>, _: PrintContext<'_>| {
                     assert!(matches!(atom, AtomView::Fun(_)));
                     calls += 1;
-                    Ok(Some(fragment.to_owned()))
+                    Ok(Some(PrintFragment::raw(fragment).into()))
                 };
+                let mut cache = PrintCache::default();
                 let mut renderer = Renderer {
-                    opts: &options,
-                    state: PrintState::new(),
+                    opts: &options.clone().into(),
+                    state: Frame::ROOT,
                     cursors: None,
                     nodes,
                     bytes,
@@ -2869,8 +2892,7 @@ mod tests {
                     expansions: &[],
                     multiline_sums: false,
                     markers: vec![],
-                    semantic: Some(Scoped::Legacy(&mut semantic)),
-                    checks: LayoutChecks::default(),
+                    printers: cache.scope(Some(&mut semantic)),
                     probing_compact_tail: false,
                     compact_probe_remaining: MAX_NODES,
                     failed: false,
@@ -3097,9 +3119,10 @@ mod tests {
     fn custom_output_accounts_for_utf8_elements_and_its_wrapper() {
         let options = PrintOptions::new();
         let atom = crate::parse!("x");
+        let mut cache = PrintCache::default();
         let mut renderer = Renderer {
-            opts: &options,
-            state: PrintState::new(),
+            opts: &options.clone().into(),
+            state: Frame::ROOT,
             cursors: None,
             nodes: MAX_NODES,
             bytes: MAX_TEXT_BYTES,
@@ -3110,8 +3133,7 @@ mod tests {
             expansions: &[],
             multiline_sums: false,
             markers: vec![],
-            semantic: None,
-            checks: LayoutChecks::default(),
+            printers: cache.scope(None),
             probing_compact_tail: false,
             compact_probe_remaining: MAX_NODES,
             failed: false,
@@ -3353,7 +3375,7 @@ mod tests {
                 let mut bytes = 0;
                 let mut observe = |atom: AtomView<'_>, opts: &PrintOptions, _: &PrintState| {
                     nodes += 1;
-                    bytes += symbol_html(atom.get_symbol().unwrap(), opts).len();
+                    bytes += symbol_html(atom.get_symbol().unwrap(), &opts.clone().into()).len();
                     Ok(None)
                 };
                 let page = expression
@@ -3415,7 +3437,8 @@ mod tests {
                     let mut bytes = 0;
                     let mut observe = |atom: AtomView<'_>, opts: &PrintOptions, _: &PrintState| {
                         nodes += 1;
-                        bytes += symbol_html(atom.get_symbol().unwrap(), opts).len();
+                        bytes +=
+                            symbol_html(atom.get_symbol().unwrap(), &opts.clone().into()).len();
                         Ok(None)
                     };
                     let page = expression
@@ -3928,20 +3951,20 @@ mod tests {
 
 /// A namespace qualifies the identifier, rather than becoming part of its glyph.
 /// Keep it upright and subordinate, while retaining the complete name on hover.
-pub(crate) fn symbol_html(symbol: Symbol, opts: &PrintOptions) -> String {
+pub(crate) fn symbol_html(symbol: Symbol, opts: &RenderOptions) -> String {
     if symbol.get_name().len() > MAX_LEAF_BYTES {
         return Renderer::token("mtext", "⋯");
     }
     symbol_markup(symbol, opts)
 }
 
-fn symbol_markup(symbol: Symbol, opts: &PrintOptions) -> String {
-    let mut plain = opts.clone();
-    plain.mode = PrintMode::Symbolica;
-    plain.color_mode = ColorMode::Never;
+fn symbol_markup(symbol: Symbol, opts: &RenderOptions) -> String {
+    let plain = RenderOptions::new()
+        .namespaces(opts.namespaces.clone())
+        .color_mode(ColorMode::Never);
     let mut text = String::new();
     symbol
-        .format_with_custom(&plain, PrintState::new(), false, &mut text)
+        .format_with_custom(&plain, Frame::ROOT, false, &mut text)
         .unwrap();
     let name = symbol.get_stripped_name();
     let prefix = text

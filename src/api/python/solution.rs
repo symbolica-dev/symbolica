@@ -26,7 +26,7 @@ fn solution_text(solution: &Solution, atom: &impl Fn(&Atom) -> String) -> String
 
 fn formatted_atom_with_color(atom: &Atom, color: ColorMode) -> String {
     atom.display_text(
-        &PrintOptions::new()
+        &RenderOptions::new()
             .max_line_length(Some(80))
             .multiplication_operator('·')
             .num_exp_as_superscript(true)

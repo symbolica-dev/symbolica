@@ -111,8 +111,8 @@ use crate::{
         series::Series,
     },
     printer::{
-        AtomPrinter, ColorMode, PrintFragment, PrintMode, PrintOutput, PrintUserData,
-        PrintUserDataKey, PrinterOrder,
+        AtomPrinter, ColorMode, PrintContext, PrintFragment, PrintMode, PrintOutput, PrintRole,
+        PrintUserData, PrintUserDataKey, PrinterOrder, Render, RenderOptions,
         legacy::{PrintOptions, PrintState},
     },
     solve::{Solution, SolutionCondition, SolveDomain},
@@ -137,24 +137,21 @@ use crate::evaluate::{JITCompilationSettings, JITCompiledEvaluator, JITCompiledN
 #[cfg(feature = "python_stubgen")]
 static NONE_ARG: fn() -> String = || "None".into();
 
-static DEFAULT_PRINT_OPTIONS: std::sync::LazyLock<PrintOptions> =
-    std::sync::LazyLock::new(|| PrintOptions {
-        hide_namespace: Some(Cow::Borrowed("python")),
-        num_sub_as_subscript: true,
-        ..PrintOptions::new()
-    });
+static DEFAULT_PRINT_OPTIONS: std::sync::LazyLock<RenderOptions> = std::sync::LazyLock::new(|| {
+    RenderOptions::new()
+        .hide_namespace("python")
+        .hide_all_namespaces(true)
+        .num_sub_as_subscript(true)
+});
 
-static PLAIN_PRINT_OPTIONS: std::sync::LazyLock<PrintOptions> =
-    std::sync::LazyLock::new(|| PrintOptions {
-        hide_namespace: Some(Cow::Borrowed("python")),
-        ..PrintOptions::file()
-    });
+static PLAIN_PRINT_OPTIONS: std::sync::LazyLock<RenderOptions> =
+    std::sync::LazyLock::new(|| RenderOptions::file().hide_namespace("python"));
 
-static LATEX_PRINT_OPTIONS: std::sync::LazyLock<PrintOptions> =
-    std::sync::LazyLock::new(|| PrintOptions {
-        hide_namespace: Some(Cow::Borrowed("python")),
-        ..PrintOptions::latex()
-    });
+static LATEX_PRINT_OPTIONS: std::sync::LazyLock<RenderOptions> = std::sync::LazyLock::new(|| {
+    RenderOptions::latex()
+        .hide_namespace("python")
+        .hide_all_namespaces(true)
+});
 
 mod array;
 mod atom;
@@ -196,7 +193,7 @@ pub use integer::*;
 pub use integration::*;
 pub use matrix::*;
 pub use polynomial::*;
-pub use print::{PythonAssociativity, PythonPrecedence, PythonPrint};
+pub use print::{PythonAssociativity, PythonPrecedence, PythonPrint, PythonPrintContext};
 pub use series::*;
 pub use symbolic_integration::*;
 
@@ -734,6 +731,7 @@ pub fn create_symbolica_module<'a, 'b>(
     m.add_class::<PythonPrecedence>()?;
     m.add_class::<PythonAssociativity>()?;
     m.add_class::<PythonPrint>()?;
+    m.add_class::<PythonPrintContext>()?;
     m.add_class::<PythonCondition>()?;
     m.add_class::<PythonReplacement>()?;
     m.add_class::<PythonFunctionDefinition>()?;
@@ -786,24 +784,32 @@ pub fn create_symbolica_module<'a, 'b>(
     Ok(m)
 }
 
+fn custom_settings<'py>(py: Python<'py>, options: &RenderOptions) -> PyResult<Bound<'py, PyDict>> {
+    let settings = PyDict::new(py);
+    for (name, value) in &options.custom_print_mode {
+        settings.set_item(name, PythonBorrowedPrintUserData(value))?;
+    }
+    Ok(settings)
+}
+
 fn print_options_to_dict<'py>(
-    options: &PrintOptions,
+    options: &RenderOptions,
     state: &PrintState,
     py: Python<'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("mode", PythonPrintMode::from(options.mode))?;
-    dict.set_item("max_line_length", options.max_line_length)?;
-    dict.set_item("indentation", options.indentation)?;
-    dict.set_item("fill_indented_lines", options.fill_indented_lines)?;
-    dict.set_item("terms_on_new_line", options.terms_on_new_line)?;
-    dict.set_item("color_top_level_sum", options.color_top_level_sum)?;
-    dict.set_item("color_builtin_symbols", options.color_builtin_symbols)?;
-    dict.set_item("bracket_level_colors", options.bracket_level_colors)?;
+    dict.set_item("max_line_length", options.layout.max_line_length)?;
+    dict.set_item("indentation", options.layout.indentation)?;
+    dict.set_item("fill_indented_lines", options.layout.fill_indented_lines)?;
+    dict.set_item("terms_on_new_line", options.layout.terms_on_new_line)?;
+    dict.set_item("color_top_level_sum", options.style.color_top_level_sum)?;
+    dict.set_item("color_builtin_symbols", options.style.color_builtin_symbols)?;
+    dict.set_item("bracket_level_colors", options.style.bracket_level_colors)?;
     dict.set_item("print_ring", options.print_ring)?;
     dict.set_item(
         "symmetric_representation_for_finite_field",
-        options.symmetric_representation_for_finite_field,
+        options.numbers.symmetric_finite_field,
     )?;
     dict.set_item(
         "explicit_rational_polynomial",
@@ -811,16 +817,22 @@ fn print_options_to_dict<'py>(
     )?;
     dict.set_item(
         "number_thousands_separator",
-        options.number_thousands_separator,
+        options.numbers.thousands_separator,
     )?;
-    dict.set_item("multiplication_operator", options.multiplication_operator)?;
+    dict.set_item(
+        "multiplication_operator",
+        options.style.multiplication_operator,
+    )?;
     dict.set_item(
         "double_star_for_exponentiation",
-        options.double_star_for_exponentiation,
+        options.style.double_star_for_exponentiation,
     )?;
-    dict.set_item("function_brackets", options.function_brackets)?;
-    dict.set_item("num_exp_as_superscript", options.num_exp_as_superscript)?;
-    dict.set_item("num_sub_as_subscript", options.num_sub_as_subscript)?;
+    dict.set_item("function_brackets", options.style.function_brackets)?;
+    dict.set_item(
+        "num_exp_as_superscript",
+        options.style.num_exp_as_superscript,
+    )?;
+    dict.set_item("num_sub_as_subscript", options.style.num_sub_as_subscript)?;
     dict.set_item(
         "printer_order",
         match options.printer_order {
@@ -828,17 +840,19 @@ fn print_options_to_dict<'py>(
             PrinterOrder::RegisteredFirst => "registered_first",
         },
     )?;
-    dict.set_item("precision", options.precision)?;
-    dict.set_item("pretty_matrix", options.pretty_matrix)?;
-    dict.set_item("hide_namespace", options.hide_namespace.as_deref())?;
-    dict.set_item("hide_all_namespaces", options.hide_all_namespaces)?;
-    dict.set_item("color_namespace", options.color_namespace)?;
-    dict.set_item("max_terms", options.max_terms)?;
-    let custom_print_mode = PyDict::new(py);
-    for (name, value) in &options.custom_print_mode {
-        custom_print_mode.set_item(name, PythonBorrowedPrintUserData(value))?;
-    }
-    dict.set_item("custom_print_mode", custom_print_mode)?;
+    dict.set_item("precision", options.numbers.precision)?;
+    dict.set_item("pretty_matrix", options.layout.pretty_matrix)?;
+    dict.set_item(
+        "hide_namespace",
+        options.namespaces.hide_namespace.as_deref(),
+    )?;
+    dict.set_item(
+        "hide_all_namespaces",
+        options.namespaces.hide_all_namespaces,
+    )?;
+    dict.set_item("color_namespace", options.namespaces.color_namespace)?;
+    dict.set_item("max_terms", options.layout.max_terms)?;
+    dict.set_item("custom_print_mode", custom_settings(py, options)?)?;
 
     dict.set_item("level", state.level)?;
     dict.set_item("bracket_level", state.bracket_level)?;
@@ -1700,25 +1714,58 @@ fn python_callable_fingerprint(callable: &Bound<'_, PyAny>) -> PyResult<Vec<u8>>
     Ok(out)
 }
 
-fn call_print_function(
-    py: Python<'_>,
-    function: &Py<PyAny>,
-    input: AtomView<'_>,
-    opts: &PrintOptions,
-    state: &PrintState,
-) -> PyResult<Option<PrintOutput>> {
-    let kwargs = print_options_to_dict(opts, state, py)?;
-    let result = function.call(
-        py,
-        (PythonExpression::from(input.to_owned()),),
-        Some(&kwargs),
-    )?;
-    if let Ok(fragment) = result.extract::<PythonPrint>(py) {
-        Ok(Some(fragment.into()))
-    } else {
-        Ok(result
-            .extract::<Option<String>>(py)?
-            .map(|s| PrintFragment::raw(s).into()))
+struct PythonPrinter {
+    function: Py<PyAny>,
+    contextual: bool,
+}
+
+impl PythonPrinter {
+    fn new(py: Python<'_>, function: &Py<PyAny>) -> Self {
+        // Inspect once when binding the callback. Retrying a failed callback
+        // with a different signature can repeat user side effects.
+        let contextual = (|| -> PyResult<bool> {
+            let params = py
+                .import("inspect")?
+                .call_method1("signature", (function,))?
+                .getattr("parameters")?;
+            let Some(param) = params.call_method0("values")?.try_iter()?.nth(1) else {
+                return Ok(false);
+            };
+            let param = param?;
+            let name = param.getattr("name")?.extract::<String>()?;
+            Ok(matches!(name.as_str(), "ctx" | "context")
+                && param.getattr("kind")?.extract::<u8>()? <= 1)
+        })()
+        .unwrap_or(false);
+        Self {
+            function: function.clone_ref(py),
+            contextual,
+        }
+    }
+
+    fn call(
+        &self,
+        py: Python<'_>,
+        input: AtomView<'_>,
+        ctx: PrintContext<'_>,
+    ) -> PyResult<Option<PrintOutput>> {
+        let expr = PythonExpression::from(input.to_owned());
+        let result = if self.contextual {
+            self.function
+                .call1(py, (expr, PythonPrintContext::new(py, ctx)?))?
+        } else {
+            let kwargs = print_options_to_dict(ctx.options(), &ctx.legacy_state(), py)?;
+            self.function.call(py, (expr,), Some(&kwargs))?
+        };
+        if result.is_none(py) {
+            Ok(None)
+        } else if let Ok(fragment) = result.extract::<PythonPrint>(py) {
+            Ok(Some(fragment.into()))
+        } else {
+            Ok(Some(
+                PrintFragment::raw(result.extract::<String>(py)?).into(),
+            ))
+        }
     }
 }
 
@@ -1792,21 +1839,20 @@ impl PythonPrintDefinition {
             Self::Template(display) => symbol.with_display(display.as_ref().clone()),
             Self::Formats(formats, key) => {
                 let formats = formats.clone();
-                symbol.with_keyed_print_function(
-                    move |_, opts, _| {
+                symbol.with_keyed_context_print(
+                    move |_, ctx| {
                         formats.iter().find_map(|(mode, text)| {
-                            (PrintMode::from(*mode) == opts.mode).then(|| text.clone())
+                            (PrintMode::from(*mode) == ctx.mode())
+                                .then(|| PrintFragment::raw(text.clone()).into())
                         })
                     },
                     key.clone(),
                 )
             }
             Self::Callback(function, key) => {
-                let function = function.clone_ref(py);
-                symbol.with_keyed_structured_print_function(
-                    move |input, opts, state| match Python::attach(|py| {
-                        call_print_function(py, &function, input, opts, state)
-                    }) {
+                let printer = PythonPrinter::new(py, function);
+                symbol.with_keyed_context_print(
+                    move |input, ctx| match Python::attach(|py| printer.call(py, input, ctx)) {
                         Ok(value) => value,
                         Err(err) => {
                             error!("Python custom print callback failed: {err}");
@@ -1944,7 +1990,7 @@ fn python_evaluation_fingerprint(eval: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
 /// print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
 ///     Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
 ///     Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-///     The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+///     Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
 ///     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
 ///     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
 ///     Values replace the entire variable or function call verbatim. Missing modes use default printing.
@@ -3331,7 +3377,7 @@ normalization : Transformer | Callable[[Expression], Expression] | None
 print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
     Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
     Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-    The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+    Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
     Alternatively, provide a dictionary mapping mode names (case-insensitive strings
     or `PrintMode` values) to strings, e.g. `{'latex': r'\overline{a}', PrintMode.Typst: '#overline(a)'}`.
     Values replace the entire variable or function call verbatim. Missing modes use default printing.
@@ -3416,15 +3462,6 @@ fn number_shorthand(
 
 /// Parse a Symbolica expression from a string.
 ///
-/// Parameters
-/// ----------
-/// expr: str
-///     An input string. UTF-8 characters are allowed.
-/// mode: ParseMode
-///     The parsing mode to use. Use `ParseMode.Mathematica` to parse Mathematica expressions.
-/// default_namespace: str
-///     The default namespace to use when parsing symbols.
-///
 /// Examples
 /// --------
 /// >>> e = E('x^2+y+y*4')
@@ -3435,6 +3472,15 @@ fn number_shorthand(
 /// >>> print(e)
 ///
 /// `cos(test::x)(2+3i)`
+///
+/// Parameters
+/// ----------
+/// expr: str
+///     An input string. UTF-8 characters are allowed.
+/// mode: ParseMode
+///     The parsing mode to use. Use `ParseMode.Mathematica` to parse Mathematica expressions.
+/// default_namespace: str
+///     The default namespace to use when parsing symbols.
 ///
 /// Raises
 /// ------

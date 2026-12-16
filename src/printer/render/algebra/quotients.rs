@@ -38,23 +38,18 @@ impl<'s, E> RenderSession<'s, E> {
             return self.child(index, PrintRole::Factor, base);
         }
         self.visit()?;
-        let math = self.options.mode.is_mathml();
-        if math {
-            self.out.write_str("<msup>")?;
-        }
+        self.begin_power()?;
         self.child(index, PrintRole::PowerBase, base)?;
-        if math {
-            write!(self.out, "<mn>{power}</mn></msup>")?;
-        } else if let Some((open, close)) = AtomPrinter::exponent_delimiters(self.opts, || true) {
-            write!(self.out, "{open}{power}{close}")?;
-        } else {
-            Script::Super.write_integer(&power.to_string(), &mut self.out)?;
-        }
+        self.integer_power(
+            power,
+            AtomPrinter::exponent_delimiters(self.options, || true),
+            false,
+        )?;
         Ok(Printed::shown(()))
     }
 
-    fn factor_separator(&mut self) -> fmt::Result {
-        if !self.opts.mode.is_latex() {
+    pub(in crate::printer::render) fn factor_separator(&mut self) -> fmt::Result {
+        if !self.options.mode.is_latex() {
             self.times()?;
         }
         Ok(())
@@ -76,8 +71,8 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for FactorizedRationalPolynom
         let scalar = !ring.is_one(&self.denom_coeff);
         let factors = self.denominators.len() + usize::from(scalar);
         let math = p.options.mode.is_mathml();
-        if p.opts.explicit_rational_polynomial && !math {
-            if p.frame.signed {
+        if p.options.explicit_rational_polynomial && !math {
+            if p.frame.position.signed {
                 p.plus()?;
             }
             if !ring.is_one(&self.numer_coeff) {
@@ -109,7 +104,7 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for FactorizedRationalPolynom
         let magnitude = p
             .options
             .mode
-            .fraction_magnitude(factors > 0 && p.frame.signed, || {
+            .fraction_magnitude(factors > 0 && p.frame.position.signed, || {
                 ring.negative_magnitude(&self.numer_coeff)
             });
         let coeff = magnitude.as_ref().unwrap_or(&self.numer_coeff);
@@ -120,7 +115,7 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for FactorizedRationalPolynom
             if self.numerator.is_one() {
                 return emit(ring, coeff, p);
             }
-            let group = matches!(p.frame.parent, Parent::Power);
+            let group = matches!(p.frame.position.parent, Parent::Power);
             p.begin_sum(group, false)?;
             p.term(
                 0,
@@ -148,7 +143,7 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for FactorizedRationalPolynom
             if factors == 1 && self.denominators[0].1 == 1 {
                 return self.denominators[0].0.print_with(p, emit);
             }
-            let group = factors > 1 && matches!(p.frame.parent, Parent::Power);
+            let group = factors > 1 && matches!(p.frame.position.parent, Parent::Power);
             p.begin_sum(group, false)?;
             let range = p.range(factors);
             let mut end = range.start;
@@ -168,7 +163,7 @@ impl<R: Ring, X: PositiveExponent> AlgebraicSource for FactorizedRationalPolynom
                     break;
                 }
             }
-            p.finish_range(range.start, end, factors, "<mo>⁢</mo>")?;
+            p.finish_product(range.start, end, factors)?;
             p.end_sum(group)?;
             Ok(Printed::shown(()))
         })
@@ -217,49 +212,44 @@ impl<F: Field> AlgebraicSource for (&PartialFractionRing<F>, &PartialFraction<F>
         } else {
             1
         };
-        let range = p.range(total);
-        let group = total > 1 && matches!(p.frame.parent, Parent::Product | Parent::Power);
+        let range = p.term_range(total);
+        let group = total > 1 && matches!(p.frame.position.parent, Parent::Product | Parent::Power);
         p.visit()?;
-        p.begin_sum(group, total > 1)?;
-        let mut end = range.start;
-        let before = p.out.remaining;
-        let limit = p.term_limit();
-        for (i, (block, factor, power)) in range.clone().zip(terms.skip(range.start)) {
-            if i == limit {
-                p.ellipsis(i, group)?;
-                break;
-            }
-            let mut frame = p.frame.child(PrintRole::Term);
-            frame.parent = if total == 1 {
-                p.frame.parent
-            } else {
-                Parent::Sum
-            };
-            frame.signed = i > 0 || (p.frame.signed && !group);
-            p.with_frame(i, frame, |p| {
-                if power == 0 {
-                    return dense(block, p);
-                }
-                let magnitude = p.options.mode.fraction_magnitude(
-                    p.frame.signed && block[1..].iter().all(|x| field.is_zero(x)),
-                    || field.negative_magnitude(&block[0]),
-                );
-                p.quotient(
-                    magnitude.is_some(),
-                    |p| match &magnitude {
-                        Some(c) => emit(field, c, p),
-                        None => dense(block, p),
-                    },
-                    |p| p.powered_factor(0, power, |p| dense(factor, p)),
-                )
-            })?;
-            end = i + 1;
-            if p.preview_full(before) {
-                break;
-            }
-        }
-        p.finish_range(range.start, end, total, PLUS)?;
-        p.end_sum(group)?;
-        Ok(Printed::shown(()))
+        p.sum(
+            total,
+            group,
+            total > 1,
+            terms.skip(range.start),
+            |p, i, term, _| {
+                let Some((block, factor, power)) = term else {
+                    return Ok(());
+                };
+                let mut frame = p.frame.child(PrintRole::Term);
+                frame.position.parent = if total == 1 {
+                    p.frame.position.parent
+                } else {
+                    Parent::Sum
+                };
+                frame.position.signed = i > 0 || (p.frame.position.signed && !group);
+                p.with_frame(i, frame, |p| {
+                    if power == 0 {
+                        return dense(block, p);
+                    }
+                    let magnitude = p.options.mode.fraction_magnitude(
+                        p.frame.position.signed && block[1..].iter().all(|x| field.is_zero(x)),
+                        || field.negative_magnitude(&block[0]),
+                    );
+                    p.quotient(
+                        magnitude.is_some(),
+                        |p| match &magnitude {
+                            Some(c) => emit(field, c, p),
+                            None => dense(block, p),
+                        },
+                        |p| p.powered_factor(0, power, |p| dense(factor, p)),
+                    )
+                })?;
+                Ok(())
+            },
+        )
     }
 }

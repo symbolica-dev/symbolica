@@ -841,13 +841,13 @@ def test_combined_styles(styles, glyph, latex, typst):
 @pytest.mark.parametrize(("kind", "latex", "typst", "markup"), [
     ("hat", r"\hat{p}", "hat(p)", "ˆ"),
     ("tilde", r"\tilde{p}", "tilde(p)", "˜"),
-    ("bar", r"\bar{p}", "macron(p)", 'stretchy="false">¯'),
+    ("bar", r"\bar{p}", "macron(p)", 'stretchy="false">‾'),
     ("vec", r"\vec{p}", "arrow(p)", "→"),
     ("dot", r"\dot{p}", "dot(p)", "˙"),
     ("ddot", r"\ddot{p}", "dot.double(p)", "¨"),
     ("slashed", r"\slashed{p}", "cancel(p, angle: #25deg, length: #100%)", "115deg"),
     ("cancel", r"\cancel{p}", "cancel(p)", "to bottom right"),
-    ("overline", r"\overline{p}", "overline(p)", 'stretchy="true">¯'),
+    ("overline", r"\overline{p}", "overline(p)", 'stretchy="true">‾'),
     ("underline", r"\underline{p}", "underline(p)", "<munder"),
 ])
 def test_automatic_accents(kind, latex, typst, markup):
@@ -1190,3 +1190,98 @@ def test_map_arg_registration_can_be_repeated():
     assert register() == register()
     with pytest.raises(TypeError, match="different display template"):
         S(symbol, print=Print.map_arg(0, lambda child: child.map_base(Print.bar)))
+
+
+def test_context_callback_and_nested_page():
+    from symbolica import PrintContext
+
+    def label(atom, ctx):
+        assert isinstance(ctx, PrintContext)
+        return Print.text("s" if ctx.is_script() else "x")
+
+    x = S(name(), print=label)
+    t = S(name(), print=Print.text("T").subscript(Print.arg(0).bar()))
+    assert x.format() == "x"
+    assert t(x).format(mode=PrintMode.Latex) == r"T_{\bar{s}}"
+    assert ">s</mi>" in t(x).to_mathml()
+
+    def scoped(atom, context):
+        assert context.mode == PrintMode.MathML
+        if context.role == "term":
+            assert context.script_depth == 1 and context.depth == 2
+            assert context.has_accent("bar") and context.accent == "bar"
+            return Print.text("index")
+        return None
+
+    viewer = t(E("+".join(f"x{i}" for i in range(800)))).formatted(
+        page_size=2, print=scoped
+    ).mathml_viewer()
+    try:
+        assert viewer.page()["markers"][0][0] == [0]
+        assert ">index</mi>" in request(viewer, "open", value=[0])["html"]
+    finally:
+        viewer.close()
+
+
+def test_argument_continuations_keep_script_and_custom_roles():
+    args = Print.at(0, Print.arguments().in_role("inner"))
+    t = S(name(), print=Print.text("T").subscript(args).in_role("trace"))
+    x = S(name())
+
+    def label(atom, ctx):
+        if atom == x:
+            assert ctx.is_script() and ctx.role == "argument"
+            assert ctx.custom_role == "inner" and ctx.has_role("trace")
+            return Print.text("index")
+
+    expr = t(S(name())(*([x] * 2000)))
+    viewer = expr.formatted(page_size=2, print=label).mathml_viewer()
+    try:
+        first = viewer.page()
+        assert first["marker_starts"][0] == 500
+        assert ">index</mi>" in first["html"]
+        for action in ("preview", "open", "next", "previous", "back"):
+            params = {"value": [0]} if action in ("preview", "open") else {}
+            html = request(viewer, action, **params)["html"]
+            assert ">index</mi>" in html
+    finally:
+        viewer.close()
+
+
+def test_denominator_depth_matches_the_expression_tree():
+    def label(atom, ctx):
+        if atom == y:
+            seen.append((ctx.role, ctx.depth))
+
+    y = S(name())
+    expr = S(name()) / y
+    for mode in (PrintMode.Symbolica, PrintMode.Latex, PrintMode.Typst, PrintMode.MathML):
+        seen = []
+        expr.format(print=label, mode=mode)
+        assert seen == [("denominator", 2)]
+
+
+def test_named_script_retains_its_structural_role_and_settings():
+    seen = []
+
+    def remember(atom, ctx):
+        seen.append((atom, ctx))
+
+    x = S(name(), print=remember)
+    t = S(name(), print=Print.text("T").subscript(Print.arg(0).in_role("leg")))
+    t(x).format(custom_print_mode={"leg": 3})
+    t(x).to_mathml()
+    assert [ctx.custom_print_mode for _, ctx in seen] == [{"leg": 3}, {}]
+    for atom, ctx in seen:
+        assert atom == x and ctx.role == "subscript" and ctx.has_role("leg")
+
+
+def test_role_metadata_preserves_script_and_fence_notation():
+    index = Print.arg(0).in_role("leg")
+    lower = S(name(), print=Print.text("p").subscript(index))
+    upper = S(name(), print=Print.text("q").superscript(index))
+    assert lower(4).format(num_sub_as_subscript=True) == "p₄"
+    assert upper(4).format(num_exp_as_superscript=True) == "q⁴"
+    args = Print.fenced("(", index, ")").in_role("body")
+    call = S(name(), print=Print.sequence(["f", args]))
+    assert call(4).format(mode=PrintMode.Typst) == "f(4)"

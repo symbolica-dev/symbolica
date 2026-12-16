@@ -7,7 +7,7 @@ use xprec::Df64;
 
 use crate::{
     domains::{RealEmbedding, RingOps, Set, integer::Integer},
-    printer::{self, NumberOptions, NumberState, PrintMode, Printed},
+    printer::{self, NumberLayout, NumberOptions, NumberState, PrintMode, Printed},
 };
 
 use super::{
@@ -50,11 +50,29 @@ impl printer::legacy::PrintOptions {
         state: printer::legacy::PrintState,
         out: &mut impl fmt::Write,
     ) -> Result<bool, fmt::Error> {
-        let options = NumberOptions::from(self);
+        self.write_float_literal(state, out, |opts, _, out| {
+            opts.write_float(value, self.mode, state.into(), out)
+        })
+    }
+
+    fn write_float_literal(
+        &self,
+        state: printer::legacy::PrintState,
+        out: &mut impl fmt::Write,
+        write: impl FnOnce(
+            &NumberOptions,
+            NumberLayout,
+            &mut dyn fmt::Write,
+        ) -> Result<Printed<()>, fmt::Error>,
+    ) -> Result<bool, fmt::Error> {
+        let power = state.in_exp || state.in_exp_base;
+        let layout = NumberLayout {
+            group_sum: state.in_product || power,
+            group_product: power,
+            color: self.color_builtin_symbols,
+        };
         let digits = |out: &mut dyn fmt::Write| {
-            options
-                .write_float(value, self.mode, state.into(), out)
-                .map(|r| r.suppressed_unit)
+            write(&NumberOptions::from(self), layout, out).map(|r| r.suppressed_unit)
         };
         if self.mode.is_mathml() {
             state.write_mathml_literal(out, |text| digits(text))
@@ -615,6 +633,123 @@ impl SelfRing for Float {
     }
 }
 
+impl NumberOptions {
+    fn complex_parts<T>(
+        &self,
+        real_zero: bool,
+        imag_zero: bool,
+        value: &Complex<T>,
+        mode: PrintMode,
+        layout: NumberLayout,
+        mut state: NumberState,
+        out: &mut dyn fmt::Write,
+        write: impl Fn(&T, NumberState, &mut dyn fmt::Write) -> fmt::Result,
+    ) -> Result<Printed<()>, fmt::Error> {
+        let group = !imag_zero && (layout.group_product || layout.group_sum && !real_zero);
+        state.suppress_one = false;
+        if group {
+            if state.signed {
+                out.write_char('+')?;
+            }
+            out.write_char('(')?;
+            state.signed = false;
+        }
+        if !real_zero || imag_zero {
+            write(&value.re, state, out)?;
+            state.signed = true;
+        }
+        if !imag_zero {
+            write(&value.im, state, out)?;
+            out.write_str(match mode {
+                PrintMode::Symbolica if layout.color => "\x1b[35m𝑖\x1b[0m",
+                PrintMode::Mathematica => "I",
+                _ => "𝑖",
+            })?;
+        }
+        if group {
+            out.write_char(')')?;
+        }
+        Ok(Printed::shown(()))
+    }
+}
+
+impl Complex<Float> {
+    pub(crate) fn write_complex(
+        &self,
+        opts: &NumberOptions,
+        mode: PrintMode,
+        layout: NumberLayout,
+        state: NumberState,
+        out: &mut dyn fmt::Write,
+    ) -> Result<Printed<()>, fmt::Error> {
+        opts.complex_parts(
+            Scalar::is_zero(&self.re),
+            Scalar::is_zero(&self.im),
+            self,
+            mode,
+            layout,
+            state,
+            out,
+            |v, s, f| opts.write_float(v, mode, s, f).map(|_| ()),
+        )
+    }
+}
+
+impl Complex<ErrorPropagatingFloat<Float>> {
+    pub(crate) fn write_complex(
+        &self,
+        opts: &NumberOptions,
+        mode: PrintMode,
+        layout: NumberLayout,
+        state: NumberState,
+        mut out: &mut dyn fmt::Write,
+    ) -> Result<Printed<()>, fmt::Error> {
+        if opts.lossless_floats && mode.is_symbolica() {
+            if state.signed {
+                out.write_char('+')?;
+            }
+            out.write_str("0f[")?;
+            self.re.write_lossless_component(&mut out)?;
+            out.write_char(';')?;
+            self.im.write_lossless_component(&mut out)?;
+            out.write_char(']')?;
+            return Ok(Printed::shown(()));
+        }
+        opts.complex_parts(
+            self.re.is_exact_zero(),
+            self.im.is_exact_zero(),
+            self,
+            mode,
+            layout,
+            state,
+            out,
+            |v, s, f| {
+                if v.get_num().is_fully_zero() {
+                    f.write_str(if v.get_num().is_sign_negative() {
+                        "-0."
+                    } else if s.signed {
+                        "+0."
+                    } else {
+                        "0."
+                    })?;
+                } else {
+                    opts.write_float(v.get_num(), mode, s, f)?;
+                }
+                if opts.print_precision {
+                    if let Some(p) = v.get_precision() {
+                        write!(f, "`{p:.2}")?;
+                    } else if v.get_error_magnitude().is_zero() {
+                        f.write_char('`')?;
+                    } else {
+                        write!(f, "``{:.2}", v.get_accuracy())?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
 impl SelfRing for Complex<Float> {
     #[inline(always)]
     fn is_zero(&self) -> bool {
@@ -630,45 +765,12 @@ impl SelfRing for Complex<Float> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &printer::legacy::PrintOptions,
-        mut state: printer::legacy::PrintState,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        state.suppress_one = false;
-        let re_zero = Scalar::is_zero(&self.re);
-        let im_zero = Scalar::is_zero(&self.im);
-        let add_paren =
-            (state.in_product || state.in_exp || state.in_exp_base) && !re_zero && !im_zero
-                || (state.in_exp || state.in_exp_base) && !im_zero;
-        if add_paren {
-            f.write_char('(')?;
-            state.in_sum = false;
-        }
-
-        if !re_zero || im_zero {
-            opts.write_float(&self.re, state, f)?;
-        }
-
-        if !re_zero && !im_zero {
-            state.in_sum = true;
-        }
-
-        if !im_zero {
-            opts.write_float(&self.im, state, f)?;
-
-            if opts.mode.is_symbolica() && opts.color_builtin_symbols {
-                f.write_str("\u{1b}\u{5b}\u{33}\u{35}\u{6d}\u{1d456}\u{1b}\u{5b}\u{30}\u{6d}")?;
-            } else if opts.mode.is_mathematica() {
-                f.write_char('I')?;
-            } else {
-                f.write_char('𝑖')?;
-            }
-        }
-
-        if add_paren {
-            f.write_char(')')?;
-        }
-
-        Ok(false)
+        opts.write_float_literal(state, f, |numbers, layout, out| {
+            self.write_complex(numbers, opts.mode, layout, state.into(), out)
+        })
     }
 }
 
@@ -687,96 +789,12 @@ impl SelfRing for Complex<ErrorPropagatingFloat<Float>> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &crate::printer::legacy::PrintOptions,
-        mut state: crate::printer::legacy::PrintState,
+        state: printer::legacy::PrintState,
         f: &mut W,
     ) -> Result<bool, fmt::Error> {
-        if opts.lossless_floats && opts.mode.is_symbolica() {
-            if state.in_sum {
-                f.write_char('+')?;
-            }
-            f.write_str("0f[")?;
-            self.re.write_lossless_component(f)?;
-            f.write_char(';')?;
-            self.im.write_lossless_component(f)?;
-            f.write_char(']')?;
-            return Ok(false);
-        }
-        state.suppress_one = false;
-        let re_zero = self.re.is_exact_zero();
-        let im_zero = self.im.is_exact_zero();
-        let add_paren =
-            (state.in_product || state.in_exp || state.in_exp_base) && !re_zero && !im_zero
-                || (state.in_exp || state.in_exp_base) && !im_zero;
-        if add_paren {
-            f.write_char('(')?;
-            state.in_sum = false;
-        }
-
-        if !re_zero || im_zero {
-            if self.re.get_num().is_fully_zero() {
-                if self.re.get_num().is_sign_negative() {
-                    f.write_str("-0.")?;
-                } else if state.in_sum {
-                    f.write_str("+0.")?;
-                } else {
-                    f.write_str("0.")?;
-                }
-            } else {
-                opts.write_float(self.re.get_num(), state, f)?;
-            }
-
-            if opts.print_precision {
-                if let Some(p) = self.re.get_precision() {
-                    f.write_fmt(format_args!("`{p:.2}"))?;
-                } else if self.re.get_error_magnitude().is_zero() {
-                    f.write_str("`")?;
-                } else {
-                    f.write_fmt(format_args!("``{:.2}", self.re.get_accuracy()))?;
-                }
-            }
-        }
-
-        if !re_zero && !im_zero {
-            state.in_sum = true;
-        }
-
-        if !im_zero {
-            if self.im.get_num().is_fully_zero() {
-                if self.im.get_num().is_sign_negative() {
-                    f.write_str("-0.")?;
-                } else if state.in_sum {
-                    f.write_str("+0.")?;
-                } else {
-                    f.write_str("0.")?;
-                }
-            } else {
-                opts.write_float(self.im.get_num(), state, f)?;
-            }
-
-            if opts.print_precision {
-                if let Some(p) = self.im.get_precision() {
-                    f.write_fmt(format_args!("`{p:.2}"))?;
-                } else if self.im.get_error_magnitude().is_zero() {
-                    f.write_str("`")?;
-                } else {
-                    f.write_fmt(format_args!("``{:.2}", self.im.get_accuracy()))?;
-                }
-            }
-
-            if opts.mode.is_symbolica() && opts.color_builtin_symbols {
-                f.write_str("\u{1b}\u{5b}\u{33}\u{35}\u{6d}\u{1d456}\u{1b}\u{5b}\u{30}\u{6d}")?;
-            } else if opts.mode.is_mathematica() {
-                f.write_char('I')?;
-            } else {
-                f.write_char('𝑖')?;
-            }
-        }
-
-        if add_paren {
-            f.write_char(')')?;
-        }
-
-        Ok(false)
+        opts.write_float_literal(state, f, |numbers, layout, out| {
+            self.write_complex(numbers, opts.mode, layout, state.into(), out)
+        })
     }
 }
 

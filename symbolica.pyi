@@ -110,6 +110,11 @@ class Float:
         53 bits. The rational is rounded directly without conversion through a
         native float. A zero denominator raises ZeroDivisionError.
 
+        Examples
+        --------
+        >>> Float.from_ratio(1, 8, precision=100).to_decimal()
+        Decimal('0.125')
+
         Parameters
         ----------
         numerator : int
@@ -124,11 +129,6 @@ class Float:
             Positive decimal working precision, converted to ceil(decimal_digits *
             log2(10)) bits. Mutually exclusive with precision. If neither option is
             supplied, use 53 bits.
-
-        Examples
-        --------
-        >>> Float.from_ratio(1, 8, precision=100).to_decimal()
-        Decimal('0.125')
         """
     @property
     def precision(self) -> int:
@@ -166,17 +166,17 @@ class Float:
         signed zero, NaN and infinity. Zero digits raises ValueError; negative or
         out-of-range integer digits raise OverflowError.
 
+        Examples
+        --------
+        >>> Float.from_ratio(1, 3, precision=100).to_decimal(digits=5)
+        Decimal('0.33333')
+
         Parameters
         ----------
         digits : int, optional
             Positive number of significant decimal digits per converted value.
             Omitted or None converts the stored binary value exactly; otherwise
             round half-even.
-
-        Examples
-        --------
-        >>> Float.from_ratio(1, 3, precision=100).to_decimal(digits=5)
-        Decimal('0.33333')
         """
     def as_integer_ratio(self) -> tuple[int, int]:
         """Return the exact (numerator, denominator) of the stored binary value.
@@ -827,17 +827,17 @@ class ComplexFloat:
         decimal digits, using round-half-even. Conversion is independent of
         Python's global decimal context and preserves signed zero and special values.
 
+        Examples
+        --------
+        >>> ComplexFloat("1.25", "-2.5").to_decimal_tuple()
+        (Decimal('1.25'), Decimal('-2.5'))
+
         Parameters
         ----------
         digits : int, optional
             Positive number of significant decimal digits per converted value.
             Omitted or None converts the stored binary value exactly; otherwise
             round half-even.
-
-        Examples
-        --------
-        >>> ComplexFloat("1.25", "-2.5").to_decimal_tuple()
-        (Decimal('1.25'), Decimal('-2.5'))
         """
     def as_tuple(self) -> tuple[Float, Float]:
         """Return (real, imag) as two Float values, preserving their individual precisions."""
@@ -1161,6 +1161,11 @@ class ComplexFloat:
         53 bits. The rational is rounded directly without conversion through a
         native float. A zero denominator raises ZeroDivisionError.
 
+        Examples
+        --------
+        >>> Float.from_ratio(1, 8, precision=100).to_decimal()
+        Decimal('0.125')
+
         Parameters
         ----------
         numerator : int
@@ -1176,11 +1181,6 @@ class ComplexFloat:
             Positive decimal working precision, converted to ceil(decimal_digits *
             log2(10)) bits. Mutually exclusive with precision. If neither option is
             supplied, use 53 bits. Applies to both components.
-
-        Examples
-        --------
-        >>> Float.from_ratio(1, 8, precision=100).to_decimal()
-        Decimal('0.125')
         """
     def conj(self) -> ComplexFloat:
         """Alias for conjugate()."""
@@ -1580,7 +1580,7 @@ def S(
     print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
         Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
         Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-        The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+        Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
         Alternatively, provide a dictionary mapping mode names (case-insensitive strings
         or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
         Values replace the entire variable or function call verbatim. Missing modes use default printing.
@@ -2224,30 +2224,30 @@ class Print:
         """Check the layout without applying it to an expression. Raise ValueError for
         conflicting argument references or an invalid layout.
 
-        Parameters
-        ----------
-        None
-
         Examples
         --------
         >>> from symbolica import Print
         >>> Print.fraction().validate()
+
+        Parameters
+        ----------
+        None
         """
 
     def validate_for(self, expression: Expression) -> None:
         """Check that the layout fits an expression. Raise ValueError for invalid
         layouts or missing arguments, including inside Print.at.
 
-        Parameters
-        ----------
-        expression : Expression
-            Variable or call whose arguments the layout will use.
-
         Examples
         --------
         >>> from symbolica import Print, S
         >>> pair = S("pair")
         >>> Print.fraction().validate_for(pair(1, 2))
+
+        Parameters
+        ----------
+        expression : Expression
+            Variable or call whose arguments the layout will use.
         """
 
     @staticmethod
@@ -2258,6 +2258,13 @@ class Print:
         """Create a literal identifier. The renderer escapes special characters for
         each output format.
 
+        Examples
+        --------
+        >>> from symbolica import Print, S
+        >>> f = S("printDemo::velocity", print=Print.text("v", style=("bold", "italic")))
+        >>> f.format()
+        '𝒗'
+
         Parameters
         ----------
         text : str
@@ -2267,13 +2274,6 @@ class Print:
             "blackboard" and "fraktur" for the family. A family takes priority over
             shape. Combine "bold" with ordinary, calligraphic or fraktur letters.
             None uses the default lettering.
-
-        Examples
-        --------
-        >>> from symbolica import Print, S
-        >>> f = S("printDemo::velocity", print=Print.text("v", style=("bold", "italic")))
-        >>> f.format()
-        '𝒗'
         """
 
     @staticmethod
@@ -2281,14 +2281,6 @@ class Print:
         """Edit a child's usual layout just for this call. Use Print.at to supply a
         replacement layout instead. A failed edit keeps the original layout unless
         strict printing is enabled.
-
-        Parameters
-        ----------
-        index : int
-            Zero-based position of the argument to show.
-        transform : Callable[[Print], Print | str]
-            Function that receives the child's layout. Argument references in the
-            result select that child's arguments.
 
         Examples
         --------
@@ -2298,16 +2290,19 @@ class Print:
         >>> unit = S("printDemo::unitVector", print=edit)
         >>> unit(p(1)).format()
         'hat(p)₁'
+
+        Parameters
+        ----------
+        index : int
+            Zero-based position of the argument to show.
+        transform : Callable[[Print], Print | str]
+            Function that receives the child's layout. Argument references in the
+            result select that child's arguments.
         """
 
     def map_base(self, transform: Callable[[Print], Print | str]) -> Print:
         """Transform the base beneath the scripts. The original template stays
         unchanged.
-
-        Parameters
-        ----------
-        transform : Callable[[Print], Print | str]
-            Function that receives the base and returns its replacement.
 
         Examples
         --------
@@ -2315,15 +2310,15 @@ class Print:
         >>> p = Print.text("p").subscript(Print.arg(0))
         >>> S("printDemo::unit", print=p.map_base(Print.hat))(1).format()
         'hat(p)₁'
+
+        Parameters
+        ----------
+        transform : Callable[[Print], Print | str]
+            Function that receives the base and returns its replacement.
         """
 
     def with_base(self, base: Print | str) -> Print:
         """Replace the base while keeping its scripts, head color and precedence.
-
-        Parameters
-        ----------
-        base : Print | str
-            New base for the existing scripts.
 
         Examples
         --------
@@ -2331,17 +2326,16 @@ class Print:
         >>> p = Print.text("p").subscript(Print.arg(0))
         >>> S("printDemo::renamed", print=p.with_base("q"))(2).format()
         'q₂'
+
+        Parameters
+        ----------
+        base : Print | str
+            New base for the existing scripts.
         """
 
     def with_style(self, style: _MathStyle | Sequence[_MathStyle]) -> Print:
         """Change the lettering of a literal base and keep its scripts. Composite bases
         are unchanged.
-
-        Parameters
-        ----------
-        style : str | Sequence[str]
-            One style name or a combination such as ("bold", "italic"). See
-            Print.text for available styles.
 
         Examples
         --------
@@ -2349,15 +2343,16 @@ class Print:
         >>> p = Print.text("p").subscript(Print.arg(0))
         >>> S("printDemo::bold", print=p.with_style("bold"))(2).format()
         '𝐩₂'
+
+        Parameters
+        ----------
+        style : str | Sequence[str]
+            One style name or a combination such as ("bold", "italic"). See
+            Print.text for available styles.
         """
 
     def with_subscript(self, script: Print | str) -> Print:
         """Set or replace the subscript, keeping any aligned superscript.
-
-        Parameters
-        ----------
-        script : Print | str
-            New subscript.
 
         Examples
         --------
@@ -2365,15 +2360,15 @@ class Print:
         >>> t = Print.text("T").scripts("i", "j")
         >>> S("printDemo::editsub", print=t.with_subscript("k")).format()
         'T_(k)^(j)'
-        """
-
-    def with_superscript(self, script: Print | str) -> Print:
-        """Set or replace the superscript, keeping any aligned subscript.
 
         Parameters
         ----------
         script : Print | str
-            New superscript.
+            New subscript.
+        """
+
+    def with_superscript(self, script: Print | str) -> Print:
+        """Set or replace the superscript, keeping any aligned subscript.
 
         Examples
         --------
@@ -2381,15 +2376,16 @@ class Print:
         >>> t = Print.text("T").scripts("i", "j")
         >>> S("printDemo::editsuper", print=t.with_superscript("k")).format()
         'T_(i)^(k)'
+
+        Parameters
+        ----------
+        script : Print | str
+            New superscript.
         """
 
     def as_head(self) -> Print:
         """Use the terminal color for function names. Apply this before attaching a
         script to color only the base.
-
-        Parameters
-        ----------
-        None
 
         Examples
         --------
@@ -2398,17 +2394,15 @@ class Print:
         >>> p = S("printDemo::head", print=layout)
         >>> p(2).format(color=False)
         'p₂'
+
+        Parameters
+        ----------
+        None
         """
 
     def accent(self, kind: _Accent) -> Print:
         """Decorate this fragment, including any scripts already attached. Apply the
         accent first to decorate only the base.
-
-        Parameters
-        ----------
-        kind : str
-            One of "hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cancel",
-            "overline" or "underline".
 
         Examples
         --------
@@ -2416,14 +2410,16 @@ class Print:
         >>> layout = Print.text("p").accent("hat").subscript(Print.arg(0))
         >>> S("printDemo::axis", print=layout)(1).format()
         'hat(p)₁'
+
+        Parameters
+        ----------
+        kind : str
+            One of "hat", "tilde", "bar", "vec", "dot", "ddot", "slashed", "cancel",
+            "overline" or "underline".
         """
 
     def hat(self) -> Print:
         """Place a hat over the fragment, for example to mark a unit vector.
-
-        Parameters
-        ----------
-        None
 
         Examples
         --------
@@ -2431,14 +2427,14 @@ class Print:
         >>> f = S("printDemo::hat", print=Print.text("n").hat())
         >>> f.format()
         'hat(n)'
-        """
-
-    def tilde(self) -> Print:
-        """Place a tilde over the fragment, for example to mark a transformed quantity.
 
         Parameters
         ----------
         None
+        """
+
+    def tilde(self) -> Print:
+        """Place a tilde over the fragment, for example to mark a transformed quantity.
 
         Examples
         --------
@@ -2446,15 +2442,15 @@ class Print:
         >>> f = S("printDemo::tilde", print=Print.text("f").tilde())
         >>> f.format()
         'tilde(f)'
+
+        Parameters
+        ----------
+        None
         """
 
     def bar(self) -> Print:
         """Place a short bar over the fragment. Use Print.overline for a line spanning
         several symbols.
-
-        Parameters
-        ----------
-        None
 
         Examples
         --------
@@ -2462,14 +2458,14 @@ class Print:
         >>> f = S("printDemo::bar", print=Print.text("z").bar())
         >>> f.format()
         'bar(z)'
-        """
-
-    def vec(self) -> Print:
-        """Mark a vector with a right arrow.
 
         Parameters
         ----------
         None
+        """
+
+    def vec(self) -> Print:
+        """Mark a vector with a right arrow.
 
         Examples
         --------
@@ -2477,15 +2473,15 @@ class Print:
         >>> f = S("printDemo::vec", print=Print.text("v").vec())
         >>> f.format()
         'vec(v)'
+
+        Parameters
+        ----------
+        None
         """
 
     def dot(self) -> Print:
         """Place one dot above the fragment, for example for a time derivative. Use
         Print.infix("·") for a dot product.
-
-        Parameters
-        ----------
-        None
 
         Examples
         --------
@@ -2493,14 +2489,14 @@ class Print:
         >>> f = S("printDemo::dot", print=Print.text("x").dot())
         >>> f.format()
         'dot(x)'
-        """
-
-    def ddot(self) -> Print:
-        """Place two dots above the fragment to denote a second time derivative.
 
         Parameters
         ----------
         None
+        """
+
+    def ddot(self) -> Print:
+        """Place two dots above the fragment to denote a second time derivative.
 
         Examples
         --------
@@ -2508,14 +2504,14 @@ class Print:
         >>> f = S("printDemo::ddot", print=Print.text("x").ddot())
         >>> f.format()
         'ddot(x)'
-        """
-
-    def slashed(self) -> Print:
-        """Apply Feynman slash notation. LaTeX output requires the slashed package.
 
         Parameters
         ----------
         None
+        """
+
+    def slashed(self) -> Print:
+        """Apply Feynman slash notation. LaTeX output requires the slashed package.
 
         Examples
         --------
@@ -2524,14 +2520,14 @@ class Print:
         >>> slash = S("printDemo::slash", is_linear=True, print=Print.arg(0).slashed())
         >>> slash(p + q).format()
         'slashed(p)+slashed(q)'
-        """
-
-    def cancel(self) -> Print:
-        """Strike through the fragment. LaTeX output requires the cancel package.
 
         Parameters
         ----------
         None
+        """
+
+    def cancel(self) -> Print:
+        """Strike through the fragment. LaTeX output requires the cancel package.
 
         Examples
         --------
@@ -2539,14 +2535,14 @@ class Print:
         >>> f = S("printDemo::cancel", print=Print.text("x").cancel())
         >>> f.format()
         'cancel(x)'
-        """
-
-    def overline(self) -> Print:
-        """Draw a line across the full width of the fragment.
 
         Parameters
         ----------
         None
+        """
+
+    def overline(self) -> Print:
+        """Draw a line across the full width of the fragment.
 
         Examples
         --------
@@ -2554,14 +2550,14 @@ class Print:
         >>> f = S("printDemo::overline", print=Print.text("AB").overline())
         >>> f.format()
         'overline(AB)'
-        """
-
-    def underline(self) -> Print:
-        """Underline the full width of the fragment.
 
         Parameters
         ----------
         None
+        """
+
+    def underline(self) -> Print:
+        """Underline the full width of the fragment.
 
         Examples
         --------
@@ -2569,6 +2565,10 @@ class Print:
         >>> f = S("printDemo::underline", print=Print.text("AB").underline())
         >>> f.format()
         'underline(AB)'
+
+        Parameters
+        ----------
+        None
         """
 
     @staticmethod
@@ -2576,17 +2576,17 @@ class Print:
         """Insert source verbatim. Only use trusted input intended for the selected
         format. Use Print.text for an escaped label.
 
-        Parameters
-        ----------
-        source : str
-            Source in the target format, inserted without escaping.
-
         Examples
         --------
         >>> from symbolica import Print, S, PrintMode
         >>> x = S("printDemo::raw", print=Print.raw("<mi>x</mi>"))
         >>> x.format(mode=PrintMode.MathML)
         '<mrow><mi>x</mi></mrow>'
+
+        Parameters
+        ----------
+        source : str
+            Source in the target format, inserted without escaping.
         """
 
     @staticmethod
@@ -2594,17 +2594,17 @@ class Print:
         """Show one argument using its own notation. Unselected arguments stay hidden.
         A missing argument restores ordinary printing for the whole call.
 
-        Parameters
-        ----------
-        index : int
-            Zero-based position of the argument to show.
-
         Examples
         --------
         >>> from symbolica import Print, S
         >>> f = S("printDemo::second", print=Print.arg(1))
         >>> f(3, 5, 7).format()
         '5'
+
+        Parameters
+        ----------
+        index : int
+            Zero-based position of the argument to show.
         """
 
     @staticmethod
@@ -2612,13 +2612,6 @@ class Print:
         """Display an argument with a local layout. Visible descendants keep their
         printers and MathML paths. A missing reference restores ordinary printing
         for the outer call.
-
-        Parameters
-        ----------
-        index : int
-            Zero-based position of the argument to show.
-        layout : Print
-            Layout whose references select arguments of the chosen child.
 
         Examples
         --------
@@ -2628,17 +2621,19 @@ class Print:
         >>> T = S("printDemo::tensorSlot", print=layout)
         >>> T(slot(4, S("mu"))).format()
         'T^(mu)'
+
+        Parameters
+        ----------
+        index : int
+            Zero-based position of the argument to show.
+        layout : Print
+            Layout whose references select arguments of the chosen child.
         """
 
     @staticmethod
     def index(argument: int) -> Print:
         """Display nonnegative integers below 2**63 as i, j, …, h, ii, ij, and so on.
         Other values retain their notation. Use Print.arg to keep numeric indices.
-
-        Parameters
-        ----------
-        argument : int
-            Zero-based position of the argument to name.
 
         Examples
         --------
@@ -2647,6 +2642,11 @@ class Print:
         >>> p = S("printDemo::indexed", print=layout)
         >>> p(4).format()
         'p_(m)'
+
+        Parameters
+        ----------
+        argument : int
+            Zero-based position of the argument to name.
         """
 
     @staticmethod
@@ -2658,6 +2658,16 @@ class Print:
         """Join two or more arguments with an operator. Supplying either operand
         selects a binary layout. Parentheses follow the binding strength and
         associativity of the operator.
+
+        Examples
+        --------
+        >>> from symbolica import Print, S
+        >>> concat = S("printDemo::concat", print=Print.infix("++"))
+        >>> concat(1, 2, 3).format()
+        '1++2++3'
+        >>> reverse = S("printDemo::reverse", print=Print.infix("/", Print.arg(1), Print.arg(0)))
+        >>> reverse(2, 3).format()
+        '3/2'
 
         Parameters
         ----------
@@ -2673,26 +2683,23 @@ class Print:
         associativity : Associativity | None
             Sides on which operands of equal precedence may omit parentheses. The
             default groups both sides.
+        """
+
+    def in_role(self, name: str) -> Print:
+        """Give this layout a name that child printers can test with ctx.has_role.
 
         Examples
         --------
-        >>> from symbolica import Print, S
-        >>> concat = S("printDemo::concat", print=Print.infix("++"))
-        >>> concat(1, 2, 3).format()
-        '1++2++3'
-        >>> reverse = S("printDemo::reverse", print=Print.infix("/", Print.arg(1), Print.arg(0)))
-        >>> reverse(2, 3).format()
-        '3/2'
-        """
-
-    def with_precedence(self, precedence: Precedence) -> Print:
-        """Set the binding strength of the fragment. For an infix operator this also
-        controls how its operands are grouped.
+        >>> layout = Print.arguments().in_role("trace")
 
         Parameters
         ----------
-        precedence : Precedence
-            Binding strength used when deciding where to add parentheses.
+        name : str
+            Application-defined role for this layout and its descendants.
+        """
+    def with_precedence(self, precedence: Precedence) -> Print:
+        """Set the binding strength of the fragment. For an infix operator this also
+        controls how its operands are grouped.
 
         Examples
         --------
@@ -2702,6 +2709,11 @@ class Print:
         >>> dot = S("printDemo::product", print=Print.infix("·"))
         >>> dot(add(1, 2), 3).format()
         '(1⊕2)·3'
+
+        Parameters
+        ----------
+        precedence : Precedence
+            Binding strength used when deciding where to add parentheses.
         """
 
     @staticmethod
@@ -2709,31 +2721,24 @@ class Print:
         """Display a fraction. The numerator and denominator can be paged independently
         in MathML.
 
-        Parameters
-        ----------
-        numerator : Print | str | None
-            Top of the fraction. Defaults to Print.arg(0).
-        denominator : Print | str | None
-            Bottom of the fraction. Defaults to Print.arg(1).
-
         Examples
         --------
         >>> from symbolica import Print, S
         >>> f = S("printDemo::ratio", print=Print.fraction())
         >>> f(1, 2).format()
         '1/2'
+
+        Parameters
+        ----------
+        numerator : Print | str | None
+            Top of the fraction. Defaults to Print.arg(0).
+        denominator : Print | str | None
+            Bottom of the fraction. Defaults to Print.arg(1).
         """
 
     @staticmethod
     def root(radicand: Print | str | None = None, degree: Print | str | None = None) -> Print:
         """Display a square root or a root of a specified degree.
-
-        Parameters
-        ----------
-        radicand : Print | str | None
-            Expression under the radical. Defaults to Print.arg(0).
-        degree : Print | str | None
-            Index of the root. None selects a square root.
 
         Examples
         --------
@@ -2741,6 +2746,13 @@ class Print:
         >>> f = S("printDemo::cubeRoot", print=Print.root(degree="3"))
         >>> f(8).format()
         'root(3,8)'
+
+        Parameters
+        ----------
+        radicand : Print | str | None
+            Expression under the radical. Defaults to Print.arg(0).
+        degree : Print | str | None
+            Index of the root. None selects a square root.
         """
 
     @staticmethod
@@ -2748,16 +2760,16 @@ class Print:
         """Show all arguments with commas and MathML paging. Use Print.args to select a
         range or change the separator.
 
-        Parameters
-        ----------
-        None
-
         Examples
         --------
         >>> from symbolica import Print, S
         >>> f = S("printDemo::list", print=Print.fenced("[", Print.arguments(), "]"))
         >>> f(1, 2, 3).format()
         '[1,2,3]'
+
+        Parameters
+        ----------
+        None
         """
 
     @staticmethod
@@ -2768,6 +2780,13 @@ class Print:
         """Display a pageable range of arguments. Arguments outside the range can
         appear elsewhere in the layout.
 
+        Examples
+        --------
+        >>> from symbolica import Print, S
+        >>> f = S("printDemo::slice", print=Print.args(1, 3))
+        >>> f(1, 2, 3, 4).format()
+        '2,3'
+
         Parameters
         ----------
         start : int
@@ -2777,26 +2796,12 @@ class Print:
         separator : str
             Use "comma", "space" or "product". The renderer chooses spacing and
             multiplication notation.
-
-        Examples
-        --------
-        >>> from symbolica import Print, S
-        >>> f = S("printDemo::slice", print=Print.args(1, 3))
-        >>> f(1, 2, 3, 4).format()
-        '2,3'
         """
 
     @staticmethod
     def factors(start: int = 0, stop: int | None = None) -> Print:
         """Display the selected arguments as a product in their original order. Sums
         are grouped with parentheses.
-
-        Parameters
-        ----------
-        start : int
-            Zero-based position of the first argument to show.
-        stop : int | None
-            Exclusive end of the range. None includes all remaining arguments.
 
         Examples
         --------
@@ -2805,16 +2810,18 @@ class Print:
         >>> chain = S("printDemo::chain", print=Print.factors())
         >>> chain(x + y, z).format()
         '(x+y)·z'
+
+        Parameters
+        ----------
+        start : int
+            Zero-based position of the first argument to show.
+        stop : int | None
+            Exclusive end of the range. None includes all remaining arguments.
         """
 
     @staticmethod
     def sequence(parts: Sequence[Print | str]) -> Print:
         """Place fragments next to one another in order, without a separator.
-
-        Parameters
-        ----------
-        parts : Sequence[Print | str]
-            Fragments and literal labels to display from left to right.
 
         Examples
         --------
@@ -2822,11 +2829,23 @@ class Print:
         >>> f = S("printDemo::delta", print=Print.sequence(["Δ", Print.arg(0)]))
         >>> f(S("x")).format()
         'Δx'
+
+        Parameters
+        ----------
+        parts : Sequence[Print | str]
+            Fragments and literal labels to display from left to right.
         """
 
     @staticmethod
     def fenced(open: str, body: Print | str, close: str) -> Print:
         """Surround a fragment with literal delimiters.
+
+        Examples
+        --------
+        >>> from symbolica import Print, S
+        >>> f = S("printDemo::abs", print=Print.fenced("|", Print.arg(0), "|"))
+        >>> f(-3).format()
+        '|-3|'
 
         Parameters
         ----------
@@ -2836,29 +2855,12 @@ class Print:
             Content between the delimiters.
         close : str
             Closing delimiter.
-
-        Examples
-        --------
-        >>> from symbolica import Print, S
-        >>> f = S("printDemo::abs", print=Print.fenced("|", Print.arg(0), "|"))
-        >>> f(-3).format()
-        '|-3|'
         """
 
     @staticmethod
     def tensor(base: Print | str, positions: str, *, indices: Sequence[Print | str] | None = None) -> Print:
         """Attach an ordered sequence of upper and lower indices. Use Print.scripts to
         align a lower and an upper index in one column.
-
-        Parameters
-        ----------
-        base : Print | str
-            Symbol or layout to annotate.
-        positions : str
-            One character per index, "^" for upper and "_" for lower.
-        indices : Sequence[Print | str] | None
-            One layout per position. By default the arguments appear in order with
-            their numeric values.
 
         Examples
         --------
@@ -2869,17 +2871,20 @@ class Print:
         >>> layout = Print.tensor("g", "__", indices=[Print.index(0), Print.index(1)])
         >>> S("printDemo::metric", print=layout)(0, 1).format()
         'g_(i,j)'
+
+        Parameters
+        ----------
+        base : Print | str
+            Symbol or layout to annotate.
+        positions : str
+            One character per index, "^" for upper and "_" for lower.
+        indices : Sequence[Print | str] | None
+            One layout per position. By default the arguments appear in order with
+            their numeric values.
         """
 
     def scripts(self, lower: Print | str, upper: Print | str) -> Print:
         """Align a subscript and superscript in one column to the right of the base.
-
-        Parameters
-        ----------
-        lower : Print | str
-            Subscript in the column.
-        upper : Print | str
-            Superscript in the same column.
 
         Examples
         --------
@@ -2887,6 +2892,13 @@ class Print:
         >>> layout = Print.text("T").scripts(lower=Print.arg(0), upper="a")
         >>> S("printDemo::component", print=layout)(2).format()
         'T₂^(a)'
+
+        Parameters
+        ----------
+        lower : Print | str
+            Subscript in the column.
+        upper : Print | str
+            Superscript in the same column.
         """
 
     def multiscripts(
@@ -2899,13 +2911,6 @@ class Print:
         (lower, upper) pair. Use None for a missing script and supply at least one
         column.
 
-        Parameters
-        ----------
-        left : Sequence[tuple[Print | str | None, Print | str | None]] | None
-            Columns on the left, in left-to-right order.
-        right : Sequence[tuple[Print | str | None, Print | str | None]] | None
-            Columns on the right, in left-to-right order.
-
         Examples
         --------
         >>> from symbolica import Print, S
@@ -2913,17 +2918,18 @@ class Print:
         ...     left=[(Print.arg(0), Print.arg(1))], right=[(None, "+")])
         >>> S("printDemo::carbon", print=layout)(6, 14).format()
         '₆¹⁴C^(+)'
+
+        Parameters
+        ----------
+        left : Sequence[tuple[Print | str | None, Print | str | None]] | None
+            Columns on the left, in left-to-right order.
+        right : Sequence[tuple[Print | str | None, Print | str | None]] | None
+            Columns on the right, in left-to-right order.
         """
 
     def subscript(self, script: Print | str) -> Print:
         """Attach a script below the base. Use Print.scripts to align a subscript and a
         superscript in one column.
-
-        Parameters
-        ----------
-        script : Print | str
-            Label or argument to display below the base. Use Print.arg for numbers
-            and Print.index for index names.
 
         Examples
         --------
@@ -2932,17 +2938,17 @@ class Print:
         >>> p = S("printDemo::subscript", print=layout)
         >>> print(p(2))
         p₂
+
+        Parameters
+        ----------
+        script : Print | str
+            Label or argument to display below the base. Use Print.arg for numbers
+            and Print.index for index names.
         """
 
     def superscript(self, script: Print | str) -> Print:
         """Attach a script above the base. Use Print.scripts to align a subscript and a
         superscript in one column.
-
-        Parameters
-        ----------
-        script : Print | str
-            Label or argument to display above the base. Use Print.arg for numbers
-            and Print.index for index names.
 
         Examples
         --------
@@ -2951,7 +2957,36 @@ class Print:
         >>> p = S("printDemo::superscript", print=layout)
         >>> p(2).format()
         'p²'
+
+        Parameters
+        ----------
+        script : Print | str
+            Label or argument to display above the base. Use Print.arg for numbers
+            and Print.index for index names.
         """
+
+class PrintContext:
+    """Position and notation passed to a print callback declared as printer(atom, ctx)."""
+    @property
+    def mode(self) -> PrintMode: ...
+    @property
+    def role(self) -> str: ...
+    @property
+    def depth(self) -> int: ...
+    @property
+    def script_depth(self) -> int: ...
+    @property
+    def custom_role(self) -> str | None: ...
+    @property
+    def accent(self) -> str | None: ...
+    @property
+    def parent_precedence(self) -> Precedence | None: ...
+    @property
+    def custom_print_mode(self) -> dict[str, object]: ...
+    def is_script(self) -> bool: ...
+    def has_accent(self, kind: str) -> bool: ...
+    def has_role(self, name: str) -> bool: ...
+
 
 class PrintMode(Enum):
     """Specifies the print mode."""
@@ -3466,7 +3501,7 @@ class Expression:
         print : Print | Callable[..., str | Print | None] | dict[str | PrintMode, str] | None:
             Pass a `Print` template, even for an existing symbol, or a function receiving the variable or call as its first argument.
             Return a `Print` template for pageable arguments, `None` for default printing, or a verbatim string.
-            The custom print function takes in keyword arguments that are the same as the arguments of the `format` function.
+            Use `def printer(atom, ctx)` to receive a PrintContext, or `def printer(atom, **options)` for formatting keywords.
             Alternatively, provide a dictionary mapping mode names (case-insensitive strings
             or `PrintMode` values) to strings, e.g. `{'latex': r'\\overline{a}', PrintMode.Typst: '#overline(a)'}`.
             Values replace the entire variable or function call verbatim. Missing modes use default printing.
@@ -3805,6 +3840,18 @@ class Expression:
         without a license Symbolica runs on one thread per user, across all processes,
         and `n_cores` is then capped at 1.
 
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+        >>> r = Expression.reconstruct_number(black_box)
+        >>> r == E('22/7-1/3')
+        True
+        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+        >>> stats['probes']  # a value and its check
+        2
+
         Parameters
         ----------
         black_box: Callable[[int], int | None]
@@ -3930,18 +3977,6 @@ class Expression:
             or None.
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, Expression
-        >>> def black_box(prime):
-        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
-        >>> r = Expression.reconstruct_number(black_box)
-        >>> r == E('22/7-1/3')
-        True
-        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
-        >>> stats['probes']  # a value and its check
-        2
         """
 
     @overload
@@ -4034,6 +4069,18 @@ class Expression:
         without a license Symbolica runs on one thread per user, across all processes,
         and `n_cores` is then capped at 1.
 
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
+        >>> r = Expression.reconstruct_number(black_box)
+        >>> r == E('22/7-1/3')
+        True
+        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
+        >>> stats['probes']  # a value and its check
+        2
+
         Parameters
         ----------
         black_box: Callable[[int], int | None]
@@ -4159,18 +4206,6 @@ class Expression:
             or None.
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, Expression
-        >>> def black_box(prime):
-        ...     return 22 * pow(7, -1, prime) - pow(3, -1, prime)
-        >>> r = Expression.reconstruct_number(black_box)
-        >>> r == E('22/7-1/3')
-        True
-        >>> r, stats = Expression.reconstruct_number(black_box, return_stats=True)
-        >>> stats['probes']  # a value and its check
-        2
         """
 
     @overload
@@ -4265,6 +4300,19 @@ class Expression:
         without a license Symbolica runs on one thread per user, across all processes,
         and `n_cores` is then capped at 1.
 
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     third = pow(3, -1, prime)
+        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+        >>> a, b, c = Expression.reconstruct_numbers(black_box)
+        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+        True
+        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
+        ([2, 2, 4], 4)
+
         Parameters
         ----------
         black_box: Callable[[int], Sequence[int | None] | None]
@@ -4388,19 +4436,6 @@ class Expression:
             of ints or None, or None.
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, Expression
-        >>> def black_box(prime):
-        ...     third = pow(3, -1, prime)
-        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
-        >>> a, b, c = Expression.reconstruct_numbers(black_box)
-        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
-        True
-        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
-        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
-        ([2, 2, 4], 4)
         """
 
     @overload
@@ -4495,6 +4530,19 @@ class Expression:
         without a license Symbolica runs on one thread per user, across all processes,
         and `n_cores` is then capped at 1.
 
+        Examples
+        --------
+        >>> from symbolica import E, Expression
+        >>> def black_box(prime):
+        ...     third = pow(3, -1, prime)
+        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
+        >>> a, b, c = Expression.reconstruct_numbers(black_box)
+        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
+        True
+        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
+        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
+        ([2, 2, 4], 4)
+
         Parameters
         ----------
         black_box: Callable[[int], Sequence[int | None] | None]
@@ -4618,19 +4666,6 @@ class Expression:
             of ints or None, or None.
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, Expression
-        >>> def black_box(prime):
-        ...     third = pow(3, -1, prime)
-        ...     return [third, -5 * pow(2, -1, prime), 10**40 * third]
-        >>> a, b, c = Expression.reconstruct_numbers(black_box)
-        >>> (a, b, c) == (E('1/3'), E('-5/2'), E('10^40/3'))
-        True
-        >>> numbers, stats = Expression.reconstruct_numbers(black_box, return_stats=True)
-        >>> [s['probes'] for s in stats['output_stats']], stats['probes']
-        ([2, 2, 4], 4)
         """
 
     @classmethod
@@ -5243,6 +5278,17 @@ class Expression:
         are assumed independent unless identical, which can give false nonzero
         results for identities involving those functions.
 
+        Examples
+        --------
+        >>> E('(x+1)^2-x^2-2*x-1').check_zero()
+        True
+        >>> E('sin(x)^2+cos(x)^2-1').check_zero()
+        True
+        >>> E('x').check_zero()
+        False
+        >>> E('log(2)+log(3)-log(6)').check_zero() is None
+        True
+
         Parameters
         ----------
         finite_field_samples: int, optional
@@ -5260,17 +5306,6 @@ class Expression:
             Interpret finite floating coefficients as their exact stored values
             (default: False), including in function arguments and exponents.
             This ignores their rounding uncertainty and cannot recover lost accuracy.
-
-        Examples
-        --------
-        >>> E('(x+1)^2-x^2-2*x-1').check_zero()
-        True
-        >>> E('sin(x)^2+cos(x)^2-1').check_zero()
-        True
-        >>> E('x').check_zero()
-        False
-        >>> E('log(2)+log(3)-log(6)').check_zero() is None
-        True
         """
 
     def is_scalar(self) -> bool | None:
@@ -10968,6 +11003,17 @@ class Polynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
+        >>> f = Polynomial.reconstruct(black_box, [x, y])
+        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -11178,17 +11224,6 @@ class Polynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, Polynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
-        >>> f = Polynomial.reconstruct(black_box, [x, y])
-        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
-        True
         """
 
     @overload
@@ -11320,6 +11355,17 @@ class Polynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
+        >>> f = Polynomial.reconstruct(black_box, [x, y])
+        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -11530,17 +11576,6 @@ class Polynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, Polynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return pow(x, 100, prime) * y * pow(7, -1, prime) + 3 * pow(y, 50, prime) + 1
-        >>> f = Polynomial.reconstruct(black_box, [x, y])
-        >>> f == E('x^100*y/7+3*y^50+1').to_polynomial(vars=[x, y])
-        True
         """
 
     @overload
@@ -11671,6 +11706,17 @@ class Polynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
+        >>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
+        >>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -11847,17 +11893,6 @@ class Polynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, Polynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
-        >>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
-        >>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
-        True
         """
 
     @overload
@@ -11988,6 +12023,17 @@ class Polynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, Polynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
+        >>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
+        >>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -12164,17 +12210,6 @@ class Polynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, Polynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return [x * y + 1, pow(x, 20, prime) * pow(7, -1, prime) + y]
-        >>> f, g = Polynomial.reconstruct_multiple(black_box, [x, y])
-        >>> g == E('x^20/7+y').to_polynomial(vars=[x, y])
-        True
         """
 
     def to_number_field(self, min_poly: Polynomial) -> NumberFieldPolynomial:
@@ -13885,6 +13920,18 @@ class FiniteFieldPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return x**3 * y + 5 * x - 2
+        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -14087,18 +14134,6 @@ class FiniteFieldPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return x**3 * y + 5 * x - 2
-        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
-        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-        True
         """
 
     @overload
@@ -14229,6 +14264,18 @@ class FiniteFieldPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return x**3 * y + 5 * x - 2
+        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -14431,18 +14478,6 @@ class FiniteFieldPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return x**3 * y + 5 * x - 2
-        >>> f = FiniteFieldPolynomial.reconstruct(black_box, [x, y], p)
-        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-        True
         """
 
     @overload
@@ -14570,6 +14605,18 @@ class FiniteFieldPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return [x**3 * y + 5 * x - 2, x - y]
+        >>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -14730,18 +14777,6 @@ class FiniteFieldPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return [x**3 * y + 5 * x - 2, x - y]
-        >>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
-        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-        True
         """
 
     @overload
@@ -14869,6 +14904,18 @@ class FiniteFieldPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     return [x**3 * y + 5 * x - 2, x - y]
+        >>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
+        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -15029,18 +15076,6 @@ class FiniteFieldPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     return [x**3 * y + 5 * x - 2, x - y]
-        >>> f, g = FiniteFieldPolynomial.reconstruct_multiple(black_box, [x, y], p)
-        >>> f == E('x^3*y+5*x-2').to_polynomial(modulus=p, vars=[x, y])
-        True
         """
 
 class FactorizedRationalPolynomial:
@@ -15554,6 +15589,25 @@ class RationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return None  # a pole
+        ...     num = x * x * pow(3, -1, prime) + 5 * y
+        ...     return num * pow(den, -1, prime)
+        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
+        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> f, stats = RationalPolynomial.reconstruct(
+        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
+        >>> stats['probes'] > 0
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -15773,25 +15827,6 @@ class RationalPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, RationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x * y - 7) % prime
-        ...     if den == 0:
-        ...         return None  # a pole
-        ...     num = x * x * pow(3, -1, prime) + 5 * y
-        ...     return num * pow(den, -1, prime)
-        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
-        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
-        True
-        >>> f, stats = RationalPolynomial.reconstruct(
-        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
-        >>> stats['probes'] > 0
-        True
         """
 
     @overload
@@ -15924,6 +15959,25 @@ class RationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return None  # a pole
+        ...     num = x * x * pow(3, -1, prime) + 5 * y
+        ...     return num * pow(den, -1, prime)
+        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
+        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> f, stats = RationalPolynomial.reconstruct(
+        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
+        >>> stats['probes'] > 0
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -16143,25 +16197,6 @@ class RationalPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, RationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x * y - 7) % prime
-        ...     if den == 0:
-        ...         return None  # a pole
-        ...     num = x * x * pow(3, -1, prime) + 5 * y
-        ...     return num * pow(den, -1, prime)
-        >>> f = RationalPolynomial.reconstruct(black_box, [x, y])
-        >>> f == E('(x^2/3+5*y)/(x*y-7)').to_rational_polynomial([x, y])
-        True
-        >>> f, stats = RationalPolynomial.reconstruct(
-        ...     black_box, [x, y], denominator_hints=[E('x*y-7')], return_stats=True)
-        >>> stats['probes'] > 0
-        True
         """
 
     @overload
@@ -16295,6 +16330,58 @@ class RationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return [x + y, None]  # a pole of the second function only
+        ...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
+        >>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
+        >>> f == E('x+y').to_rational_polynomial([x, y])
+        True
+        >>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
+        ...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
+        ...     return_stats=True)
+        >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
+        True
+
+        Functions of rational inputs, here the inverse of a matrix whose entries are
+        rational functions. The entries are reduced modulo each prime once; a pole of
+        an entry gives no values, and a prime that divides a denominator of their
+        coefficients is unusable:
+
+        >>> from functools import lru_cache
+        >>> from symbolica import UnusablePrime
+        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
+        >>> @lru_cache(maxsize=1)
+        ... def entries_mod(prime):
+        ...     try:
+        ...         return [e.to_finite_field(prime) for e in entries]
+        ...     except ZeroDivisionError:
+        ...         return None
+        >>> def inverse(prime, point):
+        ...     m = entries_mod(prime)
+        ...     if m is None:
+        ...         raise UnusablePrime
+        ...     try:
+        ...         a, b, c, d = (e.evaluate(point) for e in m)
+        ...     except ZeroDivisionError:
+        ...         return None
+        ...     det = (a * d - b * c) % prime
+        ...     if det == 0:
+        ...         return None
+        ...     inv = pow(det, -1, prime)
+        ...     return [d * inv, -b * inv, -c * inv, a * inv]
+        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
+        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -16491,58 +16578,6 @@ class RationalPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, RationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x * y - 7) % prime
-        ...     if den == 0:
-        ...         return [x + y, None]  # a pole of the second function only
-        ...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
-        >>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
-        >>> f == E('x+y').to_rational_polynomial([x, y])
-        True
-        >>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
-        True
-        >>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
-        ...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
-        ...     return_stats=True)
-        >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
-        True
-
-        Functions of rational inputs, here the inverse of a matrix whose entries are
-        rational functions. The entries are reduced modulo each prime once; a pole of
-        an entry gives no values, and a prime that divides a denominator of their
-        coefficients is unusable:
-
-        >>> from functools import lru_cache
-        >>> from symbolica import UnusablePrime
-        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
-        >>> @lru_cache(maxsize=1)
-        ... def entries_mod(prime):
-        ...     try:
-        ...         return [e.to_finite_field(prime) for e in entries]
-        ...     except ZeroDivisionError:
-        ...         return None
-        >>> def inverse(prime, point):
-        ...     m = entries_mod(prime)
-        ...     if m is None:
-        ...         raise UnusablePrime
-        ...     try:
-        ...         a, b, c, d = (e.evaluate(point) for e in m)
-        ...     except ZeroDivisionError:
-        ...         return None
-        ...     det = (a * d - b * c) % prime
-        ...     if det == 0:
-        ...         return None
-        ...     inv = pow(det, -1, prime)
-        ...     return [d * inv, -b * inv, -c * inv, a * inv]
-        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
-        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
-        True
         """
 
     @overload
@@ -16676,6 +16711,58 @@ class RationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, RationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x * y - 7) % prime
+        ...     if den == 0:
+        ...         return [x + y, None]  # a pole of the second function only
+        ...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
+        >>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
+        >>> f == E('x+y').to_rational_polynomial([x, y])
+        True
+        >>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
+        True
+        >>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
+        ...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
+        ...     return_stats=True)
+        >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
+        True
+
+        Functions of rational inputs, here the inverse of a matrix whose entries are
+        rational functions. The entries are reduced modulo each prime once; a pole of
+        an entry gives no values, and a prime that divides a denominator of their
+        coefficients is unusable:
+
+        >>> from functools import lru_cache
+        >>> from symbolica import UnusablePrime
+        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
+        >>> @lru_cache(maxsize=1)
+        ... def entries_mod(prime):
+        ...     try:
+        ...         return [e.to_finite_field(prime) for e in entries]
+        ...     except ZeroDivisionError:
+        ...         return None
+        >>> def inverse(prime, point):
+        ...     m = entries_mod(prime)
+        ...     if m is None:
+        ...         raise UnusablePrime
+        ...     try:
+        ...         a, b, c, d = (e.evaluate(point) for e in m)
+        ...     except ZeroDivisionError:
+        ...         return None
+        ...     det = (a * d - b * c) % prime
+        ...     if det == 0:
+        ...         return None
+        ...     inv = pow(det, -1, prime)
+        ...     return [d * inv, -b * inv, -c * inv, a * inv]
+        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
+        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -16872,58 +16959,6 @@ class RationalPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, RationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x * y - 7) % prime
-        ...     if den == 0:
-        ...         return [x + y, None]  # a pole of the second function only
-        ...     return [x + y, (x * x + pow(3, -1, prime) * y) * pow(den, -1, prime)]
-        >>> f, g = RationalPolynomial.reconstruct_multiple(black_box, [x, y])
-        >>> f == E('x+y').to_rational_polynomial([x, y])
-        True
-        >>> g == E('(x^2+y/3)/(x*y-7)').to_rational_polynomial([x, y])
-        True
-        >>> [f, g], stats = RationalPolynomial.reconstruct_multiple(
-        ...     black_box, [x, y], output_denominator_hints={1: [E('x*y-7')]},
-        ...     return_stats=True)
-        >>> stats['probes'] < sum(s['probes'] for s in stats['output_stats'])
-        True
-
-        Functions of rational inputs, here the inverse of a matrix whose entries are
-        rational functions. The entries are reduced modulo each prime once; a pole of
-        an entry gives no values, and a prime that divides a denominator of their
-        coefficients is unusable:
-
-        >>> from functools import lru_cache
-        >>> from symbolica import UnusablePrime
-        >>> entries = [E(e).to_rational_polynomial([x, y]) for e in ['x/(y+1)', '1', 'y', 'x^2/3']]
-        >>> @lru_cache(maxsize=1)
-        ... def entries_mod(prime):
-        ...     try:
-        ...         return [e.to_finite_field(prime) for e in entries]
-        ...     except ZeroDivisionError:
-        ...         return None
-        >>> def inverse(prime, point):
-        ...     m = entries_mod(prime)
-        ...     if m is None:
-        ...         raise UnusablePrime
-        ...     try:
-        ...         a, b, c, d = (e.evaluate(point) for e in m)
-        ...     except ZeroDivisionError:
-        ...         return None
-        ...     det = (a * d - b * c) % prime
-        ...     if det == 0:
-        ...         return None
-        ...     inv = pow(det, -1, prime)
-        ...     return [d * inv, -b * inv, -c * inv, a * inv]
-        >>> m = RationalPolynomial.reconstruct_multiple(inverse, [x, y])
-        >>> m[1] == E('-1/(x^3/(3*y+3)-y)').to_rational_polynomial([x, y])
-        True
         """
 
 class FiniteFieldRationalPolynomial:
@@ -17426,6 +17461,19 @@ class FiniteFieldRationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
+        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -17636,19 +17684,6 @@ class FiniteFieldRationalPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x + y + 4 * x * y) % prime
-        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
-        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
-        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-        True
         """
 
     @overload
@@ -17780,6 +17815,19 @@ class FiniteFieldRationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
+        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
+        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], int | None] | Callable[[int, list[list[int]]], Sequence[int | None]] | Callable[[int, list[list[int]], int], Sequence[int | None]]
@@ -17990,19 +18038,6 @@ class FiniteFieldRationalPolynomial:
             or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x + y + 4 * x * y) % prime
-        ...     return None if den == 0 else (3 * x + 7 * y) * pow(den, -1, prime)
-        >>> f = FiniteFieldRationalPolynomial.reconstruct(black_box, [x, y], p)
-        >>> f == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-        True
         """
 
     @overload
@@ -18132,6 +18167,21 @@ class FiniteFieldRationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     if den == 0:
+        ...         return [3 * x, None]
+        ...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
+        >>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
+        >>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -18312,21 +18362,6 @@ class FiniteFieldRationalPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x + y + 4 * x * y) % prime
-        ...     if den == 0:
-        ...         return [3 * x, None]
-        ...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
-        >>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
-        >>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-        True
         """
 
     @overload
@@ -18456,6 +18491,21 @@ class FiniteFieldRationalPolynomial:
         Python 3.14), the workers import the main module again: keep its code that
         uses Symbolica under `if __name__ == "__main__":`.
 
+        Examples
+        --------
+        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
+        >>> x, y = S('x', 'y')
+        >>> p = 2305843009213693951  # 2^61 - 1
+        >>> def black_box(prime, point):
+        ...     x, y = point
+        ...     den = (x + y + 4 * x * y) % prime
+        ...     if den == 0:
+        ...         return [3 * x, None]
+        ...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
+        >>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
+        >>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
+        True
+
         Parameters
         ----------
         black_box: Callable[[int, list[int]], Sequence[int | None] | None] | Callable[[int, list[list[int]]], Sequence[Sequence[int | None] | None]] | Callable[[int, list[list[int]], int], Sequence[Sequence[int | None] | None]]
@@ -18636,21 +18686,6 @@ class FiniteFieldRationalPolynomial:
             of ints or None, or None (with `batch=True`, a list of them).
         Exception
             Any exception raised by the black box, `progress` or `interrupt_check`, unchanged.
-
-        Examples
-        --------
-        >>> from symbolica import E, S, FiniteFieldRationalPolynomial
-        >>> x, y = S('x', 'y')
-        >>> p = 2305843009213693951  # 2^61 - 1
-        >>> def black_box(prime, point):
-        ...     x, y = point
-        ...     den = (x + y + 4 * x * y) % prime
-        ...     if den == 0:
-        ...         return [3 * x, None]
-        ...     return [3 * x, (3 * x + 7 * y) * pow(den, -1, prime)]
-        >>> f, g = FiniteFieldRationalPolynomial.reconstruct_multiple(black_box, [x, y], p)
-        >>> g == E('(3*x+7*y)/(x+y+4*x*y)').to_rational_polynomial([x, y]).to_finite_field(p)
-        True
         """
 
 class Matrix:
