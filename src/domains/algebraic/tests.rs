@@ -319,6 +319,23 @@ fn algebraic_context_conversion_adds_sums_like_a_growing_sum() {
 }
 
 #[test]
+fn algebraic_context_selects_positive_multiquadratic_conjugates() {
+    let generators = [
+        crate::parse!("sqrt(2)"),
+        crate::parse!("sqrt(3)"),
+        crate::parse!("sqrt(21)"),
+    ];
+    let context = AlgebraicContext::from_generators(&generators).unwrap();
+    let field = context.field();
+    assert_eq!(field.poly().degree(0), 8);
+    for (generator, radicand) in generators.iter().zip([2, 3, 21]) {
+        let image = context.image(generator).unwrap();
+        assert_eq!(field.mul(image, image), field.nth(radicand.into()));
+        assert!(field.is_positive_real(image).unwrap());
+    }
+}
+
+#[test]
 fn algebraic_context_adjoins_high_degree_rational_root() {
     let generators = [crate::parse!("sqrt(2)"), crate::parse!("root(x^7-4,0)")];
     let (context, polynomial) = crate::parse!("x^2-2")

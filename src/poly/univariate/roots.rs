@@ -484,6 +484,12 @@ impl ComplexDisk {
         z.re.abs().max(z.im.abs())
     }
 
+    /// Test containment using the exact Euclidean distance between centers.
+    fn contains_disk(&self, other: &Self) -> bool {
+        let margin = &self.radius - &other.radius;
+        !margin.is_negative() && (&other.center - &self.center).norm_squared() <= &margin * &margin
+    }
+
     /// Return whether this disk is certified not to overlap `other`.
     pub fn is_disjoint(&self, other: &Self) -> bool {
         &self.radius + &other.radius < Self::norm_lower_bound(&(&self.center - &other.center))
@@ -610,8 +616,12 @@ impl IsolatedRoot {
             |coefficient| Complex::from(coefficient.clone()),
             complex_field,
         ));
-        let enclosure =
-            Self::certified_expression_enclosure(&expression, &poly, &Self::absolute_tolerance(32));
+        let enclosure = Self::certified_expression_enclosure(
+            &expression,
+            &poly,
+            &Self::absolute_tolerance(32),
+            None,
+        );
         Self {
             poly,
             index: 0,
@@ -682,15 +692,20 @@ impl IsolatedRoot {
         expression: &RootExpression,
         polynomial: &ExactComplexPolynomial,
         target_tolerance: &Rational,
+        previous: Option<&ComplexDisk>,
     ) -> ComplexDisk {
         let mut tolerance = target_tolerance.clone();
         for _ in 0..16 {
             let enclosure = Self::expression_enclosure(expression, Some(&tolerance));
-            if UnivariatePolynomial::<Q>::disk_contains_one_root(
-                polynomial,
-                &enclosure.center,
-                &enclosure.radius,
-            ) {
+            // The expression already encloses the selected root. If the
+            // new disk is nested, it inherits the old uniqueness proof.
+            if previous.is_some_and(|old| old.contains_disk(&enclosure))
+                || UnivariatePolynomial::<Q>::disk_contains_one_root(
+                    polynomial,
+                    &enclosure.center,
+                    &enclosure.radius,
+                )
+            {
                 return enclosure;
             }
             tolerance /= Rational::from(2);
@@ -769,8 +784,12 @@ impl IsolatedRoot {
     /// and return the updated root.
     pub fn refined(mut self, tolerance: &Rational) -> Self {
         if let Some(expression) = &self.expression {
-            self.enclosure =
-                Self::certified_expression_enclosure(expression, &self.poly, tolerance);
+            self.enclosure = Self::certified_expression_enclosure(
+                expression,
+                &self.poly,
+                tolerance,
+                Some(&self.enclosure),
+            );
         } else {
             root_cache().refine_root(&mut self, tolerance);
         }
@@ -824,16 +843,43 @@ impl IsolatedRoot {
             .expect("root location resolution must classify every root")
     }
 
+    /// The known axis of this root, provided the center also lies on it.
+    fn centered_axis(&self) -> Option<CoordinateAxis> {
+        match self.location {
+            Some(RootLocation::Real) if self.enclosure.center.im.is_zero() => {
+                Some(CoordinateAxis::Real)
+            }
+            Some(RootLocation::Imaginary) if self.enclosure.center.re.is_zero() => {
+                Some(CoordinateAxis::Imaginary)
+            }
+            _ => None,
+        }
+    }
+
     /// Convert the root's enclosure to a floating-point center.
     pub(crate) fn to_float_center(&self, binary_prec: u32) -> Complex<Float> {
-        if self.expression.is_some() {
-            let tolerance = Self::absolute_tolerance(binary_prec);
-            let refined = self.clone().refined(&tolerance);
-            return Complex::new(
-                refined.enclosure.center.re.to_multi_prec_float(binary_prec),
-                refined.enclosure.center.im.to_multi_prec_float(binary_prec),
-            );
+        if self.expression.is_none() {
+            let candidate = self.newton_center(binary_prec);
+            if candidate.is_finite() {
+                let exact = Complex::new(candidate.re.to_rational(), candidate.im.to_rational());
+                let distance_squared = (&exact - &self.enclosure.center).norm_squared();
+                if distance_squared <= &self.enclosure.radius * &self.enclosure.radius {
+                    return candidate;
+                }
+            }
         }
+
+        // Newton can converge to a different conjugate from a wide disk.
+        let refined = self.clone().refined(&Self::absolute_tolerance(binary_prec));
+        Complex::new(
+            refined.enclosure.center.re.to_multi_prec_float(binary_prec),
+            refined.enclosure.center.im.to_multi_prec_float(binary_prec),
+        )
+    }
+
+    /// Propose a center without consulting the root cache. Callers must
+    /// check that it belongs to the selected root.
+    fn newton_center(&self, binary_prec: u32) -> Complex<Float> {
         let mut center = Complex::new(
             self.enclosure.center.re.to_multi_prec_float(binary_prec),
             self.enclosure.center.im.to_multi_prec_float(binary_prec),
@@ -868,10 +914,17 @@ impl IsolatedRoot {
                 break;
             }
 
-            center -= correction.clone();
+            let next = &center - &correction;
+            if next == center {
+                break;
+            }
+            center = next;
             if correction.norm_squared() < tolerance_squared {
                 break;
             }
+            // As in Aberth iteration, roundoff in an iterate is corrected
+            // by the next step. Certify the resulting center separately.
+            center.set_precision(binary_prec);
         }
 
         center
@@ -1191,37 +1244,39 @@ impl UnivariatePolynomial<RationalField> {
         first_lower_bound > const_upper + eval_higher_powers
     }
 
-    /// Test a disk while reusing Taylor shifts across radius retries.
-    fn disk_contains_one_root_with_shift_cache(
-        poly: &ExactComplexPolynomial,
-        center: &Complex<Rational>,
-        radius: &Rational,
-        shifted_ball: &[ComplexBall],
-        exact_shifted: &mut Option<ExactComplexPolynomial>,
-    ) -> bool {
-        if Self::shifted_ball_contains_one_root(shifted_ball, radius, 128) {
-            return true;
-        }
-
-        let shifted = exact_shifted.get_or_insert_with(|| poly.shift_var(center));
-        Self::shifted_disk_contains_one_root(shifted, radius)
+    /// Choose a starting precision for an absolute radius, allowing
+    /// guard bits for cancellation. Certification determines sufficiency.
+    fn refinement_precision(radius: &Rational) -> u32 {
+        let bits = radius
+            .denominator_ref()
+            .significant_bits()
+            .saturating_sub(radius.numerator_ref().significant_bits());
+        u32::try_from(bits)
+            .unwrap_or(u32::MAX)
+            .saturating_add(32)
+            .max(64)
     }
 
-    /// Test if a disk contains a single root of the polynomial using Rouché's theorem.
+    /// Prove uniqueness independently when no enclosing isolating disk is
+    /// available, or when the inclusion bound was inconclusive.
     fn disk_contains_one_root(
         poly: &ExactComplexPolynomial,
         center: &Complex<Rational>,
         radius: &Rational,
     ) -> bool {
-        let shifted_ball = Self::shift_var_complex_ball(poly, center, 128);
-        let mut exact_shifted = None;
-        Self::disk_contains_one_root_with_shift_cache(
-            poly,
-            center,
-            radius,
-            &shifted_ball,
-            &mut exact_shifted,
-        )
+        if radius.is_zero() {
+            return poly.evaluate(center).is_zero()
+                && !poly.derivative().evaluate(center).is_zero();
+        }
+        let mut precision = Self::refinement_precision(radius).max(128);
+        for _ in 0..3 {
+            let shifted = Self::shift_var_complex_ball(poly, center, precision);
+            if Self::shifted_ball_contains_one_root(&shifted, radius, precision) {
+                return true;
+            }
+            precision = precision.saturating_mul(2);
+        }
+        Self::shifted_disk_contains_one_root(&poly.shift_var(center), radius)
     }
 
     /// Get the zero-based `index`-th root, counting multiplicity. Real roots
@@ -1374,11 +1429,10 @@ impl UnivariatePolynomial<RationalField> {
 
     /// Refine disks whose real projections overlap before exact comparison.
     fn separate_real_projections(roots: &mut [IsolatedRoot]) {
-        // Use bounded-size approximate centers here. Repeated exact rational
-        // Newton steps make numerator and denominator sizes grow explosively.
         // Most comparisons resolve at the first target; persistent overlaps
         // are handled exactly by the projection polynomial below.
         for target_radius_bits in [32, 64] {
+            let target = IsolatedRoot::absolute_tolerance(target_radius_bits);
             let known_equal_real_parts = Self::known_equal_real_parts(roots);
             let overlaps = Self::roots_needing_real_projection(roots, &known_equal_real_parts);
             if !overlaps.iter().any(|overlaps| *overlaps) {
@@ -1390,65 +1444,12 @@ impl UnivariatePolynomial<RationalField> {
                 if !overlaps {
                     continue;
                 }
-                let poly = (*root.poly).clone();
-                refined_any |= Self::refine_disk_for_ordering(
-                    &poly,
-                    root,
-                    target_radius_bits + 32,
-                    target_radius_bits as u64,
-                );
+                refined_any |= Self::refine_root_disk(root, Some(&target));
             }
             if !refined_any {
                 return;
             }
         }
-    }
-
-    /// Refine one disk around a bounded-size approximate center for ordering.
-    fn refine_disk_for_ordering(
-        poly: &ExactComplexPolynomial,
-        root: &mut IsolatedRoot,
-        binary_precision: u32,
-        target_radius_bits: u64,
-    ) -> bool {
-        let approximate_center = root.to_float_center(binary_precision);
-        if !approximate_center.is_finite() {
-            return false;
-        }
-        let center = Complex::new(
-            approximate_center.re.to_rational(),
-            approximate_center.im.to_rational(),
-        );
-        let center_distance = ComplexDisk::norm_upper_bound(&(&center - &root.enclosure.center));
-
-        let max_radius = &root.enclosure.radius / &Rational::from(2);
-        let mut radius = Rational::from((Integer::one(), Integer::from(2).pow(target_radius_bits)))
-            .min(max_radius.clone());
-        let shifted_ball = Self::shift_var_complex_ball(poly, &center, 128);
-        let mut exact_shifted = None;
-
-        for _ in 0..64 {
-            if &center_distance + &radius <= root.enclosure.radius
-                && Self::disk_contains_one_root_with_shift_cache(
-                    poly,
-                    &center,
-                    &radius,
-                    &shifted_ball,
-                    &mut exact_shifted,
-                )
-            {
-                root.enclosure.center = center;
-                root.enclosure.radius = radius;
-                return true;
-            }
-
-            if radius >= max_radius {
-                return false;
-            }
-            radius = (radius * Rational::from(2)).min(max_radius.clone());
-        }
-
-        false
     }
 
     /// Record root pairs whose real parts are known to be equal by conjugation.
@@ -1672,16 +1673,12 @@ impl UnivariatePolynomial<RationalField> {
             }
 
             // Only refine the complex root if it is not narrower than every candidate interval.
-            // A Newton step squares the radius, so refining an already precise root while the
-            // candidate intervals are still wide makes its rational center grow very rapidly.
             let root_width = &root_interval.1 - &root_interval.0;
             if candidates.iter().all(|&i| {
                 let (interval, _) = &intervals[i];
                 &interval.1 - &interval.0 <= root_width
             }) {
-                let poly_complex = (*root.poly).clone();
-                let derivative = poly_complex.derivative();
-                let _ = Self::refine_root_disk_with_newton(&poly_complex, &derivative, root);
+                Self::refine_root_disk(root, None);
             }
 
             for i in candidates {
@@ -1845,58 +1842,87 @@ impl UnivariatePolynomial<RationalField> {
         true
     }
 
-    /// Attempt one certified Newton refinement of a root disk.
-    fn refine_root_disk_with_newton(
-        poly: &UnivariatePolynomial<FloatField<Complex<Rational>>>,
-        derivative: &UnivariatePolynomial<FloatField<Complex<Rational>>>,
-        root: &mut IsolatedRoot,
-    ) -> bool {
-        let derivative_at_center = derivative.evaluate(&root.enclosure.center);
-        if derivative_at_center.is_zero() {
+    /// Shrink the disk by at least a factor of two, aiming directly for
+    /// the requested radius when given. Bisection can make partial progress.
+    fn refine_root_disk(root: &mut IsolatedRoot, target: Option<&Rational>) -> bool {
+        if root.enclosure.radius.is_zero() {
             return false;
         }
-
-        let new_center = &root.enclosure.center
-            - &(poly.evaluate(&root.enclosure.center) / derivative_at_center);
-        let half_radius = root.enclosure.radius.clone() / Rational::from(2);
-        let mut candidate_radii = vec![];
-
-        let quadratic_radius = &root.enclosure.radius * &root.enclosure.radius;
-        if !quadratic_radius.is_zero()
-            && quadratic_radius < half_radius
-            && candidate_radii
-                .iter()
-                .all(|radius| radius != &quadratic_radius)
-        {
-            candidate_radii.push(quadratic_radius);
+        let half = &root.enclosure.radius / &Rational::from(2);
+        let target = target.map_or(&half, |t| t.min(&half));
+        if let Some(disk) = Self::newton_refinement(root, target) {
+            root.enclosure = disk;
+            return true;
         }
-        candidate_radii.push(half_radius);
 
-        let shifted_ball = Self::shift_var_complex_ball(poly, &new_center, 128);
-        let mut exact_shifted = None;
+        // The intersection with the known axis is an isolating interval
+        // when the center is on the axis.
+        let Some(axis) = root.centered_axis() else {
+            return false;
+        };
+        let Some(axis_poly) = root.poly.axis_polynomial(axis) else {
+            return false;
+        };
+        let disk = &mut root.enclosure;
+        let center = match axis {
+            CoordinateAxis::Real => &mut disk.center.re,
+            CoordinateAxis::Imaginary => &mut disk.center.im,
+        };
+        axis_poly.bisect_axis_disk(center, &mut disk.radius);
+        true
+    }
 
-        for mut new_radius in candidate_radii {
-            for _ in 0..16 {
-                if Self::disk_contains_one_root_with_shift_cache(
-                    poly,
-                    &new_center,
-                    &new_radius,
-                    &shifted_ball,
-                    &mut exact_shifted,
-                ) {
-                    root.enclosure.center = new_center;
-                    root.enclosure.radius = new_radius;
-                    return true;
-                }
-
-                new_radius *= Rational::from((1, 2));
-                if new_radius.is_zero() {
-                    break;
-                }
+    /// A disk of radius n |f(z)/f'(z)| contains at least one root.
+    /// Containment in the old isolating disk proves both uniqueness and
+    /// identity. Recompute the iterate and the bound at each precision.
+    fn newton_refinement(root: &IsolatedRoot, target: &Rational) -> Option<ComplexDisk> {
+        let poly = &root.poly;
+        let derivative = poly.derivative();
+        let initial_precision = Self::refinement_precision(target);
+        let mut fallback = None;
+        for multiplier in [1, 2, 4, 8] {
+            let precision = initial_precision.saturating_mul(multiplier);
+            let candidate = root.newton_center(precision);
+            if !candidate.is_finite() {
+                continue;
             }
+            let center = Complex::new(candidate.re.to_rational(), candidate.im.to_rational());
+            let distance_squared = (&center - &root.enclosure.center).norm_squared();
+            if distance_squared > &root.enclosure.radius * &root.enclosure.radius {
+                // A low-precision iterate can escape due to cancellation.
+                // If it still escapes, let bisection narrow a wide interval.
+                if multiplier > 1 && root.centered_axis().is_some() {
+                    return None;
+                }
+                continue;
+            }
+
+            let coefficients = Self::coefficients_to_complex_balls(poly, precision);
+            let derivative_coefficients =
+                Self::coefficients_to_complex_balls(&derivative, precision);
+            if let Some(disk) = Self::root_inclusion_disk(
+                &coefficients,
+                &derivative_coefficients,
+                &center,
+                poly.degree(),
+                precision,
+            ) && disk.radius <= *target
+                && root.enclosure.contains_disk(&disk)
+            {
+                return Some(disk);
+            }
+            fallback = Some(ComplexDisk {
+                center,
+                radius: target.clone(),
+            });
         }
 
-        false
+        // The degree factor can make inclusion too conservative. Rouché
+        // can still prove there is one root in the requested disk.
+        let disk = fallback?;
+        (root.enclosure.contains_disk(&disk)
+            && Self::disk_contains_one_root(poly, &disk.center, &disk.radius))
+        .then_some(disk)
     }
 
     /// Select the wider disks in overlapping pairs for refinement.
@@ -1909,8 +1935,7 @@ impl UnivariatePolynomial<RationalField> {
                 }
 
                 // Shrinking an already precise disk cannot resolve an overlap
-                // dominated by a much wider neighbor. Repeated exact Newton
-                // steps on that precise root only inflate its rational center.
+                // dominated by a much wider neighbor.
                 match roots[i].enclosure.radius.cmp(&roots[j].enclosure.radius) {
                     Ordering::Less => refine[j] = true,
                     Ordering::Greater => refine[i] = true,
@@ -1924,10 +1949,19 @@ impl UnivariatePolynomial<RationalField> {
         refine
     }
 
-    /// Refine roots of one polynomial until their disks are pairwise disjoint.
-    fn separate_root_disks(
-        poly: &UnivariatePolynomial<FloatField<Complex<Rational>>>,
-        derivative: &UnivariatePolynomial<FloatField<Complex<Rational>>>,
+    /// Bisect an isolating interval represented by its center and radius.
+    fn bisect_axis_disk(&self, center: &mut Rational, radius: &mut Rational) {
+        let mut interval = (&*center - &*radius, &*center + &*radius);
+        self.refine_real_root_interval_once(&mut interval);
+        *center = (&interval.0 + &interval.1) / Rational::from(2);
+        *radius = (interval.1 - interval.0) / Rational::from(2);
+    }
+
+    /// Bisect touching axis intervals before treating them as closed disks.
+    /// A Newton step from a wide interval's midpoint can leave the interval.
+    fn separate_axis_root_disks(
+        &self,
+        imaginary_axis_poly: &Self,
         roots: &mut [IsolatedRoot],
     ) -> bool {
         for _ in 0..32 {
@@ -1937,9 +1971,16 @@ impl UnivariatePolynomial<RationalField> {
             }
 
             for (root, refine) in roots.iter_mut().zip(refine) {
-                if refine && !Self::refine_root_disk_with_newton(poly, derivative, root) {
-                    return false;
+                if !refine {
+                    continue;
                 }
+                let disk = &mut root.enclosure;
+                let (poly, center) = match root.location {
+                    Some(RootLocation::Real) => (self, &mut disk.center.re),
+                    Some(RootLocation::Imaginary) => (imaginary_axis_poly, &mut disk.center.im),
+                    _ => unreachable!("expected an axis root"),
+                };
+                poly.bisect_axis_disk(center, &mut disk.radius);
             }
         }
 
@@ -1958,10 +1999,7 @@ impl UnivariatePolynomial<RationalField> {
                 if !refine {
                     continue;
                 }
-                let poly_complex = (*root.poly).clone();
-                let derivative = poly_complex.derivative();
-
-                if !Self::refine_root_disk_with_newton(&poly_complex, &derivative, root) {
+                if !Self::refine_root_disk(root, None) {
                     return;
                 }
             }
@@ -1974,57 +2012,12 @@ impl UnivariatePolynomial<RationalField> {
             return true;
         }
 
-        if root.enclosure.radius <= *refine {
-            return true;
-        }
-
-        // Repeated exact rational Newton steps can grow the center's
-        // numerator and denominator exponentially. Obtain a bounded-size
-        // numerical center and certify the requested rational disk exactly.
-        // The old ball supplies the containment proof that it is the same
-        // root.
-        let integer_bits = |integer: Integer| match integer {
-            Integer::Single(value) => i64::BITS - value.unsigned_abs().leading_zeros(),
-            Integer::Double(value) => i128::BITS - value.get().unsigned_abs().leading_zeros(),
-            Integer::Large(value) => u32::try_from(value.significant_bits()).unwrap_or(u32::MAX),
-        };
-        let numerator_bits = integer_bits(refine.numerator());
-        let denominator_bits = integer_bits(refine.denominator());
-        let mut binary_precision = denominator_bits
-            .saturating_sub(numerator_bits)
-            .saturating_add(32)
-            .max(64);
-        let poly = (*root.poly).clone();
-        for _ in 0..4 {
-            let approximate_center = root.to_float_center(binary_precision);
-            if approximate_center.is_finite() {
-                let center = Complex::new(
-                    approximate_center.re.to_rational(),
-                    approximate_center.im.to_rational(),
-                );
-                let center_distance =
-                    ComplexDisk::norm_upper_bound(&(&center - &root.enclosure.center));
-                if &center_distance + refine <= root.enclosure.radius
-                    && Self::disk_contains_one_root(&poly, &center, refine)
-                {
-                    root.enclosure.center = center;
-                    root.enclosure.radius = refine.clone();
-                    return true;
-                }
-            }
-            binary_precision = binary_precision.saturating_mul(2);
-        }
-
         for _ in 0..64 {
             if root.enclosure.radius <= *refine {
                 return true;
             }
 
-            let poly_complex = (*root.poly).clone();
-
-            let derivative = poly_complex.derivative();
-
-            if !Self::refine_root_disk_with_newton(&poly_complex, &derivative, root) {
+            if !Self::refine_root_disk(root, Some(refine)) {
                 return false;
             }
         }
@@ -2151,8 +2144,7 @@ impl UnivariatePolynomial<RationalField> {
             });
         }
 
-        let derivative = complex_poly.derivative();
-        if !Self::separate_root_disks(&complex_poly, &derivative, &mut roots) {
+        if !self.separate_axis_root_disks(&imaginary_axis_poly, &mut roots) {
             return None;
         }
 
