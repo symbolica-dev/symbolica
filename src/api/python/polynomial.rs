@@ -5709,6 +5709,11 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
 
     /// Evaluate the polynomial at the given values.
     ///
+    /// In a field with `p^k` elements, the integer `c0 + c1*p + c2*p^2 + ...` with digits
+    /// `0 <= ci < p` stands for the element `c0 + c1*a + c2*a^2 + ...`, where `a` generates the
+    /// field, both in `values` and in the result. All other operations use an integer `n` as `n`
+    /// times one.
+    ///
     /// Examples
     /// --------
     ///
@@ -5728,7 +5733,7 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
 
         let input = values
             .into_iter()
-            .map(|x| self.poly.ring().element_from_integer(x))
+            .map(|x| self.poly.ring().decode_integer(&x))
             .collect::<Vec<_>>();
 
         let r = self.poly.replace_all(&input);
@@ -6835,6 +6840,11 @@ impl PythonGaloisFieldPolynomial {
 
     /// Evaluate the polynomial at the given values.
     ///
+    /// In a field with `p^k` elements, the integer `c0 + c1*p + c2*p^2 + ...` with digits
+    /// `0 <= ci < p` stands for the element `c0 + c1*a + c2*a^2 + ...`, where `a` generates the
+    /// field, both in `values` and in the result. All other operations use an integer `n` as `n`
+    /// times one.
+    ///
     /// Examples
     /// --------
     ///
@@ -6854,7 +6864,7 @@ impl PythonGaloisFieldPolynomial {
 
         let input = values
             .into_iter()
-            .map(|x| self.poly.ring().element_from_integer(x))
+            .map(|x| self.poly.ring().decode_integer(&x))
             .collect::<Vec<_>>();
 
         let r = self.poly.replace_all(&input);

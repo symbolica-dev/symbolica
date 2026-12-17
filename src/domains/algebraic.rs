@@ -15,7 +15,7 @@ use rand::Rng;
 use crate::{
     arith,
     atom::{Atom, AtomCore, AtomView},
-    coefficient::ConvertToRing,
+    coefficient::{Coefficient, CoefficientView, ConvertToRing},
     combinatorics::CombinationIterator,
     domains::{
         RingOps, Set,
@@ -630,6 +630,25 @@ where
         let s = self.size().unwrap();
         if &r * 2 <= s { r } else { &r - &s }
     }
+
+    /// Decode an element encoded by [`Self::to_integer`] or [`Self::to_symmetric_integer`].
+    ///
+    /// This enumerates the elements of the field and is not a ring homomorphism. Use
+    /// [`Ring::nth`] to embed an integer.
+    pub fn decode_integer(&self, encoded: &Integer) -> <Self as Set>::Element {
+        let base = self.poly.ring();
+        let p = self.characteristic();
+        let mut digits = encoded % &self.size().unwrap();
+        let mut poly = self.poly.zero();
+        let mut power = 0;
+        while !digits.is_zero() {
+            let (rest, digit) = digits.quot_rem(&p);
+            poly.append_monomial(base.nth(digit), &[power]);
+            digits = rest;
+            power += 1;
+        }
+        AlgebraicNumber { poly }
+    }
 }
 
 impl<T: FiniteFieldWorkspace> GaloisField for AlgebraicExtension<FiniteField<T>>
@@ -747,157 +766,34 @@ where
     Integer: ToFiniteField<UField>,
 {
     fn element_from_integer(&self, number: Integer) -> Self::Element {
-        let mut q = &number % &self.size().unwrap();
-        let mut pow = 0;
-        let mut poly = self.poly.zero();
-        while !q.is_zero() {
-            let (qn, r) = q.quot_rem(&self.poly.ring().size().unwrap());
-            poly.append_monomial(r.to_finite_field(&self.poly.ring()), &[pow]);
-            pow += 1;
-            q = qn;
-        }
-
-        AlgebraicNumber { poly }
+        self.nth(number)
     }
 
-    fn try_element_from_coefficient(
-        &self,
-        number: crate::coefficient::Coefficient,
-    ) -> Result<Self::Element, String> {
+    /// Integers and rational numbers convert to the prime field. Complex rational numbers
+    /// require the extension `x^2+1`, whose generator represents the imaginary unit.
+    fn try_element_from_coefficient(&self, number: Coefficient) -> Result<Self::Element, String> {
+        let base = self.poly.ring();
         match number {
-            crate::coefficient::Coefficient::Indeterminate => {
-                Err("Cannot convert indeterminate to rational".to_string())
-            }
-            crate::coefficient::Coefficient::Infinity(_) => {
-                Err("Cannot convert infinity to rational".to_string())
-            }
-            crate::coefficient::Coefficient::Complex(r) => {
-                if r.is_real() {
-                    let n = self.element_from_integer(r.re.numerator());
-                    let d = self.element_from_integer(r.re.denominator());
-                    Ok(self.div(&n, &d))
-                } else if self.poly().exponents == [0, 2]
-                    && self.poly().ring().is_one(&self.poly().get_constant())
-                {
-                    let ring = &self.poly().ring();
-                    let re = {
-                        let n = ring.element_from_integer(r.re.numerator());
-                        let d = ring.element_from_integer(r.re.denominator());
-                        ring.div(&n, &d)
-                    };
-
-                    let im = {
-                        let n = ring.element_from_integer(r.im.numerator());
-                        let d = ring.element_from_integer(r.im.denominator());
-                        ring.div(&n, &d)
-                    };
-
-                    Ok(self.element_from_polynomial(
-                        self.poly().monomial(re, vec![1]) + self.poly().constant(im),
-                    ))
-                } else {
-                    Err(
-                        "Cannot directly convert complex number to this extension. First create a polynomial with extension x^2+1 and then upgrade.".to_string()
-                    )
+            Coefficient::Complex(c) if !c.is_real() => {
+                let is_one = |c| base.is_one(c);
+                if self.poly.exponents != [0, 2] || !self.poly.coefficients.iter().all(is_one) {
+                    return Err("Cannot directly convert complex number to this extension. First create a polynomial with extension x^2+1 and then upgrade.".to_string());
                 }
+                let re = base.try_element_from_coefficient(c.re.into())?;
+                let im = base.try_element_from_coefficient(c.im.into())?;
+                Ok(self.element_from_polynomial(
+                    self.poly.constant(re) + self.poly.monomial(im, vec![1]),
+                ))
             }
-            crate::coefficient::Coefficient::Float(_) => {
-                Err("Cannot convert float coefficient to algebraic number".to_string())
-            }
-            crate::coefficient::Coefficient::FiniteField(_, _) => {
-                // TODO: check if the field is the same? how?
-                Err("Cannot convert finite field coefficient to algebraic number".to_string())
-            }
-            crate::coefficient::Coefficient::RationalPolynomial(_) => Err(
-                "Cannot convert rational polynomial coefficient to algebraic number".to_string(),
-            ),
+            number => Ok(self.constant(base.try_element_from_coefficient(number)?)),
         }
     }
 
     fn try_element_from_coefficient_view(
         &self,
-        number: crate::coefficient::CoefficientView<'_>,
+        number: CoefficientView<'_>,
     ) -> Result<Self::Element, String> {
-        match number {
-            crate::coefficient::CoefficientView::Natural(r, d, cr, cd) => {
-                if cr == 0 {
-                    let n = self.element_from_integer(r.into());
-                    let d = self.element_from_integer(d.into());
-                    Ok(self.div(&n, &d))
-                } else if self.poly().exponents == [0, 2]
-                    && self.poly().ring().is_one(&self.poly().get_constant())
-                {
-                    let ring = &self.poly().ring();
-                    let re = {
-                        let n = ring.element_from_integer(r.into());
-                        let d = ring.element_from_integer(d.into());
-                        ring.div(&n, &d)
-                    };
-
-                    let im = {
-                        let n = ring.element_from_integer(cr.into());
-                        let d = ring.element_from_integer(cd.into());
-                        ring.div(&n, &d)
-                    };
-
-                    Ok(self.element_from_polynomial(
-                        self.poly().monomial(re, vec![1]) + self.poly().constant(im),
-                    ))
-                } else {
-                    Err(
-                        "Cannot directly convert complex number to this extension. First create a polynomial with extension x^2+1 and then upgrade.".to_string(),
-                    )
-                }
-            }
-            crate::coefficient::CoefficientView::Large(r, i) => {
-                if i.is_zero() {
-                    let r: Rational = r.to_rat();
-                    let n = self.element_from_integer(r.numerator());
-                    let d = self.element_from_integer(r.denominator());
-                    Ok(self.div(&n, &d))
-                } else if self.poly().exponents == [0, 2]
-                    && self.poly().ring().is_one(&self.poly().get_constant())
-                {
-                    let ring = &self.poly().ring();
-                    let re = {
-                        let r = r.to_rat();
-                        let n = ring.element_from_integer(r.numerator());
-                        let d = ring.element_from_integer(r.denominator());
-                        ring.div(&n, &d)
-                    };
-
-                    let im = {
-                        let cr = i.to_rat();
-                        let n = ring.element_from_integer(cr.numerator());
-                        let d = ring.element_from_integer(cr.denominator());
-                        ring.div(&n, &d)
-                    };
-
-                    Ok(self.element_from_polynomial(
-                        self.poly().monomial(re, vec![1]) + self.poly().constant(im),
-                    ))
-                } else {
-                    Err(
-                        "Cannot directly convert complex number to this extension. First create a polynomial with extension x^2+1 and then upgrade.".to_string(),
-                    )
-                }
-            }
-            crate::coefficient::CoefficientView::Float(_, _) => {
-                Err("Cannot convert float coefficient to algebraic number".to_string())
-            }
-            crate::coefficient::CoefficientView::FiniteField(_, _) => {
-                Err("Cannot convert finite field coefficient to algebraic number".to_string())
-            }
-            crate::coefficient::CoefficientView::RationalPolynomial(_) => Err(
-                "Cannot convert rational polynomial coefficient to algebraic number".to_string(),
-            ),
-            crate::coefficient::CoefficientView::Indeterminate => {
-                Err("Cannot convert indeterminate to algebraic number".to_string())
-            }
-            crate::coefficient::CoefficientView::Infinity(_) => {
-                Err("Cannot convert infinity to algebraic number".to_string())
-            }
-        }
+        self.try_element_from_coefficient(number.to_owned())
     }
 }
 

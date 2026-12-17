@@ -1127,7 +1127,10 @@ where
 
                     Ok(self.div(&Integer::new(n).to_finite_field(self), &denom))
                 } else {
-                    Err("Cannot convert complex number to finite field".to_owned())
+                    Err(format!(
+                        "Cannot convert complex number {} to finite field",
+                        number.to_owned()
+                    ))
                 }
             }
             CoefficientView::Large(r, i) => {
