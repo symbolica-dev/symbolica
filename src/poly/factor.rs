@@ -1683,6 +1683,9 @@ std::thread_local! {
     pub(crate) static LLL_RECOMBINATION_SUCCESSES: std::cell::Cell<usize> = const {
         std::cell::Cell::new(0)
     };
+    static LLL_IRREDUCIBILITY_CERTIFICATES: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
     static SEPARABLE_CONTENT_PAIR_PROBES: std::cell::Cell<usize> = const {
         std::cell::Cell::new(0)
     };
@@ -9960,7 +9963,7 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
         factor: &Self,
         var: usize,
         modulus: &Integer,
-    ) -> Vec<Integer> {
+    ) -> Option<Vec<Integer>> {
         let dividend = self.dense_coefficients_mod(var, modulus);
         let divisor = factor.dense_coefficients_mod(var, modulus);
         let dividend_degree = dividend.len() - 1;
@@ -9980,11 +9983,11 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
             }
         }
 
-        debug_assert!(
-            remainder
-                .iter()
-                .all(|coefficient| coefficient.clone().symmetric_mod(modulus).is_zero())
-        );
+        // The subset-sum identity used by the certificate requires
+        // actual divisibility at this lift precision.
+        if remainder.iter().any(|c| !c.is_zero()) {
+            return None;
+        }
 
         let derivative = divisor
             .iter()
@@ -10001,18 +10004,19 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
                 result[index] = (&result[index] + left * right).symmetric_mod(modulus);
             }
         }
-        result
+        Some(result)
     }
 
-    /// Use a van-Hoeij-style coefficient-of-logarithmic-derivative lattice to partition lifted
-    /// modular factors. Every partition is verified by exact division before it is accepted.
+    /// Partition monic Hensel lifts of a square-free, degree-preserving
+    /// modular factorization. A single certified group proves irreducibility.
+    /// For multiple groups verify the proposed products by exact division.
     fn lll_factor_recombination(
         &self,
         factors: &[Self],
         modulus: &Integer,
         var: usize,
     ) -> Option<Vec<Self>> {
-        const MAX_DATA_COLUMNS: usize = 8;
+        const INITIAL_DATA_COLUMNS: usize = 8;
 
         let factor_count = factors.len();
         let degree = self.degree(var).to_u32() as usize;
@@ -10020,83 +10024,94 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
             return None;
         }
 
+        // For every g | f, f g'/g is the sum of f/(x-alpha) over roots
+        // alpha of g. Each summand has coefficients bounded by ||f||_1:
+        // use synthetic division from the leading end for |alpha| <= 1,
+        // and from the constant end (dividing by alpha) otherwise.
+        let mut cld_bound = Integer::zero();
+        for coefficient in &self.coefficients {
+            cld_bound += coefficient.abs();
+        }
+        cld_bound *= Integer::from(degree);
+
+        // Round each modular CLD c to the nearest integer to L*c/M.
+        // A true subset sum is C + k*M, |C| <= cld_bound. Subtracting k
+        // modulus rows leaves at most L*cld_bound/M + r/2 <= r in each
+        // data coordinate, including rounding of all r leaves. Capping L
+        // for LLL performance can only improve this bound.
+        let r = Integer::from(factor_count);
         let scale_exponent = (usize::BITS - factor_count.max(20).leading_zeros()) as usize;
-        let scale = Integer::Single(2).pow(scale_exponent as u64);
+        let scale = Integer::one() << scale_exponent;
         let retained_bits = factor_count * 3 / 2 + scale_exponent;
-        let shift = modulus
-            .significant_bits()
-            .saturating_sub(retained_bits as u64);
-        if shift == 0 {
+        let data_modulus =
+            ((modulus * &r) / (cld_bound * 2i64)).min(Integer::one() << retained_bits);
+        if data_modulus <= scale {
             return None;
         }
-        let divisor = Integer::Single(2).pow(shift);
-        let truncated_modulus = modulus / &divisor;
-
+        let half_modulus = modulus / 2i64;
         let logarithmic_derivatives = factors
             .iter()
             .map(|factor| self.logarithmic_derivative_coefficients(factor, var, modulus))
-            .collect::<Vec<_>>();
-        let data_columns = (0..degree.min(MAX_DATA_COLUMNS))
-            .map(|index| {
-                if index % 2 == 0 {
-                    index / 2
-                } else {
-                    degree - 1 - index / 2
+            .collect::<Option<Vec<_>>>()?;
+
+        // Start at both ends, skipping the leading CLD (just lc(f) times
+        // the leaf degree). Symmetries can hide a split in the middle.
+        // Try more coefficients before falling back, keeping dimension <= 2r.
+        let max_columns = (degree - 1).min(factor_count);
+        let mut columns = INITIAL_DATA_COLUMNS.min(max_columns);
+        loop {
+            let dimension = factor_count + columns;
+            let mut lattice = Vec::with_capacity(dimension);
+            for (factor_index, derivative) in logarithmic_derivatives.iter().enumerate() {
+                let mut row = vec![Integer::zero(); dimension];
+                row[factor_index] = scale.clone();
+                for (column, value) in row[factor_count..].iter_mut().enumerate() {
+                    let index = if column % 2 == 0 {
+                        column / 2
+                    } else {
+                        degree - 2 - column / 2
+                    };
+                    let c = &derivative[index];
+                    let rounded = (c.abs() * &data_modulus + &half_modulus) / modulus;
+                    *value = if c.is_negative() { -rounded } else { rounded };
                 }
-            })
-            .collect::<Vec<_>>();
-        let lattice_dimension = factor_count + data_columns.len();
-        let mut lattice = Vec::with_capacity(lattice_dimension);
-
-        for factor_index in 0..factor_count {
-            let mut row = vec![Integer::zero(); lattice_dimension];
-            row[factor_index] = scale.clone();
-            for (column, coefficient_index) in data_columns.iter().enumerate() {
-                row[factor_count + column] =
-                    &logarithmic_derivatives[factor_index][*coefficient_index] / &divisor;
+                lattice.push(Vector::new(row, Z));
             }
-            lattice.push(Vector::new(row, Z));
-        }
-        for column in 0..data_columns.len() {
-            let mut row = vec![Integer::zero(); lattice_dimension];
-            row[factor_count + column] = truncated_modulus.clone();
-            lattice.push(Vector::new(row, Z));
-        }
-
-        let reduced = Vector::basis_reduction_approximate(&lattice, 0.75)?;
-        let scale_squared = &scale * &scale;
-        let carry_bound = Integer::from(factor_count.div_ceil(2));
-        let mut short_bound = &scale_squared * &Integer::from(factor_count + 1);
-        short_bound += &Integer::from(data_columns.len()) * &(&carry_bound * &carry_bound);
-        short_bound *= 4;
-
-        let mut projected_rows = vec![];
-        for row in reduced {
-            if row.norm_squared() > short_bound {
-                continue;
+            for column in 0..columns {
+                let mut row = vec![Integer::zero(); dimension];
+                row[factor_count + column] = data_modulus.clone();
+                lattice.push(Vector::new(row, Z));
             }
-            let values = row.into_vec();
-            if values[..factor_count].iter().all(Integer::is_zero)
-                || values[..factor_count]
-                    .iter()
-                    .any(|value| !(value % &scale).is_zero())
-            {
-                continue;
+
+            // The first r coordinates of a true factor are its scaled 0/1
+            // indicator. The retained prefix therefore spans every such vector.
+            let bound_squared = &scale * &scale * &r + &r * &r * Integer::from(columns);
+            let reduced = Vector::basis_reduction_with_removal(&lattice, 0.75, &bound_squared)?;
+            let result = self.recombine_lll_groups(factors, modulus, var, &reduced);
+            if result.is_some() || columns == max_columns {
+                return result;
             }
-            projected_rows.push(
-                values[..factor_count]
-                    .iter()
-                    .map(|value| value / &scale)
-                    .collect::<Vec<_>>(),
-            );
+            columns = (columns * 2).min(max_columns);
         }
-        if projected_rows.is_empty() {
+    }
+
+    /// Every true factor indicator must be in the projected span of `reduced`.
+    fn recombine_lll_groups(
+        &self,
+        factors: &[Self],
+        modulus: &Integer,
+        var: usize,
+        reduced: &[Vector<Z>],
+    ) -> Option<Vec<Self>> {
+        let factor_count = factors.len();
+        // Even the full indicator would be missing from this projection.
+        if reduced.iter().all(|row| row[0usize].is_zero()) {
             return None;
         }
 
         let mut groups: Vec<(Vec<Integer>, Vec<usize>)> = vec![];
         for factor_index in 0..factor_count {
-            let signature = projected_rows
+            let signature = reduced
                 .iter()
                 .map(|row| row[factor_index].clone())
                 .collect::<Vec<_>>();
@@ -10109,8 +10124,12 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
                 groups.push((signature, vec![factor_index]));
             }
         }
-        if groups.len() < 2 {
-            return None;
+        if groups.len() == 1 {
+            // Equal columns on the entire prefix stay equal on every
+            // integer combination. No proper nonempty indicator is possible.
+            #[cfg(test)]
+            LLL_IRREDUCIBILITY_CERTIFICATES.with(|count| count.set(count.get() + 1));
+            return Some(vec![self.clone()]);
         }
         groups.sort_by_key(|(_, indices)| {
             indices
@@ -10162,8 +10181,8 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
 
     /// Recombine modularly lifted leaves into exact factors of `self`.
     ///
-    /// Every candidate is verified by exact division. The leaves may therefore be returned only
-    /// to this exact target; they are not valid inputs to a recombination at another modulus.
+    /// The leaves must be the complete lifts of the distinct irreducible modular factors
+    /// of this target at this modulus. The LLL certificate relies on that correspondence.
     fn recombine_lifted_factors(
         &self,
         mut factors: Vec<Self>,
@@ -13203,14 +13222,15 @@ mod test {
         GEOMETRIC_SMALL_PRIME_BACKFILLS, INTEGER_FACTOR_BIVARIATE_WANG_MIN_BOX_DENSITY,
         IntegerModularUnivariateContext, LAST_BIVARIATE_RECONSTRUCTION_PRIME,
         LAST_BOUNDED_DDF_REJECTION_DEGREE, LAST_MODULAR_INTEGER_EDF_PRIME,
-        LINEAR_VARIABLE_IRREDUCIBILITY_CERTIFICATES, LLL_RECOMBINATION_SUCCESSES,
-        LOCAL_HENSEL_RECOMBINATION_NODES, MIN_EARLY_QUADRATIC_FACTOR_TERMS,
-        MODULAR_INTEGER_EDF_CALLS, ModularPrimeScreen, PRODUCT_TREE_BALANCED_PAIR_ATTEMPTS,
-        PRODUCT_TREE_BALANCED_PAIR_CERTIFICATES, PRODUCT_TREE_BALANCED_PAIR_TARGET_EXPONENT,
-        PRODUCT_TREE_EARLY_RECONSTRUCTION_ATTEMPTS, PRODUCT_TREE_EARLY_RECONSTRUCTION_EXPONENT,
-        PRODUCT_TREE_EARLY_RECONSTRUCTION_SUCCESSES, PRODUCT_TREE_HENSEL_LIFT_CALLS,
-        PRODUCT_TREE_LAST_BEZOUT_UPDATE_EXPONENT, PackedSparsePolynomialSquareContext,
-        QUADRATIC_HENSEL_LIFT_CALLS, QUADRATIC_HENSEL_NONUNIT_RETRIES, QuadraticFactorization,
+        LINEAR_VARIABLE_IRREDUCIBILITY_CERTIFICATES, LLL_IRREDUCIBILITY_CERTIFICATES,
+        LLL_RECOMBINATION_SUCCESSES, LOCAL_HENSEL_RECOMBINATION_NODES,
+        MIN_EARLY_QUADRATIC_FACTOR_TERMS, MODULAR_INTEGER_EDF_CALLS, ModularPrimeScreen,
+        PRODUCT_TREE_BALANCED_PAIR_ATTEMPTS, PRODUCT_TREE_BALANCED_PAIR_CERTIFICATES,
+        PRODUCT_TREE_BALANCED_PAIR_TARGET_EXPONENT, PRODUCT_TREE_EARLY_RECONSTRUCTION_ATTEMPTS,
+        PRODUCT_TREE_EARLY_RECONSTRUCTION_EXPONENT, PRODUCT_TREE_EARLY_RECONSTRUCTION_SUCCESSES,
+        PRODUCT_TREE_HENSEL_LIFT_CALLS, PRODUCT_TREE_LAST_BEZOUT_UPDATE_EXPONENT,
+        PackedSparsePolynomialSquareContext, QUADRATIC_HENSEL_LIFT_CALLS,
+        QUADRATIC_HENSEL_NONUNIT_RETRIES, QuadraticFactorization,
         SEPARABLE_CONTENT_NONTRIVIAL_MONOMIAL_FALLBACKS,
         SEPARABLE_CONTENT_PAIR_MONOMIAL_CERTIFICATES, SEPARABLE_CONTENT_PAIR_PROBES,
         SEPARABLE_CONTENT_PAIR_REPLACEMENTS, SEPARABLE_CONTENT_SINGLE_MONOMIAL_CERTIFICATES,
@@ -16032,6 +16052,95 @@ mod test {
             assert_eq!(bits[1], Integer::from(101).significant_bits());
             assert_eq!(bits[2], Integer::from(101).significant_bits());
         });
+    }
+
+    #[test]
+    fn lll_certifies_irreducible_multiquadratic_norms() {
+        // The conjugates are all signed sums of the first k prime square
+        // roots. Independent square classes give a single orbit of size 2^k.
+        let x = parse!("x").to_polynomial::<_, u8>(&Z, None);
+        let mut f = x.clone();
+        for prime in [2, 3, 5, 7, 11, 13] {
+            // Write f(x + sqrt(p)) = u + sqrt(p) v and take its norm.
+            let p = Integer::from(prime);
+            let (mut u, mut v) = (x.zero(), x.zero());
+            for power in (0..=f.degree(0)).rev() {
+                let c = f.coefficient(&[power]).unwrap_or_else(Integer::zero);
+                (u, v) = (
+                    &x * &u + v.clone().mul_coeff(p.clone()) + x.constant(c),
+                    u + &x * &v,
+                );
+            }
+            f = &u * &u - (&v * &v).mul_coeff(p);
+            if f.degree(0) < 32 {
+                continue;
+            }
+
+            // Exercise the certificate directly so a regression at degree
+            // 64 fails immediately instead of enumerating 2^31 subsets.
+            let Some(ModularPrimeScreen::Candidate(image)) =
+                f.screen_univariate_mod_prime(0, 19, None)
+            else {
+                panic!("expected a square-free image");
+            };
+            let (_, leaves) =
+                MultivariatePolynomial::<IntegerRing, u8>::complete_equal_degree_factorization(
+                    image,
+                );
+            assert_eq!(leaves.len(), f.degree(0) as usize / 2);
+            let (_, modulus) = MultivariatePolynomial::<IntegerRing, u8>::linear_hensel_modulus(
+                &f.coefficient_bound(),
+                19,
+            );
+            let mut lifted = f.lift_modular_factor_tree(&leaves, &modulus, false);
+            for _ in 0..2 {
+                assert_eq!(
+                    f.lll_factor_recombination(&lifted, &modulus, 0),
+                    Some(vec![f.clone()])
+                );
+                lifted.reverse();
+            }
+            if f.degree(0) == 32 {
+                LLL_IRREDUCIBILITY_CERTIFICATES.with(|count| count.set(0));
+                assert_eq!(f.factor_reconstruct(), [f.clone()]);
+                LLL_IRREDUCIBILITY_CERTIFICATES.with(|count| assert_eq!(count.get(), 1));
+            }
+        }
+    }
+
+    #[test]
+    fn lll_certificate_requires_sufficient_precision_and_valid_lifts() {
+        // Eisenstein at 3. Modulo 13 this has the same twelve linear
+        // factors as x^12 - 1. The central CLD separates the two sets of
+        // sixth roots that the first four coefficients at each end miss.
+        let f = parse!("2*x^12-15").to_polynomial::<_, u8>(&Z, None);
+        let field = Zp::new(13);
+        let leaves = f
+            .map_coeff(|c| c.to_finite_field(&field), field.clone())
+            .make_monic()
+            .equal_degree_factorization(1);
+        assert_eq!(leaves.len(), 12);
+        let modulus = Integer::from(13).pow(9);
+        let lifted = f.lift_modular_factor_tree(&leaves, &modulus, false);
+        assert_eq!(
+            f.lll_factor_recombination(&lifted, &modulus, 0),
+            Some(vec![f.clone()])
+        );
+
+        // A reducible polynomial with the same monic modular image even
+        // at this modulus. Its much larger height makes the lift inconclusive.
+        let a = lifted[0].get_constant();
+        let x = parse!("x").to_polynomial::<_, u8>(&Z, None);
+        let reducible = x.pow(12) - f.constant(a.pow(12));
+        assert!(
+            reducible
+                .lll_factor_recombination(&lifted, &modulus, 0)
+                .is_none()
+        );
+
+        let mut invalid = lifted;
+        invalid[0] = &invalid[0] + &f.one();
+        assert!(f.lll_factor_recombination(&invalid, &modulus, 0).is_none());
     }
 
     #[test]

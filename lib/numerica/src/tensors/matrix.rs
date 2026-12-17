@@ -28,9 +28,9 @@ use std::{
 
 use crate::{
     domains::{
-        Derivable, EuclideanDomain, Field, InternalOrdering, Ring, SelfRing,
+        Derivable, EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SelfRing,
         integer::{Integer, Z},
-        rational::{Q, Rational},
+        rational::Rational,
     },
     printer::{
         composite::Grid,
@@ -505,10 +505,6 @@ impl<F: Field> Vector<F> {
 impl Vector<Z> {
     fn approximate_gram_schmidt(system: &[Self]) -> Option<(Vec<f64>, Vec<f64>)> {
         let dimension = system.len();
-        let width = system.first().map_or(0, Vector::len);
-        if dimension > width || system.iter().any(|vector| vector.len() != width) {
-            return None;
-        }
 
         fn scaled_f64(value: &Integer, scale_bits: u64) -> Option<f64> {
             let bits = value.significant_bits();
@@ -574,63 +570,176 @@ impl Vector<Z> {
         Some((mu, norms))
     }
 
-    // Verify both LLL inequalities by fraction-free elimination of the Gram matrix.
-    // Before eliminating column j, the remaining inner products are projected off
-    // the first j vectors and scaled by the same positive leading Gram determinant.
-    fn is_lll_reduced(system: &[Self], delta: &Rational) -> bool {
-        let mut gram: Vec<Vec<Integer>> = Vec::with_capacity(system.len());
-        for (i, vector) in system.iter().enumerate() {
-            let mut row: Vec<_> = system[..=i].iter().map(|v| vector.dot(v)).collect();
-            for j in 0..i {
-                let pivot = &gram[j][j];
-                // mu[i,j] = row[j] / pivot.
+    // Fraction-free Gram-Schmidt. With D[j] the leading Gram determinant
+    // through row j (D[-1] = 1), store D[j] on the diagonal and
+    // D[j] * mu[i,j] below it. In verification mode stop at the first
+    // failed inequality so another floating-point pass can start cheaply.
+    fn lll_gram_row(
+        system: &[Self],
+        gram: &[Vec<Integer>],
+        check: Option<&Rational>,
+    ) -> Option<Vec<Integer>> {
+        let i = gram.len();
+        let mut row: Vec<_> = system[..=i].iter().map(|v| system[i].dot(v)).collect();
+        for j in 0..i {
+            let pivot = &gram[j][j];
+            if let Some(delta) = check {
                 if row[j].abs() * 2 > *pivot {
-                    return false;
+                    return None;
                 }
-                // Just before the last projection, row[i] still includes the
-                // component along b*_{i-1}, as required by the Lovász condition.
+                // Before the last projection row[i] still includes the
+                // component along b*_{i-1}, as required by Lovász.
                 if j + 1 == i && &row[i] * delta.denominator_ref() < pivot * delta.numerator_ref() {
-                    return false;
-                }
-                for k in j + 1..=i {
-                    let cross = if k == i { &row[j] } else { &gram[k][j] };
-                    let value = pivot * &row[k] - &row[j] * cross;
-                    row[k] = if j == 0 {
-                        value
-                    } else {
-                        Z.exact_div_owned(value, &gram[j - 1][j - 1])
-                    };
+                    return None;
                 }
             }
-            if row[i].is_zero() {
-                return false;
+            for k in j + 1..=i {
+                let cross = if k == i { &row[j] } else { &gram[k][j] };
+                let value = pivot * &row[k] - &row[j] * cross;
+                row[k] = if j == 0 {
+                    value
+                } else {
+                    Z.exact_div_owned(value, &gram[j - 1][j - 1])
+                };
             }
-            gram.push(row);
         }
-        true
+        (!row[i].is_zero()).then_some(row)
+    }
+
+    fn verified_lll_gram(system: &[Self], delta: &Rational) -> Option<Vec<Vec<Integer>>> {
+        let mut gram = Vec::with_capacity(system.len());
+        for _ in system {
+            gram.push(Self::lll_gram_row(system, &gram, Some(delta))?);
+        }
+        Some(gram)
+    }
+
+    fn lll_sub_multiple(system: &mut [Self], k: usize, j: usize, multiple: &Integer) {
+        let (prefix, rest) = system.split_at_mut(k);
+        for (value, base) in rest[0].data.iter_mut().zip(&prefix[j].data) {
+            Z.sub_mul_assign(value, base, multiple);
+        }
+    }
+
+    // Complete the reduction exactly, extending the Gram matrix only when
+    // the current prefix is reduced. A size reduction preserves all D[j].
+    fn exact_lll_pass(system: &mut [Self], delta: &Rational) -> Option<Vec<Vec<Integer>>> {
+        let mut gram = Vec::with_capacity(system.len());
+        let one = Integer::one();
+        let mut k = 1;
+        for _ in 0..system.len() {
+            gram.push(Self::lll_gram_row(system, &gram, None)?);
+            while k < gram.len() {
+                let (prefix, rest) = gram.split_at_mut(k);
+                let (row, later) = rest.split_first_mut().unwrap();
+                for j in (0..k).rev() {
+                    let pivot = &prefix[j][j];
+                    if row[j].abs() * 2 <= *pivot {
+                        continue;
+                    }
+                    let (mut multiple, remainder) = row[j].quot_rem(pivot);
+                    if remainder * 2 > *pivot {
+                        multiple += 1;
+                    }
+                    Self::lll_sub_multiple(system, k, j, &multiple);
+                    for (value, base) in row.iter_mut().zip(&prefix[j]) {
+                        Z.sub_mul_assign(value, base, &multiple);
+                    }
+                }
+
+                // Swapping adjacent rows changes only D[k-1]. Its proposed
+                // value is the projected norm used in the Lovász test,
+                // scaled by D[k-2].
+                let j = k - 1;
+                let prior = if j == 0 { &one } else { &prefix[j - 1][j - 1] };
+                let pivot = &prefix[j][j];
+                let cross = &row[j];
+                let next = Z.exact_div_owned(prior * &row[k] + cross * cross, pivot);
+                if &next * delta.denominator_ref() >= pivot * delta.numerator_ref() {
+                    k += 1;
+                    continue;
+                }
+
+                // Transform the two affected projections of later rows.
+                // The cross term itself is symmetric in the swapped pair.
+                for other in later {
+                    let x = prior * &other[k] + cross * &other[j];
+                    let y = &row[k] * &other[j] - cross * &other[k];
+                    other[j] = Z.exact_div_owned(x, pivot);
+                    other[k] = Z.exact_div_owned(y, pivot);
+                }
+                prefix[j][..j].swap_with_slice(&mut row[..j]);
+                prefix[j][j] = next;
+                system.swap(j, k);
+                k = j.max(1);
+            }
+        }
+        Some(gram)
     }
 
     /// Apply LLL basis reduction using floating-point Gram–Schmidt data and exact integer row
     /// operations. Size reduction and the Lovász condition are verified exactly before returning.
-    /// Returns `None` for invalid input, loss of precision, or an exceeded iteration limit.
+    /// If floating-point reduction stalls or loses precision, finish the partially reduced basis
+    /// in exact arithmetic. Returns `None` for invalid input or linearly dependent rows.
     ///
     /// Use [`Self::basis_reduction`] to perform the entire reduction in exact arithmetic.
     pub fn basis_reduction_approximate(system: &[Self], delta: f64) -> Option<Vec<Vector<Z>>> {
+        let mut result = system.to_vec();
+        Self::reduce_lll_with_gram(&mut result, delta)?;
+        Some(result)
+    }
+
+    /// Reduce as in [`Self::basis_reduction_approximate`], keeping a prefix
+    /// whose integer span contains every lattice vector of squared norm at
+    /// most `max_norm_squared`. The prefix may also contain longer vectors.
+    pub fn basis_reduction_with_removal(
+        system: &[Self],
+        delta: f64,
+        max_norm_squared: &Integer,
+    ) -> Option<Vec<Self>> {
+        let mut result = system.to_vec();
+        let gram = Self::reduce_lll_with_gram(&mut result, delta)?;
+        // If i is the last nonzero coefficient of a lattice vector in
+        // this basis, its projection orthogonal to the preceding rows is
+        // a nonzero integer multiple of b*_i. Compare ||b*_i||² = D[i]/D[i-1]
+        // exactly, and remove only a suffix, even when the norms decrease.
+        let one = Integer::one();
+        for i in (0..gram.len()).rev() {
+            let prior = if i == 0 { &one } else { &gram[i - 1][i - 1] };
+            if gram[i][i] <= prior * max_norm_squared {
+                break;
+            }
+            result.pop();
+        }
+        Some(result)
+    }
+
+    // Keep the exact Gram data already computed during verification or
+    // repair so callers can bound short vectors without a second elimination.
+    fn reduce_lll_with_gram(system: &mut [Self], delta: f64) -> Option<Vec<Vec<Integer>>> {
         if !(0.25..1.0).contains(&delta) {
             return None;
         }
 
+        let width = system.first().map_or(0, Vector::len);
+        if system.len() > width || system.iter().any(|vector| vector.len() != width) {
+            return None;
+        }
+
         let exact_delta = Rational::try_from(delta).ok()?;
-        let mut result = system.to_vec();
         // A partially reduced basis can be much better conditioned than the input.
-        // Allow two fresh passes to correct projections lost to rounding.
-        for _ in 0..3 {
-            Self::approximate_lll_pass(&mut result, delta)?;
-            if Self::is_lll_reduced(&result, &exact_delta) {
-                return Some(result);
+        const PASSES: usize = 3;
+        for pass in 1..=PASSES {
+            if Self::approximate_lll_pass(system, delta).is_none() {
+                break;
+            }
+            if pass < PASSES
+                && let Some(gram) = Self::verified_lll_gram(system, &exact_delta)
+            {
+                return Some(gram);
             }
         }
-        None
+        Self::exact_lll_pass(system, &exact_delta)
     }
 
     fn approximate_lll_pass(result: &mut [Self], delta: f64) -> Option<()> {
@@ -652,22 +761,21 @@ impl Vector<Z> {
                 if approximate_multiple.abs() < 1.0 {
                     continue;
                 }
-                if !approximate_multiple.is_finite()
-                    || approximate_multiple < i64::MIN as f64
-                    || approximate_multiple > i64::MAX as f64
-                {
+                if !approximate_multiple.is_finite() {
                     return None;
                 }
-                let integer_multiple = approximate_multiple as i64;
-                let multiple = Integer::from(integer_multiple);
-                for column in 0..result[k].data.len() {
-                    let correction = &result[j].data[column] * &multiple;
-                    result[k].data[column] -= correction;
-                }
+                // Even above 2^53 the rounded f64 denotes an exact integer.
+                // A later pass corrects any low bits lost in the projection.
+                let multiple = if approximate_multiple.abs() < (1_u64 << 63) as f64 {
+                    Integer::from(approximate_multiple as i64)
+                } else {
+                    Integer::from_f64(approximate_multiple)
+                };
+                Self::lll_sub_multiple(result, k, j, &multiple);
                 for i in 0..j {
-                    mu[k * dimension + i] -= integer_multiple as f64 * mu[j * dimension + i];
+                    mu[k * dimension + i] -= approximate_multiple * mu[j * dimension + i];
                 }
-                mu[k * dimension + j] -= integer_multiple as f64;
+                mu[k * dimension + j] -= approximate_multiple;
             }
 
             let adjacent_mu = mu[k * dimension + k - 1];
@@ -708,54 +816,12 @@ impl Vector<Z> {
         Some(())
     }
 
-    /// Apply the LLL lattice basis reduction algorithm.
+    /// Apply LLL basis reduction using fraction-free integer arithmetic.
+    /// The input rows must be linearly independent.
     /// `delta` should be a constant between `1/4` and `1`. The most commonly used value is `3/4`.
     pub fn basis_reduction(system: &[Self], delta: Rational) -> Vec<Vector<Z>> {
         let mut res = system.to_vec();
-
-        let mut mus = vec![0.into(); system.len() * system.len()];
-        let mut b: Vec<Vector<Q>> = system
-            .iter()
-            .map(|v| v.map(|e| e.into(), Q))
-            .collect::<Vec<_>>();
-
-        Vector::gram_schmidt(&mut b, &mut mus);
-
-        let mut k = 1;
-        while k < system.len() {
-            for j in (0..k).rev() {
-                if mus[k * system.len() + j].abs() < (1, 2) {
-                    continue;
-                }
-
-                let m = &res[j] * mus[k * system.len() + j].round_to_nearest_integer();
-                res[k] -= &m;
-
-                // reset b
-                for (bb, rr) in b.iter_mut().zip(res.iter()) {
-                    *bb = rr.map(|e| e.into(), Q);
-                }
-
-                Vector::gram_schmidt(&mut b, &mut mus); // TODO: do partial GS
-            }
-
-            if mus[k * system.len() + k]
-                > &mus[(k - 1) * system.len() + (k - 1)]
-                    * &(&delta - &(&mus[k * system.len() + k - 1] * &mus[k * system.len() + k - 1]))
-            {
-                k += 1;
-            } else {
-                res.swap(k, k - 1);
-
-                for (bb, rr) in b.iter_mut().zip(res.iter()) {
-                    *bb = rr.map(|e| e.into(), Q);
-                }
-                Vector::gram_schmidt(&mut b, &mut mus);
-
-                k = 1.max(k - 1);
-            }
-        }
-
+        Self::exact_lll_pass(&mut res, &delta).expect("LLL requires a linearly independent basis");
         res
     }
 }
@@ -2071,7 +2137,7 @@ mod test {
         domains::{
             Ring,
             float::{F64, FloatField},
-            integer::Z,
+            integer::{Integer, Z},
             rational::Q,
         },
         tensors::matrix::{Matrix, MatrixError, Vector},
@@ -2331,11 +2397,117 @@ mod test {
             Vector::basis_reduction_approximate(&size, 0.75).unwrap(),
             size
         );
-        assert!(Vector::basis_reduction_approximate(&lovasz, 0.5625).is_none());
+        assert_eq!(
+            Vector::basis_reduction_approximate(&lovasz, 0.5625).unwrap(),
+            [lovasz[1].clone(), lovasz[0].clone()]
+        );
 
         // Equality in either condition is valid.
         let boundary = [row(n, 0), row(n / 2, 3 * n / 4)];
         assert!(Vector::basis_reduction_approximate(&boundary, 0.8125).is_some());
+    }
+
+    #[test]
+    fn approximate_basis_reduction_large_multipliers() {
+        // A rounded multiplier can exceed i64 and miss low bits. Even if
+        // the whole short row underflows in f64, exact reduction must work.
+        for bits in [63_u32, 103, 1200] {
+            let n = Integer::one() << bits;
+            for x in [n.clone(), -n] {
+                let short = Vector::new(vec![1.into(), 0.into()], Z);
+                let long = Vector::new(vec![x + 17, 1.into()], Z);
+                let input = [short.clone(), long];
+                if bits <= 103 {
+                    // These multipliers should stay on the floating-point path.
+                    assert!(Vector::approximate_lll_pass(&mut input.clone(), 0.75).is_some());
+                }
+                let basis = Vector::basis_reduction_approximate(&input, 0.75).unwrap();
+                assert_eq!(basis, [short, Vector::new(vec![0.into(), 1.into()], Z)]);
+            }
+        }
+    }
+
+    #[test]
+    fn basis_reduction_recombination_lattice() {
+        // Scaled indicator columns and two 103-bit modular columns, as in
+        // factor recombination. Each pair of leaves sums to zero modulo m.
+        let m = (1_i128 << 103) - 37;
+        let mut input: Vec<Vector<Z>> = Vec::new();
+        let mut seed = 1_u128;
+        for i in 0..12 {
+            let mut row = vec![Integer::zero(); 14];
+            row[i] = 32.into();
+            for (j, value) in row.iter_mut().enumerate().skip(12) {
+                if i < 6 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *value = Integer::from((seed >> 26) as i128);
+                } else {
+                    *value = Integer::from(m) - &input[i - 6].data[j];
+                }
+            }
+            input.push(Vector::new(row, Z));
+        }
+        for j in 12..14 {
+            let mut row = vec![Integer::zero(); 14];
+            row[j] = m.into();
+            input.push(Vector::new(row, Z));
+        }
+
+        for basis in [
+            Vector::basis_reduction_approximate(&input, 0.75).unwrap(),
+            Vector::basis_reduction(&input, (3, 4).into()),
+        ] {
+            assert!(Vector::verified_lll_gram(&basis, &(3, 4).into()).is_some());
+            assert_eq!(
+                basis
+                    .iter()
+                    .filter(|v| v.norm_squared() == 2 * 32 * 32)
+                    .count(),
+                6
+            );
+
+            // Membership and equal covolume together prove lattice equality.
+            for row in &basis {
+                for j in 12..14 {
+                    let mut value = row.data[j].clone();
+                    for (x, original) in row.data[..12].iter().zip(&input) {
+                        assert_eq!(x % 32, 0);
+                        value -= (x / 32) * &original.data[j];
+                    }
+                    assert_eq!(value % Integer::from(m), 0);
+                }
+            }
+            let matrix =
+                Matrix::from_nested_vec(basis.into_iter().map(Vector::into_vec).collect(), Z)
+                    .unwrap();
+            assert_eq!(
+                matrix.det().unwrap().abs(),
+                Integer::from(32).pow(12) * Integer::from(m).pow(2)
+            );
+        }
+    }
+
+    #[test]
+    fn basis_reduction_removes_only_a_strict_gram_schmidt_suffix() {
+        // Squared row norms are 16, 13, 100 but GS norms are 16, 9, 100.
+        // Equality at the cutoff and the longer preceding row must survive.
+        let input = [[4, 0, 0], [2, 3, 0], [0, 0, 10]]
+            .map(|row| Vector::new(row.into_iter().map(Into::into).collect(), Z));
+        let reduce =
+            |limit: i64| Vector::basis_reduction_with_removal(&input, 0.75, &limit.into()).unwrap();
+        assert_eq!(reduce(100).len(), 3);
+        assert_eq!(reduce(9).len(), 2);
+        assert!(reduce(8).is_empty());
+    }
+
+    #[test]
+    fn approximate_basis_reduction_rejects_invalid_input() {
+        let row = Vector::new(vec![1.into(), 2.into()], Z);
+        let dependent = Vector::new(vec![3.into(), 6.into()], Z);
+        let ragged = Vector::new(vec![1.into()], Z);
+        assert!(Vector::basis_reduction_approximate(&[row.clone(), dependent], 0.75).is_none());
+        assert!(Vector::basis_reduction_approximate(&[row.clone(), ragged], 0.75).is_none());
+        assert!(Vector::basis_reduction_approximate(&[row], f64::NAN).is_none());
     }
 
     #[test]
