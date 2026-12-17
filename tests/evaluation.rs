@@ -543,6 +543,25 @@ fn merge_evaluator_with_imaginary_pi() {
 }
 
 #[test]
+fn named_constants_are_not_zero_before_they_have_a_value() {
+    for (expression, expected) in [
+        ("pi*y + if(y-1, 0, 5)", 2. * std::f64::consts::PI),
+        ("if(pi, y, 7)", 2.),
+        ("if(1/pi, y, 7)", 2.),
+    ] {
+        for direct_translation in [false, true] {
+            let mut evaluator = parse!(expression)
+                .evaluator(&[parse!("y")])
+                .direct_translation(direct_translation)
+                .build()
+                .unwrap()
+                .map_coeff(&|c| c.re.to_f64());
+            assert_eq!(evaluator.evaluate_single(&[2.]), expected, "{expression}");
+        }
+    }
+}
+
+#[test]
 fn error_propagating_float_transcendental_evaluator() {
     let params = vec![
         parse!("x"),
