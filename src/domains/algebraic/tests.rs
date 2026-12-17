@@ -599,9 +599,10 @@ use std::cmp::Ordering;
 
 use crate::atom::AtomCore;
 use crate::domains::algebraic::{AlgebraicExtension, Root};
-use crate::domains::finite_field::{PrimeIteratorU64, Z2, Zp};
+use crate::domains::finite_field::{PrimeIteratorU64, Z2, Zp, Zp64};
+use crate::domains::float::Complex;
 use crate::domains::integer::{IntegerRing, Z};
-use crate::domains::rational::Q;
+use crate::domains::rational::{Q, Rational};
 use crate::domains::rational_polynomial::RationalPolynomialField;
 use crate::domains::{RealEmbedding, Ring, RingOps};
 use crate::{parse, symbol};
@@ -1014,6 +1015,112 @@ fn extension_nth_preserves_integer_embedding() {
             field.add(&field.nth(n.into()), &field.one())
         );
     }
+}
+
+/// Convert the owned coefficient and its view in an expression, which must give the same result.
+fn convert_coefficient<R: ConvertToRing>(
+    ring: &R,
+    c: &Complex<Rational>,
+) -> Result<R::Element, String> {
+    let owned = ring.try_element_from_coefficient(c.clone().into());
+    let atom = Atom::num(c.clone());
+    let AtomView::Num(number) = atom.as_view() else {
+        unreachable!()
+    };
+    let view = ring.try_element_from_coefficient_view(number.get_coeff_view());
+    assert!(view == owned, "different conversions of {c}");
+    owned
+}
+
+/// Check that the conversion of coefficients preserves sums and products.
+fn check_coefficient_homomorphism<R: ConvertToRing>(ring: &R, values: &[Complex<Rational>]) {
+    let convert = |c: &_| convert_coefficient(ring, c).unwrap();
+    for a in values {
+        for b in values {
+            let (ra, rb) = (convert(a), convert(b));
+            assert!(ring.add(&ra, &rb) == convert(&(a + b)), "({a}) + ({b})");
+            assert!(ring.mul(&ra, &rb) == convert(&(a * b)), "({a}) * ({b})");
+        }
+    }
+}
+
+#[test]
+fn finite_extension_coefficient_conversion_is_a_homomorphism() {
+    let large: Integer = Integer::from(10).pow(40) + 3;
+    let real: Vec<_> = [
+        Rational::zero(),
+        Rational::one(),
+        (-1).into(),
+        (5, 1).into(),
+        (-26, 1).into(),
+        (3, 4).into(),
+        (-17, 6).into(),
+        large.clone().into(),
+        (-large.clone(), Integer::from(8)).into(),
+    ]
+    .into_iter()
+    .map(|r: Rational| Complex::new(r, Rational::zero()))
+    .collect();
+
+    for degree in [1, 2, 3] {
+        let x = PolyVariable::Temporary(0);
+        let field = AlgebraicExtension::galois_field(Zp::new(5), degree, x);
+        check_coefficient_homomorphism(&field, &real);
+        // `n * 1` agrees with the conversion of `n`
+        for n in -30..30 {
+            assert_eq!(field.element_from_integer(n.into()), field.nth(n.into()));
+        }
+    }
+
+    // the generator of x^2+1 is the image of the imaginary unit
+    let complex: Vec<_> = real
+        .iter()
+        .zip(real.iter().rev())
+        .map(|(re, im)| Complex::new(re.re.clone(), im.re.clone()))
+        .chain(real.iter().cloned())
+        .chain([Complex::new_i()])
+        .collect();
+    let field = AlgebraicExtension::complex(Zp::new(7));
+    check_coefficient_homomorphism(&field, &complex);
+    assert_eq!(
+        convert_coefficient(&field, &Complex::new_i()),
+        Ok(field.generator())
+    );
+    let field = AlgebraicExtension::complex(Zp64::new((1 << 61) - 1));
+    check_coefficient_homomorphism(&field, &complex);
+    let i = convert_coefficient(&field, &Complex::new_i()).unwrap();
+    assert_eq!(field.mul(&i, &i), field.neg(&field.one()));
+}
+
+#[test]
+fn finite_extension_rejects_coefficients_without_an_image() {
+    let gaussian = AlgebraicExtension::complex(Zp::new(7));
+    for (re, im) in [((1, 7), (0, 1)), ((1, 7), (1, 2)), ((1, 2), (3, 14))] {
+        let c = Complex::new(re.into(), im.into());
+        assert!(convert_coefficient(&gaussian, &c).is_err(), "{c}");
+    }
+
+    // irreducible mod 5, but the generators are not imaginary units
+    for polynomial in ["x^2+2", "x^2+x+1"] {
+        let field = AlgebraicExtension::new(parse!(polynomial).to_polynomial(&Zp::new(5), None));
+        assert!(convert_coefficient(&field, &Complex::new_i()).is_err());
+    }
+}
+
+#[test]
+fn finite_extension_integer_encoding_round_trips() {
+    let field = AlgebraicExtension::galois_field(Zp::new(5), 2, PolyVariable::Temporary(0));
+    let mut elements = HashSet::new();
+    for n in 0..25 {
+        let element = field.decode_integer(&n.into());
+        assert_eq!(field.to_integer(&element), n);
+        assert_eq!(
+            field.decode_integer(&field.to_symmetric_integer(&element)),
+            element
+        );
+        elements.insert(element);
+    }
+    assert_eq!(elements.len(), 25);
 }
 
 #[test]
