@@ -1987,8 +1987,11 @@ impl Integer {
                     )
                 }
             }
-            (Integer::Single(n1), Integer::Large(r2))
-            | (Integer::Large(r2), Integer::Single(n1)) => {
+            (Integer::Double(_) | Integer::Large(_), Integer::Single(_)) => {
+                let (g, t, s) = b.extended_gcd(self);
+                (g, s, t)
+            }
+            (Integer::Single(n1), Integer::Large(r2)) => {
                 let r1 = MultiPrecisionInteger::from(*n1);
                 let (g, s, t) = r1.extended_gcd(r2.clone(), MultiPrecisionInteger::default());
                 (Integer::from(g), Integer::from(s), Integer::from(t))
@@ -1999,8 +2002,7 @@ impl Integer {
                     .extended_gcd(r2.clone(), MultiPrecisionInteger::default());
                 (Integer::from(g), Integer::from(s), Integer::from(t))
             }
-            (Integer::Single(r1), Integer::Double(r2))
-            | (Integer::Double(r2), Integer::Single(r1)) => {
+            (Integer::Single(r1), Integer::Double(r2)) => {
                 let (gcd, t, s) = extended_gcd_i128(*r1 as i128, r2.get());
                 (
                     Integer::from_double(gcd as i128),
@@ -5818,6 +5820,15 @@ mod test {
         assert_eq!(g3, 1);
         assert_eq!(s3, -16);
         assert_eq!(t3, 11);
+
+        let numbers = [(2, 5), (2, 100), (2, 200)].map(|(b, e)| Integer::from(b).pow(e) * 21);
+        for a in &numbers {
+            for b in numbers.iter().map(|b| b + &Integer::from(6)) {
+                let (g, s, t) = a.extended_gcd(&b);
+                assert_eq!(g, a.gcd(&b));
+                assert_eq!(s * a + &(t * &b), g, "extended_gcd({a}, {b})");
+            }
+        }
     }
 
     #[cfg(feature = "bincode")]
