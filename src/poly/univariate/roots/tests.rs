@@ -175,8 +175,8 @@ fn newton_refinement_rejects_a_different_conjugate() {
             .to_univariate_from_univariate(0)
             .map_coeff(|c| Complex::from(c.clone()), field),
     );
-    let mut root = IsolatedRoot {
-        poly: poly.clone(),
+    let root = IsolatedRoot {
+        poly,
         index: 7,
         enclosure: super::ComplexDisk {
             center: Complex::from(Rational::from((20, 3))),
@@ -185,14 +185,64 @@ fn newton_refinement_rejects_a_different_conjugate() {
         location: Some(RootLocation::Real),
         expression: None,
     };
-    let old = root.enclosure.clone();
-    assert!(!UnivariatePolynomial::<Q>::refine_root_disk_with_newton(
-        &poly,
-        &poly.derivative(),
-        &mut root
+    let target = IsolatedRoot::absolute_tolerance(64);
+    assert!(UnivariatePolynomial::<Q>::newton_refinement(&root, &target).is_none());
+}
+
+#[test]
+fn newton_inclusion_retries_after_losing_precision_to_cancellation() {
+    // The roots are 1 ± sqrt(2) * 2^-100. At the initial 182 bits
+    // the constant term rounds to 1 and its ball includes 1.
+    let p = parse!("x^2-2*x+1-1/2^199")
+        .to_polynomial::<_, u16>(&Q, None)
+        .to_univariate_from_univariate(0);
+    let field = FloatField::from_rep(Complex::from(Rational::one()));
+    let poly = Arc::new(p.map_coeff(|c| Complex::from(c.clone()), field));
+    let unit = IsolatedRoot::absolute_tolerance(101);
+    let root = IsolatedRoot {
+        poly,
+        index: 1,
+        enclosure: super::ComplexDisk {
+            center: Complex::from(Rational::one() + &unit * &Rational::from(3)),
+            radius: unit,
+        },
+        location: Some(RootLocation::Real),
+        expression: None,
+    };
+    let target = IsolatedRoot::absolute_tolerance(150);
+    let disk = UnivariatePolynomial::<Q>::newton_refinement(&root, &target).unwrap();
+    assert!(root.enclosure.contains_disk(&disk));
+    assert!(disk.radius < target);
+    assert_eq!(disk.center.im, Rational::zero());
+    assert!(p.evaluate(&(&disk.center.re - &disk.radius)) < 0);
+    assert!(p.evaluate(&(&disk.center.re + &disk.radius)) > 0);
+}
+
+#[test]
+fn high_precision_complex_inclusion_is_nested_and_certified() {
+    let p = parse!("x^4+1")
+        .to_polynomial::<_, u16>(&Q, None)
+        .to_univariate_from_univariate(0);
+    let field = FloatField::from_rep(Complex::from(Rational::one()));
+    let root = IsolatedRoot {
+        poly: Arc::new(p.map_coeff(|c| Complex::from(c.clone()), field)),
+        index: 3,
+        enclosure: super::ComplexDisk {
+            center: Complex::new((3, 4).into(), (3, 4).into()),
+            radius: (1, 4).into(),
+        },
+        location: Some(RootLocation::Complex),
+        expression: None,
+    };
+    let target = IsolatedRoot::absolute_tolerance(512);
+    let disk = UnivariatePolynomial::<Q>::newton_refinement(&root, &target).unwrap();
+    assert!(root.enclosure.contains_disk(&disk));
+    assert!(disk.radius < target);
+    // Check the linear-time inclusion independently using exact Rouché.
+    assert!(UnivariatePolynomial::<Q>::shifted_disk_contains_one_root(
+        &root.poly.shift_var(&disk.center),
+        &disk.radius
     ));
-    assert_eq!(root.enclosure.center, old.center);
-    assert_eq!(root.enclosure.radius, old.radius);
 }
 
 #[test]
@@ -430,6 +480,28 @@ fn complex_ball_rouche_certificate_matches_exact_certificate() {
         &shifted_exact,
         &radius
     ));
+}
+
+#[test]
+fn exact_rouche_resolves_roots_near_the_disk_boundary() {
+    // Even 512-bit balls cannot distinguish these roots from the boundary.
+    let field = FloatField::from_rep(Complex::from(Rational::one()));
+    let center = Complex::from(Rational::zero());
+    let radius = Rational::one();
+    for (expr, inside) in [("x-1+1/2^600", true), ("x-1-1/2^600", false)] {
+        let p = parse!(expr)
+            .to_polynomial::<_, u16>(&Q, None)
+            .to_univariate_from_univariate(0)
+            .map_coeff(|c| Complex::from(c.clone()), field.clone());
+        let shifted = UnivariatePolynomial::<Q>::shift_var_complex_ball(&p, &center, 512);
+        assert!(!UnivariatePolynomial::<Q>::shifted_ball_contains_one_root(
+            &shifted, &radius, 512
+        ));
+        assert_eq!(
+            UnivariatePolynomial::<Q>::disk_contains_one_root(&p, &center, &radius),
+            inside
+        );
+    }
 }
 
 #[test]
