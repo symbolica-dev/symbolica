@@ -2830,7 +2830,10 @@ impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
 }
 
 impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
-    fn collect_monic_factorization(&self, mut factors: Vec<(Self, usize)>) -> Vec<(Self, usize)> {
+    pub(crate) fn collect_monic_factorization(
+        &self,
+        mut factors: Vec<(Self, usize)>,
+    ) -> Vec<(Self, usize)> {
         let mut constant = self.ring().one();
         for (factor, multiplicity) in &mut factors {
             if !factor.is_constant() {
@@ -5238,10 +5241,9 @@ impl<E: PositiveExponent> Factorize for MultivariatePolynomial<RationalField, E,
     }
 }
 
-impl<E: PositiveExponent> Factorize
-    for MultivariatePolynomial<AlgebraicExtension<RationalField>, E, LexOrder>
-{
-    fn square_free_factorization(&self) -> Vec<(Self, usize)> {
+impl<F: Field + PolynomialGCD<E>, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
+    /// Yun decomposition over a field of characteristic zero, including the leading unit.
+    pub(crate) fn square_free_over_number_field(&self) -> Vec<(Self, usize)> {
         if self.is_zero() {
             return vec![];
         }
@@ -5263,6 +5265,14 @@ impl<E: PositiveExponent> Factorize
         }
 
         self.collect_factorization(factors)
+    }
+}
+
+impl<E: PositiveExponent> Factorize
+    for MultivariatePolynomial<AlgebraicExtension<RationalField>, E, LexOrder>
+{
+    fn square_free_factorization(&self) -> Vec<(Self, usize)> {
+        self.square_free_over_number_field()
     }
 
     /// Perform Trager's algorithm for factorization.
