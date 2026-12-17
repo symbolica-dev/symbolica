@@ -6,8 +6,10 @@
 //! Arithmetic never constructs a primitive element or its minimal polynomial.
 
 mod basis;
+mod factor;
 mod gcd;
 mod inverse;
+mod sqrt;
 use basis::{Basis, Mask, indices};
 use std::{
     borrow::Borrow,
@@ -58,6 +60,12 @@ use crate::{
 /// let f: RationalPolynomial<_> = parse!("(x^2-2)/(x-sqrt(2))")
 ///     .to_rational_polynomial(&k, &k, None);
 /// assert_eq!(f.to_expression(), parse!("x+sqrt(2)"));
+///
+/// // Factorization uses the current field and never adjoins roots.
+/// let g: MultivariatePolynomial<_> = parse!("x^2-5").to_polynomial(&k, None);
+/// assert!(g.is_irreducible());
+/// k.sqrt(5);
+/// assert_eq!(g.factor().len(), 2);
 /// ```
 #[derive(Clone, Default)]
 pub struct MultiquadraticField {

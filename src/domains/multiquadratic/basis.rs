@@ -14,7 +14,7 @@ impl Mask {
         Self(smallvec![value])
     }
 
-    fn unit(index: usize) -> Self {
+    pub(super) fn unit(index: usize) -> Self {
         let mut bits = Self::word(0);
         bits.set(index);
         bits
@@ -38,11 +38,11 @@ impl Mask {
             self.0.pop();
         }
     }
+}
 
-    fn pivot(&self) -> Option<usize> {
-        let last = *self.0.last().unwrap();
-        (last != 0).then(|| (self.0.len() - 1) * 64 + last.ilog2() as usize)
-    }
+pub(super) fn highest_bit(words: &[u64]) -> Option<usize> {
+    let last = *words.last().unwrap();
+    (last != 0).then(|| (words.len() - 1) * 64 + last.ilog2() as usize)
 }
 
 pub(super) fn indices(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
@@ -68,7 +68,7 @@ struct Row {
 
 impl Row {
     fn reduce(&mut self, pivots: &[Option<Row>]) -> Option<usize> {
-        while let Some(i) = self.class.pivot() {
+        while let Some(i) = highest_bit(&self.class.0) {
             let Some(row) = &pivots[i] else {
                 return Some(i);
             };

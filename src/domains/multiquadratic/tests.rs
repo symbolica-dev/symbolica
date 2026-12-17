@@ -407,3 +407,140 @@ fn simultaneous_splits_rebase_wide_parity_rows() {
     }
     assert_eq!(k.generator_count(), 145);
 }
+
+#[test]
+fn square_roots_in_current_field() {
+    let k = MultiquadraticField::new();
+    let x = k.sqrt(6);
+    let y = k.add(k.constant(5), k.add(&x, &x));
+    assert!(k.try_sqrt_element(&y).is_none());
+    assert_eq!(k.generator_count(), 2);
+    k.sqrt(2);
+    let z = k.try_sqrt_element(&y).unwrap();
+    assert_eq!(k.mul(&z, &z), y);
+    assert!(k.try_sqrt_element(&k.sqrt(2)).is_none());
+    let a = k.sqrt(5);
+    for b in [k.i(), x, a, k.sqrt(-3), k.constant((1, 7))] {
+        for c in [k.zero(), k.sqrt(10), k.add(k.i(), k.sqrt(3)), k.sqrt(-2)] {
+            let v = k.add(&b, &c);
+            let square = k.mul(&v, &v);
+            let root = k.try_sqrt_element(&square).unwrap();
+            assert!(root == v || root == k.neg(v));
+        }
+    }
+    assert_eq!(k.generator_count(), 4);
+}
+
+#[test]
+fn factorization_tracks_the_field_without_extending_it() {
+    let k = MultiquadraticField::new();
+    let p = |s: &str| parse!(s).to_polynomial::<_, u16>(&k, symbol!("x"));
+    let f = p("x^2-2");
+    assert!(f.is_irreducible());
+    assert_eq!(k.generator_radicands(), [-1]);
+    assert_eq!(p("x^2+1").factor().len(), 2);
+    k.sqrt(6);
+    assert!(f.is_irreducible());
+    k.sqrt(3);
+    let factors = f.factor();
+    assert!(factors.contains(&(p("x+sqrt(2)"), 1)));
+    assert!(factors.contains(&(p("x-sqrt(2)"), 1)));
+    assert!(!f.is_irreducible());
+    assert_eq!(k.generator_radicands(), [-1, 6, 3]);
+    let g = p("x^2-5-2*sqrt(6)");
+    assert!(g.factor().contains(&(p("x-sqrt(2)-sqrt(3)"), 1)));
+    assert!(p("x^2-sqrt(2)").is_irreducible());
+    assert!(p("0").factor().is_empty());
+    assert_eq!(p("1").factor(), vec![(p("1"), 1)]);
+    assert!(!p("1").is_irreducible());
+    assert_eq!(p("2i").factor(), vec![(p("2i"), 1)]);
+}
+
+#[test]
+fn multiquadratic_norms_and_lifting() {
+    let k = MultiquadraticField::new();
+    let p = |s: &str| parse!(s).to_polynomial::<_, u16>(&k, symbol!("x"));
+    let f = p("x^4-10*x^2+1");
+    assert!(f.is_irreducible());
+    k.sqrt(2);
+    let factors = f.factor();
+    assert_eq!(factors.len(), 2);
+    assert!(factors.contains(&(p("x^2+2*sqrt(2)*x-1"), 1)));
+    assert!(factors.contains(&(p("x^2-2*sqrt(2)*x-1"), 1)));
+    k.sqrt(3);
+    let factors = f.factor();
+    assert_eq!(factors.len(), 4);
+    assert!(factors.contains(&(p("x+sqrt(2)+sqrt(3)"), 1)));
+    assert_eq!(factors.iter().fold(f.one(), |a, (b, n)| a * &b.pow(*n)), f);
+    assert!(p("x^3-2").is_irreducible());
+    let g = p("(x^2-3)*(x+sqrt(2))*(x+sqrt(3)+1i)");
+    let fs = g.factor();
+    assert_eq!(fs.len(), 4);
+    assert_eq!(fs.iter().fold(g.one(), |a, (b, n)| a * &b.pow(*n)), g);
+    assert_eq!(k.generator_count(), 3);
+}
+
+#[test]
+fn multivariate_factorization_and_multiplicities() {
+    let k = MultiquadraticField::new();
+    let vars = symbol!("x", "y", "z");
+    let p = |s: &str| parse!(s).to_polynomial::<_, u8>(&k, vars);
+    let f = p("sqrt(2)*(x+sqrt(2)*y)^3*(x+1i*y)^2*(z+1)^4");
+    for factors in [f.factor(), f.square_free_factorization()] {
+        assert_eq!(factors[0], (p("sqrt(2)"), 1));
+        assert_eq!(factors.iter().fold(f.one(), |a, (b, n)| a * &b.pow(*n)), f);
+        assert!(factors.contains(&(p("x+sqrt(2)*y"), 3)));
+        assert!(factors.contains(&(p("x+1i*y"), 2)));
+        assert!(factors.contains(&(p("z+1"), 4)));
+    }
+    let a = p("x*y+sqrt(2)*x+y^2+1");
+    let b = p("x*y+1i*x+y^2+2");
+    let fs = (&a * &b).factor();
+    assert!(fs.contains(&(a, 1)));
+    assert!(fs.contains(&(b, 1)));
+    let f = p("x^2 - 2*y^200 - 4*y^100 - 2");
+    assert_eq!(f.factor().len(), 2);
+    assert!(p("x^2+sqrt(2)*x*y+y^2+1").is_irreducible());
+}
+
+#[test]
+fn factorization_with_many_generators() {
+    let k = MultiquadraticField::new();
+    for prime in (7i64..).filter(|&n| Integer::from(n).is_prime(10)).take(65) {
+        k.sqrt(prime);
+    }
+    // Only the product of the two high generators is relevant to the quartic.
+    k.sqrt(10);
+    k.sqrt(15);
+    let p = |s: &str| parse!(s).to_polynomial::<_, u16>(&k, symbol!("x"));
+    let f = p("x^4-10*x^2+1");
+    let fs = f.factor();
+    assert_eq!(fs.len(), 2);
+    assert!(fs.contains(&(p("x^2-5-2*sqrt(6)"), 1)));
+    assert!(fs.contains(&(p("x^2-5+2*sqrt(6)"), 1)));
+    assert_eq!(k.generator_count(), 68);
+    k.sqrt(2);
+    let fs = f.factor();
+    assert_eq!(fs.len(), 4);
+    assert_eq!(fs.iter().fold(f.one(), |a, (b, n)| a * &b.pow(*n)), f);
+    assert!(p("x^3-sqrt(2)").is_irreducible());
+    assert_eq!(k.generator_count(), 69);
+}
+
+#[test]
+fn multivariate_shift_and_norm() {
+    let k = MultiquadraticField::new();
+    let vars = symbol!("x", "y", "z");
+    let p = |s: &str| parse!(s).to_polynomial::<_, u16>(&k, vars);
+    k.sqrt(2);
+    // Sampling (y, z) = (2t, 3t) would always give the singular fiber x^4.
+    let f = p("x^4-10*x^2*(3*y-2*z)^2+(3*y-2*z)^4");
+    let factors = f.factor();
+    assert_eq!(factors.len(), 2);
+    assert!(factors.contains(&(p("x^2+2*sqrt(2)*(3*y-2*z)*x-(3*y-2*z)^2"), 1)));
+    assert_eq!(factors.iter().fold(f.one(), |a, (b, n)| a * &b.pow(*n)), f);
+    let g = p("(x+sqrt(2)*y+1)*(x+sqrt(2)*y+2)*(x+sqrt(2)*y+3)");
+    let factors = g.factor();
+    assert_eq!(factors.len(), 3);
+    assert_eq!(factors.iter().fold(g.one(), |a, (b, n)| a * &b.pow(*n)), g);
+}
