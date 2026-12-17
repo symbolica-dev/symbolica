@@ -10,6 +10,7 @@ use crate::{
         finite_field::{FiniteFieldCore, FiniteFieldElement, Zp64},
         float::{Complex, ElementaryFunctions, ErrorPropagatingFloat, Float, Numeric, Scalar},
         integer::Integer,
+        multiquadratic::MultiquadraticField,
         rational::{Q, Rational},
     },
     id::{AtomTreeIterator, ConditionResult, MatchSettings},
@@ -498,6 +499,14 @@ impl AtomView<'_> {
     /// failed. Formal function atoms can prove cancellation, but their algebraic
     /// independence must never be used as an analytic nonzero certificate here.
     fn exact_zero_test(&self) -> Result<ConditionResult, String> {
+        let field = MultiquadraticField::new();
+        if let Some(value) = field.convert_atom(*self) {
+            return Ok(if field.is_zero(&value) {
+                ConditionResult::True
+            } else {
+                ConditionResult::False
+            });
+        }
         let mut expression = self.together();
         if expression.is_zero() {
             return Ok(ConditionResult::True);

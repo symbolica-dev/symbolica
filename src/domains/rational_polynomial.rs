@@ -15,6 +15,7 @@ use crate::{
         RingOps, Set,
         algebraic::AlgebraicExtension,
         float::{FloatField, Scalar},
+        multiquadratic::MultiquadraticField,
     },
     poly::{
         GrevLexOrder, LexOrder, PolyVariable, PositiveExponent,
@@ -320,35 +321,51 @@ where
     AlgebraicExtension<F>: Field + PolynomialGCD<E>,
 {
     fn from_num_den(
-        mut num: MultivariatePolynomial<AlgebraicExtension<F>, E>,
-        mut den: MultivariatePolynomial<AlgebraicExtension<F>, E>,
+        num: MultivariatePolynomial<AlgebraicExtension<F>, E>,
+        den: MultivariatePolynomial<AlgebraicExtension<F>, E>,
         field: &AlgebraicExtension<F>,
         do_gcd: bool,
     ) -> RationalPolynomial<AlgebraicExtension<F>, E> {
-        num.unify_variables(&mut den);
+        Self::from_field_num_den(num, den, field, do_gcd)
+    }
+}
 
-        if den.is_one() {
-            RationalPolynomial {
-                numerator: num,
-                denominator: den,
-            }
-        } else {
+impl<E: PositiveExponent> FromNumeratorAndDenominator<MultiquadraticField, MultiquadraticField, E>
+    for RationalPolynomial<MultiquadraticField, E>
+{
+    fn from_num_den(
+        num: MultivariatePolynomial<MultiquadraticField, E>,
+        den: MultivariatePolynomial<MultiquadraticField, E>,
+        field: &MultiquadraticField,
+        do_gcd: bool,
+    ) -> Self {
+        Self::from_field_num_den(num, den, field, do_gcd)
+    }
+}
+
+impl<F: Field + PolynomialGCD<E>, E: PositiveExponent> RationalPolynomial<F, E> {
+    fn from_field_num_den(
+        mut num: MultivariatePolynomial<F, E>,
+        mut den: MultivariatePolynomial<F, E>,
+        field: &F,
+        do_gcd: bool,
+    ) -> Self {
+        num.unify_variables(&mut den);
+        if !den.is_one() {
             if do_gcd {
                 (_, num, den) = num.into_gcd_with_cofactors(den);
             }
 
-            // normalize denominator to have positive leading coefficient
             let d = den.lcoeff();
             if !field.is_one(&d) {
                 let c = field.inv(&d);
                 num = num.mul_coeff(c.clone());
                 den = den.mul_coeff(c);
             }
-
-            RationalPolynomial {
-                numerator: num,
-                denominator: den,
-            }
+        }
+        Self {
+            numerator: num,
+            denominator: den,
         }
     }
 }
