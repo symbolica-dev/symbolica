@@ -138,6 +138,7 @@ pub mod prelude {
             Float256, Float256Error, Numeric, RealScalar, Scalar,
         },
         integer::{Integer, IntegerRing, Z},
+        multiquadratic::{MultiquadraticField, MultiquadraticNumber},
         rational::{Q, Rational},
         rational_polynomial::{
             LogarithmicIntegralTerm, RationalIntegral, RationalPolynomial, RationalPolynomialField,

@@ -61,11 +61,36 @@ const SMALL_FIELD_GCD_EXACT_CHECK_SIZE: u64 = 1 << 24;
 /// Over a small field there may be no usable point at all, so such a loop must give up
 /// eventually. Over a large field a random point is almost always usable, so many failures
 /// mean that no point is (e.g. `y` and `y^p` take the same value at every point of `F_p`).
-/// Infinite rings have no limit.
+/// For exact reconstruction over an infinite field, retry a few times before
+/// discarding the proposed support.
 fn sample_restart_limit<R: Ring>(ring: &R) -> usize {
-    ring.size()
-        .and_then(|size| usize::try_from(size).ok())
-        .map_or(usize::MAX, |size| size.saturating_mul(4).min(1024))
+    let Some(size) = ring.size() else {
+        return 8;
+    };
+    usize::try_from(size).map_or(usize::MAX, |size| size.saturating_mul(4).min(1024))
+}
+
+/// Nonzero evaluation points for sparse reconstruction. In characteristic
+/// zero we can use small integers, without assuming a uniform distribution
+/// on the entire coefficient field.
+pub(crate) trait ZippelSampling: Field {
+    fn zippel_points(
+        &self,
+        vars: &[usize],
+        rng: &mut impl rand::RngCore,
+    ) -> SmallVec<[(usize, Self::Element); INLINED_EXPONENTS]>;
+}
+
+impl<F: Field + UniformlySampleableRing> ZippelSampling for F {
+    fn zippel_points(
+        &self,
+        vars: &[usize],
+        rng: &mut impl rand::RngCore,
+    ) -> SmallVec<[(usize, Self::Element); INLINED_EXPONENTS]> {
+        vars.iter()
+            .map(|&v| (v, self.sample_uniform_nonzero(rng)))
+            .collect()
+    }
 }
 
 /// Largest dense coefficient buffer used for a sampled univariate GCD.
@@ -2269,6 +2294,20 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         g1.ldegree_max()
     }
 
+    /// Reuse the same evaluation for all variables when dense images fit.
+    pub(crate) fn sampled_gcd_bounds(
+        &self,
+        b: &Self,
+        vars: &[usize],
+    ) -> SmallVec<[E; INLINED_EXPONENTS]>
+    where
+        F: UniformlySampleableRing,
+    {
+        GcdBoundSamplingContext::new(self, b, vars)
+            .and_then(|context| context.sample_bounds(self, b))
+            .unwrap_or_else(|| Self::get_gcd_var_bounds_separately(self, b, vars))
+    }
+
     /// Samples each variable bound independently. This is used for coefficient fields or degree
     /// ranges for which the fused dense sampler is not suitable.
     fn get_gcd_var_bounds_separately(
@@ -2323,6 +2362,57 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         MultivariatePolynomial::fill_coefficient_list(self.zero(), coefficients, exponents)
     }
 
+    /// Reconstruct a primitive GCD from a proposed support. Every accepted
+    /// univariate sample keeps both input degrees and reaches the proposed
+    /// main degree. The caller must still check exact divisibility.
+    pub(crate) fn reconstruct_gcd_from_shape(
+        &self,
+        b: &Self,
+        vars: &[usize],
+        support: &Self,
+    ) -> Option<Self>
+    where
+        F: ZippelSampling,
+    {
+        let (&main, rest) = vars.split_first()?;
+        let shape = support.to_univariate_polynomial_list(main);
+        if shape.len() < 2 || rest.is_empty() {
+            return None;
+        }
+        let mut bounds: SmallVec<[E; INLINED_EXPONENTS]> = smallvec![E::zero(); self.nvars()];
+        bounds[main] = support.degree(main);
+        let left_degree = self.degree(main);
+        let right_degree = b.degree(main);
+        let image = if let Some(index) = shape.iter().position(|(p, _)| p.nterms() == 1) {
+            Self::construct_new_image_single_scale(
+                self,
+                b,
+                left_degree,
+                right_degree,
+                &mut bounds,
+                index,
+                rest,
+                main,
+                &shape,
+                false,
+            )
+        } else {
+            Self::construct_new_image_multiple_scales(
+                self,
+                b,
+                left_degree,
+                right_degree,
+                &mut bounds,
+                rest,
+                main,
+                &shape,
+                false,
+            )
+        }
+        .ok()?;
+        (image.degree(main) == bounds[main]).then(|| image.make_monic())
+    }
+
     #[instrument(level = "trace", fields(%a, %b))]
     #[inline(never)]
     fn construct_new_image_single_scale(
@@ -2338,7 +2428,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         reconstruct_cofactor: bool,
     ) -> Result<MultivariatePolynomial<F, E>, GCDError>
     where
-        F: UniformlySampleableRing,
+        F: ZippelSampling,
     {
         if vars.is_empty() {
             // return gcd divided by the single scale factor
@@ -2431,10 +2521,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                 }
             }
 
-            let r_orig: SmallVec<[_; INLINED_EXPONENTS]> = vars
-                .iter()
-                .map(|i| (*i, a.ring().sample_uniform_nonzero(&mut rng)))
-                .collect();
+            let r_orig = a.ring().zippel_points(vars, &mut rng);
 
             let mut row_sample_values = Vec::with_capacity(shape.len()); // coefficients for the linear system
             let mut samples_needed = 0;
@@ -2627,7 +2714,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
         reconstruct_cofactor: bool,
     ) -> Result<MultivariatePolynomial<F, E>, GCDError>
     where
-        F: UniformlySampleableRing,
+        F: ZippelSampling,
     {
         let mut rng = rand::rng();
 
@@ -2675,10 +2762,7 @@ impl<F: Field, E: PositiveExponent> MultivariatePolynomial<F, E> {
                 }
             }
 
-            let r_orig: SmallVec<[_; INLINED_EXPONENTS]> = vars
-                .iter()
-                .map(|i| (*i, a.ring().sample_uniform_nonzero(&mut rng)))
-                .collect();
+            let r_orig = a.ring().zippel_points(vars, &mut rng);
 
             let mut row_sample_values = Vec::with_capacity(shape.len()); // coefficients for the linear system
 
@@ -8979,11 +9063,7 @@ impl<E: PositiveExponent> PolynomialGCD<E> for IntegerRing {
             bp = b.map_coeff(|c| c.to_finite_field(&f), f.clone());
         }
 
-        GcdBoundSamplingContext::new(&ap, &bp, vars)
-            .and_then(|context| context.sample_bounds(&ap, &bp))
-            .unwrap_or_else(|| {
-                MultivariatePolynomial::get_gcd_var_bounds_separately(&ap, &bp, vars)
-            })
+        ap.sampled_gcd_bounds(&bp, vars)
     }
 
     fn normalize(a: MultivariatePolynomial<Self, E>) -> MultivariatePolynomial<Self, E> {

@@ -24,6 +24,7 @@ use crate::{
         algebraic::AlgebraicContext,
         float::{ElementaryFunctions, FloatField, Scalar},
         integer::Z,
+        multiquadratic::MultiquadraticField,
         rational::Q,
         rational_polynomial::{RationalPolynomial, RationalPolynomialField},
     },
@@ -134,6 +135,20 @@ pub(crate) enum DomainMembership {
 }
 
 fn algebraic_domain_membership(value: &Atom, domain: SolveDomain) -> DomainMembership {
+    if let Some(element) = MultiquadraticField::new().convert_atom(value.as_view()) {
+        let member = match domain {
+            Integers => element.as_rational().is_some_and(|r| r.is_integer()),
+            Rationals => element.as_rational().is_some(),
+            Reals => element.is_real(),
+            Complexes => true,
+        };
+        return if member {
+            DomainMembership::Yes
+        } else {
+            DomainMembership::No
+        };
+    }
+
     let Ok(mut context) = AlgebraicContext::from_atom(value.as_view()) else {
         return DomainMembership::Indeterminate;
     };
@@ -632,6 +647,11 @@ impl AtomView<'_> {
 
         if let Ok(value) = Rational::try_from(expression.as_view()) {
             return Some(value.is_zero());
+        }
+
+        let field = MultiquadraticField::new();
+        if let Some(value) = field.convert_atom(expression.as_view()) {
+            return Some(field.is_zero(&value));
         }
 
         if let Ok(mut context) = AlgebraicContext::from_atom(expression.as_view())
