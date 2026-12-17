@@ -2,12 +2,13 @@ use symbolica::{
     atom::{Atom, AtomCore, EvaluationInfo, Symbol},
     domains::{
         Ring,
+        dual::HyperDual,
         finite_field::{FiniteFieldCore, Zp},
-        float::{Complex, ErrorPropagatingFloat, Float, RealScalar},
+        float::{Complex, ErrorPropagatingFloat, F64, Float, RealScalar},
         rational::Rational,
     },
     evaluate::{
-        CompileOptions, CudaComplexf64, CudaLoadSettings, CudaRealf64, ExportSettings,
+        CompileOptions, CudaComplexf64, CudaLoadSettings, CudaRealf64, Dualizer, ExportSettings,
         ExpressionEvaluator, InlineASM, OptimizationSettings,
     },
     parse, symbol,
@@ -339,6 +340,43 @@ fn merge_evaluator_preserves_external_constant_source_indices() {
             }
         }
     }
+}
+
+#[test]
+fn merge_evaluators_with_equal_constants() {
+    let params = [parse!("x")];
+    let evaluator = |expr: &str| {
+        let evaluator = parse!(expr).evaluator(&params).build().unwrap();
+        evaluator.map_coeff(&|c| F64::from(c.re.to_f64()))
+    };
+    // 1/3 and 1/3+1/10^30 are rounded to the same number.
+    let expressions = ["x/3+x^2*(1/3+1/10^30)", "x+5"];
+    let x = [F64::from(2.)];
+    for (a, b) in [(0, 1), (1, 0), (0, 0)] {
+        let [mut merged, other] = [a, b].map(|i| evaluator(expressions[i]));
+        let expected = [merged.clone(), other.clone()].map(|mut e| e.evaluate_single(&x));
+        merged.merge(other, None).unwrap();
+        let mut result = [F64::from(0.); 2];
+        merged.evaluate(&x, &mut result);
+        assert_eq!(result, expected);
+    }
+}
+
+/// The constants of a dualized evaluator are padded with zeros.
+#[test]
+fn merge_dualized_evaluators() {
+    let shape = vec![vec![0, 0], vec![1, 0], vec![0, 1]];
+    let dualizer = Dualizer::new(HyperDual::<Complex<Rational>>::new(shape), vec![]);
+    let params = [parse!("x"), parse!("y")];
+    let [mut merged, other] = ["3*x+5", "7*x*y"].map(|e| {
+        let evaluator = parse!(e).evaluator(&params).build().unwrap();
+        evaluator.vectorize(&dualizer).unwrap()
+    });
+    merged.merge(other, None).unwrap();
+    let mut out = [0.; 6];
+    let mut merged = merged.map_coeff(&|c| c.re.to_f64());
+    merged.evaluate(&[3., 1., 0., 5., 0., 1.], &mut out);
+    assert_eq!(out, [14., 3., 0., 105., 35., 21.]);
 }
 
 #[test]
