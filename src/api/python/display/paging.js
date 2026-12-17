@@ -33,7 +33,8 @@ function render({ model, el }) {
   root.innerHTML = `<style>
     :host {
       display:block; position:relative;
-      contain:inline-size; width:100%; min-width:0; max-width:100%;
+      /* Let the expression size auto-width notebook rows and flex items. */
+      min-width:0; max-width:100%;
       color:var(--vscode-editor-foreground,var(--foreground,var(--jp-ui-font-color1,#202624)));
       font:13px/1.5 system-ui,sans-serif;
     }
@@ -81,10 +82,15 @@ function render({ model, el }) {
       width:fit-content; box-sizing:border-box; padding:.6em .1em;
       font-size:var(--symbolica-math-font-size,21px); zoom:var(--expression-zoom,1);
     }
+    /* Give an empty auto-sized viewer a measurable width even at tiny font sizes.
+       An explicitly zero-width parent still defers fitting. */
+    .math-content:empty { min-width:1px; }
     /* Reserve a little extra depth for subscripts and fraction denominators. */
     :host([data-symbolica-vscode-viewer]) .math-content { padding-block:.25em .45em; }
     .math-content > math { overflow:visible!important; }
     .math-flow { max-width:var(--symbolica-wrap-width,min(650px,80vw)); }
+    /* A wrap budget smaller than one term must not shrink the scroll area too. */
+    .math-content > .math-flow { min-width:min-content; }
     .math-flow > math {
       flex:0 0 auto; overflow:visible!important;
       font-family:inherit; font-size:inherit; font-synthesis:inherit;
@@ -144,8 +150,8 @@ function render({ model, el }) {
     .preview-math > math { overflow:visible!important; }
     .preview-hint { margin-top:8px; color:var(--vscode-descriptionForeground,var(--muted-foreground,var(--jp-ui-font-color2,#68716c))); font-size:12px; }
   </style>
-  <nav class="toolbar" aria-label="Expression controls"></nav>
-  <div class="status" role="status" aria-live="polite"></div>
+  <nav class="toolbar" aria-label="Expression controls" hidden></nav>
+  <div class="status" role="status" aria-live="polite" hidden></div>
   <div class="math" tabindex="0" role="region" aria-label="Expression"
     aria-keyshortcuts="+ = - 0"
     ><div class="math-content"></div></div>
@@ -1211,7 +1217,9 @@ function render({ model, el }) {
     // Zoom magnifies the chosen expression, rather than hiding detail again.
     const zoom = content.style.getPropertyValue('--expression-zoom');
     content.style.setProperty('--expression-zoom', 1);
-    let available = math.clientWidth;
+    // In shrink-to-fit containers the empty viewer (or previous page) can
+    // be much narrower. Start measuring once the first candidate is in place.
+    let available = Infinity;
     let page = base, smallestWidth = Infinity, selectedNodes, shown;
     let widthFit;
     const heightLimit = initialHeightLimit(base);
@@ -1225,6 +1233,7 @@ function render({ model, el }) {
     function measure(candidate) {
       const saved = measured.get(candidate);
       if (saved && saved.available === available) return saved;
+      content.style.removeProperty('--symbolica-wrap-width');
       putHtml(content, candidate.html);
       shown = candidate;
       decorateMarkers(candidate);

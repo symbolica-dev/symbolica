@@ -7,7 +7,7 @@ import os
 import unittest
 from pathlib import Path
 
-from browser_mathml_wrapping import product_page
+from browser_mathml_wrapping import product_page, sum_page
 from playwright.async_api import async_playwright
 
 SOURCE = (
@@ -38,6 +38,72 @@ SETTLE = """async () => {
 
 
 class VisibilityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_intrinsic_width_in_notebook_rows(self):
+        fixture = dict(html="<math><mi>x</mi></math>", start=0, end=1, total=1,
+                       unit="items", markers=[], previous=False, next=None,
+                       back=False, can_collapse=False)
+        async with async_playwright() as playwright:
+            for engine in os.environ.get(
+                "SYMBOLICA_TEST_ENGINES", "chromium,firefox,webkit"
+            ).split(","):
+                with self.subTest(engine=engine):
+                    browser = await getattr(playwright, engine).launch(
+                        executable_path=os.environ.get(f"{engine.upper()}_EXECUTABLE")
+                    )
+                    try:
+                        page = await browser.new_page()
+                        await page.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
+                        await page.set_content("""
+                          <div style="display:inline-block"><div id="item"></div></div>
+                          <div style="display:flex;width:400px">
+                            <div id="card" style="width:300px;overflow-x:auto"></div>
+                            <div id="sibling"></div>
+                          </div>
+                          <div style="display:flex;width:0"><div id="zero"></div></div>
+                        """)
+                        await page.evaluate("""async ({source, fixture}) => {
+                          const url = URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
+                          const {mount} = await import(url);
+                          URL.revokeObjectURL(url);
+                          window.viewers = [...document.querySelectorAll('#item, #sibling, #zero')]
+                            .map(el => mount({el, page:fixture, send:()=>null}));
+                        }""", {"source": SOURCE, "fixture": fixture})
+                        await page.evaluate(SETTLE)
+                        for selector in ("#item", "#sibling"):
+                            with self.subTest(host=selector):
+                                host = page.locator(selector)
+                                self.assertEqual(await host.locator(".math-content").text_content(), "x")
+                                self.assertTrue(await host.locator(".math").evaluate(
+                                    "el => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1"
+                                ))
+                        card = page.locator("#card")
+                        self.assertEqual(await card.evaluate("el => el.clientWidth"), 300)
+                        visible = page.locator(".toolbar:not([hidden]), .status:not([hidden])")
+                        self.assertEqual(await visible.count(), 0)
+
+                        # A new page can need more space than the previous symbol.
+                        await page.evaluate("""fixture => viewers[0].update(['page', {...fixture,
+                          html:'<math><mi>longer</mi><mspace width="120px"/></math>',
+                          layouts:[{layout:1, html:'<math><mi>short</mi></math>'}]
+                        }])""", fixture)
+                        await page.evaluate(SETTLE)
+                        content = page.locator("#item .math-content")
+                        self.assertEqual(await content.text_content(), "longer")
+
+                        # An indivisible term wider than the row should scroll
+                        # within the row, even if the fitter exhausted its budget.
+                        await page.evaluate("""fixture => {
+                          viewers[2].update(['page', fixture]);
+                          document.querySelector('#zero').parentElement.style.width = '120px';
+                        }""", sum_page())
+                        await page.evaluate(SETTLE)
+                        math = page.locator("#zero .math")
+                        self.assertEqual(await math.evaluate("el => el.clientWidth"), 120)
+                        self.assertGreater(await math.evaluate("el => el.scrollWidth"), 120)
+                        await page.evaluate("Promise.all(viewers.map(viewer => viewer.close()))")
+                    finally:
+                        await browser.close()
+
     async def test_mount_and_update_inside_hidden_panel(self):
         fixture = product_page()
         fixture["html"] = '<math><mtext>initial</mtext><mspace width="500px"/></math>'
