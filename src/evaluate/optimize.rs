@@ -410,7 +410,7 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
             {
                 let key = Constant::Function(ext.symbol, ext.tags.clone(), ext.fixed_args.clone());
                 if !constants.contains_key(&key) {
-                    let new_i = constants.len();
+                    let new_i = self.stack.len() - self.param_count;
                     constants.insert(key.clone(), new_i);
                     self.stack.push(T::default());
                     // Preserve source indices while scanning incoming constants:
@@ -423,7 +423,7 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
             } else {
                 let key = Constant::Literal(c.clone());
                 if !constants.contains_key(&key) {
-                    let new_i = constants.len();
+                    let new_i = self.stack.len() - self.param_count;
                     constants.insert(key.clone(), new_i);
                     self.stack.push(c.clone());
                 }
@@ -509,7 +509,8 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
             }
         }
 
-        delta = old_len + new_reserved_indices - other.reserved_indices;
+        // Equal constants of `other` are merged, so that its temporary values may not need a shift.
+        delta = (old_len + new_reserved_indices).saturating_sub(other.reserved_indices);
         for (i, _) in &mut other.instructions {
             match i {
                 Instr::Add(r, a) | Instr::Mul(r, a) => {
