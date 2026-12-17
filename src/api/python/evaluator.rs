@@ -1592,9 +1592,11 @@ impl Clone for PythonExpressionEvaluator {
 }
 
 impl PythonExpressionEvaluator {
-    /// Create a Python evaluator for an evaluator with exact coefficients, with the
-    /// default JIT settings.
-    pub(crate) fn new(eval: ExpressionEvaluator<Complex<Rational>>, jit_compile: bool) -> Self {
+    /// Wrap an evaluator with exact coefficients for use in Python.
+    ///
+    /// If `jit_compile` is true and JIT support is available, compilation uses
+    /// the default settings on first evaluation.
+    pub fn new(eval: ExpressionEvaluator<Complex<Rational>>, jit_compile: bool) -> Self {
         Self {
             rational_constants: eval.get_constants().to_vec(),
             eval_complex: eval.map_coeff(&|c| Complex::new(c.re.to_f64(), c.im.to_f64())),
