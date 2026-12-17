@@ -4,7 +4,8 @@
     MathMLViewer(x; page_size = 25, font_size = nothing)
     paged(x; page_size = 25, font_size = nothing)
 
-Interactive paged MathML viewer for an `Expression`, `Sym`, or `Polynomial`.
+Interactive paged MathML viewer for an `Expression`, `Sym`, `Polynomial`,
+`RationalPolynomial` (over any supported coefficient domain), `Series`, or `SymMatrix`.
 
 In Pluto.jl, `MathMLViewer` mounts Symbolica's native `paging.js` interface over Pluto's
 built-in JS link (supporting pagination, page size selection, clickable `[n]` omission
@@ -16,23 +17,29 @@ mutable struct MathMLViewer
     const page_size::Int
     const font_size::Union{Nothing, Float64}
 
-    function MathMLViewer(e::Symbolic; page_size::Integer = 25,
-            font_size::Union{Nothing, Real} = nothing)
-        e = Expression(e)
-        fs = font_size === nothing ? 0.0 : Float64(font_size)
-        out = Ref{Ptr{CViewer}}(C_NULL)
-        @capi sym_viewer_from_atom(e::Ptr{CAtom}, page_size::Csize_t, fs::Float64,
-            out::Ref{Ptr{CViewer}})
-        finalizer(release!, new(out[], Int(page_size), font_size === nothing ? nothing : fs))
-    end
+    global _wrap_viewer(ptr::Ptr{CViewer}, page_size::Int, font_size::Union{Nothing, Float64}) =
+        finalizer(release!, new(ptr, page_size, font_size))
+end
 
-    function MathMLViewer(p::Polynomial; page_size::Integer = 25,
+_viewer_handle(e::Symbolic) = Expression(e)
+_viewer_handle(x) = x
+
+for (T, C, fn) in (
+        (:Symbolic, :CAtom, :sym_viewer_from_atom),
+        (:(Polynomial{<:Any, CPoly}), :CPoly, :sym_viewer_from_poly),
+        (:(Polynomial{<:Any, CFFPoly}), :CFFPoly, :sym_viewer_from_ffpoly),
+        (:(RationalPolynomial{<:Any, CRatPoly}), :CRatPoly, :sym_viewer_from_ratpoly),
+        (:(RationalPolynomial{<:Any, CFFRatPoly}), :CFFRatPoly, :sym_viewer_from_ffratpoly),
+        (:Series, :CSeries, :sym_viewer_from_series),
+        (:(SymMatrix{<:Any, CMatrix}), :CMatrix, :sym_viewer_from_matrix),
+        (:(SymMatrix{<:Any, CFFMatrix}), :CFFMatrix, :sym_viewer_from_ffmatrix))
+    @eval function MathMLViewer(x::$T; page_size::Integer = 25,
             font_size::Union{Nothing, Real} = nothing)
+        h = _viewer_handle(x)
         fs = font_size === nothing ? 0.0 : Float64(font_size)
         out = Ref{Ptr{CViewer}}(C_NULL)
-        @capi sym_viewer_from_poly(p::Ptr{CPoly}, page_size::Csize_t, fs::Float64,
-            out::Ref{Ptr{CViewer}})
-        finalizer(release!, new(out[], Int(page_size), font_size === nothing ? nothing : fs))
+        @capi $fn(h::Ptr{$C}, page_size::Csize_t, fs::Float64, out::Ref{Ptr{CViewer}})
+        _wrap_viewer(out[], Int(page_size), font_size === nothing ? nothing : fs)
     end
 end
 
@@ -40,6 +47,7 @@ paged(x; page_size::Integer = 25, font_size::Union{Nothing, Real} = nothing) =
     MathMLViewer(x; page_size, font_size)
 
 free_function(::Type{MathMLViewer}) = ptr_sym_viewer_free[]
+Base.deepcopy_internal(x::MathMLViewer, ::IdDict) = _refuse_deepcopy(x)
 Base.cconvert(::Type{Ptr{CViewer}}, v::MathMLViewer) = v
 Base.unsafe_convert(::Type{Ptr{CViewer}}, v::MathMLViewer) = handle(v)
 
@@ -79,7 +87,7 @@ end
 Base.show(io::IO, v::MathMLViewer) =
     print(io, "MathMLViewer(page_size=", v.page_size, ")")
 
-const STIX_FONT_STYLE = """<style id="symbolica-mathml-font">@font-face{font-family:"STIX Two Math";src:local("STIX Two Math"),url("https://cdn.jsdelivr.net/gh/stipub/stixfonts@2.13b171/fonts/static_otf_woff2/STIXTwoMath-Regular.woff2") format("woff2");font-display:swap}</style>"""
+const STIX_FONT_STYLE = """<style>@font-face{font-family:"STIX Two Math";src:local("STIX Two Math"),url("https://cdn.jsdelivr.net/gh/stipub/stixfonts@2.13b171/fonts/static_otf_woff2/STIXTwoMath-Regular.woff2") format("woff2");font-display:swap}.symbolica-mathml-block{display:block;max-width:100%;overflow-x:auto;overflow-y:hidden;padding:4px 0}.symbolica-mathml-inline{display:inline;white-space:nowrap}pluto-tree .symbolica-mathml-block{display:inline!important;overflow:visible!important;padding:0!important}pluto-tree .symbolica-mathml-block math{font-size:1.1em!important}</style>"""
 
 function show_interactive_pluto(io::IO, v::MathMLViewer, link_fn)
     initial_json = replace(initial_page_json(v), "</" => "<\\/")
@@ -144,6 +152,11 @@ function Base.show(io::IO, ::MIME"text/html", v::MathMLViewer)
 end
 
 function show_symbolic_html(io::IO, m::MIME"text/html", x)
+    if get(io, :compact, false)
+        mml = Print.mathml(x)
+        write(io, "<span class=\"symbolica-mathml-inline\"><math xmlns=\"http://www.w3.org/1998/Math/MathML\" style=\"font-family:'STIX Two Math',math;font-size:1.1em;font-synthesis:none\">", mml, "</math></span>")
+        return
+    end
     v = MathMLViewer(x)
     link_fn = get(io, :pluto_with_js_link, nothing)
     if link_fn !== nothing && !is_compact(v)
@@ -155,5 +168,8 @@ function show_symbolic_html(io::IO, m::MIME"text/html", x)
     end
 end
 
-Base.show(io::IO, m::MIME"text/html", e::Symbolic) = show_symbolic_html(io, m, e)
-Base.show(io::IO, m::MIME"text/html", p::Polynomial) = show_symbolic_html(io, m, p)
+# One method covers every renderable value (`Renderable` in render.jl), written out here
+# because this file is included first.
+Base.show(io::IO, m::MIME"text/html",
+    x::Union{Symbolic, AbstractSymPoly, AbstractSymRatPoly, Series, SymMatrix}) =
+    show_symbolic_html(io, m, x)

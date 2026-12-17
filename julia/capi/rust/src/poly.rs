@@ -3,7 +3,7 @@
 use std::{borrow::Cow, ffi::c_char, sync::Arc};
 
 use symbolica::{
-    domains::{SelfRing, rational::RationalField},
+    domains::rational::RationalField,
     prelude::*,
 };
 
@@ -111,9 +111,9 @@ pub unsafe extern "C" fn sym_poly_to_string(
         let options = if latex == 0 {
             plain_options()
         } else {
-            PrintOptions::latex()
+            RenderOptions::latex()
         };
-        let s = unsafe { poly(p) }?.format_string(&options, PrintState::new());
+        let s = unsafe { poly(p) }?.render().with(&options).to_string();
         unsafe { write_string(out, s) }
     })
 }

@@ -1,7 +1,6 @@
 //! Kernel-side MathML paged expression viewer implementing the shared `paging.js` protocol.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet, VecDeque},
     ffi::{CString, c_char},
     sync::{Arc, Mutex, OnceLock},
@@ -11,16 +10,16 @@ use self_cell::self_cell;
 use serde_json::{Map, Value, json};
 use symbolica::{
     atom::{Atom, AtomView},
+    prelude::{AtomField, IntegerRing, Matrix, MultivariatePolynomial, RationalPolynomial, RationalPolynomialField, Series, Zp64},
     printer::{
-        PrintMode, PrintOptions,
-        mathml::{
-            AlgebraicMathMl, MathMlCursorCache, MathMlExpansion, MathMlLayout, MathMlPageOptions,
-        },
+        Printable, Render, RenderOptions, RenderSession,
+        mathml::{MathMlCursorCache, MathMlExpansion, MathMlLayout, MathMlPageOptions},
     },
 };
 
 use crate::{
     NAMESPACE,
+    algebra_ext::{SymFFMatrix, SymFFPoly, SymFFRatPoly, SymMatrix, SymRatPoly, SymSeries},
     atom::{SymAtom, atom},
     ffi::{Result, borrow, clear, failed, free, guard, invalid, text, write, write_handle, write_string},
     poly::{Polynomial, SymPoly},
@@ -39,6 +38,12 @@ self_cell!(
 enum ViewerSource {
     Atom(CachedAtom),
     Poly(Polynomial),
+    FFPoly(MultivariatePolynomial<Zp64, u16>),
+    RatPoly(RationalPolynomial<IntegerRing, u16>),
+    FFRatPoly(RationalPolynomial<Zp64, u16>),
+    Series(Series<AtomField>),
+    Matrix(Matrix<RationalPolynomialField<IntegerRing, u16>>),
+    FFMatrix(Matrix<Zp64>),
 }
 
 #[derive(Clone)]
@@ -166,7 +171,7 @@ struct CacheKey {
 
 struct ViewerInner {
     source: Option<ViewerSource>,
-    options: PrintOptions,
+    options: RenderOptions,
     layout_count: usize,
     font_size: Option<f64>,
     navigation: Navigation,
@@ -186,15 +191,52 @@ const _: () = {
     assert_send_sync::<SymViewer>();
 };
 
-fn default_mathml_options() -> PrintOptions {
-    PrintOptions {
-        hide_namespace: Some(Cow::Borrowed(NAMESPACE)),
-        ..PrintOptions::new()
-            .mode(PrintMode::MathML)
-            .multiplication_operator('·')
-            .num_exp_as_superscript(true)
-            .max_terms(Some(100))
-    }
+fn default_mathml_options() -> RenderOptions {
+    RenderOptions::mathml()
+        .hide_namespace(NAMESPACE)
+        .max_terms(Some(100))
+}
+
+fn render_structured_page<T>(
+    options: &RenderOptions,
+    value: &T,
+    path: &[usize],
+    page_opts: &MathMlPageOptions<'_>,
+    kind: &str,
+    unit: &str,
+) -> Result<Page>
+where
+    T: for<'r> Printable<RenderSession<'r, std::convert::Infallible>>,
+{
+    let page = Render::new(options.clone())
+        .mathml_page_at(value, path, page_opts)
+        .map_err(|e| failed(e.to_string()))?
+        .ok_or_else(|| invalid("Unknown algebraic subexpression"))?;
+    let markers: Vec<Marker> = page
+        .markers
+        .iter()
+        .map(|h| {
+            let mut full = path.to_vec();
+            full.extend(&h.path);
+            Marker {
+                path: full,
+                label: h.label.clone(),
+                start: h.start,
+            }
+        })
+        .collect();
+    let ids = (0..markers.len()).collect();
+    Ok(Page {
+        html: page.html(),
+        start: page.start,
+        end: page.end,
+        total: page.total,
+        kind: kind.into(),
+        unit: unit.into(),
+        markers,
+        ids,
+        layout: 0,
+    })
 }
 
 fn json_usize(v: &Value, msg: &str) -> Result<usize> {
@@ -261,7 +303,7 @@ impl ViewerInner {
         }
         let layout_count = match source {
             ViewerSource::Atom(_) => MathMlLayout::COUNT,
-            ViewerSource::Poly(_) => 1,
+            _ => 1,
         };
         Ok(Self {
             source: Some(source),
@@ -327,16 +369,15 @@ impl ViewerInner {
                 let target = cursors
                     .locate(path)
                     .ok_or_else(|| invalid("Unknown subexpression"))?;
-                let page = target
-                    .render_mathml_page_cached(
-                        &self.options,
+                let page = Render::new(self.options.clone())
+                    .mathml_page_cached(
+                        target,
                         &MathMlPageOptions::new()
                             .start(start)
                             .limit(size)
                             .layout(ml_layout)
                             .expansions(&native_exp),
                         cursors,
-                        None,
                     )
                     .map_err(|_| failed("MathML rendering aborted"))?;
                 let (kind, unit) = match target {
@@ -374,44 +415,72 @@ impl ViewerInner {
                     layout,
                 }
             }
-            ViewerSource::Poly(poly) => {
+            other => {
                 if layout != 0 {
                     return Err(invalid("Unknown layout"));
                 }
-                let page = poly
-                    .page(
+                let page_opts = MathMlPageOptions::new()
+                    .start(start)
+                    .limit(size)
+                    .expansions(&native_exp);
+                match other {
+                    ViewerSource::Poly(p) => render_structured_page(
                         &self.options,
+                        p,
                         path,
-                        &MathMlPageOptions::new()
-                            .start(start)
-                            .limit(size)
-                            .expansions(&native_exp),
-                    )
-                    .ok_or_else(|| invalid("Unknown algebraic subexpression"))?;
-                let markers: Vec<Marker> = page
-                    .markers
-                    .iter()
-                    .map(|h| {
-                        let mut full = path.to_vec();
-                        full.extend(&h.path);
-                        Marker {
-                            path: full,
-                            label: h.label.clone(),
-                            start: h.start,
-                        }
-                    })
-                    .collect();
-                let ids = (0..markers.len()).collect();
-                Page {
-                    html: page.html(),
-                    start: page.start,
-                    end: page.end,
-                    total: page.total,
-                    kind: poly.kind().into(),
-                    unit: "terms".into(),
-                    markers,
-                    ids,
-                    layout: 0,
+                        &page_opts,
+                        "Polynomial",
+                        "terms",
+                    )?,
+                    ViewerSource::FFPoly(p) => render_structured_page(
+                        &self.options,
+                        p,
+                        path,
+                        &page_opts,
+                        "Polynomial",
+                        "terms",
+                    )?,
+                    ViewerSource::RatPoly(p) => render_structured_page(
+                        &self.options,
+                        p,
+                        path,
+                        &page_opts,
+                        "Rational polynomial",
+                        "terms",
+                    )?,
+                    ViewerSource::FFRatPoly(p) => render_structured_page(
+                        &self.options,
+                        p,
+                        path,
+                        &page_opts,
+                        "Rational polynomial",
+                        "terms",
+                    )?,
+                    ViewerSource::Series(s) => render_structured_page(
+                        &self.options,
+                        s,
+                        path,
+                        &page_opts,
+                        "Series",
+                        "terms",
+                    )?,
+                    ViewerSource::Matrix(m) => render_structured_page(
+                        &self.options,
+                        m,
+                        path,
+                        &page_opts,
+                        "Matrix",
+                        "rows",
+                    )?,
+                    ViewerSource::FFMatrix(m) => render_structured_page(
+                        &self.options,
+                        m,
+                        path,
+                        &page_opts,
+                        "Matrix",
+                        "rows",
+                    )?,
+                    ViewerSource::Atom(_) => unreachable!(),
                 }
             }
         };
@@ -793,8 +862,13 @@ impl ViewerInner {
             .font_size
             .map(|fs| format!("--symbolica-math-font-size:{fs}px;"))
             .unwrap_or_default();
+        let style_attr = if size_decl.is_empty() {
+            String::new()
+        } else {
+            format!(" style=\"{size_decl}\"")
+        };
         Ok(format!(
-            "<div style=\"overflow-x:auto;padding:4px 0;{size_decl}\">{}</div>",
+            "<div class=\"symbolica-mathml-block\"{style_attr}>{}</div>",
             page.html
         ))
     }
@@ -844,6 +918,102 @@ pub unsafe extern "C" fn sym_viewer_from_poly(
         let owned = unsafe { borrow(p) }?.0.clone();
         let fs = (font_size > 0.0).then_some(font_size);
         let viewer = ViewerInner::new(ViewerSource::Poly(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_ffpoly(
+    p: *const SymFFPoly,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(p) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::FFPoly(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_ratpoly(
+    p: *const SymRatPoly,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(p) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::RatPoly(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_ffratpoly(
+    p: *const SymFFRatPoly,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(p) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::FFRatPoly(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_series(
+    s: *const SymSeries,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(s) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::Series(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_matrix(
+    m: *const SymMatrix,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(m) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::Matrix(owned), page_size, fs)?;
+        unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sym_viewer_from_ffmatrix(
+    m: *const SymFFMatrix,
+    page_size: usize,
+    font_size: f64,
+    out: *mut *mut SymViewer,
+) -> i32 {
+    unsafe { clear(out) };
+    guard(|| {
+        let owned = unsafe { borrow(m) }?.0.clone();
+        let fs = (font_size > 0.0).then_some(font_size);
+        let viewer = ViewerInner::new(ViewerSource::FFMatrix(owned), page_size, fs)?;
         unsafe { write_handle(out, SymViewer(Mutex::new(viewer))) }
     })
 }

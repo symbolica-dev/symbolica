@@ -27,6 +27,30 @@ use crate::{
 /// An immutable expression.
 pub struct SymAtom(pub Atom);
 
+impl SymAtom {
+    pub fn new(atom: Atom) -> Self {
+        SymAtom(atom)
+    }
+
+    pub fn as_atom(&self) -> &Atom {
+        &self.0
+    }
+
+    pub fn into_atom(self) -> Atom {
+        self.0
+    }
+
+    pub fn as_atom_view(&self) -> AtomView<'_> {
+        self.0.as_view()
+    }
+}
+
+impl From<Atom> for SymAtom {
+    fn from(atom: Atom) -> Self {
+        SymAtom(atom)
+    }
+}
+
 /// The matches of a pattern: for every match, the sorted wildcards and their values.
 pub struct SymMatches(Vec<Vec<(String, Atom)>>);
 
@@ -37,10 +61,12 @@ const _: () = {
     assert_send_sync::<SymMatches>();
 };
 
+/// Borrow the expression of a handle, failing on null.
 pub unsafe fn atom<'a>(a: *const SymAtom) -> Result<&'a Atom> {
     Ok(&unsafe { borrow(a) }?.0)
 }
 
+/// Clone the expressions of an array of `n` handles, failing on a null array or handle.
 pub unsafe fn atoms(a: *const *const SymAtom, n: usize) -> Result<Vec<Atom>> {
     unsafe { slice(a, n) }?
         .iter()
@@ -48,7 +74,8 @@ pub unsafe fn atoms(a: *const *const SymAtom, n: usize) -> Result<Vec<Atom>> {
         .collect()
 }
 
-/// Store the atom computed by `f` in `out`.
+/// Store the atom computed by `f` in `out`, as a new handle owned by the caller. `out` is
+/// nulled first, and errors and panics become a status code; see [`guard`].
 pub unsafe fn produce(out: *mut *mut SymAtom, f: impl FnOnce() -> Result<Atom>) -> i32 {
     unsafe { clear(out) };
     guard(|| unsafe { write_handle(out, SymAtom(f()?)) })
@@ -59,17 +86,18 @@ fn indeterminate(a: &Atom) -> Result<Indeterminate> {
         .map_err(|_| invalid(format!("{} is not a variable or function", plain(a))))
 }
 
-/// Print options without terminal escape codes.
-pub fn plain_options() -> PrintOptions {
-    PrintOptions::new()
+/// Render options without terminal escape codes.
+pub fn plain_options() -> RenderOptions {
+    RenderOptions::new()
         .color_mode(ColorMode::Never)
         .color_top_level_sum(false)
         .color_builtin_symbols(false)
+        .color_namespace(false)
         .bracket_level_colors(None)
 }
 
 fn plain(a: &Atom) -> String {
-    a.printer(plain_options()).to_string()
+    a.render().with(&plain_options()).to_string()
 }
 
 /// Parse a decimal integer.
@@ -96,6 +124,32 @@ const ATTRIBUTES: [SymbolAttribute; 8] = [
     SymbolAttribute::Scalar,
 ];
 
+pub(crate) fn symbol_builder(name: &str, attributes: u32) -> Result<SymbolBuilder> {
+    if attributes >> ATTRIBUTES.len() != 0 {
+        return Err(invalid("unknown symbol attribute"));
+    }
+    if (attributes & 0b111).count_ones() > 1 {
+        return Err(invalid(
+            "a symbol can only be one of symmetric, antisymmetric and cyclesymmetric",
+        ));
+    }
+    let namespace = DefaultNamespace {
+        namespace: NAMESPACE.into(),
+        data: "",
+        file: "".into(),
+        line: 0,
+    };
+    let mut builder = SymbolBuilder::new(namespace.attach_namespace(name));
+    if attributes != 0 {
+        let attributes: Vec<_> = (0..ATTRIBUTES.len())
+            .filter(|i| attributes >> i & 1 == 1)
+            .map(|i| ATTRIBUTES[i].clone())
+            .collect();
+        builder = builder.with_attributes(attributes);
+    }
+    Ok(builder)
+}
+
 /// Get or define a symbol. Bit `i` of `attributes` selects `ATTRIBUTES[i]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sym_symbol(
@@ -107,28 +161,7 @@ pub unsafe extern "C" fn sym_symbol(
     unsafe {
         produce(out, || {
             let name = text(name, len)?;
-            if attributes >> ATTRIBUTES.len() != 0 {
-                return Err(invalid("unknown symbol attribute"));
-            }
-            if (attributes & 0b111).count_ones() > 1 {
-                return Err(invalid(
-                    "a symbol can only be one of symmetric, antisymmetric and cyclesymmetric",
-                ));
-            }
-            let namespace = DefaultNamespace {
-                namespace: NAMESPACE.into(),
-                data: "",
-                file: "".into(),
-                line: 0,
-            };
-            let mut builder = SymbolBuilder::new(namespace.attach_namespace(name));
-            if attributes != 0 {
-                let attributes: Vec<_> = (0..ATTRIBUTES.len())
-                    .filter(|i| attributes >> i & 1 == 1)
-                    .map(|i| ATTRIBUTES[i].clone())
-                    .collect();
-                builder = builder.with_attributes(attributes);
-            }
+            let builder = symbol_builder(name, attributes)?;
             Ok(Atom::var(builder.build().map_err(failed)?))
         })
     }
@@ -290,11 +323,12 @@ pub unsafe extern "C" fn sym_atom_to_string(
         let max_terms = (max_terms > 0).then_some(max_terms);
         let options = match format {
             0 => plain_options(),
-            1 => PrintOptions::latex(),
+            1 => RenderOptions::latex(),
             2 => return unsafe { write_string(out, a.to_canonical_string()) },
             _ => return Err(invalid("unknown print format")),
         };
-        unsafe { write_string(out, a.printer(options.max_terms(max_terms)).to_string()) }
+        let options = options.max_terms(max_terms);
+        unsafe { write_string(out, a.render().with(&options).to_string()) }
     })
 }
 
@@ -529,6 +563,9 @@ pub unsafe extern "C" fn sym_atom_coefficient(
 
 /// Series in `var` around `point` up to the power `depth_num/depth_den`, which counts from
 /// the lowest appearing power if `relative` is nonzero. The remainder is dropped.
+///
+/// Legacy: kept for C ABI compatibility; SymbolicaCAPI.jl uses the `Series` handles
+/// (`sym_series_from_atom`), which keep the order of the remainder.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sym_atom_series(
     a: *const SymAtom,

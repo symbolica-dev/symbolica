@@ -8,6 +8,9 @@ An immutable symbolic expression. See [`E`](@ref) for its construction.
 `==` tests structural equality of normalized expressions and promotes numbers, so that
 `E("x+1") - x == 1`, but exact and floating-point numbers differ: `E(2) != 2.0`. Use `iszero(expand(a - b))` to compare up to expansion. `isequal` and hence
 dictionary keys never identify an expression with a plain number.
+
+As a `Number`, an expression is a scalar for broadcasting, iteration and `length`; use
+[`atom_arguments`](@ref) to inspect its children.
 """
 mutable struct Expression <: Number
     @atomic ptr::Ptr{CAtom}
@@ -16,6 +19,7 @@ mutable struct Expression <: Number
 end
 
 free_function(::Type{Expression}) = ptr_sym_atom_free[]
+Base.deepcopy_internal(x::Expression, ::IdDict) = x # immutable handle: shared, not duplicated
 
 Base.cconvert(::Type{Ptr{CAtom}}, e::Expression) = e
 Base.unsafe_convert(::Type{Ptr{CAtom}}, e::Expression) = handle(e)
@@ -50,11 +54,17 @@ end
 const Symbolic = Union{Expression, Sym}
 const PlainNumber = Union{Real, Complex}
 
+# Julia identifiers: a `Symbol` such as `:x` names the Symbolica symbol `x`.
+const SymName = Union{Symbol, AbstractString}
+# A variable argument: a symbolic value or the `Symbol` naming one, as in `derivative(e, :x)`.
+const VarLike = Union{Symbolic, Symbol}
+
 Expression(s::Sym) = s.expression
 Expression(e::Expression) = e
 
 """
-    S(name; symmetric, antisymmetric, cyclesymmetric, linear, real, integer, positive, scalar)
+    S(name; symmetric, antisymmetric, cyclesymmetric, linear, real, integer, positive, scalar,
+      print = nothing)
 
 Get or define the symbol `name`. Names without a namespace are put in the namespace `julia`.
 Names that end in one, two or three underscores are wildcards in patterns, which match one,
@@ -63,21 +73,56 @@ one or more, and zero or more arguments.
 Attributes are fixed when a symbol is first defined. Omitting all of them returns an existing
 symbol as it is, whereas different ones throw.
 
+`name` is a string or a Julia `Symbol`: `S(:x) == S("x")`.
+
+`print` attaches a custom notation to the symbol: a `PrintFragment`, a literal string or
+`Symbol`, or a named tuple `(var = ..., call = ...)` with separate templates for the bare
+symbol and for its calls.
+
     S(names...; attributes...)
 
-Return a tuple of symbols.
+Return a tuple of symbols, for any mix of strings and `Symbol`s.
 """
 function S(name::AbstractString; symmetric::Bool = false, antisymmetric::Bool = false,
         cyclesymmetric::Bool = false, linear::Bool = false, real::Bool = false,
-        integer::Bool = false, positive::Bool = false, scalar::Bool = false)
+        integer::Bool = false, positive::Bool = false, scalar::Bool = false,
+        print = nothing)
     # The order is part of the ABI.
     flags = (symmetric, antisymmetric, cyclesymmetric, linear, real, integer, positive, scalar)
-    attributes = sum(UInt32(flag) << (i - 1) for (i, flag) in enumerate(flags))
+    attributes = reduce(|, (UInt32(flag) << (i - 1) for (i, flag) in enumerate(flags)); init = UInt32(0))
     name = String(name)
+    print === nothing || return _as_sym(_register_symbol_display(name, attributes, print))
     Sym(@new_atom sym_symbol(name::Ptr{UInt8}, sizeof(name)::Csize_t, attributes::UInt32))
 end
-S(a::AbstractString, b::AbstractString, rest::AbstractString...; attributes...) =
+S(name::Symbol; attributes...) = S(String(name); attributes...)
+S(a::SymName, b::SymName, rest::SymName...; attributes...) =
     map(name -> S(name; attributes...), (a, b, rest...))
+
+_as_sym(s::Sym) = s
+_as_sym(e::Expression) = Sym(e)
+
+_as_var(v::Symbolic) = v
+_as_var(v::Symbol) = S(v)
+
+"""
+    Symbol(s::Sym) -> Symbol
+    Symbol(e::Expression) -> Symbol
+
+The name of a symbol, or of a variable expression, as a Julia `Symbol`, without its
+namespace and ignoring any custom `print` notation: `Symbol(S(:x)) === :x`. Other
+expressions throw an `ArgumentError`.
+"""
+function Base.Symbol(s::Sym)
+    # The canonical form is `namespace::{attributes}::name`, and names contain no `::`.
+    name = format(s, 2)
+    i = findlast("::", name)
+    Symbol(i === nothing ? name : name[(last(i) + 1):end])
+end
+function Base.Symbol(e::Expression)
+    atom_type(e) === :var ||
+        throw(ArgumentError("only variable expressions can be converted to Symbol"))
+    Symbol(Sym(e))
+end
 
 """
     @syms x y f [attribute=true...]
@@ -104,13 +149,98 @@ end
 
 Convert to an expression. Strings are parsed in Symbolica syntax, as in `E("x^2 + sin(y)")`,
 and a syntax error throws an `ErrorException`. Integers and rationals of any size are exact,
-floats keep their precision, and `π` and `ℯ` become symbolic constants.
+floats keep their precision, and `π` and `ℯ` become symbolic constants. A byte vector is
+deserialized (see `Vector{UInt8}(e)`).
+
+A Julia `Symbol` is the variable of that name, `E(:x) == S(:x)`, and a quoted Julia
+expression is converted node by node, as in `E(:(x^2 + sin(π * y) / 3 + f(x, 1//3)))`; see
+`Expression(::Expr)`.
 """
 E(x) = Expression(x)
+
+Expression(s::Symbol) = Expression(S(s))
+
+"""
+    Expression(ex::Expr)
+
+Convert a quoted Julia expression, such as `:(x^2 + 2x*y + sin(π * z) + f(x, 1//3))`, to an
+expression. Numbers are converted with `Expression`, interpolated symbolic values are kept,
+`π`/`pi`, `ℯ` and `im` become the constants, and other names become symbols. Calls of `+`,
+`-`, `*`, `/`, `//`, `^`, `inv`, `sin`, `cos`, `tan`, `exp`, `log`, `sqrt`, `abs` and `conj`
+are the Symbolica operations and functions, and calls of other names `f(args...)`, or of an
+interpolated symbol `\$f(args...)`, are calls of the symbol `f`. Other operators (such as `<`
+or `==`) and other syntax (such as blocks, assignments, keyword arguments or macros) throw an
+`ArgumentError`.
+"""
+Expression(ex::Expr) = _from_julia(ex)
+
+const _JULIA_CONSTANTS = (pi = π, π = π, ℯ = ℯ, im = im)
+const _JULIA_UNARY = (inv = inv, sin = sin, cos = cos, tan = tan, exp = exp, log = log,
+    sqrt = sqrt)
+# Symbolica built-in functions without a Julia method on expressions.
+const _SYMBOLICA_BUILTINS = (:abs, :conj)
+const _JULIA_OPERATORS = (:+, :*, :-, :/, ://, :^)
+
+_from_julia(x::Number) = Expression(x)
+_from_julia(s::Symbol) =
+    haskey(_JULIA_CONSTANTS, s) ? Expression(_JULIA_CONSTANTS[s]) : Expression(S(s))
+_from_julia(x) = throw(ArgumentError(
+    "cannot convert $(repr(x)) of type $(typeof(x)) in a Julia expression to an Expression"))
+
+function _from_julia(ex::Expr)
+    ex.head === :call || throw(ArgumentError(
+        "cannot convert Julia syntax `$(ex.head)` to an Expression: $ex"))
+    isempty(ex.args) && throw(ArgumentError("empty call expression cannot be converted to an Expression"))
+    op, raw = ex.args[1], ex.args[2:end]
+    op isa Union{Symbol, Sym} || throw(ArgumentError(
+        "only calls of plain names can be converted to an Expression, got `$op` in $ex"))
+    any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), raw) && throw(ArgumentError(
+        "keyword and splatted arguments cannot be converted to an Expression: $ex"))
+    args = map(_from_julia, raw)
+    op isa Sym && return op(args...) # an interpolated symbol, `:($f(x))`
+    n = length(args)
+    if op === :+ && n >= 1
+        return n == 1 ? args[1] : reduce(+, args)
+    elseif op === :* && n >= 1
+        return n == 1 ? args[1] : reduce(*, args)
+    elseif op === :- && n in (1, 2)
+        return n == 1 ? -args[1] : args[1] - args[2]
+    elseif op in (:/, ://) && n == 2
+        return args[1] / args[2]
+    elseif op === :^ && n == 2
+        return args[1]^args[2]
+    elseif haskey(_JULIA_UNARY, op) && n == 1
+        return _JULIA_UNARY[op](args[1])
+    elseif op in _SYMBOLICA_BUILTINS && n == 1
+        return Expression(String(op))(args[1])
+    elseif op in _JULIA_OPERATORS || haskey(_JULIA_UNARY, op) || op in _SYMBOLICA_BUILTINS
+        throw(ArgumentError("wrong number of arguments for `$op` in $ex"))
+    elseif Base.isoperator(op)
+        throw(ArgumentError("cannot convert the Julia operator `$op` to an Expression: $ex"))
+    end
+    S(op)(args...)
+end
 
 function Expression(s::AbstractString)
     s = String(s)
     @new_atom sym_atom_parse(s::Ptr{UInt8}, sizeof(s)::Csize_t)
+end
+
+"""
+    parse(Expression, s::AbstractString) -> Expression
+    tryparse(Expression, s::AbstractString) -> Union{Expression, Nothing}
+
+Parse `s` in Symbolica syntax, like `Expression(s)`. `tryparse` returns `nothing` instead of
+throwing on a syntax error.
+"""
+Base.parse(::Type{Expression}, s::AbstractString) = Expression(s)
+function Base.tryparse(::Type{Expression}, s::AbstractString)
+    try
+        Expression(s)
+    catch err
+        err isa Union{ErrorException, ArgumentError} || rethrow()
+        nothing
+    end
 end
 
 function Expression(x::Integer)
@@ -179,9 +309,31 @@ function exact_part(e::Expression, part)
     isone(den) ? num : num // den
 end
 
-for T in (Int64, BigInt, Rational{BigInt}, Float64, ComplexF64)
-    @eval (::Type{$T})(e::Symbolic) = convert($T, to_number(e))
+"""
+    Int(e), Int64(e), BigInt(e), Rational(e), Rational{T}(e), Float64(e), ComplexF64(e), ...
+    convert(T, e)
+
+Convert a numeric expression to the Julia number type `T`. Integer types require an exact
+integer and real types a real number (`InexactError` otherwise); a non-numeric expression
+throws an `ArgumentError`. Floats are rounded to double precision first. See
+[`to_number`](@ref) for the narrowest exact type.
+"""
+_number_to(::Type{T}, e::Symbolic) where {T <: Number} = convert(T, to_number(e))::T
+
+for T in (Base.BitInteger_types..., BigInt, Float16, Float32, Float64)
+    @eval (::Type{$T})(e::Symbolic) = _number_to($T, e)
 end
+(::Type{Rational{T}})(e::Symbolic) where {T <: Integer} = _number_to(Rational{T}, e)
+(::Type{Complex{T}})(e::Symbolic) where {T <: Real} = _number_to(Complex{T}, e)
+Base.Rational(e::Symbolic) = Rational{BigInt}(e)
+function Base.Complex(e::Symbolic)
+    n = to_number(e)
+    n isa Complex ? n : Complex(n)
+end
+
+const ConvertibleNumber = Union{Base.BitInteger, BigInt, Float16, Float32, Float64,
+    Rational, Complex}
+Base.convert(::Type{T}, e::Symbolic) where {T <: ConvertibleNumber} = T(e)
 
 # AST / expression tree inspection (also used by the TermInterface extension)
 
@@ -235,8 +387,6 @@ function atom_head(e::Symbolic)
     e = Expression(e)
     Sym(@new_atom sym_atom_head(e::Ptr{CAtom}))
 end
-
-Base.Rational(e::Symbolic) = Rational{BigInt}(e)
 
 # Equality, hashing and promotion
 
@@ -301,26 +451,46 @@ function format(e::Symbolic, format::Integer, max_terms::Integer = 0)
     take_string(out)
 end
 
+# `text/latex`, `text/html` and the other formats are in render.jl and display.jl.
 Base.show(io::IO, e::Symbolic) = print(io, format(e, 0))
-# Interactive display is limited to 100 terms.
-Base.show(io::IO, ::MIME"text/plain", e::Symbolic) =
-    print(io, format(e, 0, get(io, :limit, false) ? 100 : 0))
-Base.show(io::IO, ::MIME"text/latex", e::Symbolic) = print(io, "\$\$", to_latex(e), "\$\$")
-
-"LaTeX source of an expression, without math delimiters."
-to_latex(e::Symbolic) = format(e, 1)
-
-"""
-A complete, machine-readable form of an expression that includes namespaces. `E` parses it
-back to an equal expression, also in another session.
-"""
-to_canonical_string(e::Symbolic) = format(e, 2)
 
 "Number of bytes that the Rust library uses to store the expression."
 function Base.sizeof(e::Expression)
     out = Ref{Csize_t}(0)
     @capi sym_atom_byte_size(e::Ptr{CAtom}, out::Ref{Csize_t})
     Int(out[])
+end
+
+# Binary serialization
+
+"""
+    Vector{UInt8}(e) -> Vector{UInt8}
+    Expression(bytes::AbstractVector{UInt8}) -> Expression
+
+Serialize an expression, including the definitions of the symbols it uses, to Symbolica's
+compact binary format, and restore it, also in another session.
+"""
+(::Type{Vector{UInt8}})(e::Symbolic) = _serialize_bytes(e)
+Expression(bytes::AbstractVector{UInt8}) = _deserialize_expression(bytes)
+
+function _serialize_bytes(e::Symbolic)
+    e = Expression(e)
+    ptr = Ref{Ptr{UInt8}}(C_NULL)
+    len = Ref{Csize_t}(0)
+    @capi_long sym_atom_serialize(e::Ptr{CAtom}, ptr::Ref{Ptr{UInt8}}, len::Ref{Csize_t})
+    p, n = ptr[], Int(len[])
+    try
+        buf = Vector{UInt8}(undef, n)
+        n > 0 && unsafe_copyto!(pointer(buf), p, n)
+        return buf
+    finally
+        ccall(ptr_sym_bytes_free[], Cvoid, (Ptr{UInt8}, Csize_t), p, Csize_t(n))
+    end
+end
+
+function _deserialize_expression(bytes::AbstractVector{UInt8})
+    buf = bytes isa DenseVector{UInt8} ? bytes : Vector{UInt8}(bytes)
+    @new_atom sym_atom_deserialize(buf::Ptr{UInt8}, length(buf)::Csize_t) true
 end
 
 # Algebra
@@ -348,8 +518,9 @@ for (f, c, doc) in (
             "with any arguments are collected."),
         (:apart, :sym_atom_apart, "Partial fraction decomposition in `var`."))
     @eval begin
-        @doc $"    $f(e, var)\n\n$doc" function $f(e::Symbolic, var::Symbolic)
-            e, var = Expression(e), Expression(var)
+        @doc $"    $f(e, var)\n\n$doc `var` can also be a Julia `Symbol`, such as `:x`." function $f(
+                e::Symbolic, var::VarLike)
+            e, var = Expression(e), Expression(_as_var(var))
             @new_atom $c(e::Ptr{CAtom}, var::Ptr{CAtom}) true
         end
     end
@@ -360,54 +531,9 @@ end
 
 Coefficient of `var^power` after expansion in `var`.
 """
-function coefficient(e::Symbolic, var::Symbolic, power::Integer = 1)
-    e, var = Expression(e), Expression(var)
+function coefficient(e::Symbolic, var::VarLike, power::Integer = 1)
+    e, var = Expression(e), Expression(_as_var(var))
     @new_atom sym_atom_coefficient(e::Ptr{CAtom}, var::Ptr{CAtom}, power::Int64) true
-end
-
-"""
-    series(e, var, point, depth; absolute = true)
-
-Expand in `var` around `point` up to and including the power `depth`, dropping the remainder.
-With `absolute = false`, `depth` instead is the number of orders that are kept, starting at the lowest
-power that is encountered during the expansion.
-"""
-function series(e::Symbolic, var::Symbolic, point::Number, depth::Union{Integer, Rational};
-        absolute::Bool = true)
-    e, var, point = Expression(e), Expression(var), Expression(point)
-    @new_atom sym_atom_series(e::Ptr{CAtom}, var::Ptr{CAtom}, point::Ptr{CAtom},
-        numerator(depth)::Int64, denominator(depth)::Int64, (!absolute)::Cint) true
-end
-
-"""
-    solve_linear_system(equations, vars) -> Vector{Expression}
-
-Solve the linear system `equations .== 0` and return the values of `vars`. Other symbols are
-parameters, for which the result holds generically. Throws if the system is nonlinear,
-inconsistent or underdetermined.
-"""
-function solve_linear_system(equations::AbstractVector, vars::AbstractVector)
-    equations, vars = Expression[equations...], Expression[vars...]
-    out = fill(Ptr{CAtom}(C_NULL), length(vars))
-    @capi_long sym_solve_linear_system(equations::Ptr{Ptr{CAtom}}, length(equations)::Csize_t,
-        vars::Ptr{Ptr{CAtom}}, length(vars)::Csize_t, out::Ptr{Ptr{CAtom}})
-    result = Vector{Expression}(undef, length(out))
-    i = 1
-    try
-        while i <= length(out)
-            ptr = out[i]
-            out[i] = C_NULL
-            result[i] = wrap_atom(ptr)
-            i += 1
-        end
-    catch
-        for j in i:length(out)
-            ptr = out[j]
-            ptr == C_NULL || ccall(ptr_sym_atom_free[], Cvoid, (Ptr{Cvoid},), ptr)
-        end
-        rethrow()
-    end
-    result
 end
 
 # Pattern matching
@@ -443,6 +569,7 @@ mutable struct Matches
     Matches(ptr) = finalizer(release!, new(ptr))
 end
 free_function(::Type{Matches}) = ptr_sym_matches_free[]
+Base.deepcopy_internal(x::Matches, ::IdDict) = x
 Base.cconvert(::Type{Ptr{CMatches}}, m::Matches) = m
 Base.unsafe_convert(::Type{Ptr{CMatches}}, m::Matches) = handle(m)
 
@@ -477,28 +604,57 @@ end
 
 """
     evaluate(e, values::AbstractDict)
+    evaluate(e, var => value, ...)
+    evaluate(T, e, values)
 
 Evaluate numerically in double precision, where `values` maps variables and functions to
-numbers. The result is a `ComplexF64` if any value is complex and a `Float64` otherwise. Use
-[`evaluate_complex`](@ref) if the result is complex for real values.
+numbers; a key can also be a Julia `Symbol`, as in `evaluate(e, :x => 2.0, :y => 3.0)`. The
+result is a `ComplexF64` if any value is complex and a `Float64` otherwise. Pass
+`T = ComplexF64` to evaluate over the complex numbers also for real values, as in
+`evaluate(ComplexF64, sqrt(x), x => -1.0)`.
 
 Use an [`Evaluator`](@ref) to evaluate at many points.
 """
+_evaluation_key(k::Symbol) = Expression(S(k))
+_evaluation_key(k) = convert(Expression, k)
+
+function _eval_pairs_dict(value::Pair, values::Pair...)
+    d = Dict{Expression, Any}()
+    d[_evaluation_key(first(value))] = last(value)
+    for p in values
+        d[_evaluation_key(first(p))] = last(p)
+    end
+    d
+end
+
 evaluate(e::Symbolic, values::AbstractDict) =
-    all(v -> v isa Real, Base.values(values)) ? evaluate_as(Float64, e, values) :
-    evaluate_complex(e, values)
+    all(v -> v isa Real, Base.values(values)) ? evaluate(Float64, e, values) :
+    evaluate(ComplexF64, e, values)
+evaluate(e::Symbolic, value::Pair, values::Pair...) =
+    evaluate(e, _eval_pairs_dict(value, values...))
+evaluate(::Type{T}, e::Symbolic, value::Pair, values::Pair...) where {
+    T <: Union{Float64, ComplexF64}} = evaluate(T, e, _eval_pairs_dict(value, values...))
 
-"""
-    evaluate_complex(e, values::AbstractDict) -> ComplexF64
-
-Evaluate numerically over the complex numbers.
-"""
-evaluate_complex(e::Symbolic, values::AbstractDict) = evaluate_as(ComplexF64, e, values)
-
-function evaluate_as(::Type{T}, e::Symbolic, values::AbstractDict) where {T}
-    e, n = Expression(e), length(values)
-    keys = Expression[k for k in Base.keys(values)]
-    numbers = T[v for v in Base.values(values)]
+function evaluate(::Type{T}, e::Symbolic,
+        values::AbstractDict) where {T <: Union{Float64, ComplexF64}}
+    e = Expression(e)
+    keys = Expression[]
+    numbers = T[]
+    sizehint!(keys, length(values))
+    sizehint!(numbers, length(values))
+    seen = Dict{Expression, Int}()
+    for (k_raw, v_raw) in values
+        k = _evaluation_key(k_raw)
+        v = convert(T, v_raw)
+        if haskey(seen, k)
+            throw(ArgumentError(
+                "duplicate evaluation key `$k` in dictionary (e.g. mixing Symbol and Sym keys)"))
+        end
+        seen[k] = length(keys) + 1
+        push!(keys, k)
+        push!(numbers, v)
+    end
+    n = length(keys)
     out = Ref{T}()
     if T === Float64
         @capi_long sym_atom_evaluate(e::Ptr{CAtom}, keys::Ptr{Ptr{CAtom}},

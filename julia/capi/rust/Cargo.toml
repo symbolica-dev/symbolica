@@ -5,12 +5,15 @@ edition = "2024"
 publish = false
 description = "Typed, panic-safe C ABI for Symbolica, consumed by SymbolicaCAPI.jl"
 
-# Stand-alone workspace: builds never contend with the root workspace.
+# Stand-alone workspace: builds never contend with the root workspace. The example host crate
+# is a member, built only on request: `cargo build --release -p symbolica-host-plugin`.
 [workspace]
+members = [".", "../examples/host_plugin"]
+default-members = ["."]
 
 [lib]
 name = "symbolica_capi"
-crate-type = ["cdylib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 self_cell = "1.2"
