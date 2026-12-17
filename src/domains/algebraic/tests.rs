@@ -468,6 +468,14 @@ fn algebraic_polynomial_to_expression() {
 }
 
 #[test]
+fn factor_over_extension_of_large_prime_field() {
+    let prime_field = crate::domains::finite_field::Zp64::new((1 << 61) - 1);
+    let field = AlgebraicExtension::complex(prime_field);
+    let polynomial = crate::parse!("(x-1)*(x-2)").to_polynomial::<_, u16>(&field, None);
+    assert_eq!(polynomial.factor().len(), 2);
+}
+
+#[test]
 fn factor_with_large_unrelated_extension() {
     let lll_before = crate::poly::factor::LLL_RECOMBINATION_SUCCESSES.with(|count| count.get());
     let expression = crate::parse!("x^6-2");
