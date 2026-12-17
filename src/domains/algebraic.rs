@@ -2482,10 +2482,17 @@ impl<R: EuclideanDomain> Ring for AlgebraicExtension<R> {
         }
     }
 
-    fn pow(&self, b: &Self::Element, e: u64) -> Self::Element {
+    fn pow(&self, b: &Self::Element, mut e: u64) -> Self::Element {
         let mut result = self.one();
-        for _ in 0..e {
-            result = self.mul(&result, b);
+        let mut power = b.clone();
+        while e > 0 {
+            if e & 1 == 1 {
+                result = self.mul(&result, &power);
+            }
+            e >>= 1;
+            if e > 0 {
+                power = self.mul(&power, &power);
+            }
         }
         result
     }
