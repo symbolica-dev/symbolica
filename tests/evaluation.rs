@@ -4,7 +4,7 @@ use symbolica::{
         Ring,
         dual::HyperDual,
         finite_field::{FiniteFieldCore, Zp},
-        float::{Complex, ErrorPropagatingFloat, F64, Float, RealScalar},
+        float::{Complex, DoubleFloat, ErrorPropagatingFloat, F64, Float, RealScalar},
         rational::Rational,
     },
     evaluate::{
@@ -359,6 +359,35 @@ fn merge_evaluators_with_equal_constants() {
         let mut result = [F64::from(0.); 2];
         merged.evaluate(&x, &mut result);
         assert_eq!(result, expected);
+    }
+}
+
+/// A converted evaluator holds the values of pi, zeta(3) etc. among its constants.
+#[test]
+fn merge_converted_evaluators_with_named_constants() {
+    let params = [parse!("x")];
+    let expressions = ["x+1", "pi*x+zeta(3)", "pi*x+𝑒"];
+    let build = |i: usize| parse!(expressions[i]).evaluator(&params).build().unwrap();
+    for (a, b) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+        let message = format!("{} merged with {}", expressions[a], expressions[b]);
+
+        let [mut merged, other] = [a, b].map(|i| build(i).map_coeff(&|c| F64::from(c.re.to_f64())));
+        let x = [F64::from(2.)];
+        let expected = [merged.clone(), other.clone()].map(|mut e| e.evaluate_single(&x));
+        merged.merge(other, None).unwrap();
+        let mut result = [F64::from(0.); 2];
+        merged.evaluate(&x, &mut result);
+        assert_eq!(result, expected, "{message}");
+
+        let convert =
+            |c: &Complex<Rational>| Complex::new(c.re.clone().into(), c.im.clone().into());
+        let [mut merged, other] = [a, b].map(|i| build(i).map_coeff(&convert));
+        let x = [Complex::new(DoubleFloat::from(2.), DoubleFloat::from(1.))];
+        let expected = [merged.clone(), other.clone()].map(|mut e| e.evaluate_single(&x));
+        merged.merge(other, None).unwrap();
+        let mut result = [Complex::<DoubleFloat>::default(); 2];
+        merged.evaluate(&x, &mut result);
+        assert_eq!(result, expected, "{message}");
     }
 }
 

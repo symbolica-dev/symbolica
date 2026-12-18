@@ -412,7 +412,7 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
                 if !constants.contains_key(&key) {
                     let new_i = self.stack.len() - self.param_count;
                     constants.insert(key.clone(), new_i);
-                    self.stack.push(T::default());
+                    self.stack.push(c.clone());
                     // Preserve source indices while scanning incoming constants:
                     // the destination index may name a later incoming literal.
                     let mut destination = ext.clone();
