@@ -1467,11 +1467,14 @@ fn radicals_of_the_selected_root_use_the_generator() {
 
 #[test]
 fn integer_powers_use_cached_images() {
-    let expression = crate::parse!("(1+2^(1/2)+3^(1/2))^-3*(1+2^(1/2)+3^(1/2))^3");
-    let (_, rational) = expression
-        .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
-        .unwrap();
-    assert!(rational.numerator.is_one() && rational.denominator.is_one());
+    let base = parse!("1+sqrt(2)+sqrt(3)");
+    let mut context = AlgebraicContext::from_atom(base.as_view()).unwrap();
+    let field = context.field().clone();
+    let cube = field.pow(context.image(&base).unwrap(), 3);
+    for (power, expected) in [(base.pow(-3), field.inv(&cube)), (base.pow(3), cube)] {
+        assert_eq!(context.convert_atom(power.as_view()).unwrap(), expected);
+        assert_eq!(context.field(), &field);
+    }
 
     let zero_base = crate::parse!("(2^(1/2)*3^(1/2)-6^(1/2))^-1");
     assert!(
@@ -1479,6 +1482,19 @@ fn integer_powers_use_cached_images() {
             .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
             .is_err()
     );
+}
+
+#[test]
+fn rational_radical_preserves_the_coefficient_field() {
+    let generators = [Atom::i(), parse!("sqrt(2)")];
+    let (before, expected) = parse!("2*x")
+        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &generators)
+        .unwrap();
+    let (after, actual) = parse!("sqrt(4*(sqrt(2)+1)*(sqrt(2)-1))*x")
+        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &generators)
+        .unwrap();
+    assert_eq!(before.field(), after.field());
+    assert_eq!(expected, actual);
 }
 
 #[test]

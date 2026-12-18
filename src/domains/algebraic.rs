@@ -3426,6 +3426,13 @@ impl AlgebraicExtension<Q> {
         let (polynomial, embedding) = simplified.into_parts();
         let polynomial = &polynomial.make_monic();
 
+        // A radical can simplify to a rational only after evaluating its
+        // base in the field. Keep the current primitive element in that case.
+        if polynomial.degree(0) == 1 {
+            let root = self.constant(-polynomial.get_constant());
+            return Some((self.clone(), self.generator(), root));
+        }
+
         if self.poly.degree(0) == 1 {
             let extension =
                 AlgebraicExtension::from_polynomial_with_embedding(polynomial.clone(), embedding);
