@@ -6867,8 +6867,9 @@ class Expression:
         complex: bool
             If `True`, factor over the complex rationals.
         extension: Sequence[Expression] | None
-            Algebraic generators to adjoin. Algebraic numbers already present
-            in the expression define the initial field.
+            Algebraic generators of the field, adjoined in the given order.
+            Algebraic numbers in the expression that the field does not contain
+            yet are adjoined afterwards.
         """
 
     @overload
@@ -6881,14 +6882,16 @@ class Expression:
         """
         Convert the expression to a polynomial over an automatically constructed algebraic number field.
 
-        An empty `extensions` sequence discovers algebraic coefficients already in the
-        expression. Any supplied generators are adjoined to the discovered field.
+        The supplied generators are adjoined first, in the given order, followed by the
+        algebraic coefficients of the expression that the field does not contain yet.
+        An empty `extensions` sequence uses the algebraic coefficients of the
+        expression only.
 
         Parameters
         ----------
         extensions: Sequence[Expression]
-            Additional algebraic generators to adjoin. Use an empty sequence for
-            automatic discovery only.
+            Algebraic generators of the field, adjoined in the given order. Use an
+            empty sequence for the algebraic coefficients of the expression only.
         vars: Sequence[Expression] | None
             The variables treated as polynomial variables, in the given order.
         """

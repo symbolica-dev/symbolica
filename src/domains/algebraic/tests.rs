@@ -240,7 +240,7 @@ fn algebraic_context_conversion() {
 
     let expression = crate::parse!("(x+sqrt(2))/(x-sqrt(3))");
     let (mut context, rational) = expression
-        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"))
+        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &[])
         .unwrap();
     let sqrt2 = context
         .convert_atom(crate::parse!("sqrt(2)").as_view())
@@ -304,7 +304,7 @@ fn algebraic_context_conversion_adds_sums_like_a_growing_sum() {
 
     let expression = crate::parse!(rational_source.as_str());
     let (context, bulk) = expression
-        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"))
+        .to_rational_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &[])
         .unwrap();
     let mut reference = RationalPolynomial::new(context.field(), x_map.clone());
     for term in terms_of(&expression) {
@@ -1354,7 +1354,7 @@ fn adjoined_fields_have_monic_minimal_polynomials() {
          - root(-x^3+x+1,1)^2*x^2 + root(x^3-x-1,2)^2*y^2",
     ] {
         let (context, rational) = crate::parse!(zero)
-            .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
             .unwrap();
         assert_eq!(context.field().poly().lcoeff(), Rational::one(), "{zero}");
         assert!(rational.is_zero(), "{zero}");
@@ -1399,7 +1399,7 @@ fn degree_sixteen_fields_keep_generator_images() {
         "(2^(1/2)+3^(1/2))*(5^(1/2)+7^(1/2)) - 10^(1/2) - 14^(1/2) - 15^(1/2) - 21^(1/2)"
     );
     let (context, rational) = identity
-        .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+        .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
         .unwrap();
     assert_eq!(context.field().poly().degree(0), 16);
     assert!(rational.is_zero());
@@ -1461,14 +1461,14 @@ fn radicals_of_the_selected_root_use_the_generator() {
 fn integer_powers_use_cached_images() {
     let expression = crate::parse!("(1+2^(1/2)+3^(1/2))^-3*(1+2^(1/2)+3^(1/2))^3");
     let (_, rational) = expression
-        .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+        .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
         .unwrap();
     assert!(rational.numerator.is_one() && rational.denominator.is_one());
 
     let zero_base = crate::parse!("(2^(1/2)*3^(1/2)-6^(1/2))^-1");
     assert!(
         zero_base
-            .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
             .is_err()
     );
 }
@@ -1484,4 +1484,154 @@ fn nested_real_radical_over_complex_field() {
     assert_eq!(field.poly().degree(0), 24);
     assert_eq!(&field.pow(&image, 3), base);
     assert!(field.is_positive_real(&image).unwrap());
+}
+
+#[test]
+fn rational_conversion_adjoins_generators() {
+    let sqrt_3 = crate::parse!("sqrt(3)");
+    let (context, rational) = crate::parse!("(x^2-3)/(x-1)")
+        .to_rational_polynomial_in_algebraic_extension::<u16>(
+            symbol!("x"),
+            std::slice::from_ref(&sqrt_3),
+        )
+        .unwrap();
+    let sqrt_3 = context.image(&sqrt_3).unwrap();
+    assert_eq!(
+        context.field().pow(sqrt_3, 2),
+        context.field().nth(3.into())
+    );
+    assert_eq!(rational.numerator.factor().len(), 2);
+}
+
+/// The same rational function, written with different radicals. Without
+/// generators, the forms get fields with different primitive elements.
+const SAME_FUNCTION_WITH_DIFFERENT_RADICALS: [&str; 4] = [
+    "((sqrt(2)+sqrt(3))*x+sqrt(6)*y)/(x+sqrt(2)*y)",
+    "((sqrt(2)+sqrt(3))*x+sqrt(2)*sqrt(3)*y)/(x+sqrt(2)*y)",
+    "((sqrt(2)+sqrt(6)*sqrt(2)/2)*x+sqrt(6)*y)/(x+sqrt(2)*y)",
+    "((sqrt(3)+sqrt(6)*sqrt(3)/3)*x+sqrt(6)*y)/(x+sqrt(6)*sqrt(3)/3*y)",
+];
+
+#[test]
+fn generators_are_adjoined_before_the_algebraic_numbers_of_the_expression() {
+    let generators = [crate::parse!("sqrt(2)"), crate::parse!("sqrt(3)")];
+    let reference = AlgebraicContext::from_generators(&generators).unwrap();
+
+    let mut converted = vec![];
+    for form in SAME_FUNCTION_WITH_DIFFERENT_RADICALS {
+        let (context, rational) = crate::parse!(form)
+            .to_rational_polynomial_in_algebraic_extension::<u16>(
+                [symbol!("x"), symbol!("y")],
+                &generators,
+            )
+            .unwrap();
+        assert_eq!(context.field(), reference.field(), "{form}");
+        converted.push(rational);
+    }
+    assert!(converted.windows(2).all(|pair| pair[0] == pair[1]));
+
+    let mut converted = vec![];
+    for form in ["sqrt(6)*x+sqrt(2)", "sqrt(2)*sqrt(3)*x+sqrt(2)"] {
+        let (context, polynomial) = crate::parse!(form)
+            .to_polynomial_in_algebraic_extension::<u16>(symbol!("x"), &generators)
+            .unwrap();
+        assert_eq!(context.field(), reference.field(), "{form}");
+        converted.push(polynomial);
+    }
+    assert_eq!(converted[0], converted[1]);
+}
+
+#[test]
+fn rational_polynomial_expression_does_not_depend_on_the_field() {
+    let generator_sets = [
+        vec![],
+        vec![crate::parse!("sqrt(2)"), crate::parse!("sqrt(3)")],
+        vec![
+            Atom::i(),
+            crate::parse!("sqrt(6)"),
+            crate::parse!("sqrt(2)"),
+        ],
+    ];
+
+    let mut expressions = vec![];
+    for form in SAME_FUNCTION_WITH_DIFFERENT_RADICALS {
+        for generators in &generator_sets {
+            let (_, rational) = crate::parse!(form)
+                .to_rational_polynomial_in_algebraic_extension::<u16>(
+                    [symbol!("x"), symbol!("y")],
+                    generators,
+                )
+                .unwrap();
+            expressions.push(rational.to_expression());
+        }
+    }
+    assert!(
+        expressions.windows(2).all(|pair| pair[0] == pair[1]),
+        "{expressions:?}"
+    );
+}
+
+#[test]
+fn multi_radical_rational_functions() {
+    // The examples of symbolica-dev/symbolica#198.
+    for zero in [
+        "(1/2)^(1/2) - 2^(-1/2)",
+        "1/(1+2^(1/2)+3^(1/2)) - (2+2^(1/2)-6^(1/2))/4",
+        "1/(1i+2^(1/2)) - (2^(1/2)-1i)/3",
+    ] {
+        let (_, rational) = crate::parse!(zero)
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
+            .unwrap();
+        assert!(rational.is_zero(), "{zero}");
+    }
+
+    let (_, ratio) = crate::parse!("(2^(1/2)*x+2*y)/(x+2^(1/2)*y)")
+        .to_rational_polynomial_in_algebraic_extension::<u16>(None, &[])
+        .unwrap();
+    assert_eq!(ratio.to_expression(), crate::parse!("2^(1/2)"));
+}
+
+/// The generators are adjoined before the expression is read. A positive
+/// radical must also be found when `x^d - base` splits over their field
+/// without a linear factor, or when their field has no real embedding.
+#[test]
+fn positive_radicals_after_generators() {
+    for (generators, expression) in [
+        (vec!["2^(1/2)"], "x-2^(1/4)"),
+        (vec!["2^(1/3)"], "x-2^(1/6)"),
+        (vec!["2^(1/2)", "3^(1/2)"], "x-6^(1/4)"),
+        (vec!["root(t^3-2,2)"], "x-2^(1/3)"),
+        (vec!["1i", "2^(1/2)"], "x-2^(1/4)"),
+    ] {
+        let generators = generators
+            .into_iter()
+            .map(|generator| crate::parse!(generator))
+            .collect::<Vec<_>>();
+        let expression = crate::parse!(expression);
+
+        assert!(
+            expression
+                .to_polynomial_in_algebraic_extension::<u16>(None, &generators)
+                .is_ok(),
+            "{expression}"
+        );
+        assert_eq!(
+            expression.factor_in_extension(&generators).unwrap(),
+            expression
+        );
+        let (_, rational) = expression
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None, &generators)
+            .unwrap();
+        let difference = (rational.to_expression() - &expression).expand();
+        assert_eq!(
+            difference.check_zero(),
+            crate::id::ConditionResult::True,
+            "{expression}"
+        );
+    }
+
+    for generators in [["2^(1/2)", "2^(1/4)"], ["root(t^3-2,2)", "2^(1/3)"]] {
+        let generators = generators.map(|generator| crate::parse!(generator));
+        assert!(AlgebraicContext::from_generators(&generators).is_ok());
+    }
 }
