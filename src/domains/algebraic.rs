@@ -1133,7 +1133,7 @@ impl AlgebraicContext {
     }
 
     fn adjoin_rational_root(&mut self, root: &Root<Q>) -> Result<AlgebraicNumber<Q>, String> {
-        if let Some(generator) = self.field.generator_if_selected_root(root) {
+        if let Some(generator) = self.field.signed_generator_for_root(root) {
             return Ok(generator);
         }
         let extension = self
@@ -1661,7 +1661,7 @@ impl AtomView<'_> {
             AtomView::Fun(f) => {
                 if f.get_symbol() == root() {
                     let r = Root::<Q>::try_from(*self)?;
-                    if let Some(generator) = ring.generator_if_selected_root(&r) {
+                    if let Some(generator) = ring.signed_generator_for_root(&r) {
                         return Ok(generator);
                     }
                     ring.embedded_rational_root(r.polynomial(), r.index)
@@ -3255,9 +3255,9 @@ impl AlgebraicExtension<Q> {
             .map_err(|error| format!("could not canonicalize the selected embedding: {error}"))
     }
 
-    /// Return the generator if `root` is the selected root of this field's
-    /// minimal polynomial.
-    fn generator_if_selected_root(&self, root: &Root<Q>) -> Option<AlgebraicNumber<Q>> {
+    /// Recognize the primitive element and its negative without factoring
+    /// the defining polynomial over its own field.
+    fn signed_generator_for_root(&self, root: &Root<Q>) -> Option<AlgebraicNumber<Q>> {
         let polynomial = root.polynomial();
         if self.poly.degree(0) <= 1
             || polynomial.nvars() != 1
@@ -3273,7 +3273,18 @@ impl AlgebraicExtension<Q> {
             return None;
         }
 
-        (self.canonical_embedding_index().ok()? == root.index()).then(|| self.generator())
+        if self.canonical_embedding_index().ok()? == root.index() {
+            return Some(self.generator());
+        }
+        // For an even polynomial, -α is also a root. Verify its index in
+        // the full root set, which may include complex conjugates.
+        if self.poly.exponents.iter().all(|e| e % 2 == 0) {
+            let negative = self.neg(&self.generator());
+            if self.root_index_of_element(&negative, &self.poly).ok()? == root.index() {
+                return Some(negative);
+            }
+        }
+        None
     }
 
     pub(crate) fn is_positive_real(&self, element: &AlgebraicNumber<Q>) -> Result<bool, String> {

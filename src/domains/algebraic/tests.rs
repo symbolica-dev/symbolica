@@ -1450,6 +1450,14 @@ fn radicals_of_the_selected_root_use_the_generator() {
     let field = context.field().clone();
     let selected = field.element_to_atom(&field.generator());
 
+    // Coefficient conversion can write -α as the first root of the
+    // same degree-16 polynomial, even when α is the last root.
+    let negative = field.element_to_atom_simplified(&field.neg(&field.generator()));
+    assert_eq!(
+        context.convert_atom(negative.as_view()).unwrap(),
+        field.neg(&field.generator())
+    );
+
     let radical = crate::parse!(&format!("({selected}^2)^(1/2)"));
     let image = context.convert_atom(radical.as_view()).unwrap();
     assert_eq!(context.field(), &field);
