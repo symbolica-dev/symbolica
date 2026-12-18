@@ -1741,7 +1741,10 @@ impl CoefficientView<'_> {
             })
         }
 
-        fn rat_pow(base: Rational, exp: Rational) -> (Complex<Rational>, Rational, Rational) {
+        fn simplify_rational_power(
+            base: Rational,
+            exp: Rational,
+        ) -> (Complex<Rational>, Rational, Rational) {
             if base.is_one() {
                 return (Rational::one().into(), Rational::one(), Rational::one());
             }
@@ -1761,7 +1764,7 @@ impl CoefficientView<'_> {
                         return (Rational::one().into(), base, exp);
                     };
                     let rest = if base.is_negative() { -rest } else { rest };
-                    let (coefficient, base, exp) = rat_pow(rest, exp);
+                    let (coefficient, base, exp) = simplify_rational_power(rest, exp);
                     return (coefficient * Complex::from(extracted), base, exp);
                 }
             }
@@ -1836,6 +1839,17 @@ impl CoefficientView<'_> {
             }
         }
 
+        fn rat_pow(base: Rational, exp: Rational) -> (Coefficient, Coefficient, Coefficient) {
+            let (factor, base, exp) = simplify_rational_power(base, exp);
+            // After extracting perfect powers, give (1/n)^r and n^(-r) the
+            // same integer base so their exponents can merge with powers of n.
+            if !exp.is_integer() && base.numerator_ref().is_one() && !base.is_integer() {
+                (factor.into(), base.inv().into(), (-exp).into())
+            } else {
+                (factor.into(), base.into(), exp.into())
+            }
+        }
+
         // TODO: normalize 4^1/3 to 2^(2/3)?
         match (self, other) {
             (
@@ -1843,11 +1857,10 @@ impl CoefficientView<'_> {
                 &CoefficientView::Natural(n2, d2, _, _),
             ) => {
                 if ni1 == 0 {
-                    let (coeff, base, exp) = rat_pow(
+                    rat_pow(
                         Rational::from_int_unchecked(n1, d1),
                         Rational::from_int_unchecked(n2, d2),
-                    );
-                    (coeff.into(), base.into(), exp.into())
+                    )
                 } else if d2 == 1 {
                     let r = Complex::new(
                         Rational::from_int_unchecked(n1, d1),
@@ -1874,9 +1887,7 @@ impl CoefficientView<'_> {
             }
             (&CoefficientView::Natural(n1, d1, ni1, di1), &CoefficientView::Large(n2, _)) => {
                 if ni1 == 0 {
-                    let (coeff, base, exp) =
-                        rat_pow(Rational::from_int_unchecked(n1, d1), n2.to_rat());
-                    (coeff.into(), base.into(), exp.into())
+                    rat_pow(Rational::from_int_unchecked(n1, d1), n2.to_rat())
                 } else {
                     (
                         Coefficient::one(),
@@ -1916,9 +1927,7 @@ impl CoefficientView<'_> {
             }
             (&CoefficientView::Large(r, i), &CoefficientView::Natural(n2, d2, _, _)) => {
                 if i.is_zero() {
-                    let (coeff, base, exp) =
-                        rat_pow(r.to_rat(), Rational::from_int_unchecked(n2, d2));
-                    (coeff.into(), base.into(), exp.into())
+                    rat_pow(r.to_rat(), Rational::from_int_unchecked(n2, d2))
                 } else if d2 == 1 {
                     let r = Complex::new(r.to_rat(), i.to_rat()).pow(n2.unsigned_abs());
 
@@ -2014,8 +2023,7 @@ impl CoefficientView<'_> {
             }
             (&CoefficientView::Large(r, i), &CoefficientView::Large(er, _)) => {
                 if i.is_zero() {
-                    let (coeff, base, exp) = rat_pow(r.to_rat(), er.to_rat());
-                    (coeff.into(), base.into(), exp.into())
+                    rat_pow(r.to_rat(), er.to_rat())
                 } else {
                     (
                         Coefficient::one(),
@@ -3826,6 +3834,32 @@ mod test {
         assert_eq!(parse!("166659413^(1/2)"), parse!("547*557^(1/2)"));
         assert_eq!(parse!("1301820637^(1/2)"), parse!("10007*13^(1/2)"));
         assert_eq!(parse!("(13/100140049)^(1/2)"), parse!("1/10007*13^(1/2)"));
+    }
+
+    #[test]
+    fn reciprocal_roots_prefer_integer_bases() {
+        for (input, base, exponent) in [
+            ("(1/2)^(1/2)", "2", "-1/2"),
+            ("2^(-1/2)", "2", "-1/2"),
+            ("(1/3)^(2/3)", "9", "-1/3"),
+            ("(1/2)^(-1/3)", "2", "1/3"),
+            ("(2/3)^(1/2)", "2/3", "1/2"),
+        ] {
+            let power = parse!(input);
+            let AtomView::Pow(power) = power.as_view() else {
+                panic!("expected a power for {input}");
+            };
+            assert_eq!(
+                power.get_base_exp(),
+                (parse!(base).as_view(), parse!(exponent).as_view()),
+                "{input}"
+            );
+        }
+
+        assert_eq!(parse!("(1/2)^(1/2)*2^(1/2)"), parse!("1"));
+        assert_eq!(parse!("(1/2)^(1/2)*(1/2)^(1/2)"), parse!("1/2"));
+        assert_eq!(parse!("(4/3)^(1/2)*3^(1/2)"), parse!("2"));
+        assert_eq!(parse!("(-1/2)^(1/2)*2^(1/2)"), parse!("1i"));
     }
 
     #[test]
