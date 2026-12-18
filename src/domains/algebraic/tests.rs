@@ -1484,6 +1484,25 @@ fn radicals_of_the_selected_root_use_the_generator() {
 }
 
 #[test]
+fn reciprocal_radicals_keep_the_principal_root_image() {
+    for (inverse, root) in [
+        (parse!("1/sqrt(2)"), parse!("sqrt(2)")),
+        (parse!("3^(-1/3)"), parse!("3^(1/3)")),
+    ] {
+        let context = AlgebraicContext::from_atom(inverse.as_view()).unwrap();
+        let field = context.field();
+        assert_eq!(context.image(&root), Some(&field.generator()));
+        assert_eq!(
+            field.mul(
+                context.image(&inverse).unwrap(),
+                context.image(&root).unwrap()
+            ),
+            field.one()
+        );
+    }
+}
+
+#[test]
 fn integer_powers_use_cached_images() {
     let base = parse!("1+sqrt(2)+sqrt(3)");
     let mut context = AlgebraicContext::from_atom(base.as_view()).unwrap();

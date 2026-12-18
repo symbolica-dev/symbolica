@@ -1287,9 +1287,9 @@ impl AlgebraicContext {
                 }
             }
             AtomView::Pow(power) => {
-                let (base, exponent) = power.get_base_exp();
-                self.extend(base)?;
-                let Some(base) = self.images.get(&base.to_owned()) else {
+                let (radicand, exponent) = power.get_base_exp();
+                self.extend(radicand)?;
+                let Some(base) = self.images.get(&radicand.to_owned()) else {
                     return Ok(());
                 };
                 let Ok(exponent) = Rational::try_from(exponent) else {
@@ -1304,8 +1304,19 @@ impl AlgebraicContext {
                 }
                 let mut image = if degree == 1 || self.field.is_zero(base) {
                     base.clone()
-                } else {
+                } else if numerator == 1 {
                     self.adjoin_radical(base.clone(), degree)?
+                } else {
+                    // For a^(p/q), the field generator can be a^(1/q) even
+                    // when only its reciprocal or a power occurs in the input.
+                    let radical = radicand.pow((1, degree));
+                    if let Some(root) = self.images.get(&radical) {
+                        root.clone()
+                    } else {
+                        let root = self.adjoin_radical(base.clone(), degree)?;
+                        self.images.insert(radical, root.clone());
+                        root
+                    }
                 };
                 if numerator < 0 {
                     image = self.field.inv(&image);

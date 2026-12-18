@@ -84,6 +84,7 @@ class AlgebraicMathMLTests(unittest.TestCase):
         for text, extensions, pairs in [
             ('sqrt(2)+x', [], 0), ('-sqrt(2)+x', [], 0),
             ('sqrt(2)*x+1', [], 0), ('1/sqrt(2)+x', [], 0),
+            ('x/sqrt(3)+1', [], 0), ('x/sqrt(5)', [E('1/sqrt(5)')], 0),
             ('(1+sqrt(2))*x', [], 1),
             ('x^(1/2)+x^(3/2)', None, 0),
             ('x^(2/3)', None, 1),

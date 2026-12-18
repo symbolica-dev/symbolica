@@ -345,6 +345,13 @@ impl Atom {
                         self.to_num(1);
                     } else if new_exp.to_num_view().is_one() {
                         self.set_from_view(&base2);
+                    } else if matches!(base1, AtomView::Num(_))
+                        && new_exp.to_num_view().get_coeff_view()
+                            == CoefficientView::Natural(-1, 1, 0, 1)
+                    {
+                        // Two inverse square roots merge to a numeric reciprocal.
+                        other.to_pow(base1, helper.as_view());
+                        other.as_view().normalize(workspace, self);
                     } else {
                         p1.set_from_base_and_exp(base2, helper.as_view());
                     }
