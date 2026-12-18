@@ -7976,8 +7976,9 @@ impl PythonExpression {
     /// complex: bool
     ///     If `True`, factor over the complex rationals.
     /// extension: Sequence[Expression] | None
-    ///     Algebraic generators to adjoin. Algebraic numbers already present
-    ///     in the expression define the initial field.
+    ///     Algebraic generators of the field, adjoined in the given order.
+    ///     Algebraic numbers in the expression that the field does not contain
+    ///     yet are adjoined afterwards.
     #[pyo3(signature = (complex = false, extension = None))]
     pub fn factor(
         &self,
@@ -8017,11 +8018,13 @@ impl PythonExpression {
     ///
     /// If a `minimal_poly` is provided, the Galois field will be created with `minimal_poly` as the minimal polynomial.
     ///
-    /// Set `extensions` to an empty sequence to automatically place algebraic
-    /// coefficients in a common number field. Additional generators in the
-    /// sequence are adjoined to that field. When `extensions` is `None`,
-    /// algebraic expressions such as `sqrt(2)` remain independent polynomial
-    /// variables, preserving the default behavior.
+    /// Set `extensions` to a sequence of algebraic generators, or to an empty
+    /// sequence, to place the algebraic coefficients in a common number field.
+    /// The generators are adjoined first, in the given order, followed by the
+    /// algebraic numbers of the expression that the field does not contain
+    /// yet. When `extensions` is `None`, algebraic expressions such as
+    /// `sqrt(2)` remain independent polynomial variables, preserving the
+    /// default behavior.
     ///
     /// Examples
     /// --------
@@ -8044,9 +8047,10 @@ impl PythonExpression {
     /// vars: Sequence[Expression] | None
     ///     The variables treated as polynomial variables, in the given order.
     /// extensions: Sequence[Expression] | None
-    ///     If set, automatically construct an algebraic number field and
-    ///     adjoin the supplied generators. An empty sequence enables automatic
-    ///     discovery without adjoining additional generators.
+    ///     If set, construct an algebraic number field from these generators,
+    ///     adjoined in the given order, and the algebraic numbers in the
+    ///     expression. An empty sequence uses the algebraic numbers in the
+    ///     expression only.
     #[gen_stub(skip)]
     #[pyo3(signature = (modulus = None, power = None, minimal_poly = None, vars = None, *, extensions = None))]
     pub fn to_polynomial(
@@ -8086,11 +8090,14 @@ impl PythonExpression {
                 .into_iter()
                 .map(|generator| generator.to_expression().expr)
                 .collect::<Vec<_>>();
-            let mut context = AlgebraicContext::from_atom(self.expr.as_view())
-                .map_err(exceptions::PyValueError::new_err)?;
-            context
-                .adjoin_generators(&generators)
-                .map_err(exceptions::PyValueError::new_err)?;
+            // Name an explicitly generated field before conversion adds
+            // expression-specific aliases for its primitive element.
+            let mut context = if generators.is_empty() {
+                AlgebraicContext::from_atom(self.expr.as_view())
+            } else {
+                AlgebraicContext::from_generators(&generators)
+            }
+            .map_err(exceptions::PyValueError::new_err)?;
             if !context.is_trivial() {
                 let generator = context.field().generator();
                 if let Some(atom) = context.atom_for_element(&generator)
@@ -10063,14 +10070,16 @@ submit! {
                 doc:
                 r#"Convert the expression to a polynomial over an automatically constructed algebraic number field.
 
-An empty `extensions` sequence discovers algebraic coefficients already in the
-expression. Any supplied generators are adjoined to the discovered field.
+The supplied generators are adjoined first, in the given order, followed by the
+algebraic coefficients of the expression that the field does not contain yet.
+An empty `extensions` sequence uses the algebraic coefficients of the
+expression only.
 
 Parameters
 ----------
 extensions: Sequence[Expression]
-    Additional algebraic generators to adjoin. Use an empty sequence for
-    automatic discovery only.
+    Algebraic generators of the field, adjoined in the given order. Use an
+    empty sequence for the algebraic coefficients of the expression only.
 vars: Sequence[Expression] | None
     The variables treated as polynomial variables, in the given order."#,
                 is_async: false,
