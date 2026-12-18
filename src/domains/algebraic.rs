@@ -3486,34 +3486,41 @@ impl AlgebraicExtension<Q> {
         factors: &'a [(MultivariatePolynomial<Self, u16>, usize)],
         target: &IsolatedRoot,
     ) -> Option<&'a MultivariatePolynomial<Self, u16>> {
-        let mut candidates = factors
-            .iter()
-            .map(|(f, _)| f)
-            .filter(|f| !f.is_constant())
-            .collect::<Vec<_>>();
-        if candidates.len() <= 1 {
-            return candidates.first().copied();
+        let mut candidates = factors.iter().map(|(f, _)| f).filter(|f| !f.is_constant());
+        if candidates.clone().nth(1).is_none() {
+            return candidates.next();
         }
+
+        // Keep the exact coefficients in Horner order. Only their enclosures
+        // depend on the precision of the two roots.
+        let mut candidates = candidates
+            .map(|factor| {
+                let coefficients = factor
+                    .to_univariate_from_univariate(0)
+                    .coefficients()
+                    .iter()
+                    .rev()
+                    .map(|c| c.poly.to_univariate_from_univariate(0))
+                    .collect::<Vec<_>>();
+                (factor, coefficients)
+            })
+            .collect::<Vec<_>>();
         let mut generator = self.isolated_embedding()?;
         let mut target = target.clone();
         let mut precision = 32;
         for _ in 0..10 {
             let alpha = generator.enclosure().to_ball(precision);
             let x = target.enclosure().to_ball(precision);
-            candidates.retain(|factor| {
-                let polynomial = factor.to_univariate_from_univariate(0);
-                let mut coefficients = polynomial.coefficients().iter().rev().map(|c| {
-                    c.poly
-                        .to_univariate_from_univariate(0)
-                        .evaluate_complex_ball(&alpha, precision)
-                });
-                let leading = coefficients.next().unwrap();
+            candidates.retain(|(_, coefficients)| {
                 coefficients
-                    .fold(leading, |value, c| value * &x + c)
+                    .iter()
+                    .map(|c| c.evaluate_complex_ball(&alpha, precision))
+                    .reduce(|value, c| value * &x + c)
+                    .unwrap()
                     .contains_zero()
             });
             if candidates.len() <= 1 {
-                return candidates.first().copied();
+                return candidates.first().map(|(factor, _)| *factor);
             }
             let tolerance = IsolatedRoot::absolute_tolerance(precision);
             generator = generator.refined(&tolerance);
