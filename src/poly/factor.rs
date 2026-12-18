@@ -5454,7 +5454,7 @@ where
                     let mut order: Vec<_> = order.into_iter().map(|(v, _)| v).collect();
 
                     factors.extend(
-                        f.multivariate_factorization(&mut order, 10, None)
+                        f.multivariate_factorization(&mut order)
                             .into_iter()
                             .map(|ff| (ff, p)),
                     )
@@ -5537,7 +5537,7 @@ where
 
                 let mut order: Vec<_> = order.into_iter().map(|(v, _)| v).collect();
 
-                f.multivariate_factorization(&mut order, 10, None)
+                f.multivariate_factorization(&mut order)
                     .iter()
                     .filter(|factor| !factor.is_constant())
                     .count()
@@ -6252,7 +6252,7 @@ where
         bivariate_factors: &[Self],
         sample_points: &[(usize, <F as Set>::Element)],
         order: &[usize],
-    ) -> Result<(Vec<Self>, Vec<Self>), usize> {
+    ) -> Option<(Vec<Self>, Vec<Self>)> {
         let lcoeff = self.univariate_lcoeff(order[0]);
         let sqf = lcoeff.square_free_factorization();
 
@@ -6314,7 +6314,7 @@ where
                     .any(|(_, m)| *m != 1)
             {
                 debug!("Polynomial is not square free: {}", poly_eval);
-                return Err(main_bivariate_factors.len());
+                return None;
             }
 
             let bivariate_factors = if var == order[1] {
@@ -6332,7 +6332,7 @@ where
                     || poly_eval.univariate_lcoeff(order[0]).degree(var) != lcoeff.degree(var)
                 {
                     debug!("Bad sample for reconstructing lcoeff: degrees do not match");
-                    return Err(main_bivariate_factors.len());
+                    return None;
                 }
 
                 let bivariate_factors: Vec<_> = poly_eval
@@ -6344,7 +6344,7 @@ where
                     .collect();
 
                 if bivariate_factors.len() != main_bivariate_factors.len() {
-                    return Err(bivariate_factors.len().min(main_bivariate_factors.len()));
+                    return None;
                 }
 
                 Self::canonical_sort(&bivariate_factors, var, sample_points)
@@ -6413,13 +6413,9 @@ where
             }
         }
 
-        if !lcoeff_left.is_one() {
-            panic!(
-                "Could not reconstruct leading coefficient of {self}: order={order:?}, samples={sample_points:?} Rest = {lcoeff_left}"
-            );
-        }
-
-        Ok((main_bivariate_factors, true_lcoeffs))
+        lcoeff_left
+            .is_one()
+            .then_some((main_bivariate_factors, true_lcoeffs))
     }
 
     fn multivariate_hensel_lift_with_auto_lcoeff_fixing(
@@ -6532,40 +6528,18 @@ where
     }
 
     /// Perform multivariate factorization on a square-free polynomial.
-    fn multivariate_factorization(
-        &self,
-        order: &mut [usize],
-        mut coefficient_upper_bound: u64,
-        max_bivariate_factors: Option<usize>,
-    ) -> Vec<Self> {
-        if let Some(m) = max_bivariate_factors
-            && m == 1
-        {
-            return vec![self.clone()];
-        }
-
-        // check for problems arising from canceling terms in the derivative
-        let der = self.derivative(order[0]);
-        if der.is_zero() {
-            let mut new_order = order.to_vec();
-            let v = new_order.remove(0);
-            new_order.push(v);
-            return self.multivariate_factorization(
-                &mut new_order,
-                coefficient_upper_bound,
-                max_bivariate_factors,
-            );
+    fn multivariate_factorization(&self, order: &mut [usize]) -> Vec<Self> {
+        // A square-free polynomial has a nonzero derivative in at least one variable.
+        let mut der = self.derivative(order[0]);
+        while der.is_zero() {
+            order.rotate_left(1);
+            der = self.derivative(order[0]);
         }
 
         let g = self.gcd(&der);
         if !g.is_constant() {
-            let mut factors =
-                g.multivariate_factorization(order, coefficient_upper_bound, max_bivariate_factors);
-            factors.extend((self / &g).multivariate_factorization(
-                order,
-                coefficient_upper_bound,
-                max_bivariate_factors,
-            ));
+            let mut factors = g.multivariate_factorization(order);
+            factors.extend((self / &g).multivariate_factorization(order));
             return factors;
         }
 
@@ -6574,14 +6548,12 @@ where
             .iter()
             .map(|i| (*i, self.ring().zero()))
             .collect();
-        let mut uni_f;
-        let mut biv_f;
         let mut rng = rng();
         let degree = self.degree(order[0]);
 
         let uni_lcoeff = self.univariate_lcoeff(order[0]);
 
-        let mut content_fail_count = 0;
+        let mut lift_failures = 0;
         let mut sample_fail = Integer::zero();
         'new_sample: loop {
             sample_fail += &1.into();
@@ -6603,11 +6575,7 @@ where
                     field.clone(),
                 );
 
-                let facs = s_l.multivariate_factorization(
-                    order,
-                    coefficient_upper_bound,
-                    max_bivariate_factors,
-                );
+                let facs = s_l.multivariate_factorization(order);
 
                 return self
                     .try_recombine_galois_factors(facs, &embedding)
@@ -6616,9 +6584,8 @@ where
 
             // Constants are cheap, but retries must also reach points outside
             // the prime subfield, including after a field upgrade.
-            let policy = if sample_fail.is_one() {
-                self.ring()
-                    .sampling_policy(Some(0), (0..=coefficient_upper_bound).into())
+            let policy = if lift_failures == 0 && sample_fail.is_one() {
+                self.ring().sampling_policy(Some(0), (0..=10).into())
             } else {
                 self.ring().uniform_sampling_policy()
             };
@@ -6626,11 +6593,10 @@ where
                 s.1 = self.ring().sample(&mut rng, &policy);
             }
 
-            biv_f = self.clone();
+            let mut biv_f = self.clone();
             for ((v, s), rem_var) in sample_points[1..].iter().zip(&order[1..]).rev() {
                 biv_f = biv_f.replace(*v, s);
                 if biv_f.degree(*rem_var) != self.degree(*rem_var) {
-                    coefficient_upper_bound += 10;
                     continue 'new_sample;
                 }
             }
@@ -6641,85 +6607,61 @@ where
                     "Degree of x{} in leading coefficient of bivariate image is wrong",
                     order[1]
                 );
-                coefficient_upper_bound += 10;
                 continue 'new_sample;
             }
 
-            let biv_df = biv_f.derivative(order[0]);
-
-            uni_f = biv_f.replace(sample_points[0].0, &sample_points[0].1);
-            let uni_df = uni_f.derivative(order[0]);
-
-            if degree == biv_f.degree(order[0])
-                && degree == uni_f.degree(order[0])
-                && biv_f.gcd(&biv_df).is_constant()
-                && uni_f.gcd(&uni_df).is_constant()
+            // Any content in the main variable also divides the derivative,
+            // so the bivariate gcd check rules it out.
+            let uni_f = biv_f.replace(sample_points[0].0, &sample_points[0].1);
+            if degree != biv_f.degree(order[0])
+                || degree != uni_f.degree(order[0])
+                || !biv_f.gcd(&biv_f.derivative(order[0])).is_constant()
+                || !uni_f.gcd(&uni_f.derivative(order[0])).is_constant()
             {
-                if !biv_f.univariate_content(order[0]).is_constant() {
-                    content_fail_count += 1;
-
-                    debug!("Univariate content is not constant");
-                    if content_fail_count == 4 {
-                        // it is likely that we will always find content for this variable ordering, so change the
-                        // second variable
-                        // TODO: is this guaranteed to work or should we also change the first variable?
-                        let sec_var = order[1];
-                        order.copy_within(2..order.len(), 1);
-                        order[order.len() - 1] = sec_var;
-
-                        for ((vs, _), v) in sample_points.iter_mut().zip(&order[1..]) {
-                            *vs = *v;
-                        }
-
-                        debug!("Changed the second variable to {}", order[1]);
-                        content_fail_count = 0;
-                    }
-                } else {
-                    break;
-                }
+                continue;
             }
 
-            coefficient_upper_bound += 10;
-        }
+            for (v, s) in &sample_points {
+                debug!("Sample point {}={}", v, self.ring().printer(s));
+            }
 
-        for (v, s) in &sample_points {
-            debug!("Sample point {}={}", v, self.ring().printer(s));
-        }
+            let bivariate_factors: Vec<_> = biv_f
+                .bivariate_factorization(order[0], order[1])
+                .into_iter()
+                .filter(|factor| !factor.is_constant())
+                .collect();
+            if bivariate_factors.len() == 1 {
+                return vec![self.clone()];
+            }
 
-        let bivariate_factors: Vec<_> = biv_f
-            .bivariate_factorization(order[0], order[1])
-            .into_iter()
-            .filter(|factor| !factor.is_constant())
-            .collect();
+            if let Some(factors) =
+                self.try_lift_bivariate_factors(&bivariate_factors, &sample_points, order)
+            {
+                return factors;
+            }
 
-        if bivariate_factors.len() == 1 {
-            // the polynomial is irreducible
-            return vec![self.clone()];
-        }
-
-        if let Some(max) = max_bivariate_factors
-            && bivariate_factors.len() > max
-        {
-            return self.multivariate_factorization(
-                order,
-                coefficient_upper_bound,
-                max_bivariate_factors,
-            );
-        }
-
-        let (sorted_biv_factors, true_lcoeffs) =
-            match self.lcoeff_precomputation(&bivariate_factors, &sample_points, order) {
-                Ok((sorted_biv_factors, true_lcoeffs)) => (sorted_biv_factors, true_lcoeffs),
-                Err(max_biv) => {
-                    // the leading coefficient computation failed because the bivaraite factorization was wrong
-                    // try again with other sample points and a better bound
-                    return self.multivariate_factorization(
-                        order,
-                        coefficient_upper_bound + 10,
-                        Some(max_biv),
-                    );
+            // Try each second variable before the potentially exponential subset search.
+            lift_failures += 1;
+            if lift_failures >= order.len() - 1 {
+                match self.recombine_bivariate_factors(bivariate_factors, &sample_points, order) {
+                    Ok(factors) => return factors,
+                    Err(_) => continue 'new_sample,
                 }
-            };
+            }
+            order[1..].rotate_left(1);
+            sample_points.rotate_left(1);
+            sample_fail = Integer::zero();
+        }
+    }
+
+    fn try_lift_bivariate_factors(
+        &self,
+        bivariate_factors: &[Self],
+        sample_points: &[(usize, F::Element)],
+        order: &[usize],
+    ) -> Option<Vec<Self>> {
+        let (sorted_biv_factors, true_lcoeffs) =
+            self.lcoeff_precomputation(bivariate_factors, sample_points, order)?;
 
         for (b, l) in sorted_biv_factors.iter().zip(&true_lcoeffs) {
             debug!("Bivariate factor {} with true lcoeff {}", b, l);
@@ -6728,57 +6670,161 @@ where
         let sorted_biv_factors = self.impose_true_lcoeffs_on_factors(
             &sorted_biv_factors,
             &true_lcoeffs,
-            &sample_points,
+            sample_points,
             order,
             2,
         );
         let (mut uni, delta) = MultivariatePolynomial::univariate_diophantine_field(
             &sorted_biv_factors,
             order,
-            &sample_points,
+            sample_points,
         );
 
-        let factorization = match self.multivariate_hensel_lifting(
-            &sorted_biv_factors,
+        let factorization = self
+            .multivariate_hensel_lifting(
+                &sorted_biv_factors,
+                &mut uni,
+                &delta,
+                sample_points,
+                Some(&true_lcoeffs),
+                order,
+                MultivariateHenselContext::new(2),
+            )
+            .ok()?;
+
+        let product = factorization.iter().fold(self.one(), |p, f| p * f);
+        (product == *self).then_some(factorization)
+    }
+
+    /// Over a finite field, an irreducible factor can split at every evaluation
+    /// point for a given choice of variables. The pieces can only lift together,
+    /// so resampling cannot help. Restore one variable at a time and carry
+    /// the recombined primitive factors into the next lift.
+    fn recombine_bivariate_factors(
+        &self,
+        mut factors: Vec<Self>,
+        sample_points: &[(usize, F::Element)],
+        order: &[usize],
+    ) -> Result<Vec<Self>, MultivariateHenselError> {
+        // L^(r-1) F and trial products can exceed the input exponent width.
+        // Only exact divisors are converted back to E.
+        if size_of::<E>() < size_of::<u32>() {
+            let wide = self.map_exp(|e| e.to_u32());
+            let images = factors.iter().map(|f| f.map_exp(|e| e.to_u32())).collect();
+            let lifted = wide.recombine_bivariate_factors(images, sample_points, order)?;
+            return Ok(lifted
+                .iter()
+                .map(|f| f.map_exp(|e| E::from_u32(*e)))
+                .collect());
+        }
+
+        let mut targets = vec![self.clone()];
+        for (var, point) in sample_points[2..].iter().rev() {
+            let image = targets.last().unwrap().replace(*var, point);
+            let content = image.univariate_content(order[0]);
+            targets.push(image / &content);
+        }
+
+        for (i, target) in targets.into_iter().rev().enumerate() {
+            factors =
+                target.recombine_at_variable(factors, &sample_points[..i + 2], &order[..i + 3])?;
+            if factors.len() == 1 {
+                return Ok(vec![self.clone()]);
+            }
+        }
+        Ok(factors)
+    }
+
+    /// Lift a proposed grouping through the last variable. Only Ok(None)
+    /// rules out the grouping; a failed computation must propagate to the sampler.
+    fn try_zassenhaus_lift(
+        &self,
+        factors: &[Self],
+        sample_points: &[(usize, F::Element)],
+        order: &[usize],
+    ) -> Result<Option<Vec<Self>>, MultivariateHenselError> {
+        // Give every factor the full leading coefficient L by lifting L^(r-1) F.
+        let x = order[0];
+        let lc = self.univariate_lcoeff(x);
+        let (var, point) = sample_points.last().unwrap();
+        let lc_image = lc.replace(*var, point);
+        let adjusted: Vec<_> = factors
+            .iter()
+            .map(|f| f * &(&lc_image / &f.univariate_lcoeff(x)))
+            .collect();
+        let (mut uni, delta) = Self::univariate_diophantine_field(&adjusted, order, sample_points);
+        let target = self * &lc.pow(factors.len() - 1);
+        let leading = vec![lc; factors.len()];
+        let lifted = target.multivariate_hensel_lifting(
+            &adjusted,
             &mut uni,
             &delta,
-            &sample_points,
-            Some(&true_lcoeffs),
+            sample_points,
+            Some(&leading),
             order,
-            MultivariateHenselContext::new(2),
-        ) {
-            Ok(factorization) => factorization,
-            Err(_) => {
-                return self.multivariate_factorization(
-                    order,
-                    coefficient_upper_bound + 10,
-                    max_bivariate_factors,
-                );
+            MultivariateHenselContext::new(order.len() - 1),
+        )?;
+
+        // The lift is truncated. Certify it before removing the extra content.
+        if lifted.iter().fold(self.one(), |p, f| p * f) != target {
+            return Ok(None);
+        }
+        let mut primitive = Vec::with_capacity(lifted.len());
+        for f in lifted {
+            let content = f.univariate_content(x);
+            let mut factor = (f / &content).make_monic();
+            if primitive.is_empty() {
+                factor = factor.mul_coeff(self.lcoeff());
             }
-        };
+            primitive.push(factor);
+        }
+        Ok(Some(primitive))
+    }
 
-        // test the factorization
-        let mut test = self.one();
-        for f in &factorization {
-            debug!("Factor = {}", f);
-            test = &test * f;
+    /// Try the smallest subsets first so each successful split removes an
+    /// irreducible factor. The complementary images belong to the quotient.
+    fn recombine_at_variable(
+        self,
+        mut images: Vec<Self>,
+        sample_points: &[(usize, F::Element)],
+        order: &[usize],
+    ) -> Result<Vec<Self>, MultivariateHenselError> {
+        if let Some(lifted) = self.try_zassenhaus_lift(&images, sample_points, order)? {
+            return Ok(lifted);
+        }
+        // With two images the only possible split has already been ruled out.
+        if images.len() == 2 {
+            return Ok(vec![self]);
         }
 
-        if &test == self {
-            factorization
-        } else {
-            debug!(
-                "No immediate factorization of {} for sample points {:?}",
-                self, sample_points
-            );
-
-            // the bivariate factorization has too many factors, try again with other sample points
-            self.multivariate_factorization(
-                order,
-                coefficient_upper_bound + 10,
-                Some(max_bivariate_factors.unwrap_or(bivariate_factors.len()) - 1),
-            )
+        let mut rest = self;
+        let mut result = Vec::new();
+        let mut size = 1;
+        'subsets: while 2 * size <= images.len() {
+            let mut subsets = CombinationIterator::new(images.len(), size);
+            while let Some(indices) = subsets.next() {
+                // For an even split, only try the side containing the first image.
+                if 2 * size == images.len() && indices[0] != 0 {
+                    break;
+                }
+                let mut pair = [rest.one(), rest.one()];
+                for (i, image) in images.iter().enumerate() {
+                    let group = usize::from(!indices.contains(&i));
+                    pair[group] = &pair[group] * image;
+                }
+                if let Some(mut lifted) = rest.try_zassenhaus_lift(&pair, sample_points, order)? {
+                    for &i in indices.iter().rev() {
+                        images.remove(i);
+                    }
+                    rest = lifted.pop().unwrap();
+                    result.push(lifted.pop().unwrap());
+                    continue 'subsets;
+                }
+            }
+            size += 1;
         }
+        result.push(rest);
+        Ok(result)
     }
 }
 
@@ -18340,6 +18386,121 @@ mod test {
     }
 
     #[test]
+    fn galois_multivariate_split_images() {
+        // For every y in GF(101), t^4 + y*t^2 + 1 is reducible with t = x*z:
+        // at least one of 2-y, -2-y and their product y^2-4 is a square.
+        // The polynomial itself is irreducible since it is primitive and linear in y.
+        let field = Zp::new(101);
+        let vars = Some(Arc::new(
+            ["x", "y", "z"].map(|name| symbol!(name).into()).to_vec(),
+        ));
+        let f = parse!("1+x^2*y*z^2+x^4*z^4").to_polynomial::<_, u16>(&field, vars.clone());
+        let g = parse!("x+y+z").to_polynomial::<_, u16>(&field, vars);
+        let product = &f * &g;
+        let factors = product.factor();
+        assert_eq!(factors.len(), 2);
+        assert!(factors.contains(&(g, 1)));
+        assert!(f.is_irreducible());
+        assert!(factors.contains(&(f, 1)));
+    }
+
+    #[test]
+    fn galois_recombine_split_pairs() {
+        // At z = 0 both factors split into two lines. No single line lifts.
+        let field = Zp::new(101);
+        let vars = Some(Arc::new(
+            ["x", "y", "z"].map(|name| symbol!(name).into()).to_vec(),
+        ));
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u16>(&field, vars.clone());
+        let f = poly("x^2-y^2-z");
+        let g = poly("x^2-4*y^2-z");
+        let images = ["x-y", "x-2*y", "x+y", "x+2*y"].map(poly);
+        let factors = (&f * &g)
+            .recombine_bivariate_factors(
+                images.into(),
+                &[(1, field.one()), (2, field.zero())],
+                &[0, 1, 2],
+            )
+            .unwrap();
+        assert_eq!(factors, [f, g]);
+    }
+
+    #[test]
+    fn galois_recombine_successive_variables() {
+        // Five lines at z=w=0 become three factors after lifting z, then two after w.
+        let field = Zp::new(101);
+        let vars = Some(Arc::new(
+            ["x", "y", "z", "w"]
+                .map(|name| symbol!(name).into())
+                .to_vec(),
+        ));
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u16>(&field, vars.clone());
+        let f = poly("(x^2-y^2-z)*(x^2-4*y^2-z)+w");
+        let g = poly("x-3*y+z+w");
+        let images = ["x-y", "x-2*y", "x+y", "x+2*y", "x-3*y"].map(poly);
+        let factors = (&f * &g)
+            .recombine_bivariate_factors(
+                images.into(),
+                &[(1, field.one()), (2, field.zero()), (3, field.zero())],
+                &[0, 1, 2, 3],
+            )
+            .unwrap();
+        assert_eq!(factors.len(), 2);
+        assert!(factors.contains(&f) && factors.contains(&g));
+    }
+
+    #[test]
+    fn galois_recombine_nonmonic_images() {
+        // At w=1 the first factor acquires content 1+y*(z-1) in x.
+        let field = Zp::new(101);
+        let vars = Some(Arc::new(
+            ["y", "x", "w", "z"]
+                .map(|name| symbol!(name).into())
+                .to_vec(),
+        ));
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u16>(&field, vars.clone());
+        let f = poly("(1+y*(z-1))*((2+y)*x+1)+w-1");
+        let g = poly("(2+y+z)*x+y+w");
+        let product = (&f * &g).mul_coeff(field.nth(7.into()));
+        let factors = product
+            .recombine_bivariate_factors(
+                vec![poly("(2+y)*x+1"), poly("(3+y)*x+y+1")],
+                &[(0, field.one()), (3, field.one()), (2, field.one())],
+                &[1, 0, 3, 2],
+            )
+            .unwrap();
+        assert_eq!(factors.len(), 2);
+        assert_eq!(&factors[0] * &factors[1], product);
+        assert_eq!(
+            factors
+                .into_iter()
+                .map(|p| p.make_monic())
+                .collect::<Vec<_>>(),
+            [f.make_monic(), g.make_monic()]
+        );
+    }
+
+    #[test]
+    fn galois_recombine_widens_exponents() {
+        // The input fits in u8, but multiplying by the leading coefficient squares y^130.
+        let field = Zp::new(101);
+        let vars = Some(Arc::new(
+            ["x", "y", "z"].map(|name| symbol!(name).into()).to_vec(),
+        ));
+        let poly = |s: &str| parse!(s).to_polynomial::<_, u8>(&field, vars.clone());
+        let f = poly("y^130*x+z+1");
+        let g = poly("x+z+2");
+        let factors = (&f * &g)
+            .recombine_bivariate_factors(
+                vec![poly("y^130*x+1"), poly("x+2")],
+                &[(1, field.one()), (2, field.zero())],
+                &[0, 1, 2],
+            )
+            .unwrap();
+        assert_eq!(factors, [f, g]);
+    }
+
+    #[test]
     fn galois_multivariate_sampling_escapes_the_prime_subfield() {
         let field =
             AlgebraicExtension::galois_field(Z2, 4, crate::poly::PolyVariable::Temporary(0));
@@ -18359,13 +18520,13 @@ mod test {
 
         // Every prime-subfield evaluation of y or z destroys the x degree.
         // Start with the multivariate path directly to exercise its retries.
-        let actual = product.multivariate_factorization(&mut order, 10, None);
+        let actual = product.multivariate_factorization(&mut order);
         assert_eq!(actual.len(), 2);
         assert_eq!(&actual[0] * &actual[1], product);
 
         // Starting in GF(2) also requires upgrading before any sample can work.
         let prime_product = product.map_coeff(|c| c.poly().get_constant(), Z2);
-        let actual = prime_product.multivariate_factorization(&mut order, 10, None);
+        let actual = prime_product.multivariate_factorization(&mut order);
         assert_eq!(actual.len(), 2);
         assert_eq!(&actual[0] * &actual[1], prime_product);
     }
