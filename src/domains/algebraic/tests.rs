@@ -1374,3 +1374,114 @@ fn context_normalizes_non_monic_root_polynomials() {
     assert_eq!(field.pow(image, 2), field.constant(Rational::from((1, 2))));
     assert!(field.is_positive_real(image).unwrap());
 }
+
+/// Fields of degree 16 must be built without factoring over the final field,
+/// which used to take from seconds to minutes.
+#[test]
+fn degree_sixteen_fields_keep_generator_images() {
+    for generators in [
+        ["2^(1/2)", "3^(1/2)", "5^(1/2)", "7^(1/2)"],
+        ["1i", "2^(1/2)", "3^(1/2)", "5^(1/2)"],
+    ] {
+        let generators = generators.map(|generator| crate::parse!(generator));
+        let mut context = AlgebraicContext::from_generators(&generators).unwrap();
+        assert_eq!(context.field().poly().degree(0), 16);
+        for generator in &generators {
+            let image = context.convert_atom(generator.as_view()).unwrap();
+            let square = generator.pow(2);
+            let expected = context.convert_atom(square.as_view()).unwrap();
+            let field = context.field();
+            assert_eq!(field.mul(&image, &image), expected, "{generator}");
+        }
+    }
+
+    let identity = crate::parse!(
+        "(2^(1/2)+3^(1/2))*(5^(1/2)+7^(1/2)) - 10^(1/2) - 14^(1/2) - 15^(1/2) - 21^(1/2)"
+    );
+    let (context, rational) = identity
+        .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+        .unwrap();
+    assert_eq!(context.field().poly().degree(0), 16);
+    assert!(rational.is_zero());
+    // The exact zero test writes coefficients in the primitive element and
+    // converts them back.
+    assert_eq!(identity.check_zero(), crate::id::ConditionResult::True);
+}
+
+#[test]
+fn roots_of_the_defining_polynomial_map_to_conjugates() {
+    let generators = [crate::parse!("2^(1/2)"), crate::parse!("3^(1/2)")];
+    let mut context = AlgebraicContext::from_generators(&generators).unwrap();
+    let field = context.field().clone();
+    let selected = field.element_to_atom(&field.generator());
+    assert_eq!(
+        context.convert_atom(selected.as_view()).unwrap(),
+        field.generator()
+    );
+
+    // Every root of the defining polynomial, including the conjugates of the
+    // generator, has the value of the root with that index.
+    let polynomial = crate::parse!("x^4-10*x^2+1");
+    for index in 0..4 {
+        let root = polynomial.root(index);
+        let image = context.convert_atom(root.as_view()).unwrap();
+        let value = field.element_to_atom(&image);
+        let difference = (value - root).expand();
+        assert_eq!(
+            difference.check_zero(),
+            crate::id::ConditionResult::True,
+            "root {index}"
+        );
+    }
+}
+
+/// The selected root of the field's own minimal polynomial is the generator,
+/// also inside a radical. Factoring that polynomial over the field instead
+/// took minutes for degree 16.
+#[test]
+fn radicals_of_the_selected_root_use_the_generator() {
+    let generators = [
+        crate::parse!("2^(1/2)"),
+        crate::parse!("3^(1/2)"),
+        crate::parse!("5^(1/2)"),
+        crate::parse!("7^(1/2)"),
+    ];
+    let mut context = AlgebraicContext::from_generators(&generators).unwrap();
+    let field = context.field().clone();
+    let selected = field.element_to_atom(&field.generator());
+
+    let radical = crate::parse!(&format!("({selected}^2)^(1/2)"));
+    let image = context.convert_atom(radical.as_view()).unwrap();
+    assert_eq!(context.field(), &field);
+    assert_eq!(field.mul(&image, &image), field.pow(&field.generator(), 2));
+    assert!(field.is_positive_real(&image).unwrap());
+}
+
+#[test]
+fn integer_powers_use_cached_images() {
+    let expression = crate::parse!("(1+2^(1/2)+3^(1/2))^-3*(1+2^(1/2)+3^(1/2))^3");
+    let (_, rational) = expression
+        .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+        .unwrap();
+    assert!(rational.numerator.is_one() && rational.denominator.is_one());
+
+    let zero_base = crate::parse!("(2^(1/2)*3^(1/2)-6^(1/2))^-1");
+    assert!(
+        zero_base
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+            .is_err()
+    );
+}
+
+#[test]
+fn nested_real_radical_over_complex_field() {
+    let generators = [Atom::i(), parse!("sqrt(2)"), parse!("sqrt(3)")];
+    let mut context = AlgebraicContext::from_generators(&generators).unwrap();
+    let radical = parse!("(1+sqrt(2)+sqrt(3))^(1/3)");
+    let image = context.convert_atom(radical.as_view()).unwrap();
+    let base = context.image(&parse!("1+sqrt(2)+sqrt(3)")).unwrap();
+    let field = context.field();
+    assert_eq!(field.poly().degree(0), 24);
+    assert_eq!(&field.pow(&image, 3), base);
+    assert!(field.is_positive_real(&image).unwrap());
+}

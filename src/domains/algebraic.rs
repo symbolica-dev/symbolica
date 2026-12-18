@@ -903,18 +903,6 @@ where
 }
 
 impl AlgebraicContext {
-    fn positive_real_root_index(poly: &MultivariatePolynomial<Q, u16>) -> Option<usize> {
-        let poly = poly.to_univariate_from_univariate(0);
-        let mut index = 0;
-        for (mut root, multiplicity) in poly.isolate_roots() {
-            if root.is_positive_real() {
-                return Some(index);
-            }
-            index += multiplicity;
-        }
-        None
-    }
-
     fn coefficient_has_imaginary_part(number: crate::coefficient::CoefficientView<'_>) -> bool {
         match number {
             crate::coefficient::CoefficientView::Natural(_, _, imaginary, _) => imaginary != 0,
@@ -1076,14 +1064,10 @@ impl AlgebraicContext {
         let extension =
             AlgebraicExtension::from_polynomial_with_embedding(polynomial.make_monic(), embedding);
         let new_variable = self.field.fresh_variable();
-        let (field, old_generator, new_generator) = self
+        let extension = self
             .field
             .adjoin_with_embedding(&extension, Some(new_variable));
-
-        for image in self.images.values_mut() {
-            *image = Self::transport_element(image, &field, &old_generator);
-        }
-        self.field = field;
+        let new_generator = self.record_extension(extension);
         self.atom_from_element(new_generator)
     }
 
@@ -1113,23 +1097,31 @@ impl AlgebraicContext {
         result
     }
 
-    fn replace_field(&mut self, field: AlgebraicExtension<Q>) -> Result<(), String> {
-        if self.field == field {
-            return Ok(());
+    /// Use the images returned by the adjunction directly. Recovering the old
+    /// generator by factoring its minimal polynomial over the new field can be
+    /// much more expensive than constructing the extension.
+    fn record_extension(
+        &mut self,
+        (field, old_generator, new_generator): (
+            AlgebraicExtension<Q>,
+            AlgebraicNumber<Q>,
+            AlgebraicNumber<Q>,
+        ),
+    ) -> AlgebraicNumber<Q> {
+        if field != self.field {
+            for image in self.images.values_mut() {
+                *image = Self::transport_element(image, &field, &old_generator);
+            }
+            self.field = field;
         }
-
-        let old_embedding = self.field.canonical_embedding_index()?;
-        let old_generator = field.embedded_rational_root(&self.field.poly, old_embedding)?;
-        self.field.transport_imaginary_unit(&field, &old_generator);
-        for image in self.images.values_mut() {
-            *image = Self::transport_element(image, &field, &old_generator);
-        }
-        self.field = field;
-        Ok(())
+        new_generator
     }
 
     fn adjoin_rational_root(&mut self, root: &Root<Q>) -> Result<AlgebraicNumber<Q>, String> {
-        let (field, old_generator, new_generator) = self
+        if let Some(generator) = self.field.generator_if_selected_root(root) {
+            return Ok(generator);
+        }
+        let extension = self
             .field
             .with_adjoined_rational_root_data(root.polynomial(), root.index())
             .ok_or_else(|| {
@@ -1139,28 +1131,114 @@ impl AlgebraicContext {
                     root.polynomial()
                 )
             })?;
-
-        if field != self.field {
-            for image in self.images.values_mut() {
-                *image = Self::transport_element(image, &field, &old_generator);
-            }
-            self.field = field;
-        }
-        Ok(new_generator)
+        Ok(self.record_extension(extension))
     }
 
-    fn ensure_field_for(&mut self, atom: AtomView<'_>) -> Result<(), String> {
-        if self.is_trivial() {
-            if let Some(field) = atom.discover_embedding_field(None) {
-                self.replace_field(field)?;
-            }
-            Ok(())
-        } else {
-            let field = atom
-                .discover_embedding_field(Some(self.field.clone()))
-                .ok_or_else(|| format!("Could not construct an embedding field for {atom}"))?;
-            self.replace_field(field)
+    /// Adjoin the principal d-th root of an element already in this context.
+    fn adjoin_radical(
+        &mut self,
+        base: AlgebraicNumber<Q>,
+        degree: u16,
+    ) -> Result<AlgebraicNumber<Q>, String> {
+        if !self.field.is_positive_real(&base)? {
+            let root = self.field.principal_radical(&base, degree.into())?;
+            return self.adjoin_rational_root(&root);
         }
+
+        // Positive real roots are ordered after the negative real roots.
+        // For x^d - base there is one negative root exactly when d is even.
+        let positive_index = usize::from(degree % 2 == 0);
+        let real_embedding = matches!(
+            self.field
+                .isolated_embedding()
+                .ok_or("Missing algebraic embedding")?
+                .classify_location(),
+            RootLocation::Real | RootLocation::Zero
+        );
+        if base.poly.is_constant() && (self.is_trivial() || !real_embedding) {
+            let poly = MultivariatePolynomial::new(
+                &Q,
+                Some(2),
+                Arc::new(vec![PolyVariable::Temporary(0)]),
+            );
+            let poly =
+                poly.monomial(Q.one(), vec![degree]) - poly.constant(base.poly.get_constant());
+            return self.adjoin_rational_root(&Root::new(poly, positive_index)?);
+        }
+
+        let poly = MultivariatePolynomial::new(
+            &self.field,
+            Some(2),
+            Arc::new(vec![self.field.fresh_variable()]),
+        );
+        let poly = poly.monomial(self.field.one(), vec![degree]) - poly.constant(base.clone());
+        let factors = poly.factor();
+        let (factor, index) = if matches!(factors.as_slice(), [(f, 1)] if f.degree(0) == degree) {
+            (poly, positive_index)
+        } else {
+            for (factor, _) in &factors {
+                if factor.degree(0) == 1 {
+                    let candidate =
+                        arith!(self.field, -(&factor.get_constant() / &factor.lcoeff()));
+                    if self.field.is_positive_real(&candidate)? {
+                        return Ok(candidate);
+                    }
+                }
+            }
+
+            // Sturm counts require real coefficients. For a complex embedding,
+            // select the positive root over Q and match it to a field factor.
+            if !real_embedding {
+                let root = self.field.positive_real_radical(&base, degree.into())?;
+                return self.adjoin_rational_root(&root);
+            }
+            Self::positive_real_root_factor(&self.field, &factors)
+                .ok_or("Could not select the positive real root")?
+        };
+
+        let extension = AlgebraicExtension::from_polynomial_with_embedding(factor, index);
+        let step = self.field.adjoin_with_embedding(&extension, None);
+        Ok(self.record_extension(step))
+    }
+
+    /// Find the positive root of a reducible binomial over a real embedding.
+    fn positive_real_root_factor(
+        field: &AlgebraicExtension<Q>,
+        factors: &[(MultivariatePolynomial<AlgebraicExtension<Q>, u16>, usize)],
+    ) -> Option<(MultivariatePolynomial<AlgebraicExtension<Q>, u16>, usize)> {
+        let mut selected_factor = None;
+        for (factor, _) in factors {
+            if factor.degree(0) <= 1 {
+                continue;
+            }
+
+            // Factorization can leave the field variable in the variable map.
+            let factor = factor
+                .to_univariate_from_univariate(0)
+                .to_multivariate::<u16>()
+                .make_monic();
+            if factor.count_positive_real_roots().ok()? > 0 {
+                if selected_factor.is_some() {
+                    return None;
+                }
+                selected_factor = Some(factor);
+            }
+        }
+
+        let factor = selected_factor?;
+
+        // A factor of x^d-base has exactly one positive root and no zero
+        // root. Its real-first index is the number of negative roots of this
+        // factor.
+        let mut reflected = factor.to_univariate_from_univariate(0);
+        for coefficient in reflected.coefficients.iter_mut().skip(1).step_by(2) {
+            *coefficient = field.neg(&*coefficient);
+        }
+        let index = reflected
+            .to_multivariate::<u16>()
+            .count_positive_real_roots()
+            .ok()?;
+        Some((factor, index))
     }
 
     /// Discover and cache every supported algebraic subexpression in `atom`.
@@ -1171,8 +1249,17 @@ impl AlgebraicContext {
         }
 
         match atom {
-            AtomView::Num(_) => {
-                self.ensure_field_for(atom)?;
+            AtomView::Num(number) => {
+                if Self::coefficient_has_imaginary_part(number.get_coeff_view())
+                    && self.field.imaginary_unit.get().is_none()
+                {
+                    let polynomial = if self.is_trivial() {
+                        AlgebraicExtension::complex(Q).poly().clone()
+                    } else {
+                        AlgebraicExtension::imaginary_unit_defining_polynomial()
+                    };
+                    self.adjoin_rational_root(&Root::new(polynomial, 1)?)?;
+                }
                 let image = atom.to_algebraic(&self.field)?;
                 self.images.insert(key, image);
             }
@@ -1187,15 +1274,29 @@ impl AlgebraicContext {
             AtomView::Pow(power) => {
                 let (base, exponent) = power.get_base_exp();
                 self.extend(base)?;
-                if !self.images.contains_key(&base.to_owned())
-                    || Rational::try_from(exponent).is_err()
-                {
+                let Some(base) = self.images.get(&base.to_owned()) else {
                     return Ok(());
+                };
+                let Ok(exponent) = Rational::try_from(exponent) else {
+                    return Ok(());
+                };
+                let numerator = i64::try_from(exponent.numerator())
+                    .map_err(|_| "Algebraic power exceeds the exponent range")?;
+                let degree = u16::try_from(exponent.denominator())
+                    .map_err(|_| "Algebraic root degree exceeds the exponent range")?;
+                if self.field.is_zero(base) && numerator <= 0 {
+                    return Err("Nonpositive power of zero".into());
                 }
-
-                self.ensure_field_for(atom)?;
-                let image = atom.to_algebraic(&self.field)?;
-                self.images.insert(key, image);
+                let mut image = if degree == 1 || self.field.is_zero(base) {
+                    base.clone()
+                } else {
+                    self.adjoin_radical(base.clone(), degree)?
+                };
+                if numerator < 0 {
+                    image = self.field.inv(&image);
+                }
+                self.images
+                    .insert(key, self.field.pow(&image, numerator.unsigned_abs()));
             }
             AtomView::Mul(product) => {
                 let factors = product.into_iter().collect::<Vec<_>>();
@@ -1535,6 +1636,9 @@ impl AtomView<'_> {
             AtomView::Fun(f) => {
                 if f.get_symbol() == root() {
                     let r = Root::<Q>::try_from(*self)?;
+                    if let Some(generator) = ring.generator_if_selected_root(&r) {
+                        return Ok(generator);
+                    }
                     ring.embedded_rational_root(r.polynomial(), r.index)
                 } else {
                     Err("function atoms cannot be converted to algebraic numbers".to_string())
@@ -1687,195 +1791,6 @@ impl AtomView<'_> {
         let numerator = rational.numerator.factor();
         let denominator = rational.denominator.factor();
         context.factorization_to_atom(numerator, denominator)
-    }
-
-    fn discover_embedding_field(
-        &self,
-        mut cur: Option<AlgebraicExtension<Q>>,
-    ) -> Option<AlgebraicExtension<Q>> {
-        match self {
-            AtomView::Num(number) => {
-                if !AlgebraicContext::coefficient_has_imaginary_part(number.get_coeff_view()) {
-                    return cur;
-                }
-
-                if let Some(current) = cur {
-                    if current.imaginary_unit.get().is_some() {
-                        return Some(current);
-                    }
-                    current.with_adjoined_rational_root(
-                        &AlgebraicExtension::imaginary_unit_defining_polynomial(),
-                        1,
-                    )
-                } else {
-                    Some(AlgebraicExtension::complex(Q))
-                }
-            }
-            AtomView::Var(_) => cur,
-            AtomView::Fun(f) => {
-                if f.get_symbol() == root() {
-                    let (poly, index) = Root::try_from(*self).ok()?.into_parts();
-                    cur.unwrap_or_else(|| AlgebraicExtension::trivial(Q))
-                        .with_adjoined_rational_root(&poly, index)
-                } else {
-                    cur
-                }
-            }
-            AtomView::Pow(p) => {
-                let (b, e) = p.get_base_exp();
-                cur = b.discover_embedding_field(cur);
-                cur = e.discover_embedding_field(cur);
-
-                if let Ok(r) = Rational::try_from(e)
-                    && let Ok(denominator) = u64::try_from(r.denominator())
-                    && denominator > 1
-                {
-                    if let Some(c) = cur {
-                        // create min poly and adjoin if needed
-                        let base_converted = b.to_algebraic(&c).ok()?;
-                        if c.is_zero(&base_converted) {
-                            return Some(c);
-                        }
-                        if !c.is_positive_real(&base_converted).ok()? {
-                            let root = c.principal_radical(&base_converted, denominator).ok()?;
-                            return c.with_adjoined_rational_root(root.polynomial(), root.index());
-                        }
-                        if denominator > u16::MAX as u64 {
-                            return None;
-                        }
-
-                        let var = c.fresh_variable();
-                        let mut poly = MultivariatePolynomial::<_, u16>::new(
-                            &c,
-                            None,
-                            Arc::new(vec![var.clone()]),
-                        );
-                        poly = poly.variable(&var).unwrap().pow(denominator as usize)
-                            - poly.constant(base_converted);
-
-                        let factors = poly.factor();
-                        let mut contained_root = false;
-                        for (factor, _) in &factors {
-                            if factor.degree(0) != 1 {
-                                continue;
-                            }
-
-                            let candidate = arith!(c, -(&factor.get_constant() / &factor.lcoeff()));
-                            if c.is_positive_real(&candidate).ok()? {
-                                contained_root = true;
-                                break;
-                            }
-                        }
-
-                        if contained_root {
-                            cur = Some(c);
-                        } else {
-                            let mut selected_factor = None;
-                            for (factor, _) in factors {
-                                let factor = factor.make_monic();
-                                let degree = factor.degree(0) as usize;
-                                if degree <= 1 {
-                                    continue;
-                                }
-
-                                if factor.count_positive_real_roots().ok()? > 0 {
-                                    if selected_factor.is_some() {
-                                        return None;
-                                    }
-                                    selected_factor = Some(factor);
-                                }
-                            }
-
-                            let factor = selected_factor?;
-
-                            // A factor of x^d-base has exactly one positive
-                            // root and no zero root. Its real-first index is
-                            // the number of negative roots of this factor.
-                            let mut reflected = factor.to_univariate_from_univariate(0);
-                            for coefficient in reflected.coefficients.iter_mut().skip(1).step_by(2)
-                            {
-                                *coefficient = c.neg(&*coefficient);
-                            }
-                            let index = reflected
-                                .to_multivariate::<u16>()
-                                .count_positive_real_roots()
-                                .ok()?;
-                            let ext = AlgebraicExtension {
-                                poly: Arc::new(factor),
-                                embedding: AlgebraicEmbedding::Indexed(index),
-                                imaginary_unit: Arc::default(),
-                            };
-                            cur = Some(c.adjoin_with_embedding(&ext, None).0);
-                        }
-                    } else if let Ok(rat_base) = Rational::try_from(b) {
-                        if rat_base.is_zero() {
-                            return None;
-                        }
-                        if rat_base.is_negative() {
-                            let field = AlgebraicExtension::trivial(Q);
-                            let root = field
-                                .principal_radical(&field.constant(rat_base), denominator)
-                                .ok()?;
-                            return field
-                                .with_adjoined_rational_root(root.polynomial(), root.index());
-                        }
-                        if denominator > u16::MAX as u64 {
-                            return None;
-                        }
-
-                        let mut poly = MultivariatePolynomial::<_, u16>::new(
-                            &Q,
-                            None,
-                            Arc::new(vec![PolyVariable::Temporary(0)]),
-                        );
-                        poly = poly
-                            .variable(&PolyVariable::Temporary(0))
-                            .unwrap()
-                            .pow(denominator as usize)
-                            - poly.constant(rat_base);
-
-                        let mut selected = None;
-                        for (factor, _) in poly.factor() {
-                            let factor = factor.make_monic();
-                            let Some(embedding) =
-                                AlgebraicContext::positive_real_root_index(&factor)
-                            else {
-                                continue;
-                            };
-
-                            if factor.degree(0) == 1 {
-                                continue;
-                            }
-
-                            if selected.is_some() {
-                                return None;
-                            }
-                            let ext = AlgebraicExtension {
-                                poly: Arc::new(factor),
-                                embedding: AlgebraicEmbedding::Indexed(embedding),
-                                imaginary_unit: Arc::default(),
-                            };
-                            selected = Some(ext);
-                        }
-                        cur = selected;
-                    }
-                }
-
-                cur
-            }
-            AtomView::Mul(m) => {
-                for a in m {
-                    cur = a.discover_embedding_field(cur);
-                }
-                cur
-            }
-            AtomView::Add(a) => {
-                for a in a {
-                    cur = a.discover_embedding_field(cur);
-                }
-                cur
-            }
-        }
     }
 }
 
@@ -3201,6 +3116,43 @@ impl AlgebraicExtension<Q> {
     /// part, with positive imaginary part breaking the tie on the negative
     /// real axis. Root ordering and matching use certified rational enclosures.
     fn principal_radical(&self, base: &AlgebraicNumber<Q>, degree: u64) -> Result<Root<Q>, String> {
+        let (mut candidates, matches) = self.radical_candidates(base, degree)?;
+        for index in matches.into_iter().rev() {
+            let candidate = &mut candidates[index];
+            if matches!(
+                candidate.classify_location(),
+                RootLocation::Complex | RootLocation::Imaginary
+            ) {
+                return Self::candidate_root(candidate);
+            }
+        }
+        Err("Could not select the principal complex radical".into())
+    }
+
+    /// Select the positive real d-th root of a positive real element.
+    fn positive_real_radical(
+        &self,
+        base: &AlgebraicNumber<Q>,
+        degree: u64,
+    ) -> Result<Root<Q>, String> {
+        let (mut candidates, matches) = self.radical_candidates(base, degree)?;
+        for index in matches {
+            let candidate = &mut candidates[index];
+            if candidate.is_positive_real() {
+                return Self::candidate_root(candidate);
+            }
+        }
+        Err("Could not select the positive real radical".into())
+    }
+
+    /// Isolate the roots of `m(x^degree)`, where `m` is the minimal polynomial
+    /// of `base`, and return them with the indices of the roots whose
+    /// `degree`-th power is `base`.
+    fn radical_candidates(
+        &self,
+        base: &AlgebraicNumber<Q>,
+        degree: u64,
+    ) -> Result<(Vec<IsolatedRoot>, Vec<usize>), String> {
         if degree < 2 || self.is_zero(base) {
             return Err("Expected a nonzero radical of degree at least two".into());
         }
@@ -3231,20 +3183,16 @@ impl AlgebraicExtension<Q> {
         let matches = base_root
             .matching_roots(None, &mut candidates, Some(&power), degree as usize)
             .map_err(|error| error.to_string())?;
-        for index in matches.into_iter().rev() {
-            let candidate = &mut candidates[index];
-            if matches!(
-                candidate.classify_location(),
-                RootLocation::Complex | RootLocation::Imaginary
-            ) {
-                let polynomial = candidate
-                    .defining_polynomial()
-                    .map_coeff(|c| c.re.clone(), Q)
-                    .to_multivariate::<u16>();
-                return Root::new(polynomial, candidate.index());
-            }
-        }
-        Err("Could not select the principal complex radical".into())
+        Ok((candidates, matches))
+    }
+
+    /// Describe an isolated root of a rational polynomial as a [`Root`].
+    fn candidate_root(candidate: &IsolatedRoot) -> Result<Root<Q>, String> {
+        let polynomial = candidate
+            .defining_polynomial()
+            .map_coeff(|c| c.re.clone(), Q)
+            .to_multivariate::<u16>();
+        Root::new(polynomial, candidate.index())
     }
 
     /// Return the selected primitive root, using its structural embedding
@@ -3278,6 +3226,27 @@ impl AlgebraicExtension<Q> {
             .matching_roots(None, &mut roots, None, 1)
             .map(|matches| matches[0])
             .map_err(|error| format!("could not canonicalize the selected embedding: {error}"))
+    }
+
+    /// Return the generator if `root` is the selected root of this field's
+    /// minimal polynomial.
+    fn generator_if_selected_root(&self, root: &Root<Q>) -> Option<AlgebraicNumber<Q>> {
+        let polynomial = root.polynomial();
+        if self.poly.degree(0) <= 1
+            || polynomial.nvars() != 1
+            || polynomial.degree(0) != self.poly.degree(0)
+        {
+            return None;
+        }
+
+        let mut polynomial = polynomial.clone();
+        let variable = polynomial.get_vars_ref()[0].clone();
+        polynomial.rename_variable(&variable, &self.poly.get_vars_ref()[0]);
+        if polynomial.make_monic() != self.poly.as_ref().clone().make_monic() {
+            return None;
+        }
+
+        (self.canonical_embedding_index().ok()? == root.index()).then(|| self.generator())
     }
 
     pub(crate) fn is_positive_real(&self, element: &AlgebraicNumber<Q>) -> Result<bool, String> {
@@ -3613,15 +3582,6 @@ impl AlgebraicExtension<Q> {
         );
         extension.set_embedding(AlgebraicEmbedding::Isolated(Arc::new(selected_root)));
         Some((extension, old_generator, new_generator))
-    }
-
-    fn with_adjoined_rational_root(
-        &self,
-        polynomial: &MultivariatePolynomial<Q, u16>,
-        embedding: usize,
-    ) -> Option<Self> {
-        self.with_adjoined_rational_root_data(polynomial, embedding)
-            .map(|(field, _, _)| field)
     }
 
     pub(crate) fn imaginary_unit(&self) -> Result<AlgebraicNumber<Q>, String> {
