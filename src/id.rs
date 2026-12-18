@@ -6700,8 +6700,12 @@ mod test {
         let mut it = pat.match_iter();
         assert_eq!(it.next(), None);
 
-        let pat = input.replace(parse!("f(x_)*f(y_)")).partial(false);
-        let mut it = pat.iter(parse!("g(x_,y_)"));
+        // The matches are in the order in which the wildcards are defined. Do not share them with
+        // other tests.
+        let pat = input
+            .replace(parse!("f(complete_x_)*f(complete_y_)"))
+            .partial(false);
+        let mut it = pat.iter(parse!("g(complete_x_,complete_y_)"));
         assert_eq!(it.next(), Some(parse!("g(1,2)")));
         assert_eq!(it.next(), Some(parse!("g(2,1)")));
     }
