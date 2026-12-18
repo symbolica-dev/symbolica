@@ -8090,11 +8090,14 @@ impl PythonExpression {
                 .into_iter()
                 .map(|generator| generator.to_expression().expr)
                 .collect::<Vec<_>>();
-            let mut context = AlgebraicContext::with_generators(&generators)
-                .map_err(exceptions::PyValueError::new_err)?;
-            context
-                .extend(self.expr.as_view())
-                .map_err(exceptions::PyValueError::new_err)?;
+            // Name an explicitly generated field before conversion adds
+            // expression-specific aliases for its primitive element.
+            let mut context = if generators.is_empty() {
+                AlgebraicContext::from_atom(self.expr.as_view())
+            } else {
+                AlgebraicContext::from_generators(&generators)
+            }
+            .map_err(exceptions::PyValueError::new_err)?;
             if !context.is_trivial() {
                 let generator = context.field().generator();
                 if let Some(atom) = context.atom_for_element(&generator)
