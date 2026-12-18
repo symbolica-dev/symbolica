@@ -1146,6 +1146,18 @@ fn norm() {
     assert_eq!(norm, res);
 }
 
+/// Res(g, m) differs from the norm by (-1)^(deg g deg m), which is -1 here.
+#[test]
+fn norm_with_odd_degrees() {
+    let a = parse!("z^2-a").to_polynomial::<_, u8>(&Q, None);
+    let f = parse!("a^3-2").to_polynomial::<_, u16>(&Q, None);
+    let f = AlgebraicExtension::new(f);
+    let norm = a.to_number_field(&f).norm();
+
+    let res = parse!("z^6-2").to_polynomial::<_, u8>(&Q, a.variables().clone());
+    assert_eq!(norm, res);
+}
+
 #[test]
 fn extend() {
     let a = parse!("x^2-2").to_polynomial(&Q, None);
@@ -1315,4 +1327,50 @@ fn adjoin_selects_the_factor_containing_the_requested_root() {
         field.add(&field.one(), &field.add(a, b))
     );
     assert!(field.is_positive_real(root).unwrap());
+}
+
+/// A root of `t^6-2` adjoined to Q(2^(1/3)) gives a field whose minimal
+/// polynomial comes from a norm with odd degrees in both variables.
+#[test]
+fn adjoined_fields_have_monic_minimal_polynomials() {
+    let generators = [crate::parse!("2^(1/3)"), crate::parse!("root(t^6-2,1)")];
+    let mut context = AlgebraicContext::from_generators(&generators).unwrap();
+    assert_eq!(context.field().poly().lcoeff(), Rational::one());
+
+    for generator in &generators {
+        let image = context.convert_atom(generator.as_view()).unwrap();
+        let power = generator.pow(6);
+        let expected = context.convert_atom(power.as_view()).unwrap();
+        let field = context.field();
+        assert_eq!(field.pow(&image, 6), expected, "{generator}");
+    }
+
+    // Cube roots of different rationals, and roots of polynomials that are
+    // not monic.
+    for zero in [
+        "6^(1/3) - 2^(1/3)*3^(1/3)",
+        "(-6)^(1/3) - 2^(1/3)*(-3)^(1/3)",
+        "(root(-x^3+x+1,1)*x + root(x^3-x-1,2)*y)*(root(-x^3+x+1,1)*x - root(x^3-x-1,2)*y) \
+         - root(-x^3+x+1,1)^2*x^2 + root(x^3-x-1,2)^2*y^2",
+    ] {
+        let (context, rational) = crate::parse!(zero)
+            .to_rational_polynomial_in_algebraic_extension::<u16>(None)
+            .unwrap();
+        assert_eq!(context.field().poly().lcoeff(), Rational::one(), "{zero}");
+        assert!(rational.is_zero(), "{zero}");
+    }
+}
+
+#[test]
+fn context_normalizes_non_monic_root_polynomials() {
+    let mut context = AlgebraicContext::new(AlgebraicExtension::trivial(Q));
+    let polynomial = parse!("2*y^2-1")
+        .to_polynomial(&Q, None)
+        .to_number_field(context.field());
+    let root = context.adjoin_root(polynomial, 1).unwrap();
+    let field = context.field();
+    let image = context.image(&root).unwrap();
+    assert_eq!(field.poly().lcoeff(), Rational::one());
+    assert_eq!(field.pow(image, 2), field.constant(Rational::from((1, 2))));
+    assert!(field.is_positive_real(image).unwrap());
 }

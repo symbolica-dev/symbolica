@@ -1073,7 +1073,8 @@ impl AlgebraicContext {
             ));
         }
 
-        let extension = AlgebraicExtension::from_polynomial_with_embedding(polynomial, embedding);
+        let extension =
+            AlgebraicExtension::from_polynomial_with_embedding(polynomial.make_monic(), embedding);
         let new_variable = self.field.fresh_variable();
         let (field, old_generator, new_generator) = self
             .field
@@ -1714,15 +1715,8 @@ impl AtomView<'_> {
             AtomView::Fun(f) => {
                 if f.get_symbol() == root() {
                     let (poly, index) = Root::try_from(*self).ok()?.into_parts();
-                    if let Some(c) = cur {
-                        c.with_adjoined_rational_root(&poly, index)
-                    } else {
-                        Some(AlgebraicExtension {
-                            poly: Arc::new(poly),
-                            embedding: AlgebraicEmbedding::Indexed(index),
-                            imaginary_unit: Arc::default(),
-                        })
-                    }
+                    cur.unwrap_or_else(|| AlgebraicExtension::trivial(Q))
+                        .with_adjoined_rational_root(&poly, index)
                 } else {
                     cur
                 }
@@ -3182,8 +3176,13 @@ impl<R: Field + PolynomialGCD<E>, E: PositiveExponent>
                 let g_multi = f.clone().replace_with_poly(v, &alpha_poly);
                 let g_uni = g_multi.to_univariate(alpha);
 
-                let (r, linear_subresultant) =
+                let (mut r, linear_subresultant) =
                     g_uni.resultant_brown_with_linear_subresultant(&poly_uni);
+                // Res(g, m) = (-1)^(deg g deg m) Res(m, g), and Res(m, g) is
+                // the norm because the minimal polynomial m is monic.
+                if g_uni.degree() % 2 == 1 && poly_uni.degree() % 2 == 1 {
+                    r = -r;
+                }
 
                 let d = r.derivative(v);
                 if r.gcd(&d).is_constant() {
@@ -3417,8 +3416,8 @@ impl AlgebraicExtension<Q> {
             .ok()?
             .simplify()
             .ok()?;
-        let polynomial = simplified.polynomial();
-        let embedding = simplified.index();
+        let (polynomial, embedding) = simplified.into_parts();
+        let polynomial = &polynomial.make_monic();
 
         if self.poly.degree(0) == 1 {
             let extension =
