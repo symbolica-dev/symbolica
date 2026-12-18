@@ -1310,6 +1310,24 @@ fn polynomial_power_variable_print() {
 }
 
 #[test]
+fn select_close_conjugates_by_refining_the_embedding() {
+    // At 32 and 64 bits the enclosures of 2^80 ± sqrt(2) overlap.
+    let field = AlgebraicExtension::from_polynomial_with_embedding(
+        parse!("t^2-2").to_polynomial(&Q, None),
+        1,
+    );
+    let polynomial = parse!("(x-2^80)^2-2").to_polynomial(&Q, None);
+    let shift = field.nth(Integer::from(2).pow(80));
+    for (index, offset) in [field.neg(&field.generator()), field.generator()]
+        .into_iter()
+        .enumerate()
+    {
+        let root = field.embedded_rational_root(&polynomial, index).unwrap();
+        assert_eq!(field.sub(&root, &shift), offset);
+    }
+}
+
+#[test]
 fn adjoin_selects_the_factor_containing_the_requested_root() {
     // The four cubic factors correspond to the four sign choices in
     // 1 ± sqrt(2) ± sqrt(3). The last real root has both signs positive.
