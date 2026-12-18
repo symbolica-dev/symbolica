@@ -1296,3 +1296,23 @@ fn polynomial_power_variable_print() {
     let text = field.to_string();
     assert!(text.contains("(2^(1/2))^2"), "{text}");
 }
+
+#[test]
+fn adjoin_selects_the_factor_containing_the_requested_root() {
+    // The four cubic factors correspond to the four sign choices in
+    // 1 ± sqrt(2) ± sqrt(3). The last real root has both signs positive.
+    let generators = [
+        Atom::i(),
+        crate::parse!("sqrt(2)"),
+        crate::parse!("sqrt(3)"),
+        crate::parse!("root((x^3-1)^4-10*(x^3-1)^2+1,3)"),
+    ];
+    let context = AlgebraicContext::from_generators(&generators).unwrap();
+    let field = context.field();
+    let [_, a, b, root] = generators.each_ref().map(|g| context.image(g).unwrap());
+    assert_eq!(
+        field.pow(root, 3),
+        field.add(&field.one(), &field.add(a, b))
+    );
+    assert!(field.is_positive_real(root).unwrap());
+}

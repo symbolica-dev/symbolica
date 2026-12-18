@@ -20,7 +20,6 @@ use crate::{
     domains::{
         RingOps, Set,
         atom::AtomField,
-        float::Float,
         rational::Q,
         rational_polynomial::{
             FromNumeratorAndDenominator, RationalPolynomial, RationalPolynomialField,
@@ -3370,40 +3369,21 @@ impl AlgebraicExtension<Q> {
         polynomial_over_self.rename_variable(&polynomial.get_vars_ref()[0], &self.fresh_variable());
         let polynomial_over_self = polynomial_over_self.to_number_field(self);
         let factors = polynomial_over_self.factor();
-        self.embedded_rational_root_from_factors(polynomial, embedding, &factors)
-    }
-
-    fn embedded_rational_root_from_factors(
-        &self,
-        polynomial: &MultivariatePolynomial<Q, u16>,
-        embedding: usize,
-        factors: &[(MultivariatePolynomial<AlgebraicExtension<Q>, u16>, usize)],
-    ) -> Result<AlgebraicNumber<Q>, String> {
-        let mut selected = None;
-
-        for (factor, _) in factors {
-            if factor.degree(0) != 1 {
-                continue;
-            }
-
-            let candidate = arith!(self, -(&factor.get_constant() / &factor.lcoeff()));
-            if self.root_index_of_element(&candidate, polynomial)? == embedding {
-                if selected.is_some() {
-                    return Err(format!(
-                        "More than one field element matches root {} of {}",
-                        embedding, polynomial
-                    ));
-                }
-                selected = Some(candidate);
-            }
+        let target = polynomial
+            .to_univariate_from_univariate(0)
+            .root(embedding)
+            .ok_or_else(|| format!("Invalid root index {embedding} for {polynomial}"))?;
+        let factor = self
+            .factor_containing_root(&factors, &target)
+            .ok_or_else(|| {
+                format!("Could not identify the factor for root {embedding} of {polynomial}")
+            })?;
+        if factor.degree(0) != 1 {
+            return Err(format!(
+                "The current extension does not contain root {embedding} of {polynomial}"
+            ));
         }
-
-        selected.ok_or_else(|| {
-            format!(
-                "The current extension does not contain root {} of {}",
-                embedding, polynomial
-            )
-        })
+        Ok(arith!(self, -(&factor.get_constant() / &factor.lcoeff())))
     }
 
     fn with_adjoined_rational_root_data(
@@ -3473,36 +3453,60 @@ impl AlgebraicExtension<Q> {
         polynomial_over_self.rename_variable(&polynomial.get_vars_ref()[0], &self.fresh_variable());
         let polynomial_over_self = polynomial_over_self.to_number_field(self);
 
-        let factors = polynomial_over_self.factor();
-        if let Ok(root) = self.embedded_rational_root_from_factors(polynomial, embedding, &factors)
-        {
-            return Some((self.clone(), self.generator(), root));
-        }
-
         let target = polynomial
             .to_univariate_from_univariate(0)
             .root(embedding)?;
+        let factors = polynomial_over_self.factor();
+        let factor = self.factor_containing_root(&factors, &target)?;
+        if factor.degree(0) == 1 {
+            let root = arith!(self, -(&factor.get_constant() / &factor.lcoeff()));
+            return Some((self.clone(), self.generator(), root));
+        }
+        self.adjoin_with_rational_root_expression(factor, &target, None)
+    }
 
-        let nonlinear_factors = factors
+    /// Select the factor that vanishes at `target` in the current embedding.
+    /// The target is a root of the product, so it suffices to exclude all
+    /// other factors. An overlap with one factor alone cannot prove a match.
+    fn factor_containing_root<'a>(
+        &self,
+        factors: &'a [(MultivariatePolynomial<Self, u16>, usize)],
+        target: &IsolatedRoot,
+    ) -> Option<&'a MultivariatePolynomial<Self, u16>> {
+        let mut candidates = factors
             .iter()
-            .filter(|(factor, _)| factor.degree(0) > 1)
+            .map(|(f, _)| f)
+            .filter(|f| !f.is_constant())
             .collect::<Vec<_>>();
-        if let [factor] = nonlinear_factors.as_slice() {
-            return self.adjoin_with_rational_root_expression(&factor.0, &target, None);
+        if candidates.len() <= 1 {
+            return candidates.first().copied();
         }
-
-        for (factor, _) in factors {
-            let degree = factor.degree(0) as usize;
-            if degree <= 1 {
-                continue;
+        let mut generator = self.isolated_embedding()?;
+        let mut target = target.clone();
+        let mut precision = 32;
+        for _ in 0..10 {
+            let alpha = generator.enclosure().to_ball(precision);
+            let x = target.enclosure().to_ball(precision);
+            candidates.retain(|factor| {
+                let polynomial = factor.to_univariate_from_univariate(0);
+                let mut coefficients = polynomial.coefficients().iter().rev().map(|c| {
+                    c.poly
+                        .to_univariate_from_univariate(0)
+                        .evaluate_complex_ball(&alpha, precision)
+                });
+                let leading = coefficients.next().unwrap();
+                coefficients
+                    .fold(leading, |value, c| value * &x + c)
+                    .contains_zero()
+            });
+            if candidates.len() <= 1 {
+                return candidates.first().copied();
             }
-
-            if let Some(extension) = self.adjoin_with_selected_rational_root(&factor, &target, None)
-            {
-                return Some(extension);
-            }
+            let tolerance = IsolatedRoot::absolute_tolerance(precision);
+            generator = generator.refined(&tolerance);
+            target = target.refined(&tolerance);
+            precision *= 2;
         }
-
         None
     }
 
@@ -3589,7 +3593,7 @@ impl AlgebraicExtension<Q> {
         (!Q.is_zero(&power)).then_some((degree, power))
     }
 
-    /// Adjoin the sole nonlinear factor and retain the selected primitive root
+    /// Adjoin the selected nonlinear factor and retain the selected primitive root
     /// as the exact expression `target + shift * old_root`.
     fn adjoin_with_rational_root_expression(
         &self,
@@ -3609,77 +3613,6 @@ impl AlgebraicExtension<Q> {
             ],
         );
         extension.set_embedding(AlgebraicEmbedding::Isolated(Arc::new(selected_root)));
-        Some((extension, old_generator, new_generator))
-    }
-
-    /// Adjoin one factor whose selected generator is the supplied rational
-    /// root. Only the primitive embedding compatible with both selected roots
-    /// is retained.
-    fn adjoin_with_selected_rational_root(
-        &self,
-        polynomial: &MultivariatePolynomial<AlgebraicExtension<Q>, u16>,
-        target: &IsolatedRoot,
-        new_symbol: Option<PolyVariable>,
-    ) -> Option<(Self, AlgebraicNumber<Q>, AlgebraicNumber<Q>)> {
-        let extension_degree = polynomial.degree(0) as usize;
-        let (mut extension, old_generator, new_generator, shift) =
-            self.adjoin_with_shift(polynomial, new_symbol);
-
-        let old_polynomial = self.poly.to_univariate_from_univariate(0);
-        let extension_polynomial = extension.poly.to_univariate_from_univariate(0);
-        let old_root = self.isolated_embedding()?;
-        let old_roots = old_polynomial
-            .isolate_roots()
-            .into_iter()
-            .map(|(root, _)| root.to_float_center(64))
-            .collect::<Vec<_>>();
-        let new_roots = target
-            .defining_polynomial()
-            .isolate_roots()
-            .into_iter()
-            .map(|(root, _)| root.to_float_center(64))
-            .collect::<Vec<_>>();
-        let shift_float = Float::with_val(64, shift);
-        let mut initial_guesses = Vec::with_capacity(old_roots.len() * new_roots.len());
-        for old_root in &old_roots {
-            for new_root in &new_roots {
-                initial_guesses.push(new_root.clone() + old_root * &shift_float);
-            }
-        }
-        let mut extension_roots = extension_polynomial
-            .isolate_roots_with_initial_guesses(initial_guesses)
-            .into_iter()
-            .map(|(root, _)| root)
-            .collect::<Vec<_>>();
-        let old_generator_polynomial = old_generator.poly.to_univariate_from_univariate(0);
-        let candidates = old_root
-            .matching_roots(
-                None,
-                &mut extension_roots,
-                Some(&old_generator_polynomial),
-                extension_degree,
-            )
-            .unwrap_or_else(|error| {
-                panic!(
-                    "Could not select embeddings while adjoining roots of {}: {}",
-                    polynomial, error
-                )
-            });
-
-        let mut compatible_roots = candidates
-            .iter()
-            .map(|&candidate| extension_roots[candidate].clone())
-            .collect::<Vec<_>>();
-        let new_generator_polynomial = new_generator.poly.to_univariate_from_univariate(0);
-        let selected = target
-            .matching_roots(
-                None,
-                &mut compatible_roots,
-                Some(&new_generator_polynomial),
-                1,
-            )
-            .ok()?;
-        extension.set_embedding(AlgebraicEmbedding::Indexed(candidates[selected[0]]));
         Some((extension, old_generator, new_generator))
     }
 

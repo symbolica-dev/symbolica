@@ -264,26 +264,6 @@ impl RootCache {
         entry
     }
 
-    /// Initialize a square-free root set from caller-supplied numerical
-    /// centers, unless another caller has already populated the cache.
-    fn root_set_with_initial_guesses(
-        &self,
-        poly: &ExactComplexPolynomial,
-        initial_guesses: Vec<Complex<Float>>,
-    ) -> Arc<RootSetSlot> {
-        let entry = if let Some(rational) = poly.try_map_to_rational() {
-            self.rational.root_slot(&rational)
-        } else {
-            self.complex.root_slot(poly)
-        };
-        entry.get_or_init(|| {
-            RwLock::new(Self::cache_states(
-                poly.isolate_square_free_roots_with_initial_guesses(None, initial_guesses),
-            ))
-        });
-        entry
-    }
-
     /// Copy one root certificate from the cache into an isolated-root value.
     fn root_snapshot(&self, poly: Arc<ExactComplexPolynomial>, index: usize) -> IsolatedRoot {
         let entry = self.root_set(&poly);
@@ -546,7 +526,7 @@ impl CoordinateAxis {
 
 impl IsolatedRoot {
     /// Construct the absolute tolerance `2^-binary_precision`.
-    fn absolute_tolerance(binary_precision: u32) -> Rational {
+    pub(crate) fn absolute_tolerance(binary_precision: u32) -> Rational {
         Rational::from((
             Integer::one(),
             Integer::from(2).pow(binary_precision as u64),
@@ -1301,28 +1281,6 @@ impl UnivariatePolynomial<RationalField> {
         let cache = root_cache();
         let entry = cache.rational.root_multiset_slot(self);
         let multiset = entry.get_or_init(|| self.build_root_multiset());
-        cache.roots_in_multiset(multiset)
-    }
-
-    /// Isolate roots using numerical centers supplied by a construction that
-    /// knows the roots analytically. The centers remain hints: the normal exact
-    /// certification and canonical ordering are still required.
-    pub(crate) fn isolate_roots_with_initial_guesses(
-        &self,
-        initial_guesses: Vec<Complex<Float>>,
-    ) -> Vec<(IsolatedRoot, usize)> {
-        let cache = root_cache();
-        let entry = cache.rational.root_multiset_slot(self);
-        let multiset = entry.get_or_init(|| {
-            let factors = self.root_factors();
-            if factors.len() == 1
-                && factors[0].0.degree() == initial_guesses.len()
-                && factors[0].1 == 1
-            {
-                cache.root_set_with_initial_guesses(&factors[0].0, initial_guesses);
-            }
-            cache.build_root_multiset(factors)
-        });
         cache.roots_in_multiset(multiset)
     }
 
@@ -2682,32 +2640,12 @@ impl UnivariatePolynomial<ExactComplexField> {
 
     /// Isolate every root of this square-free exact-complex polynomial.
     fn isolate_square_free_roots(&self, target_radius: Option<&Rational>) -> Vec<IsolatedRoot> {
-        self.isolate_square_free_roots_from(target_radius, None)
-    }
-
-    /// Isolate every root, starting from caller-supplied numerical centers.
-    fn isolate_square_free_roots_with_initial_guesses(
-        &self,
-        target_radius: Option<&Rational>,
-        initial_guesses: Vec<Complex<Float>>,
-    ) -> Vec<IsolatedRoot> {
-        self.isolate_square_free_roots_from(target_radius, Some(initial_guesses))
-    }
-
-    fn isolate_square_free_roots_from(
-        &self,
-        target_radius: Option<&Rational>,
-        initial_guesses: Option<Vec<Complex<Float>>>,
-    ) -> Vec<IsolatedRoot> {
         const ABERTH_CERTIFICATION_BATCH: usize = 64;
         const MAX_ABERTH_ITERATIONS_PER_PRECISION: usize = 256;
 
         let deflation = self.numerical_deflation();
         let numerical_polynomial = self.deflated_polynomial(deflation);
-        let supplied_roots = initial_guesses
-            .filter(|roots| deflation == 1 && roots.len() == numerical_polynomial.degree());
-        let mut previous_roots =
-            supplied_roots.or_else(|| numerical_polynomial.approximate_roots_f64());
+        let mut previous_roots = numerical_polynomial.approximate_roots_f64();
         if let Some(roots) = &previous_roots {
             let expanded = Self::expand_deflated_roots(roots, deflation, 64);
             if let Some(complex_roots) =
