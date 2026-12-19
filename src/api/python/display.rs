@@ -573,7 +573,7 @@ fn preview_with_scroll(page: &MathMlPage, scroll: bool, font_size: Option<f64>) 
     let html = boxed_mathml(&page.html(), scroll, font_size);
     if page.is_partial() {
         format!(
-            "<div>{}<p>Expression preview · items {}–{} of {}. Omitted subexpressions are marked ⋯. Use .formatted(page_size=25) in a live notebook with symbolica[notebook] to navigate.</p></div>",
+            "<div>{}<p>Expression preview · items {}–{} of {}. Omitted subexpressions are marked ⋯. Use .formatted(page_size=25) in marimo or in Jupyter with symbolica[notebook] to navigate.</p></div>",
             html,
             page.start + 1,
             page.end,

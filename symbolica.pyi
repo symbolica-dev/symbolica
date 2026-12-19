@@ -3129,6 +3129,9 @@ class MathMLViewer:
     def javascript() -> str:
         """Return the pager ES module with a dependency-free mount() export."""
         ...
+    def _display_(self) -> Any:
+        """Return an interactive marimo pager when available, otherwise static HTML."""
+        ...
     def _repr_html_(self) -> str: ...
     def _repr_mimebundle_(self, include: list[str] | None = None,
                          exclude: list[str] | None = None) -> dict[str, Any]: ...
@@ -5022,7 +5025,8 @@ class Expression:
     ) -> FormattedOutput:
         """
         Display native MathML with bounded pagination. Use mathml=False for the
-        highlighted text view. Install symbolica[notebook] for zoom and live navigation.
+        highlighted text view. Marimo provides native navigation. For Jupyter,
+        install symbolica[notebook].
         page_size (1–500) sets the initial preview and popup page size. The default,
         None, shows 25 items and lets a compact product extend that preview when it
         fits, as in automatic display. font_size sets the MathML font size in CSS

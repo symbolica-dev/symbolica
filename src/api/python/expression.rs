@@ -4829,7 +4829,8 @@ impl PythonExpression {
     /// num_sub_as_subscript controls exact integer subscripts in plain output.
     ///
     /// In notebooks, the returned object displays as native MathML. Large expressions
-    /// use a bounded, live pager (`symbolica[notebook]`). `page_size` controls the
+    /// use a bounded, live pager. Marimo provides native navigation. For Jupyter,
+    /// install `symbolica[notebook]`. `page_size` controls the
     /// number of items per page (1–500). The default, `None`, shows 25 items and
     /// lets a compact product extend that preview when it fits, as in automatic
     /// display. `font_size` sets the MathML font size in CSS pixels. Use
