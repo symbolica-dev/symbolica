@@ -4,7 +4,9 @@ use pyo3::{
     PyTraverseError, PyVisit,
     exceptions::{PyImportError, PyRuntimeError, PyTypeError, PyValueError},
     prelude::*,
-    types::{PyAnyMethods, PyBool, PyDict, PyDictMethods, PyInt, PyList, PyTuple},
+    types::{
+        PyAnyMethods, PyBool, PyDict, PyDictMethods, PyInt, PyList, PySet, PySetMethods, PyTuple,
+    },
 };
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -329,6 +331,7 @@ pub(super) struct PythonMathMLViewer {
     views: HashSet<String>,
     last_page: Option<Py<PyDict>>,
     widget: Option<Py<PyAny>>,
+    marimo_widgets: Option<Py<PySet>>,
 }
 
 impl PythonMathMLViewer {
@@ -1067,6 +1070,7 @@ impl PythonMathMLViewer {
             views: HashSet::new(),
             last_page: None,
             widget: None,
+            marimo_widgets: None,
         })
     }
 
@@ -1110,6 +1114,12 @@ impl PythonMathMLViewer {
     /// Release the retained source, widget and bounded caches.
     fn close(slf: Py<Self>, py: Python<'_>) -> PyResult<()> {
         Self::close_widget(&slf, py)?;
+        let widgets = slf.borrow_mut(py).marimo_widgets.take();
+        if let Some(widgets) = widgets {
+            while let Some(widget) = widgets.bind(py).pop() {
+                widget.call_method0("close")?;
+            }
+        }
         slf.borrow_mut(py)._close();
         Ok(())
     }
@@ -1192,22 +1202,22 @@ impl PythonMathMLViewer {
     }
 
     fn _display_(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let marimo = py.import("marimo")?;
-        let result = (|| -> PyResult<Py<PyAny>> {
-            let widget = Self::_get_widget(slf.clone_ref(py), py)?;
-            Ok(marimo
-                .getattr("ui")?
-                .getattr("anywidget")?
-                .call1((widget,))?
-                .unbind())
-        })();
-        match result {
-            Err(error) if error.is_instance_of::<PyImportError>(py) => {
-                let html = slf.borrow_mut(py)._repr_html_(py)?;
-                Ok(marimo.getattr("Html")?.call1((html,))?.unbind())
-            }
-            other => other,
+        let module = super::paging_module(py)?;
+        if !module.hasattr("_display_marimo")? {
+            py.run(
+                pyo3::ffi::c_str!(include_str!("paging_marimo.py")),
+                Some(&module.dict()),
+                None,
+            )?;
         }
+        let widgets = slf
+            .borrow_mut(py)
+            .marimo_widgets
+            .get_or_insert(PySet::empty(py)?.unbind())
+            .clone_ref(py);
+        module
+            .call_method1("_display_marimo", (slf, widgets))
+            .map(Bound::unbind)
     }
 
     fn _page(&mut self, py: Python<'_>) -> PyResult<Py<PyDict>> {
@@ -1354,7 +1364,7 @@ impl PythonMathMLViewer {
             return Ok(html);
         }
         Ok(format!(
-            "<div>{}<p>Expression preview · items {}–{} of {}. Numbered markers identify omitted subexpressions. Navigation requires a live notebook with symbolica[notebook].</p></div>",
+            "<div>{}<p>Expression preview · items {}–{} of {}. Numbered markers identify omitted subexpressions. Navigate in a live marimo notebook or in Jupyter with symbolica[notebook].</p></div>",
             html,
             page.start + 1,
             page.end,
@@ -1376,10 +1386,14 @@ impl PythonMathMLViewer {
         if let Some(widget) = &self.widget {
             visit.call(widget)?;
         }
+        if let Some(widgets) = &self.marimo_widgets {
+            visit.call(widgets)?;
+        }
         Ok(())
     }
     fn __clear__(&mut self) {
         self.widget = None;
+        self.marimo_widgets = None;
         self._close();
     }
 }
