@@ -264,7 +264,8 @@ impl MultiquadraticNumber {
         self.0.as_slice().iter().all(|t| t.words()[0] & 1 == 0)
     }
 
-    /// Express the number using rational coefficients, i, and square roots.
+    /// Express the number using rational coefficients, i, and the field's generators.
+    /// Use [`Self::to_canonical_atom`] for output independent of the generators.
     pub fn to_atom(&self) -> Atom {
         self.masked_terms()
             .map(|(mask, c)| {
@@ -280,6 +281,27 @@ impl MultiquadraticNumber {
                 }
                 value
             })
+            .sum()
+    }
+
+    /// Express the number independently of the field's choice of generators.
+    ///
+    /// Each term uses at most one square root with a positive square-free
+    /// radicand. Extracting square factors may require integer factorization.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    ///
+    /// let a = MultiquadraticField::new();
+    /// let b = MultiquadraticField::new();
+    /// let x = a.sqrt(6);
+    /// let y = b.mul(b.sqrt(2), b.sqrt(3));
+    /// assert_ne!(x.to_atom(), y.to_atom());
+    /// assert_eq!(x.to_canonical_atom(), y.to_canonical_atom());
+    /// ```
+    pub fn to_canonical_atom(&self) -> Atom {
+        self.terms()
+            .map(|(d, c)| Atom::num(c) * Atom::num(d).sqrt())
             .sum()
     }
 }
