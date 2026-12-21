@@ -5254,22 +5254,6 @@ impl<'a> AtomView<'a> {
             }
             AtomView::Fun(f) => {
                 let name = f.get_symbol();
-                if [
-                    Symbol::LOG_ID,
-                    Symbol::SIN_ID,
-                    Symbol::COS_ID,
-                    Symbol::ABS_ID,
-                    Symbol::CONJ_ID,
-                ]
-                .contains(&name.get_id())
-                {
-                    return Err(EvaluationError::UnsupportedBuiltinArity {
-                        function: name,
-                        expected: 1,
-                        actual: f.get_nargs(),
-                    });
-                }
-
                 if name == Symbol::IF {
                     if f.get_nargs() != 3 {
                         return Err(EvaluationError::WrongNumberOfArguments {
@@ -5304,10 +5288,6 @@ impl<'a> AtomView<'a> {
 
                 if let Some(val) = map.get::<[u8]>(self.get_data()) {
                     return Ok(val.clone());
-                }
-
-                if let Some(eval) = cache.get(self) {
-                    return Ok(eval.clone());
                 }
 
                 Err(EvaluationError::UndefinedFunction {

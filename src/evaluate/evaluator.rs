@@ -690,6 +690,9 @@ impl<T: Clone> ExpressionEvaluator<T> {
 
     /// Evaluate the expression evaluator and write the results in `out`.
     ///
+    /// To supply the value of a function call such as `conj(x)`, include the call itself
+    /// in the evaluator's parameter list and pass its value in `params` at each point.
+    ///
     /// Returns an error if the number of parameters or outputs is wrong, if the evaluator
     /// contains an instruction that is not supported in a ring (non-integer powers, builtin
     /// functions or external functions), or if an inversion fails. For lane rings such as

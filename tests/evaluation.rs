@@ -181,6 +181,40 @@ fn evaluate_rational_powers_in_ring() {
 }
 
 #[test]
+fn ring_evaluation_uses_supplied_builtin_values() {
+    use std::collections::HashMap;
+    use symbolica::evaluate::EvaluationError;
+
+    let field = Zp::new(17);
+    for call in ["conj(x)", "abs(x)", "log(x)", "sin(x)", "cos(x)"] {
+        let params = [parse!("x"), parse!(call)];
+        let expr = parse!(format!("x + 2*{call}"));
+        let mut values = HashMap::from([(params[0].clone(), field.to_element(2))]);
+        assert!(matches!(
+            expr.evaluate_in_ring(&values, &field),
+            Err(EvaluationError::UndefinedFunction { expression }) if expression == params[1]
+        ));
+
+        for direct in [false, true] {
+            let mut evaluator = expr
+                .evaluator(&params)
+                .direct_translation(direct)
+                .build()
+                .unwrap()
+                .map_to_ring(&field)
+                .unwrap();
+            for value in [3, 5] {
+                values.insert(params[1].clone(), field.to_element(value));
+                let point = [field.to_element(2), field.to_element(value)];
+                let expected = field.to_element(2 + 2 * value);
+                assert_eq!(expr.evaluate_in_ring(&values, &field).unwrap(), expected);
+                assert_eq!(evaluator.evaluate_single_in_ring(&point, &field), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn evaluator_in_finite_field_ring() {
     let params = vec![parse!("x"), parse!("y")];
     let field = Zp::new(7);
