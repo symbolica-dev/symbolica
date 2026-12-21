@@ -452,65 +452,10 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
         }
 
         let new_reserved_indices = self.stack.len();
-        let mut delta = new_reserved_indices - self.reserved_indices;
-
-        // shift stack indices
-        if delta > 0 {
-            for (i, _) in &mut self.instructions {
-                match i {
-                    Instr::Add(r, a) | Instr::Mul(r, a) | Instr::ExternalFun(r, _, a) => {
-                        *r += delta;
-                        for aa in a {
-                            if *aa >= self.reserved_indices {
-                                *aa += delta;
-                            }
-                        }
-                    }
-                    Instr::Pow(r, b, _) | Instr::BuiltinFun(r, _, b) => {
-                        *r += delta;
-                        if *b >= self.reserved_indices {
-                            *b += delta;
-                        }
-                    }
-                    Instr::Powf(r, b, e) => {
-                        *r += delta;
-                        if *b >= self.reserved_indices {
-                            *b += delta;
-                        }
-                        if *e >= self.reserved_indices {
-                            *e += delta;
-                        }
-                    }
-                    Instr::IfElse(c, _) => {
-                        if *c >= self.reserved_indices {
-                            *c += delta;
-                        }
-                    }
-                    Instr::Join(r, c, t, f) => {
-                        *r += delta;
-                        if *c >= self.reserved_indices {
-                            *c += delta;
-                        }
-                        if *t >= self.reserved_indices {
-                            *t += delta;
-                        }
-                        if *f >= self.reserved_indices {
-                            *f += delta;
-                        }
-                    }
-                    Instr::Goto(..) | Instr::Label(..) => {}
-                }
-            }
-
-            for x in &mut self.result_indices {
-                if *x >= self.reserved_indices {
-                    *x += delta;
-                }
-            }
-        }
+        self.shift_temporaries(new_reserved_indices - self.reserved_indices);
 
         // Equal constants of `other` are merged, so that its temporary values may not need a shift.
-        delta = (old_len + new_reserved_indices).saturating_sub(other.reserved_indices);
+        let delta = (old_len + new_reserved_indices).saturating_sub(other.reserved_indices);
         for (i, _) in &mut other.instructions {
             match i {
                 Instr::Add(r, a) | Instr::Mul(r, a) => {
@@ -634,6 +579,26 @@ impl<T: Default + Clone + Eq + Hash> ExpressionEvaluator<T> {
 }
 
 impl<T> ExpressionEvaluator<T> {
+    /// Renumber the temporary slots to make room for `count` new constants in front of them.
+    /// This does not change the stack itself.
+    pub(super) fn shift_temporaries(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let shift = |slot: &mut usize| {
+            if *slot >= self.reserved_indices {
+                *slot += count;
+            }
+        };
+        for (instr, _) in &mut self.instructions {
+            instr.visit_inputs_mut(shift);
+            if let Some(output) = instr.output_mut() {
+                shift(output);
+            }
+        }
+        self.result_indices.iter_mut().for_each(shift);
+    }
+
     /// Reduce temporary storage by reusing stack slots after their last use,
     /// remapping instructions while preserving the evaluator's results.
     pub fn optimize_stack(&mut self) {

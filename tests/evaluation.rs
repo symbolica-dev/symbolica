@@ -178,6 +178,62 @@ fn evaluate_rational_powers_in_ring() {
         .evaluate_in_ring(&HashMap::<Atom, _>::new(), field)
         .unwrap();
     assert_eq!(field.pow(&root, 2), field.nth(2.into()));
+    let mut evaluator = parse!("2^(1/2)")
+        .evaluator(&[] as &[Atom])
+        .build()
+        .unwrap()
+        .map_to_ring(field)
+        .unwrap();
+    assert_eq!(evaluator.evaluate_single_in_ring(&[], field), root);
+}
+
+#[test]
+fn map_constant_powers_once_for_multiple_points() {
+    use symbolica::domains::multiquadratic::MultiquadraticField;
+
+    let field = MultiquadraticField::new();
+    let expressions = ["x*2^(-1/2)", "if(x, 3^(1/2), 0)", "x"].map(|s| parse!(s));
+    for direct in [false, true] {
+        let mut evaluator = Atom::evaluator_multiple(&expressions, &[parse!("x")])
+            .direct_translation(direct)
+            .build()
+            .unwrap()
+            .map_to_ring(&field)
+            .unwrap();
+        assert!(evaluator.get_constants().contains(&field.sqrt((1, 2))));
+        assert!(evaluator.get_constants().contains(&field.sqrt(3)));
+        for x in [0, 1, 2] {
+            let mut out = [field.zero(), field.zero(), field.zero()];
+            evaluator.evaluate_in_ring(&[field.constant(x)], &mut out, &field);
+            assert_eq!(out[0], field.sqrt((x * x, 2)));
+            assert_eq!(out[1], field.sqrt(if x == 0 { 0 } else { 3 }));
+            assert_eq!(out[2], field.constant(x));
+        }
+    }
+}
+
+#[test]
+fn unsupported_ring_powers_only_fail_when_evaluated() {
+    use symbolica::domains::multiquadratic::MultiquadraticField;
+
+    let field = MultiquadraticField::new();
+    for power in ["2^(1/3)", "x^(1/2)", "2^x"] {
+        let mut evaluator = parse!(format!("if(x,{power},5)"))
+            .evaluator(&[parse!("x")])
+            .build()
+            .unwrap()
+            .map_to_ring(&field)
+            .unwrap();
+        assert_eq!(
+            evaluator.evaluate_single_in_ring(&[field.zero()], &field),
+            field.constant(5)
+        );
+        assert!(
+            evaluator
+                .try_evaluate_in_ring(&[field.one()], &mut [field.zero()], &field)
+                .is_err()
+        );
+    }
 }
 
 #[test]
