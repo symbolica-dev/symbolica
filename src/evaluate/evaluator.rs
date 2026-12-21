@@ -691,6 +691,9 @@ impl<T: Clone> ExpressionEvaluator<T> {
 
     /// Evaluate the expression evaluator and write the results in `out`.
     ///
+    /// To supply the value of a function call such as `conj(x)`, include the call itself
+    /// in the evaluator's parameter list and pass its value in `params` at each point.
+    ///
     /// Returns an error if the number of parameters or outputs is wrong, if the evaluator
     /// contains an instruction that is not supported in a ring (non-integer powers, builtin
     /// functions or external functions), or if an inversion fails. For lane rings such as
@@ -898,8 +901,11 @@ impl<T: Clone> ExpressionEvaluator<T> {
 
 impl ExpressionEvaluator<Complex<Rational>> {
     /// Map the coefficients to a given ring.
+    ///
+    /// Powers of numeric constants with rational exponents are converted once using
+    /// [ConvertToRing::try_element_from_pow]. Unsupported powers only fail if executed.
     pub fn map_to_ring<R: ConvertToRing>(
-        self,
+        mut self,
         ring: &R,
     ) -> Result<ExpressionEvaluator<R::Element>, EvaluationError> {
         if self.external_fns.len() > 0 {
@@ -908,19 +914,54 @@ impl ExpressionEvaluator<Complex<Rational>> {
             });
         }
 
-        let stack = self
+        let constants = self.param_count..self.reserved_indices;
+        let mut powers = Vec::new();
+        for (index, (instr, _)) in self.instructions.iter().enumerate() {
+            let (base, exponent) = match *instr {
+                Instr::Powf(_, b, e)
+                    if constants.contains(&b)
+                        && constants.contains(&e)
+                        && self.stack[e].is_real() =>
+                {
+                    (b, self.stack[e].re.clone())
+                }
+                // Direct translation emits a dedicated square root instruction.
+                Instr::BuiltinFun(_, f, b) if f == Symbol::SQRT && constants.contains(&b) => {
+                    (b, (1, 2).into())
+                }
+                _ => continue,
+            };
+            let base = Atom::num(self.stack[base].clone());
+            if let Some(value) = ring.try_element_from_pow(base.as_view(), exponent) {
+                powers.push((index, value));
+            }
+        }
+
+        let stack_len = self.stack.len() + powers.len();
+        self.shift_temporaries(powers.len());
+        let mut stack = self
             .stack
             .into_iter()
+            .take(self.reserved_indices)
             .map(|x| {
                 ring.try_element_from_coefficient(Coefficient::from(x))
                     .map_err(|e| EvaluationError::UnsupportedCoefficient { coefficient: e })
             })
             .collect::<Result<Vec<_>, _>>()?;
 
+        // A one-operand product copies the constant without changing branch targets.
+        for (index, value) in powers {
+            let instr = &mut self.instructions[index].0;
+            *instr = Instr::Mul(instr.output().unwrap(), vec![stack.len()]);
+            stack.push(value);
+        }
+        let reserved_indices = stack.len();
+        stack.resize(stack_len, ring.zero());
+
         Ok(ExpressionEvaluator {
             stack,
             param_count: self.param_count,
-            reserved_indices: self.reserved_indices,
+            reserved_indices,
             instructions: self.instructions,
             result_indices: self.result_indices,
             external_fns: vec![],

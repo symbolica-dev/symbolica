@@ -811,6 +811,19 @@ impl Instr {
         }
     }
 
+    pub(super) fn output_mut(&mut self) -> Option<&mut usize> {
+        match self {
+            Self::Add(r, _)
+            | Self::Mul(r, _)
+            | Self::Pow(r, ..)
+            | Self::Powf(r, ..)
+            | Self::BuiltinFun(r, ..)
+            | Self::ExternalFun(r, ..)
+            | Self::Join(r, ..) => Some(r),
+            Self::IfElse(..) | Self::Goto(_) | Self::Label(_) => None,
+        }
+    }
+
     pub(super) fn visit_inputs_mut(&mut self, mut visit: impl FnMut(&mut usize)) {
         match self {
             Self::Add(_, a) | Self::Mul(_, a) | Self::ExternalFun(_, _, a) => {

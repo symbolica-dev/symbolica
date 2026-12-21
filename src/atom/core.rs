@@ -983,8 +983,9 @@ pub trait AtomCore: private::Sealed + Sized {
 
     /// Evaluate an expression in a given ring.
     ///
-    /// All variables and all user functions that do not have an evaluation hook,
-    /// must occur in the map.
+    /// Supply values for variables and entire function calls, including built-ins such as
+    /// `conj(x)`, in the map. Only `if` is evaluated directly, and only its selected branch
+    /// needs values. Function evaluation hooks are not used.
     ///
     /// In lane rings such as [Zp64x4](crate::domains::finite_field::Zp64x4), `if(cond, a, b)`
     /// takes one branch for all lanes, depending on whether `cond` is zero in every lane; see

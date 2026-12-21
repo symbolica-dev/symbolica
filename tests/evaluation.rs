@@ -159,6 +159,118 @@ fn common_pair_elimination_tracks_known_pairs_after_cache_limit() {
 }
 
 #[test]
+fn evaluate_rational_powers_in_ring() {
+    use std::collections::HashMap;
+    use symbolica::domains::{algebraic::AlgebraicContext, multiquadratic::MultiquadraticField};
+
+    let field = MultiquadraticField::new();
+    let values = HashMap::from([(parse!("x"), field.constant(2))]);
+    let expr = parse!("x^(-1)*2^(1/2) + 2^(-1/2)");
+    assert_eq!(
+        expr.evaluate_in_ring(&values, &field).unwrap(),
+        field.sqrt(2)
+    );
+    assert!(parse!("2^(1/3)").evaluate_in_ring(&values, &field).is_err());
+
+    let context = AlgebraicContext::from_generators(&[parse!("2^(1/2)")]).unwrap();
+    let field = context.field();
+    let root = parse!("2^(1/2)")
+        .evaluate_in_ring(&HashMap::<Atom, _>::new(), field)
+        .unwrap();
+    assert_eq!(field.pow(&root, 2), field.nth(2.into()));
+    let mut evaluator = parse!("2^(1/2)")
+        .evaluator(&[] as &[Atom])
+        .build()
+        .unwrap()
+        .map_to_ring(field)
+        .unwrap();
+    assert_eq!(evaluator.evaluate_single_in_ring(&[], field), root);
+}
+
+#[test]
+fn map_constant_powers_once_for_multiple_points() {
+    use symbolica::domains::multiquadratic::MultiquadraticField;
+
+    let field = MultiquadraticField::new();
+    let expressions = ["x*2^(-1/2)", "if(x, 3^(1/2), 0)", "x"].map(|s| parse!(s));
+    for direct in [false, true] {
+        let mut evaluator = Atom::evaluator_multiple(&expressions, &[parse!("x")])
+            .direct_translation(direct)
+            .build()
+            .unwrap()
+            .map_to_ring(&field)
+            .unwrap();
+        assert!(evaluator.get_constants().contains(&field.sqrt((1, 2))));
+        assert!(evaluator.get_constants().contains(&field.sqrt(3)));
+        for x in [0, 1, 2] {
+            let mut out = [field.zero(), field.zero(), field.zero()];
+            evaluator.evaluate_in_ring(&[field.constant(x)], &mut out, &field);
+            assert_eq!(out[0], field.sqrt((x * x, 2)));
+            assert_eq!(out[1], field.sqrt(if x == 0 { 0 } else { 3 }));
+            assert_eq!(out[2], field.constant(x));
+        }
+    }
+}
+
+#[test]
+fn unsupported_ring_powers_only_fail_when_evaluated() {
+    use symbolica::domains::multiquadratic::MultiquadraticField;
+
+    let field = MultiquadraticField::new();
+    for power in ["2^(1/3)", "x^(1/2)", "2^x"] {
+        let mut evaluator = parse!(format!("if(x,{power},5)"))
+            .evaluator(&[parse!("x")])
+            .build()
+            .unwrap()
+            .map_to_ring(&field)
+            .unwrap();
+        assert_eq!(
+            evaluator.evaluate_single_in_ring(&[field.zero()], &field),
+            field.constant(5)
+        );
+        assert!(
+            evaluator
+                .try_evaluate_in_ring(&[field.one()], &mut [field.zero()], &field)
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn ring_evaluation_uses_supplied_builtin_values() {
+    use std::collections::HashMap;
+    use symbolica::evaluate::EvaluationError;
+
+    let field = Zp::new(17);
+    for call in ["conj(x)", "abs(x)", "log(x)", "sin(x)", "cos(x)"] {
+        let params = [parse!("x"), parse!(call)];
+        let expr = parse!(format!("x + 2*{call}"));
+        let mut values = HashMap::from([(params[0].clone(), field.to_element(2))]);
+        assert!(matches!(
+            expr.evaluate_in_ring(&values, &field),
+            Err(EvaluationError::UndefinedFunction { expression }) if expression == params[1]
+        ));
+
+        for direct in [false, true] {
+            let mut evaluator = expr
+                .evaluator(&params)
+                .direct_translation(direct)
+                .build()
+                .unwrap()
+                .map_to_ring(&field)
+                .unwrap();
+            for value in [3, 5] {
+                values.insert(params[1].clone(), field.to_element(value));
+                let point = [field.to_element(2), field.to_element(value)];
+                let expected = field.to_element(2 + 2 * value);
+                assert_eq!(expr.evaluate_in_ring(&values, &field).unwrap(), expected);
+                assert_eq!(evaluator.evaluate_single_in_ring(&point, &field), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn evaluator_in_finite_field_ring() {
     let params = vec![parse!("x"), parse!("y")];
     let field = Zp::new(7);
@@ -427,6 +539,25 @@ fn merge_evaluator_with_imaginary_pi() {
         assert_eq!(output[0], Complex::new(-2.0, 0.0));
         assert_eq!(output[1].re, 0.0);
         assert!((output[1].im - 2.0 * std::f64::consts::PI).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn named_constants_are_not_zero_before_they_have_a_value() {
+    for (expression, expected) in [
+        ("pi*y + if(y-1, 0, 5)", 2. * std::f64::consts::PI),
+        ("if(pi, y, 7)", 2.),
+        ("if(1/pi, y, 7)", 2.),
+    ] {
+        for direct_translation in [false, true] {
+            let mut evaluator = parse!(expression)
+                .evaluator(&[parse!("y")])
+                .direct_translation(direct_translation)
+                .build()
+                .unwrap()
+                .map_coeff(&|c| c.re.to_f64());
+            assert_eq!(evaluator.evaluate_single(&[2.]), expected, "{expression}");
+        }
     }
 }
 

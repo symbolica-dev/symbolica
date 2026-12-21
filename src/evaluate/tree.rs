@@ -630,7 +630,7 @@ fn register_constant_external_container<T>(
     symbol: Symbol,
     tags: Vec<Atom>,
     fixed_args: Vec<Complex<Rational>>,
-    constants: &mut Vec<Complex<Rational>>,
+    constants: &mut Vec<Option<Complex<Rational>>>,
 ) -> usize {
     let index = if let Some(index) = external_functions
         .iter()
@@ -647,7 +647,7 @@ fn register_constant_external_container<T>(
     }
 
     let constant_index = constants.len();
-    constants.push(Complex::default());
+    constants.push(None);
     external_functions[index].constant_index = Some(constant_index);
     constant_index
 }
@@ -2856,18 +2856,20 @@ impl<T: Clone + PartialEq> Expression<T> {
 }
 
 impl Expression<Complex<Rational>> {
+    /// Move the constants to `constants`, where None denotes a registered constant whose value is
+    /// resolved in the numerical domain.
     fn strip_constants(
         &mut self,
-        constants: &mut Vec<Complex<Rational>>,
+        constants: &mut Vec<Option<Complex<Rational>>>,
         param_count: usize,
         external_functions: &mut Vec<ExternalFunctionContainer<Complex<Rational>>>,
     ) {
         match self {
             Expression::Const(_, t) => {
-                if let Some(p) = constants.iter().position(|x| x == &**t) {
+                if let Some(p) = constants.iter().position(|x| x.as_ref() == Some(&**t)) {
                     *self = Expression::Parameter(0, param_count + p);
                 } else {
-                    constants.push(t.as_ref().clone());
+                    constants.push(Some(t.as_ref().clone()));
                     *self = Expression::Parameter(0, param_count + constants.len() - 1);
                 }
             }
@@ -2979,7 +2981,7 @@ impl EvalTree<Complex<Rational>> {
         self.strip_constants(&mut constants, self.param_count);
 
         let mut stack = vec![Complex::<Rational>::default(); self.param_count];
-        stack.extend(constants);
+        stack.extend(constants.into_iter().map(Option::unwrap_or_default));
         let reserved_indices = stack.len();
 
         let mut sub_expr_pos = HashMap::default();
@@ -3018,7 +3020,11 @@ impl EvalTree<Complex<Rational>> {
         AtomView::optimize_evaluator_instructions(e)
     }
 
-    fn strip_constants(&mut self, constants: &mut Vec<Complex<Rational>>, param_count: usize) {
+    fn strip_constants(
+        &mut self,
+        constants: &mut Vec<Option<Complex<Rational>>>,
+        param_count: usize,
+    ) {
         for t in &mut self.expressions.tree {
             t.strip_constants(constants, param_count, &mut self.external_functions);
         }
@@ -3292,21 +3298,18 @@ impl EvalTree<Complex<Rational>> {
                     instr: &[(Instr, ComplexPhase)],
                     stack: &[Complex<Rational>],
                     cond: usize,
-                    param_count: usize,
+                    is_known: &impl Fn(usize) -> bool,
                     reserved_indices: usize,
                 ) -> Option<Complex<Rational>> {
-                    if cond < param_count {
-                        return None;
-                    }
                     if cond < reserved_indices {
-                        return Some(stack[cond].clone());
+                        return is_known(cond).then(|| stack[cond].clone());
                     }
 
                     match &instr[cond - reserved_indices].0 {
                         Instr::Add(_, args) => {
                             let mut res = Complex::default();
                             for x in args {
-                                match resolve(instr, stack, *x, param_count, reserved_indices) {
+                                match resolve(instr, stack, *x, is_known, reserved_indices) {
                                     Some(v) => res += v,
                                     None => return None,
                                 }
@@ -3317,7 +3320,7 @@ impl EvalTree<Complex<Rational>> {
                         Instr::Mul(_, args) => {
                             let mut res = Complex::new(Rational::one(), Rational::zero());
                             for x in args {
-                                match resolve(instr, stack, *x, param_count, reserved_indices) {
+                                match resolve(instr, stack, *x, is_known, reserved_indices) {
                                     Some(v) => res *= v,
                                     None => return None,
                                 }
@@ -3327,7 +3330,7 @@ impl EvalTree<Complex<Rational>> {
                         }
                         Instr::Pow(_, base, exp) => {
                             if let Some(base_val) =
-                                resolve(instr, stack, *base, param_count, reserved_indices)
+                                resolve(instr, stack, *base, is_known, reserved_indices)
                             {
                                 if *exp == -1 {
                                     Some(base_val.inv())
@@ -3344,9 +3347,15 @@ impl EvalTree<Complex<Rational>> {
                     }
                 }
 
-                if let Some(cond_res) =
-                    resolve(instr, stack, cond, self.param_count, reserved_indices)
-                {
+                // Parameters and registered constants such as pi have no value yet.
+                let is_known = |slot: usize| {
+                    slot >= self.param_count
+                        && self
+                            .external_functions
+                            .iter()
+                            .all(|f| f.constant_index != Some(slot - self.param_count))
+                };
+                if let Some(cond_res) = resolve(instr, stack, cond, &is_known, reserved_indices) {
                     // remove dead code
                     instr.truncate(instr_len);
                     stack.truncate(stack_len);
@@ -5256,22 +5265,6 @@ impl<'a> AtomView<'a> {
             }
             AtomView::Fun(f) => {
                 let name = f.get_symbol();
-                if [
-                    Symbol::LOG_ID,
-                    Symbol::SIN_ID,
-                    Symbol::COS_ID,
-                    Symbol::ABS_ID,
-                    Symbol::CONJ_ID,
-                ]
-                .contains(&name.get_id())
-                {
-                    return Err(EvaluationError::UnsupportedBuiltinArity {
-                        function: name,
-                        expected: 1,
-                        actual: f.get_nargs(),
-                    });
-                }
-
                 if name == Symbol::IF {
                     if f.get_nargs() != 3 {
                         return Err(EvaluationError::WrongNumberOfArguments {
@@ -5308,23 +5301,20 @@ impl<'a> AtomView<'a> {
                     return Ok(val.clone());
                 }
 
-                if let Some(eval) = cache.get(self) {
-                    return Ok(eval.clone());
-                }
-
                 Err(EvaluationError::UndefinedFunction {
                     expression: self.to_owned(),
                 })
             }
             AtomView::Pow(p) => {
                 let (b, e) = p.get_base_exp();
-                let mut b_eval = b.evaluate_in_ring_impl(map, cache, ring)?;
 
                 if let AtomView::Num(n) = e
                     && let CoefficientView::Natural(num, den, ni, _di) = n.get_coeff_view()
                     && den == 1
                     && ni == 0
                 {
+                    let mut b_eval = b.evaluate_in_ring_impl(map, cache, ring)?;
+
                     if num < 0 {
                         b_eval = ring.try_inv(&b_eval).ok_or_else(|| {
                             EvaluationError::EvaluationFailed {
@@ -5341,6 +5331,13 @@ impl<'a> AtomView<'a> {
                     } else {
                         Ok(b_eval)
                     }
+                } else if let Some(value) = cache.get(self) {
+                    Ok(value.clone())
+                } else if let Ok(exponent) = Rational::try_from(e)
+                    && let Some(value) = ring.try_element_from_pow(b, exponent)
+                {
+                    cache.insert(*self, value.clone());
+                    Ok(value)
                 } else {
                     Err(EvaluationError::EvaluationFailed {
                         expression: self.to_owned(),
