@@ -16,13 +16,9 @@ use symbolica::{
 const CHECK_PRIME: u64 = 2305843009213693951;
 type Element = FiniteFieldElement<u64>;
 
-fn probe<R: Ring>(
-    ev: &mut ExpressionEvaluator<R::Element>,
-    field: &R,
-    point: &[R::Element],
-) -> Option<R::Element> {
-    let mut out = [field.zero()];
-    match ev.try_evaluate_in_ring(point, &mut out, field) {
+fn probe<R: Ring>(ev: &mut RingEvaluator<R>, point: &[R::Element]) -> Option<R::Element> {
+    let mut out = [ev.ring().zero()];
+    match ev.try_evaluate(point, &mut out) {
         Ok(()) => Some(out[0].clone()),
         Err(EvaluationError::EvaluationFailed { .. }) => None, // Non-invertible denominator.
         Err(error) => panic!("{error:?}"),
@@ -37,7 +33,7 @@ fn time_lanes<const N: usize>(
     values: &mut Vec<u64>,
 ) -> (Duration, Duration) {
     let ring = Zp64Lanes::<N>::from_field(check.clone());
-    let mut ev = base.clone().map_to_ring(&ring).unwrap();
+    let mut ev = base.clone().into_ring_evaluator(&ring).unwrap();
     let mut args = vec![ring.zero(); base.get_input_len()];
     let setup = start.elapsed();
     let eval_start = Instant::now();
@@ -47,7 +43,7 @@ fn time_lanes<const N: usize>(
                 group[i.min(group.len() - 1)][v]
             }));
         }
-        let result = probe(&mut ev, &ring, &args).expect("pole at check point");
+        let result = probe(&mut ev, &args).expect("pole at check point");
         values.extend((0..group.len()).map(|i| check.from_element(&result.lane(i))));
     }
     let elapsed = eval_start.elapsed();
@@ -64,11 +60,11 @@ fn reconstruct_lanes<const N: usize>(
     rec.reconstruct(BlackBox::batched(|batch| {
         if last != Some(batch.prime()) {
             let ring = Zp64Lanes::<N>::from_field(batch.field().clone());
-            cached = Some(base.clone().map_to_ring(&ring).unwrap());
+            cached = Some(base.clone().into_ring_evaluator(&ring).unwrap());
             last = Some(batch.prime());
         }
         let ev = cached.as_mut().unwrap();
-        batch.evaluate_lanes::<N>(|ring, args| probe(ev, ring, args))
+        batch.evaluate_lanes::<N>(|_, args| probe(ev, args))
     }))
     .expect("reconstruction")
 }
@@ -114,13 +110,11 @@ fn main() {
         probes = points.len();
         primes = 1;
     } else if mode == "eval" {
-        let mut ev = base.map_to_ring(&check).unwrap();
+        let mut ev = base.into_ring_evaluator(&check).unwrap();
         setup = start.elapsed();
         let eval_start = Instant::now();
         for point in &points {
-            values.push(
-                check.from_element(&probe(&mut ev, &check, point).expect("pole at check point")),
-            );
+            values.push(check.from_element(&probe(&mut ev, point).expect("pole at check point")));
         }
         elapsed = eval_start.elapsed();
         probes = points.len();
@@ -139,10 +133,10 @@ fn main() {
             "automatic" => rec
                 .reconstruct(move |f: &Zp64, x: &[Element]| {
                     if last != Some(f.get_prime()) {
-                        cached = Some(template.clone().map_to_ring(f).unwrap());
+                        cached = Some(template.clone().into_ring_evaluator(f).unwrap());
                         last = Some(f.get_prime());
                     }
-                    probe(cached.as_mut().unwrap(), f, x)
+                    probe(cached.as_mut().unwrap(), x)
                 })
                 .expect("reconstruction"),
             _ => panic!("unknown Symbolica mode {mode}"),
@@ -158,14 +152,10 @@ fn main() {
         let den = result
             .denominator
             .map_coeff(|c| c.to_finite_field(&check), check.clone());
-        let mut ev = base.map_to_ring(&check).unwrap();
+        let mut ev = base.into_ring_evaluator(&check).unwrap();
         for point in &points {
             let v = check.div(&num.replace_all(point), &den.replace_all(point));
-            assert_eq!(
-                Some(v),
-                probe(&mut ev, &check, point),
-                "wrong reconstruction"
-            );
+            assert_eq!(Some(v), probe(&mut ev, point), "wrong reconstruction");
             values.push(check.from_element(&v));
         }
     }

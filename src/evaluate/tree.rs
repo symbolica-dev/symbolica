@@ -632,23 +632,20 @@ fn register_constant_external_container<T>(
     fixed_args: Vec<Complex<Rational>>,
     constants: &mut Vec<Option<Complex<Rational>>>,
 ) -> usize {
-    let index = if let Some(index) = external_functions
-        .iter()
-        .position(|x| x.symbol == symbol && x.tags == tags && x.fixed_args == fixed_args)
-    {
-        index
-    } else {
-        external_functions.push(ExternalFunctionContainer::new(symbol, tags, fixed_args));
-        external_functions.len() - 1
-    };
-
-    if let Some(constant_index) = external_functions[index].constant_index {
-        return constant_index;
+    if let Some(f) = external_functions.iter().find(|x| {
+        x.constant_index.is_some()
+            && x.symbol == symbol
+            && x.tags == tags
+            && x.fixed_args == fixed_args
+    }) {
+        return f.constant_index.unwrap();
     }
 
     let constant_index = constants.len();
     constants.push(None);
-    external_functions[index].constant_index = Some(constant_index);
+    let mut f = ExternalFunctionContainer::new(symbol, tags, fixed_args);
+    f.constant_index = Some(constant_index);
+    external_functions.push(f);
     constant_index
 }
 
@@ -2917,6 +2914,16 @@ impl Expression<Complex<Rational>> {
                     return;
                 }
 
+                if !external_functions
+                    .iter()
+                    .any(|f| f.constant_index.is_none() && f.symbol == *symbol && f.tags == *tags)
+                {
+                    external_functions.push(ExternalFunctionContainer::new(
+                        *symbol,
+                        tags.clone(),
+                        vec![],
+                    ));
+                }
                 for arg in a {
                     arg.strip_constants(constants, param_count, external_functions);
                 }
@@ -3025,6 +3032,9 @@ impl EvalTree<Complex<Rational>> {
         constants: &mut Vec<Option<Complex<Rational>>>,
         param_count: usize,
     ) {
+        // A symbol can denote both a constant call f() and a dynamic call f(x).
+        // Register them separately now that the constant arguments are known.
+        self.external_functions.clear();
         for t in &mut self.expressions.tree {
             t.strip_constants(constants, param_count, &mut self.external_functions);
         }

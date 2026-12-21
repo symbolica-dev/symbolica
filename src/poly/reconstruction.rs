@@ -1329,14 +1329,14 @@
 //! // The copy of this thread, and the prime that it was copied at.
 //! let mut copy = None;
 //! let results = reconstructor.reconstruct_multiple(
-//!     BlackBox::with_state(|field| evaluator.clone().map_to_ring(field).ok()).points(
+//!     BlackBox::with_state(|field| evaluator.clone().into_ring_evaluator(field).ok()).points(
 //!         move |modp, field, point| {
 //!             if copy.as_ref().map(|(prime, _)| *prime) != Some(field.get_prime()) {
 //!                 copy = Some((field.get_prime(), modp.clone()));
 //!             }
 //!             let (_, evaluator) = copy.as_mut().unwrap();
 //!             let mut values = vec![field.zero(); 2];
-//!             evaluator.try_evaluate_in_ring(point, &mut values, field).ok()?;
+//!             evaluator.try_evaluate(point, &mut values).ok()?;
 //!             Some(values.into_iter().map(Some).collect::<Vec<_>>())
 //!         },
 //!     ),
@@ -1377,14 +1377,14 @@
 //!
 //! let f: RationalPolynomial<_, u16> = Reconstructor::new(&Z, vars).reconstruct(
 //!     BlackBox::with_state(|field| {
-//!         let simd = evaluator.clone().map_to_ring(&Zp64x4::from_field(field.clone())).ok()?;
+//!         let simd = evaluator.clone().into_ring_evaluator(&Zp64x4::from_field(field.clone())).ok()?;
 //!         Some(Mutex::new(simd))
 //!     })
 //!     .batched(|state, batch| {
 //!         let mut simd = state.lock().unwrap();
 //!         batch.evaluate_lanes::<4>(|ring, args| {
 //!             let mut out = [ring.zero()];
-//!             simd.try_evaluate_in_ring(args, &mut out, ring).ok().map(|_| out[0])
+//!             simd.try_evaluate(args, &mut out).ok().map(|_| out[0])
 //!         })
 //!     }),
 //! )?;
@@ -1505,11 +1505,11 @@
 //! let probes = |order: [Symbol; 3]| -> Result<usize, Box<dyn std::error::Error>> {
 //!     let params = order.map(Atom::var);
 //!     let mut evaluator =
-//!         Atom::evaluator_multiple(&exprs, &params).build()?.map_to_ring(&field)?;
+//!         Atom::evaluator_multiple(&exprs, &params).build()?.into_ring_evaluator(&field)?;
 //!     let mut reconstructor = RationalPolynomial::<_, u16>::reconstructor(&field, order);
 //!     reconstructor.reconstruct_multiple(move |field, point| {
 //!         let mut values = vec![field.zero(); 2];
-//!         evaluator.try_evaluate_in_ring(point, &mut values, field).ok()?;
+//!         evaluator.try_evaluate(point, &mut values).ok()?;
 //!         Some(values.into_iter().map(Some).collect::<Vec<_>>())
 //!     })?;
 //!     Ok(reconstructor.stats().probes)

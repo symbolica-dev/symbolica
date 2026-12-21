@@ -24,7 +24,7 @@ use portable as backend;
 /// ring `(Z/pZ)^N` with lane-wise operations.
 ///
 /// The main use is to evaluate the same expression at `N` sample points at once, for
-/// example with Symbolica's `ExpressionEvaluator::evaluate_in_ring`: put sample point `i` in
+/// example with Symbolica's `RingEvaluator::evaluate`: put sample point `i` in
 /// lane `i` of every parameter, evaluate once, and read the result for point `i` from lane `i`.
 /// Every lane uses the same Montgomery representation as [Zp64] (`R = 2^64`), so lane `i` of
 /// each result is bit-identical to the [Zp64] result for point `i`.
@@ -63,7 +63,7 @@ use portable as backend;
 /// branches on them makes one decision for all lanes, which is silently wrong for the lanes
 /// that disagree. In particular, every evaluation of `if(cond, a, b)` in this ring branches
 /// on `is_zero` of the condition: the `IfElse` and `Join` instructions of Symbolica's
-/// `ExpressionEvaluator::evaluate_in_ring` as well as Symbolica's `AtomCore::evaluate_in_ring`.
+/// `RingEvaluator::evaluate` as well as Symbolica's `AtomCore::evaluate_in_ring`.
 /// The result is only correct if the condition is zero in all lanes or nonzero in all lanes.
 /// Evaluate expressions with conditionals point by point with [Zp64] instead, unless the
 /// condition is known to agree across all sample points.
@@ -98,8 +98,8 @@ use portable as backend;
 /// ```
 ///
 /// With Symbolica's expression evaluator, map the evaluator to the lane ring with
-/// `map_to_ring` and pass one lane element per parameter to `evaluate_in_ring`; the
-/// documentation of Symbolica's `ExpressionEvaluator::evaluate_in_ring` has an example.
+/// `into_ring_evaluator` and pass one lane element per parameter to `evaluate`. The
+/// documentation of Symbolica's `RingEvaluator::evaluate` has an example.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Zp64Lanes<const N: usize> {
     field: Zp64,

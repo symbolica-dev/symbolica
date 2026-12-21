@@ -39,8 +39,8 @@ fn evaluator() -> ExpressionEvaluator<Complex<Rational>> {
 fn check_lanes<const N: usize>(base: &ExpressionEvaluator<Complex<Rational>>, p: u64) {
     let field = Zp64::new(p);
     let lanes = Zp64Lanes::<N>::from_field(field.clone());
-    let mut scalar = base.clone().map_to_ring(&field).unwrap();
-    let mut vector = base.clone().map_to_ring(&lanes).unwrap();
+    let mut scalar = base.clone().into_ring_evaluator(&field).unwrap();
+    let mut vector = base.clone().into_ring_evaluator(&lanes).unwrap();
     let mut rng = StdRng::seed_from_u64(p ^ N as u64);
 
     for _ in 0..20 {
@@ -52,11 +52,11 @@ fn check_lanes<const N: usize>(base: &ExpressionEvaluator<Complex<Rational>>, p:
             .collect();
 
         let mut out = vec![lanes.zero(); 2];
-        vector.evaluate_in_ring(&params, &mut out, &lanes);
+        vector.evaluate(&params, &mut out);
 
         for (i, point) in points.iter().enumerate() {
             let mut expected = vec![field.zero(); 2];
-            scalar.evaluate_in_ring(point, &mut expected, &field);
+            scalar.evaluate(point, &mut expected);
             for (o, e) in out.iter().zip(&expected) {
                 assert_eq!(o.lane(i), *e, "p = {p}, lane {i} of {N}, point {point:?}");
             }
@@ -82,24 +82,17 @@ fn zero_lane_in_inversion_fails_the_evaluation() {
             .evaluator(&params)
             .build()
             .unwrap()
-            .map_to_ring(&lanes)
+            .into_ring_evaluator(&lanes)
             .unwrap();
         let y = lanes.to_element([5, 6, 7, 8]);
         let mut out = vec![lanes.zero()];
 
         // x - 2 is zero in lane 1 only
         let x = lanes.to_element([1, 2, 3, 4]);
-        assert!(
-            evaluator
-                .try_evaluate_in_ring(&[x, y], &mut out, &lanes)
-                .is_err(),
-            "{expr}"
-        );
+        assert!(evaluator.try_evaluate(&[x, y], &mut out).is_err(), "{expr}");
 
         let x = lanes.to_element([1, 3, 5, 7]);
-        evaluator
-            .try_evaluate_in_ring(&[x, y], &mut out, &lanes)
-            .unwrap();
+        evaluator.try_evaluate(&[x, y], &mut out).unwrap();
     }
 }
 
@@ -148,6 +141,6 @@ fn denominator_divisible_by_p_is_an_error() {
             .evaluator(&[parse!("x")])
             .build()
             .unwrap();
-        assert!(evaluator.map_to_ring(&lanes).is_err());
+        assert!(evaluator.into_ring_evaluator(&lanes).is_err());
     }
 }

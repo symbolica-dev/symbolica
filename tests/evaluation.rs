@@ -182,9 +182,9 @@ fn evaluate_rational_powers_in_ring() {
         .evaluator(&[] as &[Atom])
         .build()
         .unwrap()
-        .map_to_ring(field)
+        .into_ring_evaluator(field)
         .unwrap();
-    assert_eq!(evaluator.evaluate_single_in_ring(&[], field), root);
+    assert_eq!(evaluator.evaluate_single(&[]), root);
 }
 
 #[test]
@@ -198,13 +198,13 @@ fn map_constant_powers_once_for_multiple_points() {
             .direct_translation(direct)
             .build()
             .unwrap()
-            .map_to_ring(&field)
+            .into_ring_evaluator(&field)
             .unwrap();
         assert!(evaluator.get_constants().contains(&field.sqrt((1, 2))));
         assert!(evaluator.get_constants().contains(&field.sqrt(3)));
         for x in [0, 1, 2] {
             let mut out = [field.zero(), field.zero(), field.zero()];
-            evaluator.evaluate_in_ring(&[field.constant(x)], &mut out, &field);
+            evaluator.evaluate(&[field.constant(x)], &mut out);
             assert_eq!(out[0], field.sqrt((x * x, 2)));
             assert_eq!(out[1], field.sqrt(if x == 0 { 0 } else { 3 }));
             assert_eq!(out[2], field.constant(x));
@@ -222,15 +222,15 @@ fn unsupported_ring_powers_only_fail_when_evaluated() {
             .evaluator(&[parse!("x")])
             .build()
             .unwrap()
-            .map_to_ring(&field)
+            .into_ring_evaluator(&field)
             .unwrap();
         assert_eq!(
-            evaluator.evaluate_single_in_ring(&[field.zero()], &field),
+            evaluator.evaluate_single(&[field.zero()]),
             field.constant(5)
         );
         assert!(
             evaluator
-                .try_evaluate_in_ring(&[field.one()], &mut [field.zero()], &field)
+                .try_evaluate(&[field.one()], &mut [field.zero()])
                 .is_err()
         );
     }
@@ -257,14 +257,14 @@ fn ring_evaluation_uses_supplied_builtin_values() {
                 .direct_translation(direct)
                 .build()
                 .unwrap()
-                .map_to_ring(&field)
+                .into_ring_evaluator(&field)
                 .unwrap();
             for value in [3, 5] {
                 values.insert(params[1].clone(), field.to_element(value));
                 let point = [field.to_element(2), field.to_element(value)];
                 let expected = field.to_element(2 + 2 * value);
                 assert_eq!(expr.evaluate_in_ring(&values, &field).unwrap(), expected);
-                assert_eq!(evaluator.evaluate_single_in_ring(&point, &field), expected);
+                assert_eq!(evaluator.evaluate_single(&point), expected);
             }
         }
     }
@@ -279,25 +279,22 @@ fn evaluator_in_finite_field_ring() {
         .evaluator(&params)
         .build()
         .unwrap()
-        .map_to_ring(&field)
+        .into_ring_evaluator(&field)
         .unwrap();
 
     let inputs = [field.to_element(3), field.to_element(5)];
-    assert_eq!(
-        evaluator.evaluate_single_in_ring(&inputs, &field),
-        field.to_element(4)
-    );
+    assert_eq!(evaluator.evaluate_single(&inputs), field.to_element(4));
 
     let exprs = vec![parse!("if(x, x + y, y)"), parse!("(x + y)^2")];
     let mut evaluator = Atom::evaluator_multiple(&exprs, &params)
         .build()
         .unwrap()
-        .map_to_ring(&field)
+        .into_ring_evaluator(&field)
         .unwrap();
 
     let inputs = [field.zero(), field.to_element(5)];
     let mut out = vec![field.zero(); 2];
-    evaluator.evaluate_in_ring(&inputs, &mut out, &field);
+    evaluator.evaluate(&inputs, &mut out);
     assert_eq!(out, vec![field.to_element(5), field.to_element(4)]);
 }
 

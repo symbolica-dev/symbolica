@@ -53,7 +53,7 @@ use smartstring::{LazyCompact, SmartString};
 
 use crate::{
     coefficient::Coefficient,
-    domains::{atom::AtomField, float::Complex, integer::Integer, rational::Rational},
+    domains::{Ring, Set, atom::AtomField, float::Complex, integer::Integer, rational::Rational},
     evaluate::ExternalFunction,
     parser::{ParseSettings, Token},
     poly::series::Series,
@@ -421,12 +421,16 @@ pub struct EvaluationInfo {
     tracked_eval: Option<TrackedEvalFn>,
     /// A map from the evaluation result type to either a direct tagless implementation or a tagged generator.
     eval_fns: HashMap<TypeId, ErasedEvalFn>,
+    /// Factories keyed by the ring type, not its element type.
+    ring_fns: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// C++ source, or a generator for tag-dependent C++ source.
     cpp: Option<CppCode>,
 }
 
 /// A boxed numerical implementation of an external symbolic function.
 pub type EvalFn<T> = Box<dyn ExternalFunction<T>>;
+type RingEvalFactory<R> =
+    Box<dyn Fn(&R, &[AtomView]) -> Result<EvalFn<<R as Set>::Element>, String> + Send + Sync>;
 type ErasedConstantEval =
     Box<dyn Fn(&[AtomView], u32) -> Result<Complex<Float>, String> + Send + Sync>;
 type TrackedEvalFn = Box<
@@ -466,6 +470,7 @@ impl EvaluationInfo {
             constant_eval_cache: OnceCell::new(),
             tracked_eval: None,
             eval_fns: HashMap::default(),
+            ring_fns: HashMap::default(),
             cpp: None,
         }
     }
@@ -486,6 +491,7 @@ impl EvaluationInfo {
             constant_eval_cache: OnceCell::new(),
             tracked_eval: None,
             eval_fns: HashMap::default(),
+            ring_fns: HashMap::default(),
             cpp: None,
         }
     }
@@ -575,6 +581,47 @@ impl EvaluationInfo {
             ErasedEvalFn::Direct(Box::new(f) as Box<dyn Any + Send + Sync>),
         );
         self
+    }
+
+    /// Register a callback factory for [crate::evaluate::ExpressionEvaluator::into_ring_evaluator].
+    /// The factory receives the chosen ring and the symbolic tags set by [Self::with_tags].
+    /// It can reject unsupported rings or tags. The returned function receives the remaining
+    /// arguments as ring elements. Calls with only numeric literals, including calls with no
+    /// arguments, are evaluated during mapping.
+    ///
+    /// ```
+    /// use symbolica::{atom::EvaluationInfo, domains::finite_field::Zp64, prelude::*};
+    /// let _ = symbol!("square_mod", eval = EvaluationInfo::new().register_ring::<Zp64>(
+    ///     |field, _| {
+    ///         let field = field.clone();
+    ///         Ok(Box::new(move |args| field.pow(&args[0], 2)))
+    ///     }
+    /// ));
+    /// let field = Zp64::new(17);
+    /// let mut evaluator = parse!("square_mod(x) + square_mod(3)")
+    ///     .evaluator(&[parse!("x")]).build().unwrap().into_ring_evaluator(&field).unwrap();
+    /// assert_eq!(evaluator.evaluate_single(&[field.nth(4.into())]),
+    ///            field.nth(8.into()));
+    /// ```
+    pub fn register_ring<R: Ring + 'static>(
+        mut self,
+        f: impl Fn(&R, &[AtomView]) -> Result<EvalFn<R::Element>, String> + Send + Sync + 'static,
+    ) -> Self {
+        let factory: RingEvalFactory<R> = Box::new(f);
+        self.ring_fns.insert(TypeId::of::<R>(), Box::new(factory));
+        self
+    }
+
+    pub(crate) fn ring_evaluator<R: Ring + 'static>(
+        &self,
+        ring: &R,
+        tags: &[AtomView],
+    ) -> Option<Result<EvalFn<R::Element>, String>> {
+        let factory = self
+            .ring_fns
+            .get(&TypeId::of::<R>())?
+            .downcast_ref::<RingEvalFactory<R>>()?;
+        Some(factory(ring, tags))
     }
 
     /// Register a fallible, precision-aware evaluator that retains numerical errors.

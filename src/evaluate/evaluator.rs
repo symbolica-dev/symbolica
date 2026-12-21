@@ -129,6 +129,27 @@ pub(super) struct ProgramView<'a, T> {
 }
 
 impl<T> ExpressionEvaluator<T> {
+    #[inline]
+    fn check_evaluation_lengths(
+        &self,
+        param_len: usize,
+        out_len: usize,
+    ) -> Result<(), EvaluationError> {
+        if param_len != self.param_count {
+            return Err(EvaluationError::InvalidParameterCount {
+                expected: self.param_count,
+                actual: param_len,
+            });
+        }
+        if out_len != self.result_indices.len() {
+            return Err(EvaluationError::InvalidOutputCount {
+                expected: self.result_indices.len(),
+                actual: out_len,
+            });
+        }
+        Ok(())
+    }
+
     /// Return whether the evaluator refers to symbolic data that depends on the
     /// Symbolica state: functions that are not fixed built-ins, function tags, or such
     /// calls in the instructions or hot-start expressions. If so, export the
@@ -450,27 +471,6 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
         self.try_evaluate_with(scratch, params, out).unwrap();
     }
 
-    #[inline]
-    fn check_evaluation_lengths(
-        &self,
-        param_len: usize,
-        out_len: usize,
-    ) -> Result<(), EvaluationError> {
-        if param_len != self.param_count {
-            return Err(EvaluationError::InvalidParameterCount {
-                expected: self.param_count,
-                actual: param_len,
-            });
-        }
-        if out_len != self.result_indices.len() {
-            return Err(EvaluationError::InvalidOutputCount {
-                expected: self.result_indices.len(),
-                actual: out_len,
-            });
-        }
-        Ok(())
-    }
-
     /// Run the root program on `stack`, which must have the evaluator's size and
     /// constants, with one function stack per external function.
     #[inline(always)]
@@ -673,31 +673,144 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
     }
 }
 
-impl<T: Clone> ExpressionEvaluator<T> {
-    /// Evaluate the expression evaluator which yields a single result.
-    pub fn evaluate_single_in_ring<R: Ring<Element = T>>(&mut self, params: &[T], ring: &R) -> T {
-        if self.result_indices.len() != 1 {
-            panic!(
-                "Evaluator does not return a single result but {} results",
-                self.result_indices.len()
-            );
-        }
+/// An evaluator bound to the ring used to convert its constants and resolve its callbacks.
+///
+/// Create one with [ExpressionEvaluator::into_ring_evaluator]. Use [Self::ring] to
+/// construct input elements. To evaluate over another ring, map the original exact
+/// evaluator again. For persistence, serialize the exact evaluator before mapping.
+#[derive(Clone, Debug)]
+pub struct RingEvaluator<R: Ring> {
+    ring: R,
+    inner: ExpressionEvaluator<R::Element>,
+}
 
-        let mut res = ring.zero();
-        self.evaluate_in_ring(params, std::slice::from_mut(&mut res), ring);
-        res
+impl<R: Ring> RingEvaluator<R> {
+    /// Borrow the ring used by this evaluator.
+    pub fn ring(&self) -> &R {
+        &self.ring
     }
 
-    /// Evaluate the expression evaluator and write the results in `out`.
+    /// Evaluate a single output. Panics if the evaluator does not have exactly one
+    /// output or if evaluation fails.
+    pub fn evaluate_single(&mut self, params: &[R::Element]) -> R::Element {
+        self.inner.evaluate_single_in_ring_impl(params, &self.ring)
+    }
+
+    /// Evaluate at `params` and write the results in `out`.
     ///
     /// To supply the value of a function call such as `conj(x)`, include the call itself
     /// in the evaluator's parameter list and pass its value in `params` at each point.
     ///
     /// Returns an error if the number of parameters or outputs is wrong, if the evaluator
-    /// contains an instruction that is not supported in a ring (non-integer powers, builtin
-    /// functions or external functions), or if an inversion fails. For lane rings such as
+    /// contains an unsupported power, built-in or unresolved function, or if an inversion fails.
+    /// For lane rings such as
     /// [Zp64x4](crate::domains::finite_field::Zp64x4), an inversion fails if any lane is not
     /// invertible.
+    #[inline]
+    pub fn try_evaluate(
+        &mut self,
+        params: &[R::Element],
+        out: &mut [R::Element],
+    ) -> Result<(), EvaluationError> {
+        self.inner
+            .try_evaluate_in_ring_impl(params, out, &self.ring)
+    }
+
+    /// Evaluate at `params` and write the results in `out`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [Self::try_evaluate] returns an error, for example if an inversion
+    /// fails. Use [Self::try_evaluate] to handle such errors.
+    ///
+    /// # Lane rings
+    ///
+    /// Lane rings such as [Zp64x4](crate::domains::finite_field::Zp64x4) and
+    /// [Zp64x8](crate::domains::finite_field::Zp64x8) evaluate several sample points at once,
+    /// one per lane (with SIMD if AVX2 is enabled at compile time). Two limitations apply:
+    /// - Conditionals (`if`) branch on [Ring::is_zero], which is true only if every lane is
+    ///   zero, so they give **silently wrong results** for lanes whose condition differs from
+    ///   the others.
+    /// - An inversion fails for all lanes if any lane is not invertible (zero, for a prime
+    ///   modulus), so this function panics even if the other lanes are fine.
+    ///   [Self::try_evaluate] returns an error instead.
+    ///
+    /// See [Zp64Lanes](crate::domains::finite_field::Zp64Lanes).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let ring = Zp::new(5);
+    /// let mut evaluator = parse!("x^2").evaluator(&[parse!("x")]).build()
+    ///     .unwrap().into_ring_evaluator(&ring).unwrap();
+    /// let mut out = vec![ring.zero()];
+    /// evaluator.evaluate(&[ring.nth(2.into())], &mut out);
+    /// assert_eq!(out, vec![ring.nth(4.into())]);
+    /// ```
+    ///
+    /// Evaluate at four sample points at once in a lane ring:
+    /// ```
+    /// use symbolica::domains::finite_field::{FiniteFieldCore, Zp64, Zp64x4};
+    /// use symbolica::prelude::*;
+    ///
+    /// let field = Zp64::new(18446744073709551557);
+    /// let lanes = Zp64x4::from_field(field.clone());
+    /// let evaluator = parse!("x^2 + 1/(2*x)")
+    ///     .evaluator(&[parse!("x")])
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// // evaluate at x = 1, 2, 3, 4 at once
+    /// let mut lane_evaluator = evaluator.clone().into_ring_evaluator(&lanes).unwrap();
+    /// let r = lane_evaluator.evaluate_single(&[lanes.to_element([1, 2, 3, 4])]);
+    ///
+    /// let mut scalar_evaluator = evaluator.into_ring_evaluator(&field).unwrap();
+    /// for (i, x) in [1, 2, 3, 4].into_iter().enumerate() {
+    ///     let expected = scalar_evaluator.evaluate_single(&[field.to_element(x)]);
+    ///     assert_eq!(r.lane(i), expected);
+    /// }
+    /// ```
+    #[inline]
+    pub fn evaluate(&mut self, params: &[R::Element], out: &mut [R::Element]) {
+        self.try_evaluate(params, out).unwrap();
+    }
+
+    /// Return the number of input elements required for one evaluation.
+    pub fn get_input_len(&self) -> usize {
+        self.inner.get_input_len()
+    }
+
+    /// Return the number of results produced by one evaluation.
+    pub fn get_output_len(&self) -> usize {
+        self.inner.get_output_len()
+    }
+
+    /// Borrow the constants converted to this ring.
+    pub fn get_constants(&self) -> &[R::Element] {
+        self.inner.get_constants()
+    }
+
+    /// Return the total number of operations.
+    pub fn count_operations(&self) -> OperationCount {
+        self.inner.count_operations()
+    }
+
+    /// Return whether evaluation may invoke a registered callback.
+    pub fn calls_external_implementations(&self) -> bool {
+        self.inner.calls_external_implementations()
+    }
+}
+
+impl<T: Clone> ExpressionEvaluator<T> {
+    /// Evaluate a single output using the ring supplied to [Self::map_to_ring].
+    #[deprecated(note = "Use `into_ring_evaluator(&ring)` and then `evaluate_single(params)`")]
+    pub fn evaluate_single_in_ring<R: Ring<Element = T>>(&mut self, params: &[T], ring: &R) -> T {
+        self.evaluate_single_in_ring_impl(params, ring)
+    }
+
+    /// Evaluate using the ring supplied to [Self::map_to_ring].
+    #[deprecated(note = "Use `into_ring_evaluator(&ring)` and then `try_evaluate(params, out)`")]
     #[inline]
     pub fn try_evaluate_in_ring<R: Ring<Element = T>>(
         &mut self,
@@ -705,19 +818,42 @@ impl<T: Clone> ExpressionEvaluator<T> {
         out: &mut [T],
         ring: &R,
     ) -> Result<(), EvaluationError> {
-        if params.len() != self.param_count {
-            return Err(EvaluationError::InvalidParameterCount {
-                expected: self.param_count,
-                actual: params.len(),
-            });
-        }
+        self.try_evaluate_in_ring_impl(params, out, ring)
+    }
 
-        if self.result_indices.len() != out.len() {
-            return Err(EvaluationError::InvalidOutputCount {
-                expected: self.result_indices.len(),
-                actual: out.len(),
-            });
+    /// Evaluate using the ring supplied to [Self::map_to_ring]. Panics on failure.
+    #[deprecated(note = "Use `into_ring_evaluator(&ring)` and then `evaluate(params, out)`")]
+    #[inline]
+    pub fn evaluate_in_ring<R: Ring<Element = T>>(
+        &mut self,
+        params: &[T],
+        out: &mut [T],
+        ring: &R,
+    ) {
+        self.try_evaluate_in_ring_impl(params, out, ring).unwrap();
+    }
+
+    fn evaluate_single_in_ring_impl<R: Ring<Element = T>>(&mut self, params: &[T], ring: &R) -> T {
+        if self.result_indices.len() != 1 {
+            panic!(
+                "Evaluator does not return a single result but {} results",
+                self.result_indices.len()
+            );
         }
+        let mut result = ring.zero();
+        self.try_evaluate_in_ring_impl(params, std::slice::from_mut(&mut result), ring)
+            .unwrap();
+        result
+    }
+
+    #[inline]
+    fn try_evaluate_in_ring_impl<R: Ring<Element = T>>(
+        &mut self,
+        params: &[T],
+        out: &mut [T],
+        ring: &R,
+    ) -> Result<(), EvaluationError> {
+        self.check_evaluation_lengths(params.len(), out.len())?;
 
         for (t, p) in self.stack.iter_mut().zip(params) {
             *t = p.clone();
@@ -764,6 +900,19 @@ impl<T: Clone> ExpressionEvaluator<T> {
                                 })?;
                     }
                 }
+                Instr::ExternalFun(out, index, args) => {
+                    let external = &self.external_fns[*index];
+                    let f = external.imp.as_ref().ok_or_else(|| {
+                        EvaluationError::UndefinedFunction {
+                            expression: external.symbol.to_atom(),
+                        }
+                    })?;
+                    let scratch =
+                        &mut self.function_stacks.for_functions(self.external_fns.len())[*index];
+                    scratch.clear();
+                    scratch.extend(args.iter().map(|&i| stack[i].clone()));
+                    stack[*out] = f(scratch);
+                }
                 _ => {
                     if let Some(idx) = Self::evaluate_impl_no_ops_in_ring(stack, instr, ring)? {
                         i = idx;
@@ -780,71 +929,6 @@ impl<T: Clone> ExpressionEvaluator<T> {
         }
 
         Ok(())
-    }
-
-    /// Evaluate the expression evaluator and write the results in `out`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if [Self::try_evaluate_in_ring] returns an error, for example if an inversion
-    /// fails. Use [Self::try_evaluate_in_ring] to handle such errors.
-    ///
-    /// # Lane rings
-    ///
-    /// Lane rings such as [Zp64x4](crate::domains::finite_field::Zp64x4) and
-    /// [Zp64x8](crate::domains::finite_field::Zp64x8) evaluate several sample points at once,
-    /// one per lane (with SIMD if AVX2 is enabled at compile time). Two limitations apply:
-    /// - Conditionals (`if`) branch on [Ring::is_zero], which is true only if every lane is
-    ///   zero, so they give **silently wrong results** for lanes whose condition differs from
-    ///   the others.
-    /// - An inversion fails for all lanes if any lane is not invertible (zero, for a prime
-    ///   modulus), so this function panics even if the other lanes are fine.
-    ///   [Self::try_evaluate_in_ring] returns an error instead.
-    ///
-    /// See [Zp64Lanes](crate::domains::finite_field::Zp64Lanes).
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use symbolica::prelude::*;
-    /// let ring = Zp::new(5);
-    /// let mut evaluator = parse!("x^2").evaluator(&[parse!("x")]).build()
-    ///     .unwrap().map_to_ring(&ring).unwrap();
-    /// let mut out = vec![ring.zero()];
-    /// evaluator.evaluate_in_ring(&[ring.nth(2.into())], &mut out, &ring);
-    /// assert_eq!(out, vec![ring.nth(4.into())]);
-    /// ```
-    ///
-    /// Evaluate at four sample points at once in a lane ring:
-    /// ```
-    /// use symbolica::domains::finite_field::{FiniteFieldCore, Zp64, Zp64x4};
-    /// use symbolica::prelude::*;
-    ///
-    /// let field = Zp64::new(18446744073709551557);
-    /// let lanes = Zp64x4::from_field(field.clone());
-    /// let evaluator = parse!("x^2 + 1/(2*x)")
-    ///     .evaluator(&[parse!("x")])
-    ///     .build()
-    ///     .unwrap();
-    ///
-    /// // evaluate at x = 1, 2, 3, 4 at once
-    /// let mut lane_evaluator = evaluator.clone().map_to_ring(&lanes).unwrap();
-    /// let r = lane_evaluator.evaluate_single_in_ring(&[lanes.to_element([1, 2, 3, 4])], &lanes);
-    ///
-    /// let mut scalar_evaluator = evaluator.map_to_ring(&field).unwrap();
-    /// for (i, x) in [1, 2, 3, 4].into_iter().enumerate() {
-    ///     let expected = scalar_evaluator.evaluate_single_in_ring(&[field.to_element(x)], &field);
-    ///     assert_eq!(r.lane(i), expected);
-    /// }
-    /// ```
-    #[inline]
-    pub fn evaluate_in_ring<R: Ring<Element = T>>(
-        &mut self,
-        params: &[T],
-        out: &mut [T],
-        ring: &R,
-    ) {
-        self.try_evaluate_in_ring(params, out, ring).unwrap();
     }
 
     #[cold]
@@ -866,12 +950,6 @@ impl<T: Clone> ExpressionEvaluator<T> {
                     expression: s.to_atom(),
                 });
             }
-            Instr::ExternalFun(_, _, _) => {
-                return Err(EvaluationError::EvaluationFailed {
-                    expression: Atom::num(0),
-                    reason: "External functions are not supported in ring evaluation".to_string(),
-                });
-            }
             Instr::IfElse(n, label) => {
                 // jump to else block
                 if ring.is_zero(&stack[*n]) {
@@ -889,7 +967,7 @@ impl<T: Clone> ExpressionEvaluator<T> {
                     stack[*r] = stack[*b].clone();
                 }
             }
-            Instr::Add(..) | Instr::Mul(..) | Instr::Pow(..) => {
+            Instr::Add(..) | Instr::Mul(..) | Instr::Pow(..) | Instr::ExternalFun(..) => {
                 unreachable!()
             }
         }
@@ -899,35 +977,60 @@ impl<T: Clone> ExpressionEvaluator<T> {
 }
 
 impl ExpressionEvaluator<Complex<Rational>> {
-    /// Map the coefficients to a given ring.
+    /// Map the coefficients to a ring without retaining it. This legacy API does not
+    /// support external functions. Pass the same ring to every evaluation.
+    #[deprecated(note = "Use `into_ring_evaluator(&ring)` and omit the ring when evaluating")]
+    pub fn map_to_ring<R: ConvertToRing>(
+        self,
+        ring: &R,
+    ) -> Result<ExpressionEvaluator<R::Element>, EvaluationError> {
+        self.map_ring_coefficients(ring, |f| {
+            Err(EvaluationError::UndefinedFunction {
+                expression: f.symbol.to_atom(),
+            })
+        })
+    }
+
+    /// Convert the coefficients and retain a clone of the ring for evaluation.
     ///
     /// Powers of numeric constants with rational exponents are converted once using
     /// [ConvertToRing::try_element_from_pow]. Unsupported powers only fail if executed.
-    pub fn map_to_ring<R: ConvertToRing>(
+    ///
+    /// [EvaluationInfo::register_ring] factories run once per symbol and tag list.
+    /// Constant calls are evaluated here. Other calls use the returned callback at each point.
+    pub fn into_ring_evaluator<R: ConvertToRing + 'static>(
+        self,
+        ring: &R,
+    ) -> Result<RingEvaluator<R>, EvaluationError> {
+        let ring = ring.clone();
+        let inner = self.map_ring_coefficients(&ring, |f| f.resolve_ring_callback(&ring))?;
+        Ok(RingEvaluator { ring, inner })
+    }
+
+    fn map_ring_coefficients<R: ConvertToRing>(
         mut self,
         ring: &R,
+        resolve: impl Fn(
+            &ExternalFunctionContainer<Complex<Rational>>,
+        ) -> Result<crate::atom::EvalFn<R::Element>, EvaluationError>,
     ) -> Result<ExpressionEvaluator<R::Element>, EvaluationError> {
-        if self.external_fns.len() > 0 {
-            return Err(EvaluationError::UndefinedFunction {
-                expression: self.external_fns[0].symbol.to_atom(),
-            });
-        }
-
         let constants = self.param_count..self.reserved_indices;
+        // A registered constant's slot is a placeholder until its callback has run.
+        let literal = |slot: usize| {
+            constants.contains(&slot)
+                && self
+                    .external_fns
+                    .iter()
+                    .all(|f| f.constant_index != Some(slot - self.param_count))
+        };
         let mut powers = Vec::new();
         for (index, (instr, _)) in self.instructions.iter().enumerate() {
             let (base, exponent) = match *instr {
-                Instr::Powf(_, b, e)
-                    if constants.contains(&b)
-                        && constants.contains(&e)
-                        && self.stack[e].is_real() =>
-                {
+                Instr::Powf(_, b, e) if literal(b) && literal(e) && self.stack[e].is_real() => {
                     (b, self.stack[e].re.clone())
                 }
                 // Direct translation emits a dedicated square root instruction.
-                Instr::BuiltinFun(_, f, b) if f == Symbol::SQRT && constants.contains(&b) => {
-                    (b, (1, 2).into())
-                }
+                Instr::BuiltinFun(_, f, b) if f == Symbol::SQRT && literal(b) => (b, (1, 2).into()),
                 _ => continue,
             };
             let base = Atom::num(self.stack[base].clone());
@@ -938,15 +1041,43 @@ impl ExpressionEvaluator<Complex<Rational>> {
 
         let stack_len = self.stack.len() + powers.len();
         self.shift_temporaries(powers.len());
+        let convert = |x| {
+            ring.try_element_from_coefficient(Coefficient::from(x))
+                .map_err(|coefficient| EvaluationError::UnsupportedCoefficient { coefficient })
+        };
         let mut stack = self
             .stack
             .into_iter()
             .take(self.reserved_indices)
-            .map(|x| {
-                ring.try_element_from_coefficient(Coefficient::from(x))
-                    .map_err(|e| EvaluationError::UnsupportedCoefficient { coefficient: e })
-            })
+            .map(convert)
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut callbacks = HashMap::default();
+        let mut external_fns = Vec::with_capacity(self.external_fns.len());
+        for f in &self.external_fns {
+            // A retained function body cannot use a callback cached for the same symbol.
+            if f.body.is_some() {
+                return Err(EvaluationError::UndefinedFunction {
+                    expression: f.symbol.to_atom(),
+                });
+            }
+            let callback = match callbacks.entry((f.symbol, f.tags.as_slice())) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(resolve(f)?),
+            };
+            if let Some(index) = f.constant_index {
+                let args = f
+                    .fixed_args
+                    .iter()
+                    .cloned()
+                    .map(convert)
+                    .collect::<Result<Vec<_>, _>>()?;
+                stack[self.param_count + index] = callback(&args);
+                external_fns.push(f.with_implementation(None));
+            } else {
+                external_fns.push(f.with_implementation(Some(callback.clone())));
+            }
+        }
 
         // A one-operand product copies the constant without changing branch targets.
         for (index, value) in powers {
@@ -963,7 +1094,7 @@ impl ExpressionEvaluator<Complex<Rational>> {
             reserved_indices,
             instructions: self.instructions,
             result_indices: self.result_indices,
-            external_fns: vec![],
+            external_fns,
             settings: self.settings,
             function_stacks: FunctionStacks::new(),
         })
@@ -1049,7 +1180,9 @@ impl<T: Default> ExpressionEvaluator<T> {
             function_stacks: FunctionStacks::new(),
         }
     }
+}
 
+impl<T> ExpressionEvaluator<T> {
     /// Return the number of parameter values required for one evaluation.
     pub fn get_input_len(&self) -> usize {
         self.param_count
@@ -1127,7 +1260,9 @@ impl<T: Default> ExpressionEvaluator<T> {
 
         count
     }
+}
 
+impl<T: Default> ExpressionEvaluator<T> {
     /// Optimize a fresh SSA program before allocating its temporary stack.
     /// Retained bodies use this same pipeline once, before becoming shared.
     pub(super) fn optimize_instructions(&mut self) {
