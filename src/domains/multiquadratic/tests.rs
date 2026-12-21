@@ -31,6 +31,20 @@ fn canonical_square_classes() {
 }
 
 #[test]
+fn canonical_atom_is_basis_independent() {
+    let expected = parse!("1/2-3𝑖*sqrt(6)");
+    for (a, b) in [(2, 3), (10, 15), (8, 3)] {
+        let k = MultiquadraticField::new();
+        k.sqrt(a);
+        k.sqrt(b);
+        let value = k.sub(k.constant((1, 2)), k.mul(k.constant(3), k.sqrt(-6)));
+        let atom = value.to_canonical_atom();
+        assert_eq!(atom, expected);
+        assert_eq!(k.convert_atom(atom.as_view()), Some(value));
+    }
+}
+
+#[test]
 fn compact_storage_and_cancellation() {
     #[cfg(target_pointer_width = "64")]
     assert_eq!(std::mem::size_of::<MultiquadraticNumber>(), 32);
