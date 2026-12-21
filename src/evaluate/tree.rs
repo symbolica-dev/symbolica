@@ -632,24 +632,32 @@ fn register_constant_external_container<T>(
     fixed_args: Vec<Complex<Rational>>,
     constants: &mut Vec<Option<Complex<Rational>>>,
 ) -> usize {
-    let index = if let Some(index) = external_functions
-        .iter()
-        .position(|x| x.symbol == symbol && x.tags == tags && x.fixed_args == fixed_args)
-    {
-        index
-    } else {
-        external_functions.push(ExternalFunctionContainer::new(symbol, tags, fixed_args));
-        external_functions.len() - 1
-    };
-
-    if let Some(constant_index) = external_functions[index].constant_index {
-        return constant_index;
+    if let Some(f) = external_functions.iter().find(|x| {
+        x.constant_index.is_some()
+            && x.symbol == symbol
+            && x.tags == tags
+            && x.fixed_args == fixed_args
+    }) {
+        return f.constant_index.unwrap();
     }
 
     let constant_index = constants.len();
     constants.push(None);
-    external_functions[index].constant_index = Some(constant_index);
+    let mut f = ExternalFunctionContainer::new(symbol, tags, fixed_args);
+    f.constant_index = Some(constant_index);
+    external_functions.push(f);
     constant_index
+}
+
+fn unary_builtin(s: Symbol) -> bool {
+    [
+        Symbol::LOG,
+        Symbol::SIN,
+        Symbol::COS,
+        Symbol::ABS,
+        Symbol::CONJ,
+    ]
+    .contains(&s)
 }
 
 // Shared by the root and every function compiled in this build.
@@ -662,7 +670,8 @@ struct LinearizationContext<'a> {
     constant_indices: HashMap<Complex<Rational>, usize>,
     // None denotes a callable; Some contains the fixed arguments of a constant.
     external_indices: HashMap<(Symbol, Vec<Atom>, Option<Vec<Complex<Rational>>>), usize>,
-    inputs: Vec<AtomView<'a>>,
+    inputs: HashMap<CompactAtomView<'a>, Slot>,
+    param_count: usize,
     expanding_functions: HashSet<usize>,
 }
 
@@ -1353,20 +1362,24 @@ impl<'a> AtomView<'a> {
             .iter()
             .map(|e| e.as_atom_view())
             .collect::<Vec<_>>();
-        let params = params.iter().map(|p| p.as_atom_view()).collect::<Vec<_>>();
         let mut context = LinearizationContext {
             external_functions: Vec::new(),
             functions: HashMap::default(),
             constants: Vec::new(),
             constant_indices: HashMap::default(),
             external_indices: HashMap::default(),
-            inputs: params.clone(),
+            inputs: params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.as_atom_view().into(), Slot::Param(i)))
+                .collect(),
+            param_count: params.len(),
             expanding_functions: HashSet::default(),
         };
         let (instr, results) = AtomView::linearize_multiple_impl(
             &expressions,
             fn_map,
-            &params,
+            &HashMap::default(),
             &settings,
             &mut context,
         )?;
@@ -1403,7 +1416,7 @@ impl<'a> AtomView<'a> {
     fn linearize_multiple_impl(
         expressions: &[AtomView<'a>],
         fn_map: &'a FunctionMap,
-        params: &[AtomView<'a>],
+        args: &HashMap<CompactAtomView<'a>, Slot>,
         settings: &OptimizationSettings,
         context: &mut LinearizationContext<'a>,
     ) -> Result<(Vec<Instruction>, Vec<Slot>), EvaluationError> {
@@ -1414,16 +1427,11 @@ impl<'a> AtomView<'a> {
         let mut subexpression: HashMap<CompactAtomView, Slot> = HashMap::default();
 
         let mut result_indices = vec![];
-        let args = params
-            .iter()
-            .enumerate()
-            .map(|(i, p)| ((*p).into(), Slot::Param(i)))
-            .collect();
         for expr in expressions {
             let res = expr.linearize_impl(
                 fn_map,
                 context,
-                &args,
+                args,
                 settings,
                 &mut instr,
                 &mut subexpression,
@@ -1578,16 +1586,17 @@ impl<'a> AtomView<'a> {
             // A pending entry detects recursion. No caller bindings enter this compilation:
             // root inputs precede declared arguments, which shadow matching input names.
             context.functions.insert(function.id, None);
-            let body_params = context
-                .inputs
+            let root_param_count = context.param_count;
+            let args = function
+                .args
                 .iter()
-                .copied()
-                .chain(function.args.iter().map(|arg| arg.as_view()))
-                .collect::<Vec<_>>();
+                .enumerate()
+                .map(|(i, arg)| (arg.as_view().into(), Slot::Param(root_param_count + i)))
+                .collect();
             let (mut instr, mut result_indices) = Self::linearize_multiple_impl(
                 &[function.body.as_view()],
                 fn_map,
-                &body_params,
+                &args,
                 settings,
                 context,
             )?;
@@ -1595,7 +1604,6 @@ impl<'a> AtomView<'a> {
             // the surviving references, including globals forwarded to callees, once the
             // body is complete. Declared arguments retain their original positions.
             let mut globals = Vec::new();
-            let root_param_count = context.inputs.len();
             let mut param_count = function.args.len();
             let mut indices = HashMap::default();
             let mut lower_global = |slot: &mut Slot| match *slot {
@@ -1711,44 +1719,56 @@ impl<'a> AtomView<'a> {
                 reason: "recursive function or alias dependency".into(),
             });
         }
-        let mut body_params = HashMap::default();
-        if !function.is_alias {
-            body_params.extend(
-                context
-                    .inputs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| ((*p).into(), Slot::Param(i))),
-            );
-            body_params.extend(
-                function
-                    .args
-                    .iter()
-                    .zip(arg_slots)
-                    .map(|(arg, slot)| (arg.as_view().into(), slot)),
-            );
-        }
         // Aliases inherit the caller's bindings and cache. Ordinary functions, including
         // zero-argument functions, get their own scope and expression cache.
-        let mut body_subexpressions = HashMap::default();
-        let result = function.body.as_view().linearize_impl(
-            fn_map,
-            context,
-            if function.is_alias {
-                params
-            } else {
-                &body_params
-            },
-            settings,
-            instr,
-            if function.is_alias {
-                subexpressions
-            } else {
-                &mut body_subexpressions
-            },
-        );
+        let body = function.body.as_view();
+        let result = if function.is_alias {
+            body.linearize_impl(fn_map, context, params, settings, instr, subexpressions)
+        } else {
+            let args = function
+                .args
+                .iter()
+                .zip(arg_slots)
+                .map(|(arg, slot)| (arg.as_view().into(), slot))
+                .collect();
+            let mut subexpressions = HashMap::default();
+            body.linearize_impl(fn_map, context, &args, settings, instr, &mut subexpressions)
+        };
         context.expanding_functions.remove(&function.id);
         result
+    }
+
+    // Check only exact global input matches. A local anywhere in a value
+    // argument hides the input, but literal tags do not read local bindings.
+    fn contains_local(self, fn_map: &FunctionMap, is_local: impl Fn(AtomView<'_>) -> bool) -> bool {
+        // Bare symbols have already been checked against the local arguments.
+        if !matches!(self, AtomView::Fun(_)) {
+            return false;
+        }
+        let mut pending = vec![self];
+        while let Some(part) = pending.pop() {
+            match part {
+                AtomView::Var(_) | AtomView::Fun(_) if is_local(part) => return true,
+                AtomView::Fun(f) => {
+                    let symbol = f.get_symbol();
+                    let tags = if unary_builtin(symbol) || symbol == Symbol::IF {
+                        0
+                    } else if let Some(info) = symbol.get_evaluation_info()
+                        && fn_map.get(part).is_none()
+                    {
+                        info.get_tag_count()
+                    } else {
+                        fn_map.get_tag_len(&symbol)
+                    };
+                    pending.extend(f.iter().skip(tags));
+                }
+                AtomView::Add(a) => pending.extend(a),
+                AtomView::Mul(m) => pending.extend(m),
+                AtomView::Pow(p) => pending.extend(<[_; 2]>::from(p.get_base_exp())),
+                AtomView::Var(_) | AtomView::Num(_) => {}
+            }
+        }
+        false
     }
 
     // Keep the recursive dispatcher small: coefficient conversion, function calls,
@@ -1766,6 +1786,12 @@ impl<'a> AtomView<'a> {
     ) -> Result<Slot, EvaluationError> {
         if matches!(*self, AtomView::Var(_) | AtomView::Fun(_)) {
             if let Some(slot) = params.get(self.get_data()) {
+                return Ok(*slot);
+            }
+            if let Some(slot) = context.inputs.get(self.get_data())
+                && (params.is_empty()
+                    || !self.contains_local(fn_map, |a| params.contains_key(a.get_data())))
+            {
                 return Ok(*slot);
             }
         }
@@ -1930,15 +1956,7 @@ impl<'a> AtomView<'a> {
             unreachable!()
         };
         let name = f.get_symbol();
-        if [
-            Symbol::LOG_ID,
-            Symbol::SIN_ID,
-            Symbol::COS_ID,
-            Symbol::ABS_ID,
-            Symbol::CONJ_ID,
-        ]
-        .contains(&name.get_id())
-        {
+        if unary_builtin(name) {
             if f.get_nargs() != 1 {
                 return Err(EvaluationError::WrongNumberOfArguments {
                     function: name,
@@ -2917,6 +2935,16 @@ impl Expression<Complex<Rational>> {
                     return;
                 }
 
+                if !external_functions
+                    .iter()
+                    .any(|f| f.constant_index.is_none() && f.symbol == *symbol && f.tags == *tags)
+                {
+                    external_functions.push(ExternalFunctionContainer::new(
+                        *symbol,
+                        tags.clone(),
+                        vec![],
+                    ));
+                }
                 for arg in a {
                     arg.strip_constants(constants, param_count, external_functions);
                 }
@@ -3025,6 +3053,9 @@ impl EvalTree<Complex<Rational>> {
         constants: &mut Vec<Option<Complex<Rational>>>,
         param_count: usize,
     ) {
+        // A symbol can denote both a constant call f() and a dynamic call f(x).
+        // Register them separately now that the constant arguments are known.
+        self.external_functions.clear();
         for t in &mut self.expressions.tree {
             t.strip_constants(constants, param_count, &mut self.external_functions);
         }
@@ -4598,7 +4629,10 @@ impl<'a> AtomView<'a> {
                 return Ok(Expression::ReadArg(0, p));
             }
 
-            if let Some(p) = params.iter().position(|a| a.as_view() == *self) {
+            if let Some(p) = params.iter().position(|a| a.as_view() == *self)
+                && (args.is_empty()
+                    || !self.contains_local(fn_map, |a| args.iter().any(|arg| arg.as_view() == a)))
+            {
                 return Ok(Expression::Parameter(0, p));
             }
         }
@@ -4697,16 +4731,14 @@ impl<'a> AtomView<'a> {
             }
             AtomView::Fun(f) => {
                 let name = f.get_symbol();
-                if [
-                    Symbol::LOG_ID,
-                    Symbol::SIN_ID,
-                    Symbol::COS_ID,
-                    Symbol::ABS_ID,
-                    Symbol::CONJ_ID,
-                ]
-                .contains(&name.get_id())
-                {
-                    assert!(f.get_nargs() == 1);
+                if unary_builtin(name) {
+                    if f.get_nargs() != 1 {
+                        return Err(EvaluationError::WrongNumberOfArguments {
+                            function: name,
+                            expected: 1,
+                            actual: f.get_nargs(),
+                        });
+                    }
                     let arg = f.iter().next().unwrap();
                     let arg_eval = arg.to_eval_tree_impl(
                         fn_map,

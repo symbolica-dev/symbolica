@@ -258,6 +258,30 @@ impl<T> ExternalFunctionContainer<T> {
         self.tags.iter().map(|x| x.as_view()).collect()
     }
 
+    /// Resolve the implementation for one ring, symbol and tag list.
+    pub(super) fn resolve_ring_callback<R: crate::domains::Ring + 'static>(
+        &self,
+        ring: &R,
+    ) -> Result<crate::atom::EvalFn<R::Element>, EvaluationError> {
+        let undefined = || EvaluationError::UndefinedFunction {
+            expression: self.symbol.to_atom(),
+        };
+        let info = self.symbol.get_evaluation_info().ok_or_else(undefined)?;
+        if self.tags.len() != info.get_tag_count() {
+            return Err(EvaluationError::WrongNumberOfArguments {
+                function: self.symbol,
+                expected: info.get_tag_count(),
+                actual: self.tags.len(),
+            });
+        }
+        info.ring_evaluator(ring, &self.tag_views())
+            .ok_or_else(undefined)?
+            .map_err(|reason| EvaluationError::EvaluationFailed {
+                expression: self.symbol.call(&self.tags),
+                reason,
+            })
+    }
+
     /// Resolve a registered constant or fixed-argument function in the target domain.
     pub(super) fn evaluate_constant<T2: EvaluationDomain>(
         &self,
@@ -288,16 +312,24 @@ impl<T> ExternalFunctionContainer<T> {
     }
 
     pub(super) fn map<T2: EvaluationDomain>(&self) -> ExternalFunctionContainer<T2> {
+        let imp = if self.body.is_none() {
+            self.fetch_impl_for::<T2>()
+        } else {
+            None
+        };
+        self.with_implementation(imp)
+    }
+
+    pub(super) fn with_implementation<T2>(
+        &self,
+        imp: Option<Box<dyn ExternalFunction<T2>>>,
+    ) -> ExternalFunctionContainer<T2> {
         ExternalFunctionContainer {
             export_name: self.export_name.clone(),
             symbol: self.symbol,
             tags: self.tags.clone(),
             fixed_args: self.fixed_args.clone(),
-            imp: if self.body.is_none() {
-                self.fetch_impl_for::<T2>()
-            } else {
-                None
-            },
+            imp,
             constant_index: self.constant_index,
             body: self.body.clone(),
         }

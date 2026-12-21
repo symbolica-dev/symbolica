@@ -159,7 +159,7 @@ pub mod prelude {
         ComposeError, ComposerSlot, Dualizer, EvaluationDomain, EvaluationFn, EvaluatorBuilder,
         EvaluatorComposer, ExportedInstructions, ExportedSubEvaluator, ExpressionEvaluator,
         ExternalFunction, FunctionMap, Instruction, OperationCount, OptimizationSettings,
-        Vectorize,
+        RingEvaluator, Vectorize,
     };
 
     pub use crate::id::{

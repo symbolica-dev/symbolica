@@ -113,8 +113,10 @@ impl FunctionMap {
 
     /// Register a function. If `name` is a symbol, it will be treated as a regular function; if it is a function, its arguments will be treated as tags.
     /// Bodies see global evaluator inputs and their own arguments, which shadow matching
-    /// global names, regardless of inlining policy. Use [`Self::add_aliases`] for definitions
-    /// that expand in the caller's local scope.
+    /// global names, regardless of inlining policy. For example, in `f(x) = g(x)`,
+    /// the local `x` hides the supplied input `g(x)` even when calling `f(x)`.
+    /// Literal tags do not count as argument occurrences. Use [`Self::add_aliases`]
+    /// for definitions that expand in the caller's local scope.
     pub fn add_function<S: Into<Indeterminate>, A: Into<Indeterminate>>(
         &mut self,
         name: S,

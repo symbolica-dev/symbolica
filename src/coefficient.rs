@@ -4251,6 +4251,6 @@ mod test {
             .evaluator(&[parse!("x")])
             .build()
             .unwrap();
-        assert!(evaluator.map_to_ring(&Zp64::new(65537)).is_err());
+        assert!(evaluator.into_ring_evaluator(&Zp64::new(65537)).is_err());
     }
 }

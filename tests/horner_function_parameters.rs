@@ -179,6 +179,63 @@ fn compound_local_arguments_and_aliases_keep_their_binding_scopes() {
 }
 
 #[test]
+fn local_arguments_shadow_compound_inputs_even_for_same_name_calls() {
+    // Only the top-level g(x) reads the supplied 7. Both calls to f use
+    // the definition of g, even when the caller passes x itself.
+    let params = ["x", "y", "scope::g(x)"].map(|p| parse!(p));
+    let calls = ["scope::f(x)", "scope::f(y)", "scope::g(x)"].map(|p| parse!(p));
+    for policy in [InliningPolicy::Always, InliningPolicy::Never] {
+        for (direct, use_cpe, iterations) in configurations() {
+            let mut evaluator = Atom::evaluator_multiple(&calls, &params)
+                .add_function(symbol!("scope::g"), vec![symbol!("z")], parse!("z^2"))
+                .unwrap()
+                .add_function_with_options(
+                    symbol!("scope::f"),
+                    vec![symbol!("x")],
+                    parse!("scope::g(x)"),
+                    FunctionRegistrationOptions::new().inlining(policy),
+                )
+                .unwrap()
+                .optimization_settings(settings(direct, use_cpe, iterations))
+                .build()
+                .unwrap()
+                .map_coeff(&|c| c.re.to_f64());
+            let mut values = [0.; 3];
+            evaluator.evaluate(&[2., 3., 7.], &mut values);
+            assert_eq!(values, [4., 9., 7.]);
+        }
+    }
+}
+
+#[test]
+fn shadowing_skips_tags_but_checks_nested_arguments() {
+    let params = ["y", "scope::p(x,2)", "scope::p(x,x+1)"].map(|p| parse!(p));
+    for direct in [false, true] {
+        let mut evaluator = parse!("scope::f(y)")
+            .evaluator(&params)
+            .add_tagged_function(
+                symbol!("scope::p"),
+                vec![parse!("x")],
+                vec![symbol!("z")],
+                parse!("z^2"),
+            )
+            .unwrap()
+            .add_function(
+                symbol!("scope::f"),
+                vec![symbol!("x")],
+                parse!("scope::p(x,2)+scope::p(x,x+1)"),
+            )
+            .unwrap()
+            .direct_translation(direct)
+            .build()
+            .unwrap()
+            .map_coeff(&|c| c.re.to_f64());
+        // x is only a tag in the first input. In the second it also occurs in x+1.
+        assert_eq!(evaluator.evaluate_single(&[3., 7., 11.]), 7. + 16.);
+    }
+}
+
+#[test]
 fn temporary_parameter_names_do_not_capture_existing_symbols() {
     let source = parse!(
         "(x+x*y)*horner_collision::f(x+x*y)\
