@@ -5316,13 +5316,14 @@ impl<'a> AtomView<'a> {
             }
             AtomView::Pow(p) => {
                 let (b, e) = p.get_base_exp();
-                let mut b_eval = b.evaluate_in_ring_impl(map, cache, ring)?;
 
                 if let AtomView::Num(n) = e
                     && let CoefficientView::Natural(num, den, ni, _di) = n.get_coeff_view()
                     && den == 1
                     && ni == 0
                 {
+                    let mut b_eval = b.evaluate_in_ring_impl(map, cache, ring)?;
+
                     if num < 0 {
                         b_eval = ring.try_inv(&b_eval).ok_or_else(|| {
                             EvaluationError::EvaluationFailed {
@@ -5339,6 +5340,13 @@ impl<'a> AtomView<'a> {
                     } else {
                         Ok(b_eval)
                     }
+                } else if let Some(value) = cache.get(self) {
+                    Ok(value.clone())
+                } else if let Ok(exponent) = Rational::try_from(e)
+                    && let Some(value) = ring.try_element_from_pow(b, exponent)
+                {
+                    cache.insert(*self, value.clone());
+                    Ok(value)
                 } else {
                     Err(EvaluationError::EvaluationFailed {
                         expression: self.to_owned(),

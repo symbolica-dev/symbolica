@@ -159,6 +159,28 @@ fn common_pair_elimination_tracks_known_pairs_after_cache_limit() {
 }
 
 #[test]
+fn evaluate_rational_powers_in_ring() {
+    use std::collections::HashMap;
+    use symbolica::domains::{algebraic::AlgebraicContext, multiquadratic::MultiquadraticField};
+
+    let field = MultiquadraticField::new();
+    let values = HashMap::from([(parse!("x"), field.constant(2))]);
+    let expr = parse!("x^(-1)*2^(1/2) + 2^(-1/2)");
+    assert_eq!(
+        expr.evaluate_in_ring(&values, &field).unwrap(),
+        field.sqrt(2)
+    );
+    assert!(parse!("2^(1/3)").evaluate_in_ring(&values, &field).is_err());
+
+    let context = AlgebraicContext::from_generators(&[parse!("2^(1/2)")]).unwrap();
+    let field = context.field();
+    let root = parse!("2^(1/2)")
+        .evaluate_in_ring(&HashMap::<Atom, _>::new(), field)
+        .unwrap();
+    assert_eq!(field.pow(&root, 2), field.nth(2.into()));
+}
+
+#[test]
 fn evaluator_in_finite_field_ring() {
     let params = vec![parse!("x"), parse!("y")];
     let field = Zp::new(7);
