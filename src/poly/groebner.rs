@@ -3090,56 +3090,86 @@ fn reduce_zp<const LAZY: bool>(
     buffer: &mut [u64],
     pivots: &mut [Option<usize>],
 ) {
-    let p = u64::from(prime);
-    let square = p * p;
     let mut dense = Vec::with_capacity(rows.len());
     dense.resize_with(rows.len(), || None);
+    let mut new_pivots = Vec::new();
     for r in 0..rows.len() {
         let head = rows[r][0].1 as usize;
         if pivots[head] == Some(r) {
             continue;
         }
-        let mut row = std::mem::take(&mut rows[r]);
-        for (coeff, col) in row.drain(..) {
-            buffer[col as usize] = u64::from(coeff);
-        }
-        for i in head..buffer.len() {
-            if buffer[i] == 0 {
-                continue;
-            }
-            let c = (std::mem::take(&mut buffer[i]) % p) as u32;
-            if c == 0 {
-                continue;
-            }
-            let Some(pivot) = pivots[i] else {
-                row.push((c, i as u32));
-                continue;
-            };
-            let factor = if LAZY { prime - c } else { c };
-            let tail = &rows[pivot][1..];
-            // Most pivots are used only a few times. Pack on demand, once
-            // the row has become a pivot and cannot be modified again.
-            let packed = dense[pivot].get_or_insert_with(|| {
-                if prime < 1 << 31 {
-                    DenseTail::pack(tail)
-                } else {
-                    None
-                }
-            });
-            if let Some(packed) = packed {
-                packed.apply::<LAZY>(buffer, factor, square);
-            } else {
-                for &(coeff, col) in tail {
-                    update_zp::<LAZY>(&mut buffer[col as usize], coeff, factor, square);
-                }
-            }
-        }
-        if let Some(&(_, col)) = row.first() {
+        reduce_row_zp::<LAZY>(rows, r, head, prime, buffer, pivots, &mut dense);
+        if let Some(&(_, col)) = rows[r].first() {
             pivots[col as usize] = Some(r);
-            normalize_zp(&mut row, prime);
+            normalize_zp(&mut rows[r], prime);
+            new_pivots.push((col, r));
         }
-        rows[r] = row;
     }
+
+    // A new pivot may contain columns discovered later in this batch.
+    // Clear them in descending column order before reusing the polynomials
+    // in subsequent batches. Leave the original input pivots untouched.
+    new_pivots.sort_unstable();
+    for (col, r) in new_pivots.into_iter().rev() {
+        if rows[r][1..]
+            .iter()
+            .any(|&(_, j)| pivots[j as usize].is_some())
+        {
+            // A packed copy from forward elimination now has a stale tail.
+            dense[r] = None;
+            reduce_row_zp::<LAZY>(rows, r, col as usize + 1, prime, buffer, pivots, &mut dense);
+        }
+    }
+}
+
+#[inline]
+fn reduce_row_zp<const LAZY: bool>(
+    rows: &mut [Vec<(u32, u32)>],
+    r: usize,
+    start: usize,
+    prime: u32,
+    buffer: &mut [u64],
+    pivots: &[Option<usize>],
+    dense: &mut [Option<Option<DenseTail>>],
+) {
+    let p = u64::from(prime);
+    let square = p * p;
+    let mut row = std::mem::take(&mut rows[r]);
+    let keep = usize::from((row[0].1 as usize) < start);
+    for (coeff, col) in row.drain(keep..) {
+        buffer[col as usize] = u64::from(coeff);
+    }
+    for i in start..buffer.len() {
+        if buffer[i] == 0 {
+            continue;
+        }
+        let c = (std::mem::take(&mut buffer[i]) % p) as u32;
+        if c == 0 {
+            continue;
+        }
+        let Some(pivot) = pivots[i] else {
+            row.push((c, i as u32));
+            continue;
+        };
+        let factor = if LAZY { prime - c } else { c };
+        let tail = &rows[pivot][1..];
+        // Most pivots are used only a few times. Pack on demand.
+        let packed = dense[pivot].get_or_insert_with(|| {
+            if prime < 1 << 31 {
+                DenseTail::pack(tail)
+            } else {
+                None
+            }
+        });
+        if let Some(packed) = packed {
+            packed.apply::<LAZY>(buffer, factor, square);
+        } else {
+            for &(coeff, col) in tail {
+                update_zp::<LAZY>(&mut buffer[col as usize], coeff, factor, square);
+            }
+        }
+    }
+    rows[r] = row;
 }
 
 fn sort_matrix_rows<C, I: Ord>(matrix: &mut [Vec<(C, I)>]) {
@@ -3341,6 +3371,21 @@ mod test {
     }
 
     #[test]
+    fn prime_back_substitution_only_changes_new_pivots() {
+        let mut rows = vec![
+            vec![(1, 0), (1, 3)],
+            vec![(1, 0), (1, 1), (2, 3)],
+            vec![(1, 0), (2, 3), (2, 4), (1, 5)],
+        ];
+        super::eliminate_zp(&mut rows, 6, 13, &mut vec![], &mut vec![], false);
+        // Both earlier rows contain column 3, but only the pivot in
+        // column 1 was discovered during forward elimination.
+        assert_eq!(rows[0], [(1, 0), (1, 3)]);
+        assert_eq!(rows[1], [(1, 1), (11, 4), (12, 5)]);
+        assert_eq!(rows[2], [(1, 3), (2, 4), (1, 5)]);
+    }
+
+    #[test]
     fn prime_elimination_matches_generic_rows() {
         use crate::domains::finite_field::FiniteFieldCore;
         use std::rc::Rc;
@@ -3391,6 +3436,19 @@ mod test {
                     &mut vec![],
                     false,
                 );
+                // Generic prime-field elimination stops after the forward
+                // pass. Interreduce the new rows using field arithmetic.
+                // The original input heads are exactly columns 0 through 7.
+                let mut heads = vec![None; width as usize];
+                for (r, row) in expected.iter().enumerate() {
+                    heads[row[0].1] = Some(r);
+                }
+                let mut buffer = vec![f.zero(); width as usize];
+                for col in (8..width as usize).rev() {
+                    if let Some(r) = heads[col] {
+                        super::reduce_row(&mut expected, r, col + 1, &f, &mut buffer, &heads);
+                    }
+                }
                 super::eliminate_zp(
                     &mut rows,
                     width as usize,
