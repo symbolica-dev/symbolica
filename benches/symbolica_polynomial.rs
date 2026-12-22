@@ -272,3 +272,85 @@ fn mqrr_zp64(bencher: divan::Bencher, order: usize) {
     );
     bencher.bench(|| prefix.rational_reconstruct_mod_pow(order).unwrap());
 }
+
+#[divan::bench_group(sample_count = 7, sample_size = 1, skip_ext_time)]
+mod groebner {
+    use std::sync::Arc;
+    use symbolica::prelude::*;
+
+    fn cyclic(n: usize) -> Vec<String> {
+        let mut polys: Vec<_> = (1..n)
+            .map(|d| {
+                (0..n)
+                    .map(|j| {
+                        (j..j + d)
+                            .map(|k| format!("x{}", k % n))
+                            .collect::<Vec<_>>()
+                            .join("*")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("+")
+            })
+            .collect();
+        let product = (0..n)
+            .map(|i| format!("x{i}"))
+            .collect::<Vec<_>>()
+            .join("*");
+        polys.push(format!("{product}-1"));
+        polys
+    }
+
+    fn katsura(n: i32) -> Vec<String> {
+        let sum = (1..=n).map(|i| format!("+2*x{i}")).collect::<String>();
+        let mut polys = vec![format!("x0-1{sum}")];
+        for i in 0..n {
+            let terms = (i - n..=n)
+                .map(|j| format!("x{}*x{}", j.abs(), (i - j).abs()))
+                .collect::<Vec<_>>()
+                .join("+");
+            polys.push(format!("{terms}-x{i}"));
+        }
+        polys
+    }
+
+    fn run<F: Field + ConvertToRing + 'static>(
+        bencher: divan::Bencher,
+        field: F,
+        polys: Vec<String>,
+    ) {
+        let vars = Arc::new(
+            (0..polys.len())
+                .map(|i| PolyVariable::from(symbol!(format!("x{i}"))))
+                .collect::<Vec<_>>(),
+        );
+        let ideal: Vec<_> = polys
+            .iter()
+            .map(|p| {
+                parse!(p.as_str())
+                    .to_polynomial::<_, u16>(&field, Some(vars.clone()))
+                    .reorder::<GrevLexOrder>()
+            })
+            .collect();
+        bencher.bench_local(|| GroebnerBasis::new(&ideal, false));
+    }
+
+    #[divan::bench(args = [5, 6])]
+    fn cyclic_rational(bencher: divan::Bencher, n: usize) {
+        run(bencher, Q, cyclic(n));
+    }
+
+    #[divan::bench(args = [5, 6])]
+    fn katsura_rational(bencher: divan::Bencher, n: i32) {
+        run(bencher, Q, katsura(n));
+    }
+
+    #[divan::bench(args = [5, 6, 7])]
+    fn cyclic_prime(bencher: divan::Bencher, n: usize) {
+        run(bencher, Zp::new(65521), cyclic(n));
+    }
+
+    #[divan::bench(args = [5, 6])]
+    fn katsura_prime(bencher: divan::Bencher, n: i32) {
+        run(bencher, Zp::new(65521), katsura(n));
+    }
+}
