@@ -116,9 +116,41 @@ where
     }
 }
 
-// Dense arithmetic used by root finding and rational reconstruction.
-struct Dense<'a, F: Field> {
-    field: &'a F,
+// Dense arithmetic shared by polynomials and series.
+pub(super) struct Dense<'a, F: Ring> {
+    pub(super) field: &'a F,
+}
+
+impl<F: Ring> Dense<'_, F> {
+    // Solve D * C = N in ascending powers, overwriting N with C. The denominator
+    // is given by the inverse of D[0] (None for one) and its nonzero higher
+    // terms in ascending order. Keep constant divisors and zero numerators short.
+    pub(super) fn divide_series_unit(
+        &self,
+        coefficients: &mut Vec<F::Element>,
+        order: usize,
+        inverse: Option<&F::Element>,
+        tail: &[(usize, impl std::borrow::Borrow<F::Element>)],
+    ) {
+        if coefficients.is_empty() {
+            return;
+        }
+        if !tail.is_empty() {
+            coefficients.resize_with(order, || self.field.zero());
+        }
+        for k in 0..coefficients.len() {
+            let (prefix, rest) = coefficients.split_at_mut(k);
+            self.field.sub_mul_assign_many(
+                &mut rest[0],
+                tail.iter()
+                    .take_while(|(i, _)| *i <= k)
+                    .map(|(i, a)| (a.borrow(), &prefix[k - i])),
+            );
+            if let Some(inv) = inverse {
+                self.field.mul_assign(&mut rest[0], inv);
+            }
+        }
+    }
 }
 
 impl<F: Field> Dense<'_, F> {
@@ -1053,6 +1085,54 @@ impl<F: Ring> UnivariatePolynomial<F> {
         }
 
         poly
+    }
+
+    /// Compute the inverse modulo `x^order`, where `x` is this polynomial's variable.
+    /// Return `None` unless the constant coefficient is a unit in the ring,
+    /// even for `order = 0`. Over a field any nonzero constant coefficient suffices.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let d = parse!("1-x").to_polynomial::<_, u16>(&Z, None)
+    ///     .to_univariate_from_univariate(0);
+    /// assert_eq!(d.inverse_mod_pow(4).unwrap().coefficients(), &[1, 1, 1, 1]);
+    /// ```
+    pub fn inverse_mod_pow(&self, order: usize) -> Option<Self> {
+        self.one().div_mod_pow(self, order)
+    }
+
+    /// Compute `self / den` modulo `x^order` in one pass, without forming an inverse
+    /// polynomial. Return `None` for different rings or variables, or if the
+    /// constant term of `den` is not a unit. An order of zero yields zero
+    /// for a valid divisor.
+    pub fn div_mod_pow(&self, den: &Self, order: usize) -> Option<Self> {
+        if self.ring != den.ring || self.variable != den.variable {
+            return None;
+        }
+        let inverse = self.ring.try_inv(den.coefficients.first()?)?;
+        let mut coefficients = self.coefficients[..order.min(self.coefficients.len())].to_vec();
+        if coefficients.is_empty() {
+            return Some(self.zero());
+        }
+        let tail: Vec<_> = den
+            .coefficients
+            .iter()
+            .take(order)
+            .enumerate()
+            .skip(1)
+            .filter(|(_, c)| !self.ring.is_zero(c))
+            .collect();
+        Dense { field: &self.ring }.divide_series_unit(
+            &mut coefficients,
+            order,
+            (!self.ring.is_one(&inverse)).then_some(&inverse),
+            &tail,
+        );
+        Some(Self::from_coefficients(
+            &self.ring,
+            coefficients,
+            self.variable.clone(),
+        ))
     }
 
     /// Divide exactly by `div`, returning `None` when the division is not exact
