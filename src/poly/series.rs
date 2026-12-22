@@ -22,15 +22,17 @@ use crate::{
     atom::{Atom, AtomCore, AtomView, FunctionBuilder, Symbol},
     coefficient::CoefficientView,
     domains::{
-        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, SelfRing, atom::AtomField,
-        integer::Integer, rational::Rational,
+        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing, SelfRing,
+        atom::AtomField,
+        integer::{Integer, gcd_unsigned},
+        rational::Rational,
     },
     printer::legacy::{PrintOptions, PrintState},
 };
 
 use super::{
     NonZeroMask, PolyVariable,
-    univariate::{PadeApproximant, UnivariatePolynomial},
+    univariate::{Dense, PadeApproximant, UnivariatePolynomial},
 };
 
 mod rational;
@@ -799,6 +801,123 @@ impl<F: Ring> Series<F> {
         &self.coefficients
     }
 
+    /// Substitute `x = p + scale*t` in a series about `p`. The result is
+    /// centered at zero and retains the original variable name for `t`.
+    /// Use [`Self::with_variable`] to rename it. Each coefficient of power
+    /// `k` is multiplied by `scale^k` and the absolute order is preserved.
+    ///
+    /// The scale and coefficients must be independent of the indeterminate.
+    /// The scale must be nonzero and, for a pole, invertible in the ring.
+    /// Unless the scale is one, all nonzero terms must have integer powers.
+    /// A fractional truncation order is fine. For fractional powers, use
+    /// [`Self::rescale_with_roots`].
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let f: RationalPolynomial<Z> = parse!("d/(d-4)").to_rational_polynomial(&Q, &Z, None);
+    /// let s = f.series(0, 4, 2).unwrap().rescale(-2).unwrap()
+    ///     .with_variable(symbol!("eps"));
+    /// assert_eq!(s.get_expansion_point(), 0);
+    /// assert_eq!(s.coefficient((-1).into()), Some((-2).into()));
+    /// assert_eq!(s.coefficient(0.into()), Some(1.into()));
+    /// ```
+    pub fn rescale(self, scale: impl Into<F::Element>) -> Result<Self, SeriesOperationError> {
+        self.rescale_impl(scale.into(), |_, _, n| {
+            Err(SeriesOperationError::ScaleRootRequired(n))
+        })
+    }
+
+    /// Like [`Self::rescale`], also allowing nonzero terms with fractional powers.
+    ///
+    /// Use a single root of the scale chosen by [`RootRing::try_root`] so that
+    /// the choices for different terms are consistent. Its degree is the least
+    /// common denominator of the nonzero terms' exponents.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let x = symbol!("x");
+    /// let s = parse!("x^(1/2)").series(x, 0, 2).unwrap();
+    /// let t = s.rescale_with_roots(Atom::num(4)).unwrap();
+    /// assert_eq!(t.coefficient((1, 2).into()), Some(Atom::num(2)));
+    /// ```
+    pub fn rescale_with_roots(
+        self,
+        scale: impl Into<F::Element>,
+    ) -> Result<Self, SeriesOperationError>
+    where
+        F: RootRing,
+    {
+        self.rescale_impl(scale.into(), |ring, a, n| {
+            ring.try_root(a, n).map_err(SeriesOperationError::Rescale)
+        })
+    }
+
+    fn rescale_impl(
+        mut self,
+        scale: F::Element,
+        root: impl FnOnce(&F, &F::Element, u64) -> Result<F::Element, SeriesOperationError>,
+    ) -> Result<Self, SeriesOperationError> {
+        if self.field.is_zero(&scale) {
+            return Err(SeriesOperationError::ZeroScale);
+        }
+        self.expansion_point = self.field.zero();
+        if self.is_zero() || self.field.is_one(&scale) {
+            return Ok(self);
+        }
+
+        // A fractional depth can refine the grid beyond the powers in use.
+        let mut stride = gcd_unsigned(self.ramification as u64, self.shift.unsigned_abs() as u64);
+        if stride > 1 {
+            for (i, c) in self.coefficients.iter().enumerate().skip(1) {
+                if !(i as u64).is_multiple_of(stride) && !self.field.is_zero(c) {
+                    stride = gcd_unsigned(stride, i as u64);
+                    if stride == 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        let degree = self.ramification as u64 / stride;
+        let step = if degree == 1 {
+            scale
+        } else {
+            root(&self.field, &scale, degree)?
+        };
+        let first = u32::try_from(self.shift.unsigned_abs() as u64 / stride)
+            .map_err(|_| SeriesOperationError::Rescale(PowerError::ExponentOverflow))?;
+        let mut power = if self.shift < 0 {
+            let inverse = self
+                .field
+                .try_inv(&step)
+                .ok_or(SeriesOperationError::Rescale(PowerError::NonInvertible))?;
+            self.field.pow(&inverse, first.into())
+        } else {
+            self.field.pow(&step, first.into())
+        };
+        for (i, c) in self
+            .coefficients
+            .iter_mut()
+            .step_by(stride as usize)
+            .enumerate()
+        {
+            if i != 0 {
+                self.field.mul_assign(&mut power, &step);
+            }
+            if !self.field.is_zero(c) {
+                self.field.mul_assign(c, &power);
+            }
+        }
+        self.truncate();
+        Ok(self)
+    }
+
+    /// Rename the indeterminate, leaving the coefficients and center unchanged.
+    /// The new name should be independent of both.
+    pub fn with_variable(mut self, variable: impl Into<PolyVariable>) -> Self {
+        self.variable = Arc::new(variable.into());
+        self
+    }
+
     /// Get a copy of the variable/
     pub fn get_variable(&self) -> Arc<PolyVariable> {
         self.variable.clone()
@@ -1333,19 +1452,36 @@ impl<'a, F: Ring> Mul<&'a Series<F>> for Series<F> {
     }
 }
 
-impl<'a> Div<&'a Series<AtomField>> for &Series<AtomField> {
-    type Output = Series<AtomField>;
+impl<F: Field> Div<&Series<F>> for &Series<F> {
+    type Output = Series<F>;
 
-    fn div(self, other: &'a Series<AtomField>) -> Self::Output {
-        other.rpow((-1, 1).into()).unwrap() * self
+    /// Panics if division fails. Use [`Series::try_div`] to handle errors.
+    fn div(self, other: &Series<F>) -> Self::Output {
+        self.try_div(other).expect("series division failed")
     }
 }
 
-impl<'a> Div<&'a Series<AtomField>> for Series<AtomField> {
-    type Output = Series<AtomField>;
+impl<F: Field> Div<&Series<F>> for Series<F> {
+    type Output = Series<F>;
 
-    fn div(self, other: &'a Series<AtomField>) -> Self::Output {
+    fn div(self, other: &Series<F>) -> Self::Output {
         (&self).div(other)
+    }
+}
+
+impl<F: Field> Div<Series<F>> for &Series<F> {
+    type Output = Series<F>;
+
+    fn div(self, other: Series<F>) -> Self::Output {
+        self / &other
+    }
+}
+
+impl<F: Field> Div for Series<F> {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self::Output {
+        self / &other
     }
 }
 
@@ -1385,6 +1521,117 @@ impl<F: EuclideanDomain> Series<F> {
 }
 
 impl<F: Field> Series<F> {
+    /// Invert a Laurent or Puiseux series, negating its lowest exponent and
+    /// keeping its relative precision. A pure remainder cannot be inverted.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let f: RationalPolynomial<Z> = parse!("x*(2-x)").to_rational_polynomial(&Q, &Z, None);
+    /// let s = f.series(0, 0, 4).unwrap();
+    /// let inverse = s.inv().unwrap();
+    /// assert_eq!(inverse.coefficient((-1).into()), Some((1, 2).into()));
+    /// assert_eq!(inverse.absolute_order(), 3);
+    /// ```
+    pub fn inv(&self) -> Result<Self, SeriesOperationError> {
+        self.one().try_div(self)
+    }
+
+    /// Divide series over the same field, variable and expansion point.
+    /// The quotient uses the common exponent grid, the difference of the
+    /// valuations and the smaller relative precision. A zero numerator
+    /// retains its known absolute order shifted by the divisor's valuation.
+    /// Returns [`SeriesError::DivisionByZero`] wrapped in
+    /// [`SeriesOperationError::Expansion`] for a divisor with no known nonzero term.
+    /// The `/` operator panics on errors.
+    pub fn try_div(&self, rhs: &Self) -> Result<Self, SeriesOperationError> {
+        if self.field != rhs.field
+            || self.variable != rhs.variable
+            || self.expansion_point != rhs.expansion_point
+        {
+            return Err(SeriesOperationError::IncompatibleSeries);
+        }
+        self.div_compatible(rhs, || SeriesOperationError::OrderOverflow)
+    }
+
+    // The mixed Atom/Series operators already share an expansion context
+    // and report overflow through the original expansion error type.
+    fn div_compatible<E: From<SeriesError>>(
+        &self,
+        rhs: &Self,
+        overflow: impl Fn() -> E,
+    ) -> Result<Self, E> {
+        // A symbolic leading coefficient can vanish after exact cancellation.
+        let (start, inverse) = rhs
+            .coefficients
+            .iter()
+            .take(rhs.order)
+            .enumerate()
+            .find_map(|(i, c)| self.field.try_inv(c).map(|inv| (i, inv)))
+            .ok_or(SeriesError::DivisionByZero)?;
+        let ram = Integer::from(self.ramification as i64)
+            .lcm(&Integer::from(rhs.ramification as i64))
+            .to_i64()
+            .and_then(|r| usize::try_from(r).ok())
+            .ok_or_else(&overflow)?;
+        let a = ram / self.ramification;
+        let b = ram / rhs.ramification;
+        // Refine in wide units before selecting the common precision.
+        let mut shift =
+            self.shift as i128 * a as i128 - (rhs.shift as i128 + start as i128) * b as i128;
+        let mut order = self.order as i128 * a as i128;
+        if self.is_zero() {
+            shift += order;
+            order = 0;
+        } else {
+            order = order.min((rhs.order - start) as i128 * b as i128);
+        }
+        if order >= i64::MAX as i128 || i64::try_from(shift + order).is_err() {
+            return Err(overflow());
+        }
+        let order = usize::try_from(order).map_err(|_| overflow())?;
+        let mut result = Self {
+            coefficients: Vec::new(),
+            variable: self.variable.clone(),
+            expansion_point: self.expansion_point.clone(),
+            field: self.field.clone(),
+            shift: shift.try_into().map_err(|_| overflow())?,
+            order,
+            ramification: ram,
+        };
+        if order == 0 {
+            return Ok(result);
+        }
+        let tail: Vec<_> = rhs.coefficients[start..]
+            .iter()
+            .take(order.div_ceil(b))
+            .enumerate()
+            .skip(1)
+            .filter(|(_, c)| !self.field.is_zero(c))
+            .map(|(i, c)| (i * b, c))
+            .collect();
+        let len = if tail.is_empty() {
+            (self.coefficients.len() - 1).min((order - 1) / a) * a + 1
+        } else {
+            order
+        };
+        result
+            .coefficients
+            .try_reserve_exact(len)
+            .map_err(|_| overflow())?;
+        for (i, c) in self.coefficients.iter().take(order.div_ceil(a)).enumerate() {
+            result.coefficients.resize_with(i * a, || self.field.zero());
+            result.coefficients.push(c.clone());
+        }
+        Dense { field: &self.field }.divide_series_unit(
+            &mut result.coefficients,
+            order,
+            (!self.field.is_one(&inverse)).then_some(&inverse),
+            &tail,
+        );
+        result.truncate();
+        Ok(result)
+    }
+
     /// Reconstruct a rational function in the original variable `x`. In the
     /// local coordinate `t = x - expansion_point`, MQRR uses the relative
     /// order after factoring out `t^shift`. The surplus refers to this prefix.
@@ -1456,6 +1703,20 @@ impl<F: Field> Series<F> {
 }
 
 impl Series<AtomField> {
+    pub(crate) fn div_for_expansion(&self, rhs: &Self) -> Result<Self, SeriesError> {
+        self.div_compatible(rhs, || match self.variable.as_ref() {
+            variable @ (PolyVariable::Temporary(_) | PolyVariable::Power(_)) => {
+                SeriesError::NonIndeterminateSeriesVariable {
+                    variable: variable.clone(),
+                }
+            }
+            variable => SeriesError::UnsupportedLargeExponent {
+                expression: (variable.to_atom() - &self.expansion_point)
+                    .pow(self.get_trailing_exponent() - rhs.get_trailing_exponent()),
+            },
+        })
+    }
+
     /// Remove coefficients at the lowest powers that the zero test proves zero.
     pub(crate) fn normalize_trailing_coefficient(&mut self) {
         let zeros = self
@@ -1874,6 +2135,194 @@ mod tests {
         symbol,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn rescale_finite_field_roots() {
+        use super::{PowerError, SeriesOperationError};
+        use crate::domains::{Ring, finite_field::Zp};
+
+        let field = Zp::new(19);
+        let base = Series::new(
+            &field,
+            None,
+            Arc::new(symbol!("x").into()),
+            field.zero(),
+            4.into(),
+        );
+        let s = base.monomial(field.one(), (1, 3).into());
+        assert_eq!(
+            s.clone().rescale_with_roots(field.nth(2.into())),
+            Err(SeriesOperationError::Rescale(PowerError::NoRoot))
+        );
+        // 8 is a cube, but cubing is not invertible on the cubes modulo 19.
+        assert_eq!(
+            s.rescale_with_roots(field.nth(8.into())),
+            Err(SeriesOperationError::Rescale(PowerError::Unsupported))
+        );
+        let t = base
+            .monomial(field.one(), (1, 2).into())
+            .rescale_with_roots(field.nth(4.into()))
+            .unwrap();
+        assert_eq!(
+            field.pow(&t.coefficient((1, 2).into()).unwrap(), 2),
+            field.nth(4.into())
+        );
+    }
+
+    #[test]
+    fn rescale_over_integers() {
+        use super::{PowerError, SeriesOperationError};
+        use crate::domains::integer::Z;
+
+        let base = Series::new(
+            &Z,
+            None,
+            Arc::new(symbol!("rescale_x").into()),
+            3.into(),
+            4.into(),
+        );
+        // A finer grid does not require a root if only integral powers occur.
+        fn scale<R: crate::domains::Ring>(s: Series<R>, a: R::Element) -> Series<R> {
+            s.rescale(a).unwrap()
+        }
+        let mut integral = base.monomial(3.into(), 2.into());
+        integral.change_ramification(6);
+        let s = scale(integral, (-2).into());
+        assert_eq!(s.get_expansion_point(), 0);
+        assert_eq!(s.coefficient(2.into()), Some(12.into()));
+        assert_eq!(s.absolute_order(), 6);
+
+        let pole = base.monomial(3.into(), (-1).into());
+        assert_eq!(
+            pole.clone().rescale(2),
+            Err(SeriesOperationError::Rescale(PowerError::NonInvertible))
+        );
+        assert_eq!(
+            pole.rescale(-1).unwrap().coefficient((-1).into()),
+            Some((-3).into())
+        );
+        assert_eq!(base.zero().rescale(0), Err(SeriesOperationError::ZeroScale));
+        let fractional = base.monomial(1.into(), (-1, 2).into());
+        assert_eq!(
+            fractional.clone().rescale_with_roots(2),
+            Err(SeriesOperationError::Rescale(PowerError::NoRoot))
+        );
+        assert_eq!(
+            fractional.clone().rescale_with_roots(4),
+            Err(SeriesOperationError::Rescale(PowerError::NonInvertible))
+        );
+        let cube = base
+            .monomial(3.into(), (2, 3).into())
+            .rescale_with_roots(-8)
+            .unwrap();
+        assert_eq!(cube.coefficient((2, 3).into()), Some(12.into()));
+        let shifted = fractional.rescale(1).unwrap();
+        assert_eq!(shifted.get_expansion_point(), 0);
+        assert_eq!(shifted.get_trailing_exponent(), (-1, 2));
+    }
+
+    #[test]
+    fn rescale_uses_the_denominators_of_nonzero_powers() {
+        let base = Series::new(
+            &Q,
+            None,
+            Arc::new(symbol!("root_x").into()),
+            3.into(),
+            4.into(),
+        );
+        let mut s = base.monomial(1.into(), (-1, 2).into())
+            + base.monomial(2.into(), 0.into())
+            + base.monomial(3.into(), (3, 2).into());
+        // A square root suffices even though 4 has no rational sixth root.
+        s.change_ramification(6);
+        let order = s.absolute_order();
+        assert_eq!(
+            s.clone().rescale(4),
+            Err(super::SeriesOperationError::ScaleRootRequired(2))
+        );
+        let t = s.rescale_with_roots(4).unwrap();
+        assert_eq!(t.absolute_order(), order);
+        assert_eq!(t.coefficient((-1, 2).into()), Some((1, 2).into()));
+        assert_eq!(t.coefficient(0.into()), Some(2.into()));
+        assert_eq!(t.coefficient((3, 2).into()), Some(24.into()));
+
+        let mixed = base.monomial(1.into(), (1, 2).into()) + base.monomial(1.into(), (1, 3).into());
+        assert!(mixed.clone().rescale_with_roots(4).is_err());
+        let t = mixed.rescale_with_roots(64).unwrap();
+        assert_eq!(t.coefficient((1, 3).into()), Some(4.into()));
+        assert_eq!(t.coefficient((1, 2).into()), Some(8.into()));
+    }
+
+    #[test]
+    fn division_aligns_puiseux_grids_and_laurent_orders() {
+        let base = Series::new(
+            &Q,
+            None,
+            Arc::new(symbol!("division_x").into()),
+            2.into(),
+            4.into(),
+        );
+        let num = base.monomial(2.into(), (-1, 2).into()) + base.monomial(3.into(), 0.into());
+        let mut den =
+            base.monomial(2.into(), (1, 3).into()) + base.monomial(1.into(), (2, 3).into());
+        den.truncate_relative_order((5, 3).into());
+        let q = &num / &den;
+        assert_eq!(q.get_ramification(), 6);
+        assert_eq!(q.get_expansion_point(), 2);
+        assert_eq!(q.get_trailing_exponent(), (-5, 6));
+        assert_eq!(q.absolute_order(), (5, 6));
+        assert_eq!(q.coefficient((-5, 6).into()), Some(1.into()));
+        assert_eq!(q.coefficient((-1, 2).into()), Some((-1, 2).into()));
+        assert_eq!(q.coefficient((-1, 3).into()), Some((3, 2).into()));
+        let product = &q * &den;
+        assert_eq!(product.absolute_order(), (7, 6));
+        for k in -5..7 {
+            let exp = Rational::from((k, 6));
+            assert_eq!(product.coefficient(exp.clone()), num.coefficient(exp));
+        }
+        assert_eq!(num.clone() / den.clone(), q);
+        let inverse = den.inv().unwrap();
+        assert_eq!(inverse.relative_order(), den.relative_order());
+        assert!((&inverse * &den).is_one());
+        let zero = base.zero().try_div(&den).unwrap();
+        assert!(zero.is_zero());
+        assert_eq!(zero.absolute_order(), (11, 3));
+    }
+
+    #[test]
+    fn division_rejects_invalid_series() {
+        use super::SeriesOperationError;
+        let v: Arc<super::PolyVariable> = Arc::new(symbol!("division_x").into());
+        let s = Series::new(&Q, None, v.clone(), 0.into(), 5.into()).one();
+        assert_eq!(
+            s.zero().inv(),
+            Err(super::SeriesError::DivisionByZero.into())
+        );
+        assert_eq!(
+            s.try_div(&s.zero()),
+            Err(super::SeriesError::DivisionByZero.into())
+        );
+        let t = Series::new(&Q, None, v, 1.into(), 5.into()).one();
+        assert_eq!(s.try_div(&t), Err(SeriesOperationError::IncompatibleSeries));
+        assert_eq!(
+            s.try_div(&s.clone().with_variable(symbol!("division_y"))),
+            Err(SeriesOperationError::IncompatibleSeries)
+        );
+        assert_eq!(
+            s.mul_exp_units(isize::MIN).inv(),
+            Err(SeriesOperationError::OrderOverflow)
+        );
+    }
+
+    #[test]
+    fn division_handles_symbolic_zero_leading_coefficient() {
+        let x = symbol!("division_x");
+        let c = parse!("(a+1)^2-a^2-2*a-1");
+        let den = (c + parse!("division_x")).series(x, 0, 4).unwrap();
+        let inverse = den.inv().unwrap();
+        assert_eq!(inverse.to_atom(), parse!("1/division_x"));
+        assert_eq!(inverse.absolute_order(), 3);
+    }
 
     #[test]
     fn pade_restores_laurent_powers_and_expansion_point() {

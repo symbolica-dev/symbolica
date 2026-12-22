@@ -384,6 +384,79 @@ mod tests {
     use crate::prelude::*;
 
     #[test]
+    fn rescale_with_parameters() {
+        let vars = [symbol!("x"), symbol!("a")];
+        let f: RationalPolynomial<Z> =
+            parse!("x/(x-a)").to_rational_polynomial(&Q, &Z, vars.clone());
+        let a = parse!("a").to_rational_polynomial(&Q, &Z, vars.clone());
+        let scale: RationalPolynomial<Z> =
+            parse!("2*a").to_rational_polynomial(&Q, &Z, vars.clone());
+        let s = f
+            .series_with_parameters(0, &a, 2)
+            .unwrap()
+            .rescale(scale)
+            .unwrap();
+        let half = parse!("1/2").to_rational_polynomial(&Q, &Z, vars);
+        assert_eq!(s.coefficient((-1).into()), Some(half));
+    }
+
+    #[test]
+    fn rescale_laurent_expansion() {
+        let expr = parse!("3*d/((d-4)^3*(d-2))");
+        let f: RationalPolynomial<Z> = expr.to_rational_polynomial(&Q, &Z, None);
+        let g: FactorizedRationalPolynomial<Z> =
+            expr.to_factorized_rational_polynomial(&Q, &Z, None);
+        let expected: RationalPolynomial<Z> =
+            parse!("3*(4-2*t)/((-2*t)^3*(2-2*t))").to_rational_polynomial(&Q, &Z, None);
+        for depth in [
+            SeriesDepth::absolute((5, 2)),
+            SeriesDepth::relative(4),
+            SeriesDepth::absolute(-4),
+        ] {
+            let s = f.series(0, 4, depth.clone()).unwrap().rescale(-2).unwrap();
+            assert_eq!(s.get_expansion_point(), 0);
+            assert_eq!(
+                s,
+                g.series(0, 4, depth.clone()).unwrap().rescale(-2).unwrap()
+            );
+            let reference = expected.series(0, 0, depth).unwrap();
+            assert_eq!(s.absolute_order(), reference.absolute_order());
+            assert_eq!(s.with_variable(symbol!("t")), reference);
+        }
+        assert_eq!(
+            f.series(0, 4, 2).unwrap().rescale(0),
+            Err(super::SeriesOperationError::ZeroScale)
+        );
+    }
+
+    #[test]
+    fn rescale_in_positive_characteristic_and_series_division() {
+        let field = Zp::new(5);
+        let f: RationalPolynomial<Z> = parse!("1/(x^5-1)").to_rational_polynomial(&Q, &Z, None);
+        let s = f
+            .to_finite_field(&field)
+            .series(0, field.one(), 2)
+            .unwrap()
+            .rescale(field.to_element(2))
+            .unwrap();
+        assert_eq!(s.coefficient((-5).into()), Some(field.to_element(3)));
+        assert_eq!(
+            s.inv().unwrap().coefficient(5.into()),
+            Some(field.to_element(2))
+        );
+        assert!((&s / &s).is_one());
+        let other = Zp::new(7);
+        let t = f
+            .to_finite_field(&other)
+            .series(0, other.zero(), 2)
+            .unwrap();
+        assert_eq!(
+            s.try_div(&t),
+            Err(super::SeriesOperationError::IncompatibleSeries)
+        );
+    }
+
+    #[test]
     fn laurent_precision() {
         let f: RationalPolynomial<Z> =
             parse!("1/(x*(1-x^2))").to_rational_polynomial(&Q, &Z, [symbol!("a"), symbol!("x")]);

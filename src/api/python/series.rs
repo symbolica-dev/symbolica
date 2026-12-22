@@ -227,10 +227,26 @@ impl PythonSeries {
         })
     }
 
+    /// Return the reciprocal with the same relative precision. A series with
+    /// no known nonzero coefficient raises `ValueError`.
+    pub fn inv(&self, py: Python<'_>) -> PyResult<Self> {
+        detach(py, || {
+            Ok(Self {
+                series: self
+                    .series
+                    .inv()
+                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
+            })
+        })
+    }
+
     pub fn __truediv__(&self, rhs: SeriesOrExpression) -> PyResult<Self> {
         match rhs {
             SeriesOrExpression::Series(rhs) => Ok(Self {
-                series: &self.series / &rhs.series,
+                series: self
+                    .series
+                    .try_div(&rhs.series)
+                    .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
             }),
             SeriesOrExpression::Expression(rhs) => Ok(Self {
                 series: (&self.series / &rhs.expr)
@@ -634,6 +650,65 @@ impl PythonSeries {
                 .series
                 .pow(&pow.series)
                 .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?,
+        })
+    }
+
+    /// Substitute `x = expansion_point + scale*variable` and expand about zero.
+    /// The variable defaults to `x`. The scale must be nonzero and independent
+    /// of the original and new variables. Fractional powers use a common
+    /// symbolic root of the scale.
+    ///
+    /// Examples
+    /// --------
+    /// >>> d, eps = S("d", "eps")
+    /// >>> f = (d / (d - 4)).to_rational_polynomial()
+    /// >>> s = f.series(d, 4, 2).rescale(-2, variable=eps)
+    /// >>> assert s.to_expression() == 1 - 2 / eps
+    #[pyo3(signature = (scale, *, variable = None))]
+    pub fn rescale(
+        &self,
+        scale: ConvertibleToExpression,
+        variable: Option<PolyVariable>,
+        py: Python<'_>,
+    ) -> PyResult<Self> {
+        detach(py, || {
+            let scale = scale.to_expression().expr;
+            let x = self.series.get_variable();
+            let output = variable.filter(|v| v != x.as_ref());
+            if scale.check_zero().is_true() {
+                return Err(exceptions::PyValueError::new_err(
+                    "variable scale must be nonzero",
+                ));
+            }
+            if let Some(v) = &output
+                && self.series.get_expansion_point().contains(v.to_atom())
+            {
+                return Err(exceptions::PyValueError::new_err(format!(
+                    "Expansion point depends on the output variable {v}"
+                )));
+            }
+            for v in std::iter::once(x.as_ref()).chain(&output) {
+                let atom = v.to_atom();
+                if scale.contains(&atom) {
+                    return Err(exceptions::PyValueError::new_err(format!(
+                        "Scale depends on {v}"
+                    )));
+                }
+                if self.series.coefficients().iter().any(|c| c.contains(&atom)) {
+                    return Err(exceptions::PyValueError::new_err(format!(
+                        "Series coefficient depends on {v}"
+                    )));
+                }
+            }
+            let mut series = self
+                .series
+                .clone()
+                .rescale_with_roots(scale)
+                .map_err(|e| exceptions::PyValueError::new_err(e.to_string()))?;
+            if let Some(v) = output {
+                series = series.with_variable(v);
+            }
+            Ok(Self { series })
         })
     }
 

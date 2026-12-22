@@ -154,6 +154,53 @@ fn as_univariate<F: Field>(
     Ok(poly.to_univariate_from_univariate(var))
 }
 
+// A constant can have an empty variable map. Align both operands before
+// selecting the one active variable and restore unused variables on return.
+fn div_mod_pow<F: Field>(
+    num: &MultivariatePolynomial<F, u16>,
+    den: &MultivariatePolynomial<F, u16>,
+    order: usize,
+) -> PyResult<Option<MultivariatePolynomial<F, u16>>> {
+    if order > usize::from(u16::MAX) + 1 {
+        return Err(exceptions::PyValueError::new_err(
+            "order must be at most 65536",
+        ));
+    }
+    if num.ring() != den.ring() {
+        return Err(exceptions::PyValueError::new_err(
+            "different coefficient fields",
+        ));
+    }
+    let mut num = Cow::Borrowed(num);
+    let mut den = Cow::Borrowed(den);
+    if num.variables() != den.variables() {
+        num.to_mut().unify_variables(den.to_mut());
+    }
+    let mut vars = (0..num.nvars()).filter(|&i| num.contains(i) || den.contains(i));
+    let Some(var) = vars.next() else {
+        return Ok(num.ring().try_inv(&den.get_constant()).map(|inv| {
+            if order == 0 {
+                num.zero()
+            } else {
+                num.constant(num.ring().mul(&num.get_constant(), &inv))
+            }
+        }));
+    };
+    if vars.next().is_some() {
+        return Err(exceptions::PyValueError::new_err(
+            "expected univariate polynomials in the same variable",
+        ));
+    }
+    let quotient = num
+        .to_univariate_from_univariate(var)
+        .div_mod_pow(&den.to_univariate_from_univariate(var), order);
+    Ok(quotient.map(|q| {
+        let mut p = q.to_multivariate();
+        p.embed_in_variable_map(num.variables());
+        p
+    }))
+}
+
 type PadeResult<P> = Option<(P, P, usize)>;
 
 enum PadeOrder {
@@ -253,6 +300,20 @@ impl PythonPolynomial {
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.
@@ -2142,6 +2203,20 @@ impl_stub_type!(&mut PythonFiniteFieldPolynomial = PythonFiniteFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonFiniteFieldPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.
@@ -3701,6 +3776,20 @@ impl_stub_type!(&mut PythonPrimeTwoPolynomial = PythonPrimeTwoPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonPrimeTwoPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.
@@ -4780,6 +4869,20 @@ impl_stub_type!(&mut PythonGaloisFieldPrimeTwoPolynomial = PythonGaloisFieldPrim
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonGaloisFieldPrimeTwoPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.
@@ -5958,6 +6061,20 @@ impl_stub_type!(&mut PythonGaloisFieldPolynomial = PythonGaloisFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonGaloisFieldPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.
@@ -7095,6 +7212,20 @@ impl_stub_type!(&mut PythonNumberFieldPolynomial = PythonNumberFieldPolynomial);
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
 impl PythonNumberFieldPolynomial {
+    /// Invert a univariate polynomial modulo `x**order`, or return `None` for a zero constant term.
+    pub fn inverse_mod_pow(&self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly.one(), &self.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
+    /// Divide univariate polynomials modulo `x**order`, or return `None` if `den(0) == 0`.
+    pub fn div_mod_pow(&self, den: &Self, order: usize, py: Python<'_>) -> PyResult<Option<Self>> {
+        detach(py, || {
+            Ok(div_mod_pow(&self.poly, &den.poly, order)?.map(|poly| Self { poly }))
+        })
+    }
+
     /// Reconstruct a univariate rational function from coefficients below `x**order`.
     /// Return `(numerator, denominator, surplus)`, or `None` at order zero.
     /// The denominator has constant term one. Surplus counts unused orders.

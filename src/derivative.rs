@@ -1989,7 +1989,7 @@ impl Div<&Series<AtomField>> for &Atom {
     type Output = Result<Series<AtomField>, SeriesError>;
 
     fn div(self, rhs: &Series<AtomField>) -> Result<Series<AtomField>, SeriesError> {
-        rhs.rpow((-1, 1).into())? * self
+        rhs.one().div_for_expansion(rhs)? * self
     }
 }
 
@@ -1997,7 +1997,7 @@ impl Div<&Series<AtomField>> for Atom {
     type Output = Result<Series<AtomField>, SeriesError>;
 
     fn div(self, rhs: &Series<AtomField>) -> Result<Series<AtomField>, SeriesError> {
-        rhs.rpow((-1, 1).into())? * &self
+        (&self) / rhs
     }
 }
 
@@ -2035,11 +2035,11 @@ impl Div<&Atom> for &Series<AtomField> {
                 current_depth.clone(),
             );
 
-            let series = self
-                / &rhs
-                    .as_view()
-                    .series_impl(&x, expansion_point.as_view(), &info)?;
-            if series.relative_order() >= self.relative_order() {
+            let divisor = rhs
+                .as_view()
+                .series_impl(&x, expansion_point.as_view(), &info)?;
+            let series = self.div_for_expansion(&divisor)?;
+            if self.is_zero() || series.relative_order() >= self.relative_order() {
                 return Ok(series);
             } else {
                 // increase the expansion depth

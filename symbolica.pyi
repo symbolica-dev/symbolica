@@ -9317,6 +9317,17 @@ class Series:
     >>> print(s)
     """
 
+    def rescale(
+        self, scale: Expression | int, *, variable: Expression | None = None
+    ) -> Series:
+        """Substitute `x = expansion_point + scale*variable` and expand about zero.
+        The variable defaults to `x`. The scale must be nonzero and independent
+        of the original and new variables. Fractional powers use a common
+        symbolic root of the scale."""
+
+    def inv(self) -> Series:
+        """Return the reciprocal with the same relative precision. Raises ValueError for a pure remainder."""
+
     def rational_reconstruct(self) -> tuple[Expression, Expression, int]:
         """Return numerator and denominator in the original variable, and surplus after removing the Laurent shift. Raises ValueError for ramified series or insufficient precision."""
 
@@ -9964,6 +9975,12 @@ class IsolatedRoot:
 
 class Polynomial:
     """A Symbolica polynomial with rational coefficients."""
+
+    def inverse_mod_pow(self, order: int) -> Polynomial | None:
+        """Invert a univariate polynomial modulo `x**order`, or return None for a zero constant term."""
+
+    def div_mod_pow(self, den: Polynomial, order: int) -> Polynomial | None:
+        """Divide univariate polynomials modulo `x**order`, or return None if `den(0) == 0`."""
 
     def rational_reconstruct_mod_pow(self, order: int) -> tuple[Polynomial, Polynomial, int] | None:
         """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
@@ -12290,6 +12307,12 @@ class Polynomial:
 class NumberFieldPolynomial:
     """A Symbolica polynomial with rational coefficients."""
 
+    def inverse_mod_pow(self, order: int) -> NumberFieldPolynomial | None:
+        """Invert a univariate polynomial modulo `x**order`, or return None for a zero constant term."""
+
+    def div_mod_pow(self, den: NumberFieldPolynomial, order: int) -> NumberFieldPolynomial | None:
+        """Divide univariate polynomials modulo `x**order`, or return None if `den(0) == 0`."""
+
     def rational_reconstruct_mod_pow(self, order: int) -> tuple[NumberFieldPolynomial, NumberFieldPolynomial, int] | None:
         """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
 
@@ -13018,6 +13041,12 @@ class NumberFieldPolynomial:
 
 class FiniteFieldPolynomial:
     """A Symbolica polynomial with finite field coefficients."""
+
+    def inverse_mod_pow(self, order: int) -> FiniteFieldPolynomial | None:
+        """Invert a univariate polynomial modulo `x**order`, or return None for a zero constant term."""
+
+    def div_mod_pow(self, den: FiniteFieldPolynomial, order: int) -> FiniteFieldPolynomial | None:
+        """Divide univariate polynomials modulo `x**order`, or return None if `den(0) == 0`."""
 
     def rational_reconstruct_mod_pow(self, order: int) -> tuple[FiniteFieldPolynomial, FiniteFieldPolynomial, int] | None:
         """Reconstruct from coefficients below x**order. Return numerator, denominator with constant term one, and unused orders, or None at order zero."""
