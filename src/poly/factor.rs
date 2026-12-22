@@ -2802,6 +2802,35 @@ pub trait Factorize: Sized {
     fn is_irreducible(&self) -> bool;
 }
 
+impl<F: Field> MultivariatePolynomial<F, u16>
+where
+    Self: Factorize,
+{
+    /// Find an nth root in the coefficient field using a linear factor of `x^n - a`.
+    pub(crate) fn root_by_factorization(
+        field: &F,
+        a: &F::Element,
+        n: u64,
+        variable: super::PolyVariable,
+    ) -> Result<F::Element, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if n == 1 || field.is_zero(a) || field.is_one(a) {
+            return Ok(a.clone());
+        }
+        let degree = u16::try_from(n).map_err(|_| PowerError::ExponentOverflow)?;
+        let poly = MultivariatePolynomial::new(field, Some(2), std::sync::Arc::new(vec![variable]));
+        let poly = poly.monomial(field.one(), vec![degree]) - poly.constant(a.clone());
+        for (factor, _) in poly.factor() {
+            if factor.degree(0) == 1 {
+                return Ok(field.neg(&field.div(&factor.get_constant(), &factor.lcoeff())));
+            }
+        }
+        Err(PowerError::NoRoot)
+    }
+}
+
 impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
     /// Return a polynomial whose `n`th power equals `self`.
     /// Square roots use sparse reconstruction, or termwise extraction in

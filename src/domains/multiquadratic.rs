@@ -24,7 +24,7 @@ use ahash::HashMap;
 use smallvec::SmallVec;
 
 use super::{
-    EuclideanDomain, Field, InternalOrdering, Ring, RingOps, Set,
+    EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RingOps, RootRing, Set,
     algebraic::Root,
     integer::Integer,
     rational::{Q, Rational},
@@ -32,7 +32,7 @@ use super::{
 use crate::{
     atom::{Atom, AtomCore, AtomView},
     coefficient::{Coefficient, CoefficientView, ConvertToRing},
-    poly::CoefficientToExpression,
+    poly::{CoefficientToExpression, PolyVariable, polynomial::MultivariatePolynomial},
     printer::{
         PrintResult, Printable, PrintableRing, SymbolicPrinter,
         legacy::{PrintOptions, PrintState},
@@ -742,6 +742,30 @@ impl<T: Borrow<MultiquadraticNumber>> RingOps<T> for MultiquadraticField {
     }
 }
 
+impl RootRing for MultiquadraticField {
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        match n {
+            0 => Err(PowerError::ZeroDegree),
+            1 => Ok(a.clone()),
+            2 => self.try_sqrt_element(a).ok_or(PowerError::NoRoot),
+            // A non-rational root can exist even if no rational root does.
+            _ => {
+                if let Some(q) = a.as_rational()
+                    && let Ok(root) = Q.try_root(&q, n)
+                {
+                    return Ok(self.constant(root));
+                }
+                MultivariatePolynomial::root_by_factorization(
+                    self,
+                    a,
+                    n,
+                    PolyVariable::Temporary(0),
+                )
+            }
+        }
+    }
+}
+
 impl Ring for MultiquadraticField {
     fn zero(&self) -> Self::Element {
         MultiquadraticNumber::default()
@@ -778,6 +802,7 @@ impl Ring for MultiquadraticField {
         }
         result
     }
+
     fn try_inv(&self, a: &Self::Element) -> Option<Self::Element> {
         (!self.is_zero(a))
             .then(|| self.wrap_terms(self.check(a).inverse(&self.basis.read().unwrap())))

@@ -2,6 +2,23 @@ use super::*;
 use crate::{parse, prelude::*};
 
 #[test]
+fn rational_powers_do_not_extend_the_field() {
+    let k = MultiquadraticField::new();
+    let a = k.add(k.sqrt(2), k.one());
+    let generators = k.generator_radicands();
+    let square = k.pow(&a, 2);
+    let root = k.try_root(&square, 2).unwrap();
+    assert_eq!(k.pow(&root, 2), square);
+    assert_eq!(k.try_pow(&k.constant(2), (3, 2)), Ok(k.sqrt(8)));
+    assert_eq!(k.try_root(&k.constant(8), 3), Ok(k.constant(2)));
+    assert_eq!(k.try_root(&k.constant(3), 2), Err(PowerError::NoRoot));
+    let fourth = k.try_root(&k.constant(4), 4).unwrap();
+    assert_eq!(k.pow(&fourth, 4), k.constant(4));
+    assert_eq!(k.try_root(&k.pow(&a, 3), 3), Ok(a));
+    assert_eq!(k.generator_radicands(), generators);
+}
+
+#[test]
 fn canonical_square_classes() {
     let k = MultiquadraticField::new();
     assert_eq!(k.sqrt(0), k.zero());

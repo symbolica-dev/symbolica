@@ -7,8 +7,8 @@ use crate::{
 };
 
 use super::{
-    Derivable, EuclideanDomain, Field, InternalOrdering, Ring, SampleableRing, SelfRing,
-    integer::Integer,
+    Derivable, EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing,
+    SampleableRing, SelfRing, integer::Integer, rational::Rational,
 };
 
 use dyn_clone::DynClone;
@@ -211,6 +211,16 @@ impl RingOps<&Atom> for AtomField {
 
     fn neg(&self, a: &Self::Element) -> Self::Element {
         self.normalize(-a)
+    }
+}
+
+impl RootRing for AtomField {
+    fn try_root(&self, a: &Atom, n: u64) -> Result<Atom, PowerError> {
+        match n {
+            0 => Err(PowerError::ZeroDegree),
+            1 => Ok(a.clone()),
+            _ => Ok(self.normalize(a.pow(Rational::from((1, n))))),
+        }
     }
 }
 
@@ -419,6 +429,19 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn symbolic_rational_powers() {
+        let field = AtomField::new();
+        let a = parse!("root_a");
+        assert_eq!(field.try_root(&a, 0), Err(PowerError::ZeroDegree));
+        assert_eq!(field.try_root(&a, 3), Ok(parse!("root_a^(1/3)")));
+        assert_eq!(field.try_pow(&a, (-3, 2)), Ok(parse!("root_a^(-3/2)")));
+        assert_eq!(
+            field.try_pow(&Atom::Zero, (-1, 2)),
+            Err(PowerError::NonInvertible)
+        );
+    }
 
     #[test]
     fn ring_sum_and_product_batch_symbolic_arithmetic() {

@@ -18,7 +18,7 @@ use crate::{
     coefficient::{Coefficient, CoefficientView, ConvertToRing},
     combinatorics::CombinationIterator,
     domains::{
-        RingOps, Set,
+        PowerError, RingOps, RootRing, Set,
         atom::AtomField,
         rational::Q,
         rational_polynomial::{
@@ -2298,6 +2298,16 @@ where
 {
     fn print_element(&self, element: &Self::Element, p: &mut P) -> crate::printer::PrintResult<P> {
         crate::printer::Printable::print_to(element, p)
+    }
+}
+
+impl<R: Field> RootRing for AlgebraicExtension<R>
+where
+    MultivariatePolynomial<Self, u16>: Factorize,
+{
+    /// Look for a linear factor of `x^n - a` over this extension.
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        MultivariatePolynomial::root_by_factorization(self, a, n, self.fresh_variable())
     }
 }
 
