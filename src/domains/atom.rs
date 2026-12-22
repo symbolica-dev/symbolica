@@ -291,7 +291,11 @@ impl Ring for AtomField {
     }
 
     fn try_inv(&self, a: &Self::Element) -> Option<Self::Element> {
-        if <Self as Ring>::is_zero(self, a) {
+        // Before taking a reciprocal, detect hidden exact cancellations even
+        // when ordinary arithmetic only tests for literal zeros. Preserve
+        // inconclusive coefficients in that mode.
+        let zero = a.check_zero();
+        if zero.is_true() || (self.statistical_zero_test && !zero.is_false()) {
             None
         } else {
             Some(self.inv(a))

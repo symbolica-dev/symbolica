@@ -30,7 +30,7 @@ use crate::{
 
 use super::{
     NonZeroMask, PolyVariable,
-    univariate::{PadeApproximant, UnivariatePolynomial},
+    univariate::{Dense, PadeApproximant, UnivariatePolynomial},
 };
 
 mod rational;
@@ -109,6 +109,8 @@ pub enum SeriesError {
         /// The ramification of the input series.
         ramification: usize,
     },
+    /// Arithmetic requires a common coefficient field, variable and expansion point.
+    IncompatibleSeries,
     /// A series inversion or division has a zero divisor.
     DivisionByZero,
 }
@@ -184,8 +186,11 @@ impl std::fmt::Display for SeriesError {
                 f,
                 "Padé reconstruction requires integer powers on a unit grid, got ramification {ramification}"
             ),
+            SeriesError::IncompatibleSeries => {
+                f.write_str("series have different fields, variables or expansion points")
+            }
             SeriesError::DivisionByZero => {
-                f.write_str("cannot invert series with a zero constant term")
+                f.write_str("cannot invert a series with no known nonzero coefficient")
             }
         }
     }
@@ -1280,19 +1285,36 @@ impl<'a, F: Ring> Mul<&'a Series<F>> for Series<F> {
     }
 }
 
-impl<'a> Div<&'a Series<AtomField>> for &Series<AtomField> {
-    type Output = Series<AtomField>;
+impl<F: Field> Div<&Series<F>> for &Series<F> {
+    type Output = Series<F>;
 
-    fn div(self, other: &'a Series<AtomField>) -> Self::Output {
-        other.rpow((-1, 1).into()).unwrap() * self
+    /// Panics if division fails. Use [`Series::try_div`] to handle errors.
+    fn div(self, other: &Series<F>) -> Self::Output {
+        self.try_div(other).expect("series division failed")
     }
 }
 
-impl<'a> Div<&'a Series<AtomField>> for Series<AtomField> {
-    type Output = Series<AtomField>;
+impl<F: Field> Div<&Series<F>> for Series<F> {
+    type Output = Series<F>;
 
-    fn div(self, other: &'a Series<AtomField>) -> Self::Output {
+    fn div(self, other: &Series<F>) -> Self::Output {
         (&self).div(other)
+    }
+}
+
+impl<F: Field> Div<Series<F>> for &Series<F> {
+    type Output = Series<F>;
+
+    fn div(self, other: Series<F>) -> Self::Output {
+        self / &other
+    }
+}
+
+impl<F: Field> Div for Series<F> {
+    type Output = Self;
+
+    fn div(self, other: Self) -> Self::Output {
+        self / &other
     }
 }
 
@@ -1332,6 +1354,107 @@ impl<F: EuclideanDomain> Series<F> {
 }
 
 impl<F: Field> Series<F> {
+    /// Invert a Laurent or Puiseux series, negating its lowest exponent and
+    /// keeping its relative precision. A pure remainder cannot be inverted.
+    ///
+    /// ```
+    /// use symbolica::prelude::*;
+    /// let f: RationalPolynomial<Z> = parse!("x*(2-x)").to_rational_polynomial(&Q, &Z, None);
+    /// let s = f.series(0, 0, 4).unwrap();
+    /// let inverse = s.inv().unwrap();
+    /// assert_eq!(inverse.coefficient((-1).into()), Some((1, 2).into()));
+    /// assert_eq!(inverse.absolute_order(), 3);
+    /// ```
+    pub fn inv(&self) -> Result<Self, SeriesError> {
+        self.one().try_div(self)
+    }
+
+    /// Divide series over the same field, variable and expansion point.
+    /// The quotient uses the common exponent grid, the difference of the
+    /// valuations and the smaller relative precision. A zero numerator
+    /// retains its known absolute order shifted by the divisor's valuation.
+    /// Returns [`SeriesError::DivisionByZero`] for a divisor with no known
+    /// nonzero term. The `/` operator panics on errors.
+    pub fn try_div(&self, rhs: &Self) -> Result<Self, SeriesError> {
+        use SeriesError::OrderOverflow;
+        if self.field != rhs.field
+            || self.variable != rhs.variable
+            || self.expansion_point != rhs.expansion_point
+        {
+            return Err(SeriesError::IncompatibleSeries);
+        }
+        // A symbolic leading coefficient can vanish after exact cancellation.
+        let (start, inverse) = rhs
+            .coefficients
+            .iter()
+            .take(rhs.order)
+            .enumerate()
+            .find_map(|(i, c)| self.field.try_inv(c).map(|inv| (i, inv)))
+            .ok_or(SeriesError::DivisionByZero)?;
+        let ram = Integer::from(self.ramification as i64)
+            .lcm(&Integer::from(rhs.ramification as i64))
+            .to_i64()
+            .and_then(|r| usize::try_from(r).ok())
+            .ok_or(OrderOverflow)?;
+        let a = ram / self.ramification;
+        let b = ram / rhs.ramification;
+        // Refine in wide units before selecting the common precision.
+        let mut shift =
+            self.shift as i128 * a as i128 - (rhs.shift as i128 + start as i128) * b as i128;
+        let mut order = self.order as i128 * a as i128;
+        if self.is_zero() {
+            shift += order;
+            order = 0;
+        } else {
+            order = order.min((rhs.order - start) as i128 * b as i128);
+        }
+        if order >= i64::MAX as i128 || i64::try_from(shift + order).is_err() {
+            return Err(OrderOverflow);
+        }
+        let order = usize::try_from(order).map_err(|_| OrderOverflow)?;
+        let mut result = Self {
+            coefficients: Vec::new(),
+            variable: self.variable.clone(),
+            expansion_point: self.expansion_point.clone(),
+            field: self.field.clone(),
+            shift: shift.try_into().map_err(|_| OrderOverflow)?,
+            order,
+            ramification: ram,
+        };
+        if order == 0 {
+            return Ok(result);
+        }
+        let tail: Vec<_> = rhs.coefficients[start..]
+            .iter()
+            .take(order.div_ceil(b))
+            .enumerate()
+            .skip(1)
+            .filter(|(_, c)| !self.field.is_zero(c))
+            .map(|(i, c)| (i * b, c))
+            .collect();
+        let len = if tail.is_empty() {
+            (self.coefficients.len() - 1).min((order - 1) / a) * a + 1
+        } else {
+            order
+        };
+        result
+            .coefficients
+            .try_reserve_exact(len)
+            .map_err(|_| OrderOverflow)?;
+        for (i, c) in self.coefficients.iter().take(order.div_ceil(a)).enumerate() {
+            result.coefficients.resize_with(i * a, || self.field.zero());
+            result.coefficients.push(c.clone());
+        }
+        Dense { field: &self.field }.divide_series_unit(
+            &mut result.coefficients,
+            order,
+            (!self.field.is_one(&inverse)).then_some(&inverse),
+            &tail,
+        );
+        result.truncate();
+        Ok(result)
+    }
+
     /// Reconstruct a rational function in the original variable `x`. In the
     /// local coordinate `t = x - expansion_point`, MQRR uses the relative
     /// order after factoring out `t^shift`. The surplus refers to this prefix.
@@ -1821,6 +1944,67 @@ mod tests {
         symbol,
     };
     use std::sync::Arc;
+
+    #[test]
+    fn division_aligns_puiseux_grids_and_laurent_orders() {
+        let base = Series::new(
+            &Q,
+            None,
+            Arc::new(symbol!("division_x").into()),
+            2.into(),
+            4.into(),
+        );
+        let num = base.monomial(2.into(), (-1, 2).into()) + base.monomial(3.into(), 0.into());
+        let mut den =
+            base.monomial(2.into(), (1, 3).into()) + base.monomial(1.into(), (2, 3).into());
+        den.truncate_relative_order((5, 3).into());
+        let q = &num / &den;
+        assert_eq!(q.get_ramification(), 6);
+        assert_eq!(q.get_expansion_point(), 2);
+        assert_eq!(q.get_trailing_exponent(), (-5, 6));
+        assert_eq!(q.absolute_order(), (5, 6));
+        assert_eq!(q.coefficient((-5, 6).into()), Some(1.into()));
+        assert_eq!(q.coefficient((-1, 2).into()), Some((-1, 2).into()));
+        assert_eq!(q.coefficient((-1, 3).into()), Some((3, 2).into()));
+        let product = &q * &den;
+        assert_eq!(product.absolute_order(), (7, 6));
+        for k in -5..7 {
+            let exp = Rational::from((k, 6));
+            assert_eq!(product.coefficient(exp.clone()), num.coefficient(exp));
+        }
+        assert_eq!(num.clone() / den.clone(), q);
+        let inverse = den.inv().unwrap();
+        assert_eq!(inverse.relative_order(), den.relative_order());
+        assert!((&inverse * &den).is_one());
+        let zero = base.zero().try_div(&den).unwrap();
+        assert!(zero.is_zero());
+        assert_eq!(zero.absolute_order(), (11, 3));
+    }
+
+    #[test]
+    fn division_rejects_invalid_series() {
+        use super::SeriesError;
+        let v: Arc<super::PolyVariable> = Arc::new(symbol!("division_x").into());
+        let s = Series::new(&Q, None, v.clone(), 0.into(), 5.into()).one();
+        assert_eq!(s.zero().inv(), Err(SeriesError::DivisionByZero));
+        assert_eq!(s.try_div(&s.zero()), Err(SeriesError::DivisionByZero));
+        let t = Series::new(&Q, None, v, 1.into(), 5.into()).one();
+        assert_eq!(s.try_div(&t), Err(SeriesError::IncompatibleSeries));
+        assert_eq!(
+            s.mul_exp_units(isize::MIN).inv(),
+            Err(SeriesError::OrderOverflow)
+        );
+    }
+
+    #[test]
+    fn division_handles_symbolic_zero_leading_coefficient() {
+        let x = symbol!("division_x");
+        let c = parse!("(a+1)^2-a^2-2*a-1");
+        let den = (c + parse!("division_x")).series(x, 0, 4).unwrap();
+        let inverse = den.inv().unwrap();
+        assert_eq!(inverse.to_atom(), parse!("1/division_x"));
+        assert_eq!(inverse.absolute_order(), 3);
+    }
 
     #[test]
     fn pade_restores_laurent_powers_and_expansion_point() {
