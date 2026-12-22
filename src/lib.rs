@@ -119,8 +119,8 @@ pub mod prelude {
     pub use crate::domains::float::{FloatLike, Real, RealLike, SingleFloat};
 
     pub use crate::domains::{
-        EuclideanDomain, Field, OrderedRing, RealEmbedding, Ring, RingOps, SampleableRing, Set,
-        UniformlySampleableRing,
+        EuclideanDomain, Field, OrderedRing, PowerError, RealEmbedding, Ring, RingOps, RootRing,
+        SampleableRing, Set, UniformlySampleableRing,
         algebraic::{
             AlgebraicContext, AlgebraicEmbedding, AlgebraicExtension, AlgebraicNumber,
             AlgebraicQuotient, AlgebraicSamplingPolicy, Root,

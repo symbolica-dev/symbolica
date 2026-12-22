@@ -30,7 +30,8 @@ use crate::{
 };
 
 use super::{
-    Derivable, EuclideanDomain, Field, InternalOrdering, Ring, SelfRing, UpgradeToField,
+    Derivable, EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing, SelfRing,
+    UpgradeToField,
     finite_field::{FiniteField, FiniteFieldCore, FiniteFieldWorkspace, ToFiniteField},
     integer::{Integer, IntegerRing, Z},
     rational::RationalField,
@@ -888,6 +889,24 @@ where
 
     fn neg(&self, a: &Self::Element) -> Self::Element {
         a.clone().neg()
+    }
+}
+
+impl<R: EuclideanDomain + PolynomialGCD<E> + RootRing, E: PositiveExponent> RootRing
+    for RationalPolynomialField<R, E>
+where
+    RationalPolynomial<R, E>: FromNumeratorAndDenominator<R, R, E>,
+    MultivariatePolynomial<R, E>: Factorize,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        // In reduced form, the numerator and normalized denominator must
+        // each be an nth power.
+        Ok(RationalPolynomial::from_num_den(
+            a.numerator.try_root(n)?,
+            a.denominator.try_root(n)?,
+            &self.ring,
+            false,
+        ))
     }
 }
 
@@ -1952,6 +1971,43 @@ mod test {
     };
 
     use super::{FromNumeratorAndDenominator, RationalPolynomialField};
+
+    #[test]
+    fn rational_polynomial_roots() {
+        use crate::domains::{
+            PowerError, RootRing,
+            factorized_rational_polynomial::{
+                FactorizedRationalPolynomial, FactorizedRationalPolynomialField,
+            },
+        };
+
+        fn check<R: RootRing>(field: R, f: R::Element) {
+            let cube = field.pow(&f, 3);
+            assert_eq!(field.try_pow(&cube, (1, 3)), Ok(f.clone()));
+            assert_eq!(field.try_root(&f, 2), Err(PowerError::NoRoot));
+        }
+
+        let expr = parse!("-2*(x+1)^2/(3*(x-1)*(x+2)^2)");
+        let f: RationalPolynomial<Z> = expr.to_rational_polynomial(&Q, &Z, None);
+        check(RationalPolynomialField::new(Z), f);
+        let g: FactorizedRationalPolynomial<Z> =
+            expr.to_factorized_rational_polynomial(&Q, &Z, None);
+        check(
+            FactorizedRationalPolynomialField::new_from_poly(&g.numerator),
+            g,
+        );
+
+        // Neither -1 nor -x^2 is a square modulo 7, but their product is.
+        let minus_square: FactorizedRationalPolynomial<Z> =
+            parse!("-x^2").to_factorized_rational_polynomial(&Q, &Z, None);
+        let square = -minus_square.to_finite_field(&Zp::new(7));
+        let field = FactorizedRationalPolynomialField::new_from_poly(&square.numerator);
+        let root = field.try_root(&square, 2).unwrap();
+        assert_eq!(
+            field.pow(&root, 2).numerator,
+            parse!("x^2").to_polynomial(&Zp::new(7), None)
+        );
+    }
 
     #[test]
     fn sparse_partial_fractions_preserve_maps_and_skip_zero_terms() {

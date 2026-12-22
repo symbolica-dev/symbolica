@@ -30,8 +30,8 @@ use crate::domains::float::Numeric;
 use crate::domains::integer::{Integer, IntegerRing, Z};
 use crate::domains::rational::{Fraction, FractionField, FractionNormalization, Q, RationalField};
 use crate::domains::{
-    Derivable, EuclideanDomain, Field, InternalOrdering, RealEmbedding, Ring, RingOps,
-    SampleableRing, SelfRing, Set,
+    Derivable, EuclideanDomain, Field, InternalOrdering, PowerError, RealEmbedding, Ring, RingOps,
+    RootRing, SampleableRing, SelfRing, Set,
 };
 use crate::kernels::{
     ChunkedDensePolynomialMulRequest, DensePolynomialExactDivisionRequest,
@@ -610,6 +610,15 @@ impl<R: Ring, E: Exponent> RingOps<&MultivariatePolynomial<R, E>> for Polynomial
     #[inline]
     fn neg(&self, a: &Self::Element) -> Self::Element {
         a.clone().neg()
+    }
+}
+
+impl<R: RootRing, E: PositiveExponent> RootRing for PolynomialRing<R, E>
+where
+    MultivariatePolynomial<R, E>: super::factor::Factorize,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        a.try_root(n)
     }
 }
 

@@ -3,6 +3,23 @@
 use super::*;
 
 #[test]
+fn roots_in_algebraic_extensions() {
+    let field = AlgebraicExtension::new(parse!("a^2-2").to_polynomial::<_, u16>(&Q, None));
+    let two = field.nth(2.into());
+    let root = field.try_root(&two, 2).unwrap();
+    assert_eq!(field.pow(&root, 2), two);
+    assert_eq!(
+        field.try_root(&field.nth(3.into()), 2),
+        Err(PowerError::NoRoot)
+    );
+    assert_eq!(field.try_root(&two, 0), Err(PowerError::ZeroDegree));
+
+    let field = Zp::new(3).upgrade(2);
+    let a = field.generator();
+    assert_eq!(field.try_root(&field.pow(&a, 3), 3), Ok(a));
+}
+
+#[test]
 fn galois_prime_downgrade_checks_membership() {
     let base = Zp::new(5);
     let extension = base.upgrade(2);

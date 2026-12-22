@@ -25,7 +25,7 @@ use crate::{
 };
 
 use super::{
-    EuclideanDomain, Field, InternalOrdering, Ring, SelfRing,
+    EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing, SelfRing,
     finite_field::{FiniteField, FiniteFieldCore, FiniteFieldWorkspace, ToFiniteField},
     integer::{Integer, IntegerRing, Z},
     rational::RationalField,
@@ -984,6 +984,50 @@ where
 
     fn neg(&self, a: &Self::Element) -> Self::Element {
         a.clone().neg()
+    }
+}
+
+impl<R: EuclideanDomain + PolynomialGCD<E> + RootRing, E: PositiveExponent> RootRing
+    for FactorizedRationalPolynomialField<R, E>
+where
+    FactorizedRationalPolynomial<R, E>: FromNumeratorAndFactorizedDenominator<R, R, E>,
+    MultivariatePolynomial<R, E>: Factorize,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if n == 1 || a.is_zero() {
+            return Ok(a.clone());
+        }
+        // Divide the multiplicities in place of expanding the denominator.
+        let mut denominators = a.denominators.clone();
+        for (_, power) in &mut denominators {
+            if !(*power as u64).is_multiple_of(n) {
+                return Err(PowerError::NoRoot);
+            }
+            *power = (*power as u64 / n) as usize;
+        }
+        // Negation can leave a unit outside the polynomial. Their product
+        // may be an nth power even if neither factor is.
+        let numerator = if self.ring.is_one(&a.numer_coeff) {
+            a.numerator.try_root(n)?
+        } else {
+            a.numerator
+                .clone()
+                .mul_coeff(a.numer_coeff.clone())
+                .try_root(n)?
+        };
+        if !self.ring.is_one(&a.denom_coeff) {
+            let c = self.ring.try_root(&a.denom_coeff, n)?;
+            denominators.push((numerator.constant(c), 1));
+        }
+        Ok(FactorizedRationalPolynomial::from_num_den(
+            numerator,
+            denominators,
+            &self.ring,
+            false,
+        ))
     }
 }
 

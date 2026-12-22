@@ -3,7 +3,7 @@
 use crate::{
     atom::AtomCore,
     domains::{
-        Field, Ring, RingOps, SampleableRing,
+        Field, Ring, RingOps, RootRing, SampleableRing,
         finite_field::{FiniteFieldCore, Zp, Zp64},
         integer::Z,
         rational::{Q, Rational},
@@ -16,6 +16,17 @@ use crate::{
     tensors::matrix::Matrix,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
+
+#[test]
+fn univariate_polynomial_roots() {
+    let f = parse!("2*x*(x-1)")
+        .to_polynomial::<_, u16>(&Z, None)
+        .to_univariate_from_univariate(0);
+    let ring = UnivariatePolynomialRing::from_polynomial(&f);
+    assert_eq!(ring.try_pow(&f.pow(2), (1, 2)), Ok(f.clone()));
+    assert_eq!(f.try_root(2), Err(crate::domains::PowerError::NoRoot));
+    assert_eq!(f.zero().try_root(2), Ok(f.zero()));
+}
 
 #[test]
 fn partial_fraction_digits_and_collisions() {
