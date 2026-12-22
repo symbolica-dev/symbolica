@@ -22,18 +22,19 @@ fn main() {
         .collect();
 
     // compute the Groebner basis with lex ordering
-    let gb = GroebnerBasis::new(&ideal, true);
+    let options = GroebnerBasisOptions::new().print_stats(true);
+    let gb = options.compute(&ideal);
 
     println!("Lex order basis:");
-    for g in &gb.system {
+    for g in gb.system() {
         println!("\t{g}");
     }
 
     // compute the Groebner basis with grevlex ordering by converting the polynomials
     let grevlex_ideal: Vec<_> = ideal.iter().map(|p| p.reorder::<GrevLexOrder>()).collect();
-    let gb = GroebnerBasis::new(&grevlex_ideal, true);
+    let gb = options.compute(&grevlex_ideal);
     println!("Grevlex order basis:");
-    for g in &gb.system {
+    for g in gb.system() {
         println!("\t{g}");
     }
 }

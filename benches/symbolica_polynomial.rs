@@ -313,44 +313,61 @@ mod groebner {
         polys
     }
 
-    fn run<F: Field + ConvertToRing + 'static>(
-        bencher: divan::Bencher,
+    fn ideal<F: Field + ConvertToRing>(
         field: F,
         polys: Vec<String>,
-    ) {
+    ) -> Vec<MultivariatePolynomial<F, u16, GrevLexOrder>> {
         let vars = Arc::new(
             (0..polys.len())
                 .map(|i| PolyVariable::from(symbol!(format!("x{i}"))))
                 .collect::<Vec<_>>(),
         );
-        let ideal: Vec<_> = polys
+        polys
             .iter()
             .map(|p| {
                 parse!(p.as_str())
                     .to_polynomial::<_, u16>(&field, Some(vars.clone()))
                     .reorder::<GrevLexOrder>()
             })
-            .collect();
-        bencher.bench_local(|| GroebnerBasis::new(&ideal, false));
+            .collect()
     }
 
     #[divan::bench(args = [5, 6])]
-    fn cyclic_rational(bencher: divan::Bencher, n: usize) {
-        run(bencher, Q, cyclic(n));
-    }
-
-    #[divan::bench(args = [5, 6])]
-    fn katsura_rational(bencher: divan::Bencher, n: i32) {
-        run(bencher, Q, katsura(n));
+    fn cyclic_modular(bencher: divan::Bencher, n: usize) {
+        let input = ideal(Q, cyclic(n));
+        bencher.bench_local(|| GroebnerBasis::compute(&input));
     }
 
     #[divan::bench(args = [5, 6, 7])]
-    fn cyclic_prime(bencher: divan::Bencher, n: usize) {
-        run(bencher, Zp::new(65521), cyclic(n));
+    fn katsura_modular(bencher: divan::Bencher, n: i32) {
+        let input = ideal(Q, katsura(n));
+        bencher.bench_local(|| GroebnerBasis::compute(&input));
     }
 
     #[divan::bench(args = [5, 6])]
-    fn katsura_prime(bencher: divan::Bencher, n: i32) {
-        run(bencher, Zp::new(65521), katsura(n));
+    fn cyclic_direct(bencher: divan::Bencher, n: usize) {
+        let input = ideal(Q, cyclic(n));
+        bencher.bench_local(|| GroebnerBasisOptions::new().modular(false).compute(&input));
+    }
+
+    #[divan::bench(args = [5, 6, 7])]
+    fn katsura_direct(bencher: divan::Bencher, n: i32) {
+        let input = ideal(Q, katsura(n));
+        bencher.bench_local(|| GroebnerBasisOptions::new().modular(false).compute(&input));
+    }
+
+    // Exercise both delayed reduction and the 31-bit modular-image path.
+    const PRIMES: &[u32] = &[65521, 2013265921];
+
+    #[divan::bench(consts = PRIMES, args = [5, 6, 7])]
+    fn cyclic_prime<const P: u32>(bencher: divan::Bencher, n: usize) {
+        let input = ideal(Zp::new(P), cyclic(n));
+        bencher.bench_local(|| GroebnerBasis::compute(&input));
+    }
+
+    #[divan::bench(consts = PRIMES, args = [5, 6, 7, 8, 9])]
+    fn katsura_prime<const P: u32>(bencher: divan::Bencher, n: i32) {
+        let input = ideal(Zp::new(P), katsura(n));
+        bencher.bench_local(|| GroebnerBasis::compute(&input));
     }
 }

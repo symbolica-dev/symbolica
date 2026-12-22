@@ -107,7 +107,7 @@ use crate::{
     parser::{ParseMode, ParseSettings, Token},
     poly::{
         GrevLexOrder, INLINED_EXPONENTS, LexOrder, PolyVariable, factor::Factorize,
-        gcd::PolynomialGCD, groebner::GroebnerBasis, polynomial::MultivariatePolynomial,
+        gcd::PolynomialGCD, groebner::GroebnerBasisOptions, polynomial::MultivariatePolynomial,
         series::Series,
     },
     printer::{

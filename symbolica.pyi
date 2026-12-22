@@ -10750,6 +10750,9 @@ class Polynomial:
         system: Sequence[Polynomial],
         grevlex: bool = True,
         print_stats: bool = False,
+        *,
+        modular: bool = True,
+        use_fglm: bool = False,
     ) -> list[Polynomial]:
         """
         Compute the Groebner basis of a polynomial system.
@@ -10758,6 +10761,9 @@ class Polynomial:
         otherwise the ordering is lexicographical.
 
         If `print_stats=True` intermediate statistics will be printed.
+
+        By default, modular F4 checks the reconstructed basis against two
+        fresh random primes. Use `modular=False` for deterministic arithmetic.
 
         Examples
         --------
@@ -10772,6 +10778,10 @@ class Polynomial:
         >>> for p in basis:
         >>>     print(p)
 
+        >>> ideal = [E("x^2-y").to_polynomial(), E("x*y-1").to_polynomial()]
+        >>> lex = Polynomial.groebner_basis(ideal, grevlex=False, use_fglm=True)
+        >>> direct = Polynomial.groebner_basis(ideal, modular=False)
+
         Parameters
         ----------
         system: Sequence[Polynomial]
@@ -10780,6 +10790,13 @@ class Polynomial:
             Whether graded reverse lexicographic ordering should be used.
         print_stats: bool
             Whether Groebner basis statistics should be printed during computation.
+        modular: bool
+            Use modular F4 with rational reconstruction and probabilistic
+            verification (default). Set `modular=False` for direct rational F4.
+        use_fglm: bool
+            With `grevlex=False`, compute in grevlex order first and convert
+            to lex with FGLM for zero-dimensional systems. If conversion fails,
+            compute in lex order instead. Ignored when `grevlex=True`.
         """
 
     def reduce(self, gs: Sequence[Polynomial], grevlex: bool = True) -> Polynomial:
@@ -12951,6 +12968,8 @@ class NumberFieldPolynomial:
         system: list[NumberFieldPolynomial],
         grevlex: bool = True,
         print_stats: bool = False,
+        *,
+        use_fglm: bool = False,
     ) -> list[NumberFieldPolynomial]:
         """
         Compute the Groebner basis of a polynomial system.
@@ -12968,6 +12987,10 @@ class NumberFieldPolynomial:
             Whether graded reverse lexicographic ordering should be used.
         print_stats: bool
             Whether Groebner basis statistics should be printed during computation.
+        use_fglm: bool
+            With `grevlex=False`, compute in grevlex order first and convert
+            to lex with FGLM for zero-dimensional systems. If conversion fails,
+            compute in lex order instead. Ignored when `grevlex=True`.
         """
 
     def reduce(
@@ -13679,6 +13702,8 @@ class FiniteFieldPolynomial:
         system: list[FiniteFieldPolynomial],
         grevlex: bool = True,
         print_stats: bool = False,
+        *,
+        use_fglm: bool = False,
     ) -> list[FiniteFieldPolynomial]:
         """
         Compute the Groebner basis of a polynomial system.
@@ -13702,6 +13727,10 @@ class FiniteFieldPolynomial:
             If `True`, reverse graded lexicographical ordering is used, otherwise the ordering is lexicographical.
         print_stats: bool
             If `True`, intermediate statistics will be printed.
+        use_fglm: bool
+            With `grevlex=False`, compute in grevlex order first and convert
+            to lex with FGLM for zero-dimensional systems. If conversion fails,
+            compute in lex order instead. Ignored when `grevlex=True`.
         """
 
     def reduce(

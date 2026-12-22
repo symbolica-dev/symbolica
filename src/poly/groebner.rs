@@ -1,5 +1,9 @@
 //! Compute Groebner bases for polynomial ideals.
 //!
+//! [`GroebnerBasis::compute`] uses modular F4 with rational reconstruction over
+//! the rationals and direct F4 over other fields. [`GroebnerBasisOptions`]
+//! configures verification, direct arithmetic, FGLM order conversion and progress reporting.
+//!
 //! # Examples
 //! ```
 //! use symbolica::prelude::*;
@@ -20,7 +24,7 @@
 //! .collect();
 //!
 //! // compute the Groebner basis with lex ordering
-//! let gb = GroebnerBasis::new(&ideal, false);
+//! let gb = GroebnerBasis::compute(&ideal);
 //!
 //! // verify the result is correct
 //! let res = [
@@ -40,8 +44,11 @@
 //! })
 //! .collect();
 //!
-//! assert_eq!(gb.system, res);
+//! assert_eq!(gb.system(), res);
 //! ```
+
+mod certified;
+mod modular;
 
 use std::{
     any::TypeId, cmp::Ordering, collections::BTreeSet, marker::PhantomData, rc::Rc, sync::Arc,
@@ -55,7 +62,7 @@ use crate::{
     domains::{
         Field, InternalOrdering, Ring, RingOps, Set,
         algebraic::{AlgebraicExtension, AlgebraicNumber, AlgebraicQuotient},
-        finite_field::{FiniteFieldCore, Zp},
+        finite_field::{FiniteFieldCore, Zp, Zp64},
         integer::IntegerRing,
         rational::{Q, Rational, RationalField},
         rational_polynomial::{RationalPolynomial, RationalPolynomialField},
@@ -66,8 +73,8 @@ use crate::{
 };
 
 use super::{
-    Exponent, LexOrder, MonomialOrder, PolyVariable, PositiveExponent, factor::Factorize,
-    polynomial::MultivariatePolynomial,
+    Exponent, GrevLexOrder, LexOrder, MonomialOrder, PolyVariable, PositiveExponent,
+    factor::Factorize, polynomial::MultivariatePolynomial,
 };
 
 #[derive(Debug)]
@@ -127,15 +134,198 @@ impl<R: Field, E: Exponent, O: MonomialOrder> CriticalPair<R, E, O> {
 
 /// A position of a monomial in the reduction matrix.
 pub struct MonomialData {
-    present: bool,
-    column: usize,
+    batch: usize,
+    id: usize,
 }
 
-/// A Groebner basis for a polynomial ideal.
+// Multiplier, simplified polynomial, and index of its coefficient vector in
+// the sequence of original generators and emitted rows.
+type CachedMultiple<R, E, O> = (Vec<E>, Rc<MultivariatePolynomial<R, E, O>>, usize);
+
+// Test inexpensive degree bounds on 64 leading monomials at a time.
+// The candidates are in stable term-count order to preserve the choice of
+// shortest reducer, including ties. Always check divisibility exactly.
+struct DivisorIndex<'a, E> {
+    heads: Vec<(usize, &'a [E])>,
+    masks: Vec<Vec<[u64; 3]>>,
+}
+
+impl<'a, E: Exponent> DivisorIndex<'a, E> {
+    fn new<R: Field + 'a, O: MonomialOrder + 'a>(
+        polys: impl Iterator<Item = &'a MultivariatePolynomial<R, E, O>>,
+    ) -> Self {
+        let mut sorted: Vec<_> = polys.enumerate().collect();
+        sorted.sort_by_key(|(_, p)| p.nterms());
+        let heads: Vec<_> = sorted.into_iter().map(|(i, p)| (i, p.max_exp())).collect();
+        let mut masks = Vec::new();
+        for group in heads.chunks(64) {
+            let mut mask = vec![[0u64; 3]; group[0].1.len()];
+            for (bit, (_, exp)) in group.iter().enumerate() {
+                for (limits, e) in mask.iter_mut().zip(*exp) {
+                    for allowed in limits.iter_mut().skip(e.to_i32().max(0) as usize) {
+                        *allowed |= 1 << bit;
+                    }
+                }
+            }
+            masks.push(mask);
+        }
+        Self { heads, masks }
+    }
+
+    #[inline]
+    fn find(&self, monomial: &[E]) -> Option<usize> {
+        for (group, masks) in self.heads.chunks(64).zip(&self.masks) {
+            let mut candidates = u64::MAX >> (64 - group.len());
+            for (e, mask) in monomial.iter().zip(masks) {
+                if let Some(&allowed) = mask.get(e.to_i32() as usize) {
+                    candidates &= allowed;
+                    if candidates == 0 {
+                        break;
+                    }
+                }
+            }
+            while candidates != 0 {
+                let (i, head) = group[candidates.trailing_zeros() as usize];
+                if monomial.iter().zip(head).all(|(x, y)| x >= y) {
+                    return Some(i);
+                }
+                candidates &= candidates - 1;
+            }
+        }
+        None
+    }
+}
+
+/// Reusable options for computing a Gröbner basis.
+///
+/// [`Self::compute`] takes the ideal last, so the same options can be used
+/// for different coefficient fields and monomial orders.
+///
+/// ```
+/// use symbolica::prelude::*;
+///
+/// let ideal = ["x^2-y", "x*y-1"]
+///     .map(|s| parse!(s).to_polynomial::<_, u16>(&Q, None));
+/// let options = GroebnerBasisOptions::new().verification_primes(4).use_fglm(true);
+/// let lex = options.compute(&ideal);
+/// assert_eq!(lex.system(), GroebnerBasis::compute(&ideal).system());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "call .compute(&ideal) to compute a basis"]
+pub struct GroebnerBasisOptions {
+    modular: bool,
+    certified: bool,
+    verification_primes: usize,
+    use_fglm: bool,
+    print_stats: bool,
+}
+
+impl Default for GroebnerBasisOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GroebnerBasisOptions {
+    /// Use probabilistic modular F4 with two verification primes over the
+    /// rationals and direct F4 elsewhere. Order conversion and progress
+    /// reporting are disabled.
+    pub const fn new() -> Self {
+        Self {
+            modular: true,
+            certified: false,
+            verification_primes: 2,
+            use_fglm: false,
+            print_stats: false,
+        }
+    }
+
+    /// Use modular F4 over the rationals (default true). Set to false for
+    /// direct, exact arithmetic. Other fields always use direct F4.
+    pub fn modular(mut self, enabled: bool) -> Self {
+        self.modular = enabled;
+        self
+    }
+
+    /// Require exact results over the rationals (default false). With modular
+    /// arithmetic enabled, reconstruct and certify the row space of each F4
+    /// batch over Q. Small batches and failed lifts use direct elimination.
+    /// Has no effect on other fields or when modular arithmetic is disabled.
+    pub fn certified(mut self, enabled: bool) -> Self {
+        self.certified = enabled;
+        self
+    }
+
+    /// Set how many fresh, distinct primes must confirm a reconstructed
+    /// basis in probabilistic modular F4 over the rationals (default 2).
+    /// Each check recomputes the basis independently. Certified and direct
+    /// F4 ignore this setting.
+    ///
+    /// # Panics
+    /// Panics if `count` is zero.
+    pub fn verification_primes(mut self, count: usize) -> Self {
+        assert!(count > 0, "at least one verification prime is required");
+        self.verification_primes = count;
+        self
+    }
+
+    /// For lex output, compute in grevlex first and try [FGLM](GroebnerBasis::change_order)
+    /// (default false). If conversion fails, for example for a positive-dimensional
+    /// ideal, recompute in lex order. Other target orders ignore this option.
+    pub fn use_fglm(mut self, enabled: bool) -> Self {
+        self.use_fglm = enabled;
+        self
+    }
+
+    /// Print progress and any fallback decisions (default false).
+    pub fn print_stats(mut self, enabled: bool) -> Self {
+        self.print_stats = enabled;
+        self
+    }
+
+    /// Compute a reduced basis in the monomial order of the input.
+    pub fn compute<R: Echelonize, E: PositiveExponent, O: MonomialOrder + 'static>(
+        &self,
+        ideal: &[MultivariatePolynomial<R, E, O>],
+    ) -> GroebnerBasis<R, E, O> {
+        if self.use_fglm && TypeId::of::<O>() == TypeId::of::<LexOrder>() {
+            let grevlex = ideal
+                .iter()
+                .map(|p| p.reorder::<GrevLexOrder>())
+                .collect::<Vec<_>>();
+            let basis = GroebnerBasis::compute_f4(&grevlex, self);
+            match basis.change_order::<O>() {
+                Ok(lex) => {
+                    if self.print_stats {
+                        println!("FGLM converted grevlex to lex");
+                    }
+                    return lex;
+                }
+                Err(reason) if self.print_stats => {
+                    println!("FGLM unavailable ({reason}), computing in lex order");
+                }
+                Err(_) => {}
+            }
+        }
+        GroebnerBasis::compute_f4(ideal, self)
+    }
+}
+
+/// A Gröbner basis for a polynomial ideal.
+///
+/// Use [`Self::compute`] for the defaults or [`GroebnerBasisOptions`] to choose
+/// the algorithm. Borrow the polynomials with [`Self::system`] or take
+/// ownership with [`Self::into_system`].
 pub struct GroebnerBasis<R: Field, E: Exponent, O: MonomialOrder> {
-    /// The polynomials forming the basis, with a shared coefficient ring and variable order.
+    /// Retained for source compatibility with direct field access and struct literals.
+    #[doc(hidden)]
+    #[deprecated(note = "use system() to borrow the basis or into_system() to take ownership")]
     pub system: Vec<MultivariatePolynomial<R, E, O>>,
-    /// Whether basis construction reports progress statistics.
+    /// Retained for source compatibility. Reporting is configured before construction.
+    #[doc(hidden)]
+    #[deprecated(
+        note = "set progress reporting with GroebnerBasisOptions::new().print_stats(true).compute(ideal)"
+    )]
     pub print_stats: bool,
 }
 
@@ -766,54 +956,101 @@ impl<E: Exponent, O: MonomialOrder> Ord for OrderedMonomial<E, O> {
 }
 
 impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
-    /// Construct a Groebner basis for a polynomial ideal.
+    /// Compute a reduced Gröbner basis in the monomial order of the input.
+    ///
+    /// Over the rationals, modular F4 reconstructs coefficients from 31-bit
+    /// prime images. Later images can reuse symbolic preprocessing while
+    /// the input and intermediate monomials match. The result must agree
+    /// with two fresh, independently computed prime images and reduce all
+    /// generators to zero. Verification is probabilistic by default. Use
+    /// [`GroebnerBasisOptions::verification_primes`] to change the number of
+    /// checks. If lifting does not converge within the prime budget (128 by
+    /// default), computation falls back to direct F4.
+    /// Other fields always use direct F4.
     ///
     /// Zero generators are ignored. The zero ideal has an empty basis.
+    /// To control variable order, give all generators the same variable map.
+    /// Otherwise the maps are unified with [`MultivariatePolynomial::unify_variables_list`].
     ///
-    /// The variable order of the generators determines the monomial order.
-    /// To control it, give all generators the same variable map. Otherwise
-    /// the maps are unified with [`MultivariatePolynomial::unify_variables_list`].
-    ///
-    /// Progress can be monitored with `print_stats`.
-    pub fn new(
+    /// See [`GroebnerBasisOptions`] for exact rational computation and progress reporting.
+    pub fn compute(ideal: &[MultivariatePolynomial<R, E, O>]) -> Self {
+        Self::compute_f4(ideal, &GroebnerBasisOptions::new())
+    }
+
+    /// Compute using direct F4, preserving the original constructor's behavior.
+    /// Use [`Self::compute`] to opt into the new defaults.
+    #[deprecated(
+        note = "use GroebnerBasis::compute(ideal) or GroebnerBasisOptions::new().modular(false).print_stats(print_stats).compute(ideal) for the original behavior"
+    )]
+    pub fn new(ideal: &[MultivariatePolynomial<R, E, O>], print_stats: bool) -> Self {
+        Self::direct_f4(ideal, print_stats)
+    }
+
+    fn compute_f4(
         ideal: &[MultivariatePolynomial<R, E, O>],
-        print_stats: bool,
-    ) -> GroebnerBasis<R, E, O> {
+        options: &GroebnerBasisOptions,
+    ) -> Self {
+        if options.modular
+            && !options.certified
+            && TypeId::of::<R>() == TypeId::of::<RationalField>()
+        {
+            // SAFETY: R is exactly RationalField. E and O are unchanged in
+            // both conversions, so the input and output types are identical.
+            unsafe {
+                let ideal = &*(ideal as *const [MultivariatePolynomial<R, E, O>]
+                    as *const [MultivariatePolynomial<RationalField, E, O>]);
+                let basis = GroebnerBasis::modular_f4(ideal, options);
+                std::mem::transmute::<GroebnerBasis<RationalField, E, O>, Self>(basis)
+            }
+        } else {
+            Self::f4_with_options(ideal, *options)
+        }
+    }
+
+    fn direct_f4(ideal: &[MultivariatePolynomial<R, E, O>], print_stats: bool) -> Self {
+        Self::f4_with_options(
+            ideal,
+            GroebnerBasisOptions::new()
+                .modular(false)
+                .print_stats(print_stats),
+        )
+    }
+
+    fn f4_with_options(
+        ideal: &[MultivariatePolynomial<R, E, O>],
+        options: GroebnerBasisOptions,
+    ) -> Self {
         let mut ideal = ideal.to_vec();
         MultivariatePolynomial::unify_variables_list(&mut ideal);
         // F4 normalizes every generator by its leading coefficient. Preserve
         // the common variable map, then remove zeros before that division.
         ideal.retain(|polynomial| !polynomial.is_zero());
-        if ideal.is_empty() {
-            return GroebnerBasis {
-                system: Vec::new(),
-                print_stats,
-            };
+        let mut b = Self::from_system(ideal, options.print_stats);
+        if !b.system().is_empty() {
+            b.f4(options, None);
         }
-
-        let mut b = GroebnerBasis {
-            system: ideal,
-            print_stats,
-        };
-
-        b.f4();
         b.reduce_basis()
     }
 
     #[inline]
     fn simplify(
-        tab: &mut Vec<(Vec<E>, Rc<MultivariatePolynomial<R, E, O>>)>,
+        tab: &mut Vec<CachedMultiple<R, E, O>>,
         lcm: &[E],
+        sources: &mut Vec<usize>,
     ) -> Rc<MultivariatePolynomial<R, E, O>> {
-        for (m, f) in tab.iter().rev() {
+        for (m, f, source) in tab.iter().rev() {
+            let source = *source;
             if m == lcm {
+                sources.push(source);
                 return f.clone();
             }
 
             if lcm.iter().zip(m).all(|(el, em)| *el >= *em) {
                 let diff: Vec<_> = lcm.iter().zip(m).map(|(el, em)| *el - *em).collect();
                 let a = Rc::new((**f).clone().mul_exp(&diff));
-                tab.push((lcm.to_vec(), a.clone()));
+                // Shifting exponents leaves the coefficient vector unchanged.
+                sources.push(source);
+                tab.push((lcm.to_vec(), a.clone(), source));
                 return a;
             }
         }
@@ -824,17 +1061,24 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
     ///
     /// Adapted from [A new efficient algorithm for computing Gröbner bases (F4)](https://doi.org/10.1016/S0022-4049(99)00005-5) by Jean-Charles Faugére.
     ///
-    fn f4(&mut self) {
+    #[allow(deprecated)] // Mutates the basis in place during construction.
+    fn f4(&mut self, options: GroebnerBasisOptions, mut trace: Option<&mut modular::Trace<E>>) {
+        let print_stats = options.print_stats;
         let nvars = self.system[0].nvars();
         let field = self.system[0].ring().clone();
 
+        // A source is an original generator or an emitted matrix row. Keep
+        // it with each cached multiple, since simplification can replace it.
+        let mut sources = Vec::new();
+        let mut next_source = self.system.len();
+        let mut basis_sources: Vec<_> = (0..next_source).collect();
         let mut simplifications = vec![];
         let mut basis = vec![];
         let mut critical_pairs = vec![];
 
         for (i, f) in self.system.drain(..).enumerate() {
             let poly = Rc::new(f.make_monic());
-            simplifications.push(vec![(vec![E::zero(); nvars], poly.clone())]);
+            simplifications.push(vec![(vec![E::zero(); nvars], poly.clone(), i)]);
             Self::update(&mut basis, &mut critical_pairs, poly, i);
         }
 
@@ -843,6 +1087,8 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
 
         let mut all_monomials: HashMap<Vec<E>, MonomialData> = HashMap::default();
         let mut current_monomials = vec![];
+        let mut columns = Vec::new();
+        let mut permutation = Vec::new();
         let mut sorted_monomial_indices = vec![];
         let mut exp = vec![E::zero(); nvars];
         let mut new_polys = vec![];
@@ -857,7 +1103,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
             // select the critical pairs with the lowest lcm degree
             let lowest_lcm_deg = critical_pairs.iter().map(|x| x.degree).min().unwrap();
 
-            if self.print_stats {
+            if print_stats {
                 println!(
                     "Iteration {}:\n\tDegree={}, Basis length={}, Critical pairs={}",
                     iter_count,
@@ -869,6 +1115,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
             iter_count += 1;
 
             selected_polys.clear();
+            sources.clear();
             let mut i = critical_pairs.len() - 1;
 
             let mut selected_multiples: HashMap<usize, HashSet<Vec<E>>> = HashMap::default();
@@ -886,8 +1133,11 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                             .or_default()
                             .insert(poly_info.1.clone())
                         {
-                            let new_f1 =
-                                Self::simplify(&mut simplifications[poly_info.0], &poly_info.1);
+                            let new_f1 = Self::simplify(
+                                &mut simplifications[poly_info.0],
+                                &poly_info.1,
+                                &mut sources,
+                            );
                             selected_polys.push(new_f1);
                         }
                     }
@@ -900,82 +1150,60 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 i -= 1;
             }
 
-            // symbolic preprocessing
-
-            for x in all_monomials.values_mut() {
-                x.present = false;
-            }
-
-            // flag all head monomials as done
-            for p in &selected_polys {
-                if let Some(m) = all_monomials.get_mut(p.max_exp()) {
-                    m.present = true;
+            // Assign a local ID on the first encounter and keep the ID for
+            // every term. Matrix assembly then needs only an integer permutation.
+            current_monomials.clear();
+            columns.clear();
+            let mut width = 0;
+            let mut intern = |monomial: &[E]| {
+                let entry = if let Some(entry) = all_monomials.get_mut(monomial) {
+                    if entry.batch == iter_count {
+                        return (entry.id, false);
+                    }
+                    entry
                 } else {
-                    all_monomials.insert(
-                        p.max_exp().to_vec(),
-                        MonomialData {
-                            present: true,
-                            column: 0,
-                        },
-                    );
-                }
+                    all_monomials
+                        .entry(monomial.to_vec())
+                        .or_insert(MonomialData { batch: 0, id: 0 })
+                };
+                *entry = MonomialData {
+                    batch: iter_count,
+                    id: width,
+                };
+                current_monomials.extend_from_slice(monomial);
+                width += 1;
+                (entry.id, true)
+            };
+            // The selected heads already have reducers.
+            for p in &selected_polys {
+                intern(p.max_exp());
             }
-
-            new_polys.clear();
+            let divisors = DivisorIndex::new(basis.iter().map(|(_, g)| g.as_ref()));
             let mut i = 0;
             while i < selected_polys.len() {
                 for monom in selected_polys[i].exponents_iter() {
-                    if let Some(m) = all_monomials.get_mut(monom) {
-                        if m.present {
-                            continue;
-                        }
-                        m.present = true;
-                    } else {
-                        all_monomials.insert(
-                            monom.to_vec(),
-                            MonomialData {
-                                present: true,
-                                column: 0,
-                            },
-                        );
-                    }
-
-                    // search for a reducer and select the smallest for better performance
-                    if let Some((index, g)) = basis
-                        .iter()
-                        .filter(|g| monom.iter().zip(g.1.max_exp()).all(|(pe, ge)| *pe >= *ge))
-                        .min_by_key(|g| g.1.nterms())
-                    {
+                    let (id, new) = intern(monom);
+                    columns.push(id);
+                    if new && let Some(j) = divisors.find(monom) {
+                        let (index, g) = &basis[j];
                         for ((e, pe), ge) in exp.iter_mut().zip(monom).zip(g.max_exp()) {
                             *e = *pe - *ge;
                         }
-
-                        let pp = Self::simplify(&mut simplifications[*index], &exp);
-                        new_polys.push(pp);
+                        new_polys.push(Self::simplify(
+                            &mut simplifications[*index],
+                            &exp,
+                            &mut sources,
+                        ));
                     }
                 }
-
                 i += 1;
-
                 selected_polys.append(&mut new_polys);
             }
 
-            // construct a matrix that is sparse in the columns
-
-            current_monomials.clear();
             sorted_monomial_indices.clear();
+            sorted_monomial_indices.extend(0..width);
 
-            for (k, v) in &all_monomials {
-                if v.present {
-                    current_monomials.extend_from_slice(k);
-                }
-            }
-
-            for i in 0..(current_monomials.len() / nvars) {
-                sorted_monomial_indices.push(i);
-            }
-
-            if self.print_stats {
+            if print_stats {
                 println!(
                     "\tMonomials in use={}/{}",
                     sorted_monomial_indices.len(),
@@ -999,32 +1227,40 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 )
             });
 
-            for (column, index) in sorted_monomial_indices.iter().enumerate() {
-                all_monomials
-                    .get_mut(&current_monomials[index * nvars..(index + 1) * nvars])
-                    .unwrap()
-                    .column = column;
+            permutation.resize(width, 0);
+            for (column, &id) in sorted_monomial_indices.iter().enumerate() {
+                permutation[id] = column;
+            }
+            for id in &mut columns {
+                *id = permutation[*id];
             }
 
             // A head shared by multiple inputs can simplify the selected multiples.
-            // A unique head is already cached by simplify and stays unchanged.
-            let mut input_heads = vec![0usize; sorted_monomial_indices.len()];
+            let mut input_heads = vec![0usize; width];
+            let mut end = 0;
             for p in &selected_polys {
-                input_heads[all_monomials[p.max_exp()].column] += 1;
+                end += p.nterms();
+                input_heads[columns[end - 1]] += 1;
             }
 
             echelonize(
                 &mut matrix,
                 &mut zp_matrix,
                 &mut selected_polys,
-                &all_monomials,
-                &sorted_monomial_indices,
+                &columns,
+                &input_heads,
                 &field,
                 &mut buffer,
                 &mut zp_buffer,
                 &mut pivots,
-                self.print_stats,
+                options,
             );
+
+            if let Some(plan) = trace.as_deref_mut()
+                && !plan.record(&mut sources, &mut columns, &input_heads, &matrix)
+            {
+                trace = None;
+            }
 
             // perform simplifications using a copy of the current basis, as the basis may be modified in-place
             let simplification_basis = basis.clone();
@@ -1045,10 +1281,13 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 }
 
                 let poly = Rc::new(poly);
+                let source = next_source;
+                next_source += 1;
 
                 if inputs == 0 {
+                    basis_sources.push(source);
                     let new_index = simplifications.len();
-                    simplifications.push(vec![(vec![E::zero(); nvars], poly.clone())]);
+                    simplifications.push(vec![(vec![E::zero(); nvars], poly.clone(), source)]);
 
                     Self::update(&mut basis, &mut critical_pairs, poly, new_index);
                 } else {
@@ -1078,21 +1317,28 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                                 continue;
                             }
 
-                            for (diff_e, p) in &mut simplifications[*g_ind] {
+                            for (diff_e, p, origin) in &mut simplifications[*g_ind] {
                                 if diff == *diff_e {
                                     *p = poly.clone();
+                                    *origin = source;
                                     continue 'bf;
                                 }
                             }
 
                             // new polynomial
-                            simplifications[*g_ind].push((diff.clone(), poly.clone()));
+                            simplifications[*g_ind].push((diff.clone(), poly.clone(), source));
                         }
                     }
                 }
             }
         }
 
+        if let Some(plan) = trace {
+            plan.result = basis
+                .iter()
+                .map(|(i, p)| (basis_sources[*i], p.exponents.clone()))
+                .collect();
+        }
         self.system = basis.into_iter().map(|x| (*x.1).clone()).collect();
     }
 }
@@ -1118,26 +1364,25 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
             return sys.last().unwrap().reduce(&sys[..gs.len()]);
         }
 
-        let mut q = self.zero_with_capacity(self.nterms());
-        let mut r = self.clone();
+        self.clone().reduce_with(|head| {
+            gs.iter()
+                .filter(|g| head.iter().zip(g.max_exp()).all(|(x, y)| x >= y))
+                .min_by_key(|g| g.nterms())
+        })
+    }
 
+    fn reduce_with<'a>(self, mut divisor: impl FnMut(&[E]) -> Option<&'a Self>) -> Self
+    where
+        Self: 'a,
+    {
+        let mut q = self.zero_with_capacity(self.nterms());
+        let mut monom = vec![E::zero(); self.nvars()];
+        let mut r = self;
         let mut rest_coeff = vec![];
         let mut rest_exponents = vec![];
 
-        let mut monom = vec![E::zero(); self.nvars()];
-
         'term: while !r.is_zero() {
-            // find a divisor that has the least amount of terms
-            while let Some(g) = gs
-                .iter()
-                .filter(|g| {
-                    r.max_exp()
-                        .iter()
-                        .zip(g.max_exp())
-                        .all(|(h1, h2)| *h1 >= *h2)
-                })
-                .min_by_key(|g| g.nterms())
-            {
+            while let Some(g) = divisor(r.max_exp()) {
                 for ((e, e1), e2) in monom.iter_mut().zip(r.max_exp()).zip(g.max_exp()) {
                     *e = *e1 - *e2;
                 }
@@ -1159,7 +1404,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
         // append in sorted order
         while let Some(c) = rest_coeff.pop() {
             let l = rest_coeff.len();
-            q.append_monomial(c, &rest_exponents[l * self.nvars()..(l + 1) * self.nvars()]);
+            q.append_monomial_back(c, &rest_exponents[l * r.nvars()..(l + 1) * r.nvars()]);
         }
 
         q
@@ -1167,6 +1412,31 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
 }
 
 impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
+    #[allow(deprecated)]
+    fn from_system(system: Vec<MultivariatePolynomial<R, E, O>>, print_stats: bool) -> Self {
+        Self {
+            system,
+            print_stats,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn report_stats(&self) -> bool {
+        self.print_stats
+    }
+
+    /// Borrow the polynomials of this basis in their shared variable order.
+    #[allow(deprecated)]
+    pub fn system(&self) -> &[MultivariatePolynomial<R, E, O>] {
+        &self.system
+    }
+
+    /// Consume the basis and return its polynomials without cloning.
+    #[allow(deprecated)]
+    pub fn into_system(self) -> Vec<MultivariatePolynomial<R, E, O>> {
+        self.system
+    }
+
     /// Add a new polynomial to the basis, updating and filtering the existing
     /// basis and critical pairs, based on Gebauer and Moeller's redundant pair criteria.
     ///
@@ -1229,6 +1499,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
     /// Reduce the basis by removing redundant generators, reducing each
     /// remaining polynomial by the others, and making leading coefficients one.
     /// The input is expected to already be a Gröbner basis.
+    #[allow(deprecated)] // Consumes and replaces the stored polynomials.
     pub fn reduce_basis(mut self) -> Self {
         // filter lead-reducible polynomials
         let mut res = vec![true; self.system.len()];
@@ -1255,10 +1526,23 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             }
         }
 
-        let mut basis = vec![];
-        for i in 0..lead_reduced.len() {
-            lead_reduced.swap(0, i);
-            let h = lead_reduced[0].reduce(&lead_reduced[1..]);
+        // Batch the final normal forms. In a minimal basis the only
+        // multiple of a polynomial's own head in that polynomial is its
+        // leading term. Smaller terms therefore share a single divisor table.
+        let divisors = DivisorIndex::new(lead_reduced.iter());
+        let mut reducers: HashMap<Vec<E>, Option<usize>> = HashMap::default();
+        let mut basis = Vec::with_capacity(lead_reduced.len());
+        for (i, p) in lead_reduced.iter().enumerate() {
+            let h = p.clone().reduce_with(|head| {
+                let index = if let Some(&index) = reducers.get(head) {
+                    index
+                } else {
+                    let index = divisors.find(head);
+                    reducers.insert(head.to_vec(), index);
+                    index
+                };
+                index.filter(|&j| j != i).map(|j| &lead_reduced[j])
+            });
             if !h.is_zero() {
                 let i = h.ring().inv(h.max_coeff());
                 basis.push(h.mul_coeff(i));
@@ -1267,10 +1551,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
 
         basis.sort_by(|p1, p2| p2.max_exp().cmp(p1.max_exp()));
 
-        GroebnerBasis {
-            system: basis,
-            print_stats: self.print_stats,
-        }
+        Self::from_system(basis, self.print_stats)
     }
 
     /// Test whether every pair's S-polynomial reduces to zero against `system`.
@@ -1370,45 +1651,42 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
     ///             .reorder::<GrevLexOrder>()
     ///     })
     ///     .collect::<Vec<_>>();
-    /// let grevlex = GroebnerBasis::new(&ideal, false);
+    /// let grevlex = GroebnerBasis::compute(&ideal);
     /// let lex = grevlex.change_order::<LexOrder>().unwrap();
     ///
-    /// assert!(GroebnerBasis::is_groebner_basis(&lex.system));
+    /// assert!(GroebnerBasis::is_groebner_basis(lex.system()));
     /// ```
     pub fn change_order<O2: MonomialOrder>(&self) -> Result<GroebnerBasis<R, E, O2>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err("FGLM requires a non-empty zero-dimensional basis".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
-            .any(|polynomial| polynomial.variables() != self.system[0].variables())
+            .any(|polynomial| polynomial.variables() != self.system()[0].variables())
         {
             return Err("FGLM requires a unified variable map".to_string());
         }
 
-        let field = self.system[0].ring().clone();
-        let variables = self.system[0].variables().clone();
+        let field = self.system()[0].ring().clone();
+        let variables = self.system()[0].variables().clone();
         let nvars = variables.len();
 
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             let mut one = MultivariatePolynomial::<R, E, O2>::new(&field, Some(1), variables);
             one.append_monomial(field.one(), &vec![E::zero(); nvars]);
-            return Ok(GroebnerBasis {
-                system: vec![one],
-                print_stats: self.print_stats,
-            });
+            return Ok(GroebnerBasis::from_system(vec![one], self.report_stats()));
         }
         if nvars == 0 {
             return Err("FGLM requires at least one polynomial variable".to_string());
         }
 
         let leading_monomials = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| !polynomial.is_zero())
             .map(|polynomial| polynomial.max_exp().to_vec())
@@ -1498,7 +1776,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             .map(|(index, monomial)| (monomial, index))
             .collect::<HashMap<_, _>>();
 
-        let prototype = &self.system[0];
+        let prototype = &self.system()[0];
         let mut normal_form_cache: HashMap<Vec<E>, Vec<R::Element>> = HashMap::default();
         let mut normal_form_vector = |monomial: &[E]| -> Result<Vec<R::Element>, String> {
             if let Some(vector) = normal_form_cache.get(monomial) {
@@ -1507,7 +1785,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
 
             let remainder = prototype
                 .monomial(field.one(), monomial.to_vec())
-                .reduce(&self.system);
+                .reduce(self.system());
             let mut vector = vec![field.zero(); quotient_dimension];
             for term in &remainder {
                 let index = source_indices.get(term.exponents).ok_or_else(|| {
@@ -1592,11 +1870,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             ));
         }
 
-        Ok(GroebnerBasis {
-            system: target_basis,
-            print_stats: self.print_stats,
-        }
-        .reduce_basis())
+        Ok(GroebnerBasis::from_system(target_basis, self.report_stats()).reduce_basis())
     }
 }
 
@@ -1720,7 +1994,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
     ///     .iter()
     ///     .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
     ///     .collect();
-    /// let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+    /// let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
     ///
     /// assert_eq!(solutions.len(), 2);
     /// assert!(solutions.iter().all(|solution| solution.len() == 2));
@@ -1738,7 +2012,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
         &self,
         rational_roots_only: bool,
     ) -> Result<Vec<PolynomialSolution<RationalField>>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err(
                 "Cannot enumerate the solutions of an empty, positive-dimensional basis"
                     .to_string(),
@@ -1746,19 +2020,19 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
         }
 
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             return Ok(Vec::new());
         }
 
-        let variables = self.system[0].variables().clone();
+        let variables = self.system()[0].variables().clone();
         if variables.is_empty() {
             return Err("The Gröbner basis has no variables".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| polynomial.variables() != &variables)
         {
@@ -1767,7 +2041,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
         let last = variables.len() - 1;
         let elimination_polynomial = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| {
                 polynomial.degree(last) > E::zero()
@@ -1829,7 +2103,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
         for target in (0..last).rev() {
             let candidates = self
-                .system
+                .system()
                 .iter()
                 .filter(|polynomial| {
                     polynomial.degree(target) > E::zero()
@@ -2311,26 +2585,26 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
         &self,
         rational_roots_only: bool,
     ) -> Result<Vec<ParametricSolution<E>>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err(
                 "Cannot enumerate the solutions of an empty, positive-dimensional basis"
                     .to_string(),
             );
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             return Ok(Vec::new());
         }
 
-        let variables = self.system[0].variables().clone();
+        let variables = self.system()[0].variables().clone();
         if variables.is_empty() {
             return Err("The Gröbner basis has no variables".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| polynomial.variables() != &variables)
         {
@@ -2339,7 +2613,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
         let last = variables.len() - 1;
         let elimination_polynomial = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| {
                 polynomial.degree(last) > E::zero()
@@ -2368,7 +2642,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
                 ));
                 let extension = Arc::new(Self::parametric_extension(
                     field,
-                    &self.system,
+                    self.system(),
                     elimination_polynomial,
                     last,
                 ));
@@ -2389,7 +2663,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
             let field = AlgebraicQuotient::new(factor);
             let extension = Arc::new(Self::parametric_extension(
                 field,
-                &self.system,
+                self.system(),
                 elimination_polynomial,
                 last,
             ));
@@ -2407,7 +2681,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
         for target in (0..last).rev() {
             let candidates = self
-                .system
+                .system()
                 .iter()
                 .filter(|polynomial| {
                     polynomial.degree(target) > E::zero()
@@ -2523,25 +2797,25 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
 /// Marker for fields that can be echelonized by the F4 implementation.
 ///
-/// All `'static` fields use the default sparse row reduction. `Zp` is detected
-/// at the call site and routed through a specialized 32-bit finite-field path.
+/// The sparse elimination specializes for `Zp` and `Zp64` at compile time.
 pub trait Echelonize: Field + 'static {}
 
 impl<R: Field + 'static> Echelonize for R {}
 
 fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
     matrix: &mut Vec<Vec<(R::Element, usize)>>,
-    zp_matrix: &mut Vec<Vec<(i64, usize)>>,
+    zp_matrix: &mut Vec<Vec<(u32, u32)>>,
     selected_polys: &mut Vec<Rc<MultivariatePolynomial<R, E, O>>>,
-    all_monomials: &HashMap<Vec<E>, MonomialData>,
-    sorted_monomial_indices: &[usize],
+    columns: &[usize],
+    input_heads: &[usize],
     field: &R,
     buffer: &mut Vec<R::Element>,
-    zp_buffer: &mut Vec<i64>,
+    zp_buffer: &mut Vec<u64>,
     pivots: &mut Vec<Option<usize>>,
-    print_stats: bool,
+    options: GroebnerBasisOptions,
 ) {
-    if TypeId::of::<R>() == TypeId::of::<Zp>() {
+    // A sparse entry fits in eight bytes on the prime-field fast path.
+    if TypeId::of::<R>() == TypeId::of::<Zp>() && u32::try_from(input_heads.len()).is_ok() {
         // SAFETY: the TypeId check above proves that `R` is exactly the `Zp`
         // type alias, so the associated element and polynomial layouts match.
         unsafe {
@@ -2551,24 +2825,24 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
                 zp_matrix,
                 &mut *(selected_polys as *mut Vec<Rc<MultivariatePolynomial<R, E, O>>>
                     as *mut Vec<Rc<MultivariatePolynomial<Zp, E, O>>>),
-                all_monomials,
-                sorted_monomial_indices,
+                columns,
+                input_heads,
                 &*(field as *const R as *const Zp),
                 zp_buffer,
                 pivots,
-                print_stats,
+                options.print_stats,
             );
         }
     } else {
         echelonize_default(
             matrix,
             selected_polys,
-            all_monomials,
-            sorted_monomial_indices,
+            columns,
+            input_heads.len(),
             field,
             buffer,
             pivots,
-            print_stats,
+            options,
         );
     }
 }
@@ -2577,20 +2851,26 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
 fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
     matrix: &mut Vec<Vec<(R::Element, usize)>>,
     selected_polys: &mut Vec<Rc<MultivariatePolynomial<R, E, O>>>,
-    all_monomials: &HashMap<Vec<E>, MonomialData>,
-    sorted_monomial_indices: &[usize],
+    columns: &[usize],
+    width: usize,
     field: &R,
     buffer: &mut Vec<R::Element>,
     pivots: &mut Vec<Option<usize>>,
-    print_stats: bool,
+    options: GroebnerBasisOptions,
 ) {
     matrix.resize(selected_polys.len(), vec![]);
+    let mut remaining = columns;
     for (row, p) in matrix.iter_mut().zip(selected_polys) {
         row.clear();
-
-        for (coeff, exp) in p.coefficients.iter().zip(p.exponents_iter()).rev() {
-            row.push((coeff.clone(), all_monomials.get(exp).unwrap().column));
-        }
+        let (indices, rest) = remaining.split_at(p.nterms());
+        remaining = rest;
+        row.extend(
+            p.coefficients
+                .iter()
+                .zip(indices)
+                .rev()
+                .map(|(coeff, &col)| (coeff.clone(), col)),
+        );
     }
 
     // Sort the matrix rows to put the shortest and most reduced pivots on top.
@@ -2600,8 +2880,8 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         *p = None;
     }
 
-    buffer.resize(sorted_monomial_indices.len(), field.zero());
-    pivots.resize(sorted_monomial_indices.len(), None);
+    buffer.resize(width, field.zero());
+    pivots.resize(width, None);
 
     let mut pc = 0;
     for r in 0..matrix.len() {
@@ -2622,8 +2902,24 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         }
     }
 
-    if print_stats {
+    if options.print_stats {
         println!("\tPivots={}, rows to reduce={}", pc, matrix.len() - pc);
+    }
+
+    // The number of non-pivot rows bounds the size of the elimination
+    // problem. On small Cyclic and Katsura batches direct reduction costs
+    // less than constructing prime images and checking the lifted rows.
+    const MIN_CERTIFIED_ROWS: usize = 24;
+    if options.certified
+        && options.modular
+        && matrix.len() - pc >= MIN_CERTIFIED_ROWS
+        && u32::try_from(width).is_ok()
+        && TypeId::of::<R>() == TypeId::of::<RationalField>()
+    {
+        let rows = (matrix as &mut dyn std::any::Any).downcast_mut().unwrap();
+        if certified::echelonize(rows, pivots, options.print_stats) {
+            return;
+        }
     }
 
     let mut new_pivots = Vec::new();
@@ -2636,7 +2932,9 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         reduce_row(matrix, r, head, field, buffer, pivots);
         if let Some((coeff, col)) = matrix[r].first() {
             pivots[*col] = Some(r);
-            if TypeId::of::<R>() == TypeId::of::<RationalField>() {
+            if TypeId::of::<R>() == TypeId::of::<RationalField>()
+                || TypeId::of::<R>() == TypeId::of::<Zp64>()
+            {
                 new_pivots.push((*col, r));
             }
 
@@ -2647,8 +2945,8 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         }
     }
 
-    // Over Q, carrying unreduced tails into subsequent batches can cause
-    // severe coefficient growth. Back-substitute only the new pivots, in
+    // Control coefficient growth over Q and reduce later matrix sizes
+    // over Zp64. Back-substitute only the new pivots, in
     // decreasing column order. Input pivots remain sparse and unchanged.
     new_pivots.sort_unstable();
     for (col, r) in new_pivots.into_iter().rev() {
@@ -2663,7 +2961,7 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
 // Eliminate from start onwards, preserving the leading entry during back
 // substitution. Pivot tails only touch later columns, so we can emit each
 // surviving coefficient immediately and leave the scratch buffer zeroed.
-fn reduce_row<R: Field>(
+fn reduce_row<R: Echelonize>(
     matrix: &mut [Vec<(R::Element, usize)>],
     r: usize,
     start: usize,
@@ -2683,8 +2981,17 @@ fn reduce_row<R: Field>(
         }
         let c = std::mem::replace(&mut buffer[i], field.zero());
         if let Some(pivot) = pivots[i] {
-            for (coeff, col) in matrix[pivot].iter().skip(1) {
-                field.sub_mul_assign(&mut buffer[*col], coeff, &c);
+            if TypeId::of::<R>() == TypeId::of::<Zp64>() {
+                // Negate once per pivot. Zp64's Montgomery multiply-add has
+                // branchless correction, unlike subtraction on each entry.
+                let factor = field.neg(&c);
+                for (coeff, col) in &matrix[pivot][1..] {
+                    field.add_mul_assign(&mut buffer[*col], coeff, &factor);
+                }
+            } else {
+                for (coeff, col) in &matrix[pivot][1..] {
+                    field.sub_mul_assign(&mut buffer[*col], coeff, &c);
+                }
             }
         } else {
             row.push((c, i));
@@ -2697,146 +3004,247 @@ fn reduce_row<R: Field>(
 /// "A Compact Parallel Implementation of F4" by Monagan and Pearce.
 fn echelonize_zp<E: Exponent, O: MonomialOrder>(
     matrix: &mut Vec<Vec<(<Zp as Set>::Element, usize)>>,
-    integer_matrix: &mut Vec<Vec<(i64, usize)>>,
+    integer_matrix: &mut Vec<Vec<(u32, u32)>>,
     selected_polys: &mut Vec<Rc<MultivariatePolynomial<Zp, E, O>>>,
-    all_monomials: &HashMap<Vec<E>, MonomialData>,
-    sorted_monomial_indices: &[usize],
+    columns: &[usize],
+    input_heads: &[usize],
     field: &Zp,
-    buffer: &mut Vec<i64>,
+    buffer: &mut Vec<u64>,
     pivots: &mut Vec<Option<usize>>,
     print_stats: bool,
 ) {
     integer_matrix.resize(selected_polys.len(), vec![]);
+    let mut remaining = columns;
     for (row, p) in integer_matrix.iter_mut().zip(selected_polys) {
         row.clear();
-
-        for (coeff, exp) in p.coefficients.iter().zip(p.exponents_iter()).rev() {
-            row.push((
-                field.from_element(coeff) as i64,
-                all_monomials.get(exp).unwrap().column,
-            ));
-        }
-    }
-
-    // Sort the matrix rows to put the shortest and most reduced pivots on top.
-    sort_matrix_rows(integer_matrix);
-
-    // row-reduce the sparse matrix
-    for p in &mut *pivots {
-        *p = None;
-    }
-
-    buffer.resize(sorted_monomial_indices.len(), 0);
-    pivots.resize(sorted_monomial_indices.len(), None);
-
-    let p = field.get_prime() as i64;
-    let p2 = p * p;
-
-    let mut pc = 0;
-    for r in 0..integer_matrix.len() {
-        // identify all pivots
-        if let Some((coeff, col)) = integer_matrix[r].first_mut()
-            && pivots[*col].is_none()
-        {
-            pivots[*col] = Some(r);
-            pc += 1;
-
-            if *coeff != 1 {
-                let inv_pivot = u32_inv(*coeff as u32, field.get_prime());
-
-                for (coeff, _) in &mut integer_matrix[r] {
-                    *coeff *= inv_pivot as i64;
-                    *coeff %= field.get_prime() as i64;
-                }
-            }
-        }
-    }
-
-    if print_stats {
-        println!(
-            "\tPivots={}, rows to reduce={}",
-            pc,
-            integer_matrix.len() - pc
+        let (indices, rest) = remaining.split_at(p.nterms());
+        remaining = rest;
+        row.extend(
+            p.coefficients
+                .iter()
+                .zip(indices)
+                .rev()
+                .map(|(coeff, &col)| (field.from_element(coeff), col as u32)),
         );
     }
 
-    for r in 0..integer_matrix.len() {
-        let head = integer_matrix[r][0].1;
-        if pivots[head] == Some(r) {
-            continue;
-        }
-
-        // copy row into the buffer
-        for (coeff, col) in &*integer_matrix[r] {
-            buffer[*col] = *coeff;
-        }
-
-        integer_matrix[r].clear();
-        for i in head..buffer.len() {
-            if buffer[i] != 0 {
-                buffer[i] %= p;
-            }
-
-            if buffer[i] == 0 {
-                continue;
-            }
-
-            let Some(pivot_index) = pivots[i] else {
-                integer_matrix[r].push((buffer[i], i));
-                buffer[i] = 0;
-                continue;
-            };
-
-            let pivot = &integer_matrix[pivot_index];
-            let c = buffer[i];
-
-            buffer[i] = 0;
-
-            let mut t;
-            let mut m;
-            for (coeff, col) in pivot.iter().skip(1) {
-                t = buffer[*col];
-                m = *coeff * c;
-
-                if t >= m {
-                    t -= m;
-                } else {
-                    t += p2 - m;
-                }
-
-                buffer[*col] = t;
-            }
-        }
-
-        if let Some((coeff, col)) = integer_matrix[r].first() {
-            pivots[*col] = Some(r);
-
-            if *coeff != 1 {
-                let inv_pivot = u32_inv(*coeff as u32, field.get_prime());
-
-                for (coeff, _) in &mut integer_matrix[r] {
-                    *coeff *= inv_pivot as i64;
-                    *coeff %= field.get_prime() as i64;
-                }
-            }
-        }
-    }
-
-    // TODO: do back substitution
-    integer_matrix.retain(|r| !r.is_empty());
+    eliminate_zp(
+        integer_matrix,
+        input_heads.len(),
+        field.get_prime(),
+        buffer,
+        pivots,
+        print_stats,
+    );
 
     matrix.clear();
-    matrix.reserve(integer_matrix.len());
-    for row in integer_matrix {
-        matrix.push(
-            row.iter()
-                .map(|(coeff, col)| (field.to_element(*coeff as u32), *col))
-                .collect(),
-        );
+    matrix.extend(
+        integer_matrix
+            .iter()
+            .filter(|row| !row.is_empty() && input_heads[row[0].1 as usize] != 1)
+            .map(|row| {
+                row.iter()
+                    .map(|&(coeff, col)| (field.to_element(coeff), col as usize))
+                    .collect()
+            }),
+    );
+}
+
+fn eliminate_zp(
+    rows: &mut [Vec<(u32, u32)>],
+    width: usize,
+    prime: u32,
+    buffer: &mut Vec<u64>,
+    pivots: &mut Vec<Option<usize>>,
+    print_stats: bool,
+) {
+    sort_matrix_rows(rows);
+    buffer.resize(width, 0);
+    pivots.clear();
+    pivots.resize(width, None);
+    let mut pc = 0;
+    for (r, row) in rows.iter_mut().enumerate() {
+        let col = row[0].1 as usize;
+        if pivots[col].is_none() {
+            pivots[col] = Some(r);
+            pc += 1;
+            normalize_zp(row, prime);
+        }
+    }
+    if print_stats {
+        println!("\tPivots={}, rows to reduce={}", pc, rows.len() - pc);
+    }
+
+    // Each column gets at most one contribution from each preceding
+    // pivot. If the entire sum fits, defer reduction until reading it.
+    let max = u64::from(prime - 1);
+    if width as u64 <= (u64::MAX - max) / (max * max) {
+        reduce_zp::<true>(rows, prime, buffer, pivots);
+    } else {
+        reduce_zp::<false>(rows, prime, buffer, pivots);
     }
 }
 
-fn sort_matrix_rows<C>(matrix: &mut [Vec<(C, usize)>]) {
+fn normalize_zp(row: &mut [(u32, u32)], prime: u32) {
+    if row[0].0 != 1 {
+        let inv = u64::from(u32_inv(row[0].0, prime));
+        for (coeff, _) in row {
+            *coeff = (u64::from(*coeff) * inv % u64::from(prime)) as u32;
+        }
+    }
+}
+
+struct DenseTail {
+    start: usize,
+    values: Vec<u32>,
+}
+
+impl DenseTail {
+    fn pack(tail: &[(u32, u32)]) -> Option<Self> {
+        // Only store the occupied span, excluding the pivot itself. Keep
+        // short or widely scattered rows sparse.
+        if tail.len() < 32 {
+            return None;
+        }
+        let start = tail[0].1 as usize;
+        let len = tail.last().unwrap().1 as usize - start + 1;
+        if len > 3 * tail.len() {
+            return None;
+        }
+        let mut values = vec![0; len];
+        for &(c, j) in tail {
+            values[j as usize - start] = c;
+        }
+        Some(Self { start, values })
+    }
+
+    #[inline]
+    fn apply<const LAZY: bool>(&self, buffer: &mut [u64], factor: u32, square: u64) {
+        use wide::{u32x4, u64x4};
+        let dst = &mut buffer[self.start..self.start + self.values.len()];
+        let (blocks, rest) = dst.as_chunks_mut::<4>();
+        let (coeffs, tail) = self.values.as_chunks::<4>();
+        let scale = u32x4::splat(factor);
+        for (block, &values) in blocks.iter_mut().zip(coeffs) {
+            let product = u32x4::from(values).widening_mul(scale);
+            let old = u64x4::from(*block);
+            let new = if LAZY {
+                old + product
+            } else {
+                // Both operands are below p² < 2^62. The high bit of
+                // the wrapping difference is the borrow in each lane.
+                let diff = old - product;
+                diff + ((u64x4::ZERO - (diff >> 63u32)) & u64x4::splat(square))
+            };
+            *block = new.to_array();
+        }
+        for (x, &c) in rest.iter_mut().zip(tail) {
+            update_zp::<LAZY>(x, c, factor, square);
+        }
+    }
+}
+
+#[inline(always)]
+fn update_zp<const LAZY: bool>(x: &mut u64, coeff: u32, factor: u32, square: u64) {
+    let product = u64::from(coeff) * u64::from(factor);
+    if LAZY {
+        *x += product;
+    } else {
+        // Both values are in [0,p²). Correct underflow by a multiple of p.
+        let (diff, borrow) = x.overflowing_sub(product);
+        *x = diff.wrapping_add(if borrow { square } else { 0 });
+    }
+}
+
+fn reduce_zp<const LAZY: bool>(
+    rows: &mut [Vec<(u32, u32)>],
+    prime: u32,
+    buffer: &mut [u64],
+    pivots: &mut [Option<usize>],
+) {
+    let mut dense = Vec::with_capacity(rows.len());
+    dense.resize_with(rows.len(), || None);
+    let mut new_pivots = Vec::new();
+    for r in 0..rows.len() {
+        let head = rows[r][0].1 as usize;
+        if pivots[head] == Some(r) {
+            continue;
+        }
+        reduce_row_zp::<LAZY>(rows, r, head, prime, buffer, pivots, &mut dense);
+        if let Some(&(_, col)) = rows[r].first() {
+            pivots[col as usize] = Some(r);
+            normalize_zp(&mut rows[r], prime);
+            new_pivots.push((col, r));
+        }
+    }
+
+    // A new pivot may contain columns discovered later in this batch.
+    // Clear them in descending column order before reusing the polynomials
+    // in subsequent batches. Leave the original input pivots untouched.
+    new_pivots.sort_unstable();
+    for (col, r) in new_pivots.into_iter().rev() {
+        if rows[r][1..]
+            .iter()
+            .any(|&(_, j)| pivots[j as usize].is_some())
+        {
+            // A packed copy from forward elimination now has a stale tail.
+            dense[r] = None;
+            reduce_row_zp::<LAZY>(rows, r, col as usize + 1, prime, buffer, pivots, &mut dense);
+        }
+    }
+}
+
+#[inline]
+fn reduce_row_zp<const LAZY: bool>(
+    rows: &mut [Vec<(u32, u32)>],
+    r: usize,
+    start: usize,
+    prime: u32,
+    buffer: &mut [u64],
+    pivots: &[Option<usize>],
+    dense: &mut [Option<Option<DenseTail>>],
+) {
+    let p = u64::from(prime);
+    let square = p * p;
+    let mut row = std::mem::take(&mut rows[r]);
+    let keep = usize::from((row[0].1 as usize) < start);
+    for (coeff, col) in row.drain(keep..) {
+        buffer[col as usize] = u64::from(coeff);
+    }
+    for i in start..buffer.len() {
+        if buffer[i] == 0 {
+            continue;
+        }
+        let c = (std::mem::take(&mut buffer[i]) % p) as u32;
+        if c == 0 {
+            continue;
+        }
+        let Some(pivot) = pivots[i] else {
+            row.push((c, i as u32));
+            continue;
+        };
+        let factor = if LAZY { prime - c } else { c };
+        let tail = &rows[pivot][1..];
+        // Most pivots are used only a few times. Pack on demand.
+        let packed = dense[pivot].get_or_insert_with(|| {
+            if prime < 1 << 31 {
+                DenseTail::pack(tail)
+            } else {
+                None
+            }
+        });
+        if let Some(packed) = packed {
+            packed.apply::<LAZY>(buffer, factor, square);
+        } else {
+            for &(coeff, col) in tail {
+                update_zp::<LAZY>(&mut buffer[col as usize], coeff, factor, square);
+            }
+        }
+    }
+    rows[r] = row;
+}
+
+fn sort_matrix_rows<C, I: Ord>(matrix: &mut [Vec<(C, I)>]) {
     matrix.sort_unstable_by(|r1, r2| {
         r1[0]
             .1
@@ -2889,7 +3297,8 @@ mod test {
         domains::{Ring, RingOps, algebraic::AlgebraicContext, finite_field::Zp, rational::Q},
         parse,
         poly::{
-            GrevLexOrder, LexOrder, PolyVariable, groebner::GroebnerBasis,
+            GrevLexOrder, LexOrder, PolyVariable,
+            groebner::{GroebnerBasis, GroebnerBasisOptions},
             polynomial::MultivariatePolynomial,
         },
         symbol,
@@ -2914,7 +3323,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         let sqrt_two = parse!("2^(1/2)");
@@ -2974,7 +3383,7 @@ mod test {
             .collect();
 
         // compute the Groebner basis with lex ordering
-        let gb = GroebnerBasis::new(&ideal, false);
+        let gb = GroebnerBasis::compute(&ideal);
 
         let res = [
             "v4+v3+v2+v1",
@@ -2993,11 +3402,11 @@ mod test {
             })
             .collect();
 
-        assert_eq!(gb.system, res);
+        assert_eq!(gb.system(), res);
 
         // compute the Groebner basis with grevlex ordering by converting the polynomials
         let grevlex_ideal: Vec<_> = ideal.iter().map(|p| p.reorder::<GrevLexOrder>()).collect();
-        let gb = GroebnerBasis::new(&grevlex_ideal, false);
+        let gb = GroebnerBasis::compute(&grevlex_ideal);
 
         let res = [
             "v4+v3+v2+v1",
@@ -3018,19 +3427,176 @@ mod test {
             })
             .collect();
 
-        assert_eq!(gb.system, res);
+        assert_eq!(gb.system(), res);
     }
 
     #[test]
-    fn rational_field_uses_default_echelonization() {
+    fn direct_rational_basis_uses_default_echelonization() {
         let ideal: Vec<MultivariatePolynomial<_, u16>> = ["x+y", "x-y"]
             .iter()
             .map(|x| parse!(x).expand().to_polynomial(&Q, None))
             .collect();
 
-        let gb = GroebnerBasis::new(&ideal, false);
+        let gb = GroebnerBasisOptions::new().modular(false).compute(&ideal);
 
-        assert!(ideal.iter().all(|p| p.reduce(&gb.system).is_zero()));
+        assert!(ideal.iter().all(|p| p.reduce(gb.system()).is_zero()));
+    }
+
+    #[test]
+    fn zp64_matches_exact_reduction_at_small_and_full_width_primes() {
+        use crate::domains::finite_field::{ToFiniteField, Zp64};
+        let input = ["x^2+3*y*z+2", "y^2+7*x*z-1", "z^2-2*x*y+3"].map(|s| {
+            parse!(s)
+                .to_polynomial::<_, u16>(&Q, None)
+                .reorder::<GrevLexOrder>()
+        });
+        let reference = GroebnerBasisOptions::new().modular(false).compute(&input);
+        for p in [65521, (1_u64 << 61) - 1, 18_446_744_073_709_551_557] {
+            let field = Zp64::new(p);
+            let image = |poly: &MultivariatePolynomial<_, u16, GrevLexOrder>| {
+                poly.map_coeff(
+                    |c: &super::Rational| c.to_finite_field(&field),
+                    field.clone(),
+                )
+            };
+            let polys = input.iter().map(image).collect::<Vec<_>>();
+            let basis = GroebnerBasis::compute(&polys);
+            assert_eq!(
+                basis.system(),
+                reference.system().iter().map(image).collect::<Vec<_>>()
+            );
+            assert!(GroebnerBasis::is_groebner_basis(basis.system()));
+        }
+    }
+
+    #[test]
+    fn prime_back_substitution_only_changes_new_pivots() {
+        let mut rows = vec![
+            vec![(1, 0), (1, 3)],
+            vec![(1, 0), (1, 1), (2, 3)],
+            vec![(1, 0), (2, 3), (2, 4), (1, 5)],
+        ];
+        super::eliminate_zp(&mut rows, 6, 13, &mut vec![], &mut vec![], false);
+        // Both earlier rows contain column 3, but only the pivot in
+        // column 1 was discovered during forward elimination.
+        assert_eq!(rows[0], [(1, 0), (1, 3)]);
+        assert_eq!(rows[1], [(1, 1), (11, 4), (12, 5)]);
+        assert_eq!(rows[2], [(1, 3), (2, 4), (1, 5)]);
+    }
+
+    #[test]
+    fn prime_elimination_matches_generic_rows() {
+        use crate::domains::finite_field::FiniteFieldCore;
+        use std::rc::Rc;
+
+        // Dense and scattered pivot tails, non-monic rows, dependent rows,
+        // and a non-multiple of four for the SIMD remainder.
+        for prime in [65521, 2013265921, 4294967291] {
+            let f = Zp::new(prime);
+            let prototype = parse!("x").to_polynomial::<_, u16>(&f, None);
+            let mut scratch = vec![];
+            let mut pivots = vec![];
+            for width in [83u32, 9, 86] {
+                let mut rows: Vec<Vec<_>> = (0..32u32)
+                    .map(|i| {
+                        let head = i % 8;
+                        (head..width)
+                            .filter(|&j| {
+                                j == head
+                                    || if head % 2 == 0 {
+                                        j % 3 != 1
+                                    } else {
+                                        j % 9 == 0
+                                    }
+                            })
+                            .map(|j| (prime - 1 - (i * 73 + j * 11 + i * j * j) % 10007, j))
+                            .collect()
+                    })
+                    .collect();
+                rows.push(rows[0].clone());
+                let mut polys = vec![];
+                let mut columns = vec![];
+                for row in &rows {
+                    let mut p = prototype.zero_with_capacity(row.len());
+                    for &(c, j) in row.iter().rev() {
+                        p.append_monomial_back(f.to_element(c), &[(width - j) as u16]);
+                        columns.push(j as usize);
+                    }
+                    polys.push(Rc::new(p));
+                }
+                let mut expected = vec![];
+                super::echelonize_default(
+                    &mut expected,
+                    &mut polys,
+                    &columns,
+                    width as usize,
+                    &f,
+                    &mut vec![],
+                    &mut vec![],
+                    GroebnerBasisOptions::new(),
+                );
+                // Generic prime-field elimination stops after the forward
+                // pass. Interreduce the new rows using field arithmetic.
+                // The original input heads are exactly columns 0 through 7.
+                let mut heads = vec![None; width as usize];
+                for (r, row) in expected.iter().enumerate() {
+                    heads[row[0].1] = Some(r);
+                }
+                let mut buffer = vec![f.zero(); width as usize];
+                for col in (8..width as usize).rev() {
+                    if let Some(r) = heads[col] {
+                        super::reduce_row(&mut expected, r, col + 1, &f, &mut buffer, &heads);
+                    }
+                }
+                super::eliminate_zp(
+                    &mut rows,
+                    width as usize,
+                    prime,
+                    &mut scratch,
+                    &mut pivots,
+                    false,
+                );
+                let actual: Vec<Vec<_>> = rows
+                    .into_iter()
+                    .filter(|row| !row.is_empty())
+                    .map(|row| {
+                        row.into_iter()
+                            .map(|(c, j)| (f.to_element(c), j as usize))
+                            .collect()
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "prime {prime} width {width}");
+                assert!(scratch.iter().all(|&v| v == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn divisor_index_matches_shortest_divisor_across_groups() {
+        let prototype = parse!("x+y").to_polynomial::<_, u16>(&Q, None);
+        let polys: Vec<_> = (0..140u16)
+            .map(|i| {
+                let mut p = prototype.zero_with_capacity(2);
+                if i % 3 == 0 {
+                    p.append_monomial_back(1.into(), &[0, 0]);
+                }
+                p.append_monomial_back(1.into(), &[i % 70, 70 - i % 70]);
+                p
+            })
+            .collect();
+        let index = super::DivisorIndex::new(polys.iter());
+        for i in 0..80u16 {
+            for j in [0, 1, 2, 3, 15, 50, 77] {
+                let head = [i, j];
+                let expected = polys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| head.iter().zip(p.max_exp()).all(|(a, b)| a >= b))
+                    .min_by_key(|(_, p)| p.nterms())
+                    .map(|(k, _)| k);
+                assert_eq!(index.find(&head), expected);
+            }
+        }
     }
 
     #[test]
@@ -3042,27 +3608,20 @@ mod test {
         let mut polys = ["x^4+x^2", "x^4+x^3+2*x^2", "x^4+3*x^2+x+1"]
             .map(|s| Rc::new(parse!(s).to_polynomial::<_, u16>(&Q, None)))
             .to_vec();
-        let columns = (0..5)
-            .map(|column| {
-                (
-                    vec![4 - column as u16],
-                    super::MonomialData {
-                        present: true,
-                        column,
-                    },
-                )
-            })
+        let columns: Vec<_> = polys
+            .iter()
+            .flat_map(|p| p.exponents_iter().map(|e| 4 - e[0] as usize))
             .collect();
         let mut matrix = Vec::new();
         super::echelonize_default(
             &mut matrix,
             &mut polys,
             &columns,
-            &[0, 1, 2, 3, 4],
+            5,
             &Q,
             &mut Vec::new(),
             &mut Vec::new(),
-            false,
+            GroebnerBasisOptions::new(),
         );
         let half = super::Rational::new(1, 2);
         assert_eq!(
@@ -3073,6 +3632,52 @@ mod test {
                 vec![(1.into(), 2), (half.clone(), 3), (half, 4)],
             ]
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn legacy_constructor_and_struct_literal_still_work() {
+        let ideal = [parse!("2*x-1").to_polynomial::<_, u16>(&Q, None)];
+        let legacy = GroebnerBasis::new(&ideal, true);
+        assert!(legacy.print_stats);
+        let basis = GroebnerBasis {
+            system: legacy.system,
+            print_stats: false,
+        };
+        let direct = GroebnerBasisOptions::new().modular(false).compute(&ideal);
+        assert_eq!(basis.system(), direct.system());
+        assert_eq!(
+            basis.into_system(),
+            GroebnerBasis::compute(&ideal).into_system()
+        );
+    }
+
+    #[test]
+    fn builder_preserves_target_order_and_supports_fglm_fallback() {
+        let vars = Arc::new(vec![
+            PolyVariable::from(symbol!("x")),
+            PolyVariable::from(symbol!("y")),
+        ]);
+        for system in [
+            ["x^2-y", "x*y-1"], // zero-dimensional
+            ["x^2", "x*y"],     // positive-dimensional
+            ["x", "x-1"],       // unit ideal
+            ["0", "0"],         // zero ideal
+        ] {
+            let ideal = system.map(|s| parse!(s).to_polynomial::<_, u16>(&Q, Some(vars.clone())));
+            let grevlex = ideal.each_ref().map(|p| p.reorder::<GrevLexOrder>());
+            let direct = GroebnerBasisOptions::new().modular(false);
+            let lex_expected = direct.compute(&ideal);
+            let grevlex_expected = direct.compute(&grevlex);
+            for modular in [false, true] {
+                let options = GroebnerBasisOptions::new().modular(modular).use_fglm(true);
+                assert_eq!(options.compute(&ideal).system(), lex_expected.system());
+                assert_eq!(
+                    options.compute(&grevlex).system(),
+                    grevlex_expected.system()
+                );
+            }
+        }
     }
 
     #[test]
@@ -3089,16 +3694,16 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let grevlex_basis = GroebnerBasis::new(&ideal_grevlex, false);
+        let grevlex_basis = GroebnerBasis::compute(&ideal_grevlex);
         let converted = grevlex_basis.change_order::<LexOrder>().unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
 
-        assert_eq!(converted.system, direct_lex.system);
-        assert!(GroebnerBasis::is_groebner_basis(&converted.system));
+        assert_eq!(converted.system(), direct_lex.system());
+        assert!(GroebnerBasis::is_groebner_basis(converted.system()));
         assert!(
             ideal_lex
                 .iter()
-                .all(|polynomial| polynomial.reduce(&converted.system).is_zero())
+                .all(|polynomial| polynomial.reduce(converted.system()).is_zero())
         );
     }
 
@@ -3108,17 +3713,17 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let lex_basis = GroebnerBasis::new(&ideal_lex, false);
+        let lex_basis = GroebnerBasis::compute(&ideal_lex);
 
         let converted = lex_basis.change_order::<GrevLexOrder>().unwrap();
         let ideal_grevlex = ideal_lex
             .iter()
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
-        let direct_grevlex = GroebnerBasis::new(&ideal_grevlex, false);
+        let direct_grevlex = GroebnerBasis::compute(&ideal_grevlex);
 
-        assert_eq!(converted.system, direct_grevlex.system);
-        assert!(GroebnerBasis::is_groebner_basis(&converted.system));
+        assert_eq!(converted.system(), direct_grevlex.system());
+        assert!(GroebnerBasis::is_groebner_basis(converted.system()));
     }
 
     #[test]
@@ -3133,11 +3738,11 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let converted = GroebnerBasis::new(&ideal_grevlex, false)
+        let converted = GroebnerBasis::compute(&ideal_grevlex)
             .change_order::<LexOrder>()
             .unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
-        assert_eq!(converted.system, direct_lex.system);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
+        assert_eq!(converted.system(), direct_lex.system());
     }
 
     #[test]
@@ -3151,11 +3756,11 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let converted = GroebnerBasis::new(&ideal_grevlex, false)
+        let converted = GroebnerBasis::compute(&ideal_grevlex)
             .change_order::<LexOrder>()
             .unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
-        assert_eq!(converted.system, direct_lex.system);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
+        assert_eq!(converted.system(), direct_lex.system());
     }
 
     #[test]
@@ -3165,7 +3770,7 @@ mod test {
                 .to_polynomial::<_, u16>(&Q, None)
                 .reorder::<GrevLexOrder>(),
         ];
-        let error = GroebnerBasis::new(&ideal, false)
+        let error = GroebnerBasis::compute(&ideal)
             .change_order::<LexOrder>()
             .err()
             .unwrap();
@@ -3182,11 +3787,11 @@ mod test {
                     .reorder::<GrevLexOrder>()
             })
             .collect::<Vec<_>>();
-        let converted = GroebnerBasis::new(&ideal, false)
+        let converted = GroebnerBasis::compute(&ideal)
             .change_order::<LexOrder>()
             .unwrap();
-        assert_eq!(converted.system.len(), 1);
-        assert!(converted.system[0].is_one());
+        assert_eq!(converted.system().len(), 1);
+        assert!(converted.system()[0].is_one());
     }
 
     #[test]
@@ -3195,7 +3800,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3235,7 +3840,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 2);
         for solution in solutions {
@@ -3277,7 +3882,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
 
@@ -3315,9 +3920,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 2);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3366,9 +3969,7 @@ mod test {
                     .unwrap()
             })
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 2);
 
         let a = PolyVariable::from(symbol!("a"));
@@ -3412,9 +4013,7 @@ mod test {
                         .unwrap()
                 })
                 .collect();
-            let solutions = GroebnerBasis::new(&ideal, false)
-                .solve_parametric()
-                .unwrap();
+            let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
             assert!(!solutions.is_empty());
             let mut point = ahash::HashMap::default();
             point.insert(a.clone(), value.into());
@@ -3451,9 +4050,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3495,9 +4092,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3517,7 +4112,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3538,7 +4133,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         for solution in solutions {
@@ -3559,7 +4154,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         for solution in solutions {
@@ -3578,7 +4173,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3602,7 +4197,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3617,7 +4212,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let positive_dimensional: Vec<MultivariatePolynomial<_, u16>> = ["x-y"]
@@ -3625,7 +4220,7 @@ mod test {
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
         assert!(
-            GroebnerBasis::new(&positive_dimensional, false)
+            GroebnerBasis::compute(&positive_dimensional)
                 .solve()
                 .is_err()
         );
@@ -3635,14 +4230,14 @@ mod test {
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
         assert!(
-            GroebnerBasis::new(&inconsistent, false)
+            GroebnerBasis::compute(&inconsistent)
                 .solve()
                 .unwrap()
                 .is_empty()
         );
 
         let empty: Vec<MultivariatePolynomial<_, u16>> = Vec::new();
-        assert!(GroebnerBasis::new(&empty, false).solve().is_err());
+        assert!(GroebnerBasis::compute(&empty).solve().is_err());
     }
 
     #[test]
@@ -3663,10 +4258,10 @@ mod test {
                 })
                 .collect();
 
-        let basis = GroebnerBasis::new(&ideal, false);
+        let basis = GroebnerBasis::compute(&ideal);
 
         assert!(
-            GroebnerBasis::is_groebner_basis(&basis.system),
+            GroebnerBasis::is_groebner_basis(basis.system()),
             "F4 returned an incomplete basis"
         );
     }
@@ -3677,7 +4272,10 @@ mod f4_cache_tests {
     use crate::{
         atom::{Atom, AtomCore},
         domains::rational::Q,
-        poly::{PolyVariable, groebner::GroebnerBasis},
+        poly::{
+            PolyVariable,
+            groebner::{GroebnerBasis, GroebnerBasisOptions},
+        },
         symbol,
     };
     use std::sync::Arc;
@@ -3696,13 +4294,13 @@ mod f4_cache_tests {
                 .unwrap()
         };
         let input = ["x^2-x-z", "u-x*u-1", "2*x*v-v-1"].map(parse);
-        let basis = GroebnerBasis::new(&input, false);
-        assert!(GroebnerBasis::is_groebner_basis(&basis.system));
-        assert!(input.iter().all(|f| f.reduce(&basis.system).is_zero()));
+        let basis = GroebnerBasisOptions::new().modular(false).compute(&input);
+        assert!(GroebnerBasis::is_groebner_basis(basis.system()));
+        assert!(input.iter().all(|f| f.reduce(basis.system()).is_zero()));
         // This eliminant was lost when the same reduced row replaced two
         // cached multiples even though only one had entered the matrix.
-        assert!(parse("(z+1/4)*v^2-1/4").reduce(&basis.system).is_zero());
-        assert!(!parse("1").reduce(&basis.system).is_zero());
+        assert!(parse("(z+1/4)*v^2-1/4").reduce(basis.system()).is_zero());
+        assert!(!parse("1").reduce(basis.system()).is_zero());
     }
 }
 
@@ -3731,11 +4329,11 @@ mod zero_generator_tests {
         .map(|p| p.to_polynomial(&Q, Some(variables.clone())))
         .collect();
         let zero = Atom::Zero.to_polynomial(&Q, Some(variables));
-        let expected = GroebnerBasis::new(&polynomials, false).system;
+        let expected = GroebnerBasis::compute(&polynomials).into_system();
         for position in 0..=polynomials.len() {
             let mut with_zero = polynomials.clone();
             with_zero.insert(position, zero.clone());
-            assert_eq!(GroebnerBasis::new(&with_zero, false).system, expected);
+            assert_eq!(GroebnerBasis::compute(&with_zero).system(), expected);
         }
     }
 
@@ -3743,7 +4341,7 @@ mod zero_generator_tests {
     fn zero_ideal_has_an_empty_basis() {
         let zero: MultivariatePolynomial<_, u16> = Atom::Zero.to_polynomial(&Q, None);
         for ideal in [vec![], vec![zero.clone()], vec![zero.clone(), zero]] {
-            assert!(GroebnerBasis::new(&ideal, false).system.is_empty());
+            assert!(GroebnerBasis::compute(&ideal).system().is_empty());
         }
     }
 }
