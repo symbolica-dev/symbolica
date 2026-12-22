@@ -12,7 +12,8 @@ use crate::{
         },
     },
     poly::{
-        PositiveExponent, factor::Factorize, gcd::PolynomialGCD, polynomial::MultivariatePolynomial,
+        PositiveExponent, factor::Factorize, gcd::PolynomialGCD,
+        polynomial::MultivariatePolynomial, univariate::Dense,
     },
 };
 
@@ -316,6 +317,7 @@ impl<F: Field> Series<F> {
                 result.coefficients.resize_with(i - n, || field.zero());
                 result.coefficients.push(c);
             }
+            let dense = Dense { field: &field };
             for (d, d0, den, power) in factors {
                 let tail: Vec<_> = den
                     .map(|(i, a)| (i - d, a))
@@ -331,11 +333,21 @@ impl<F: Field> Series<F> {
                 // them would cost more than a dense series multiplication.
                 if power == 1 || (!tail.is_empty() && power <= count / tail.len()) {
                     for _ in 0..power {
-                        result.divide_unit(inverse.as_ref(), &tail);
+                        dense.divide_series_unit(
+                            &mut result.coefficients,
+                            count,
+                            inverse.as_ref(),
+                            &tail,
+                        );
                     }
                 } else {
                     let mut reciprocal = result.one();
-                    reciprocal.divide_unit(inverse.as_ref(), &tail);
+                    dense.divide_series_unit(
+                        &mut reciprocal.coefficients,
+                        count,
+                        inverse.as_ref(),
+                        &tail,
+                    );
                     result = result * &reciprocal.npow(power);
                 }
             }
@@ -348,26 +360,6 @@ impl<F: Field> Series<F> {
         result.order = order;
         result.ramification = stride;
         Ok(result)
-    }
-
-    // Solve D * C = N in ascending powers, overwriting each N[k] with C[k].
-    fn divide_unit(&mut self, inverse: Option<&F::Element>, tail: &[(usize, F::Element)]) {
-        if !tail.is_empty() {
-            self.coefficients
-                .resize_with(self.order, || self.field.zero());
-        }
-        for k in 0..self.coefficients.len() {
-            let (prefix, rest) = self.coefficients.split_at_mut(k);
-            self.field.sub_mul_assign_many(
-                &mut rest[0],
-                tail.iter()
-                    .take_while(|(i, _)| *i <= k)
-                    .map(|(i, a)| (a, &prefix[k - i])),
-            );
-            if let Some(inv) = inverse {
-                self.field.mul_assign(&mut rest[0], inv);
-            }
-        }
     }
 
     fn scale_quotient(self, scale: &F::Element) -> Self {

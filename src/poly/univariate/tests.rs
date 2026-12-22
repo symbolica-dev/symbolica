@@ -926,3 +926,48 @@ fn pade_slice_handles_extreme_orders_and_truncation() {
         reconstruct(3)
     );
 }
+
+#[test]
+fn division_mod_pow_over_rings() {
+    let poly = |s: &str| {
+        parse!(s)
+            .to_polynomial::<_, u16>(&Z, None)
+            .to_univariate_from_univariate(0)
+    };
+    let d = poly("x^2-1");
+    let n = poly("x^3-x");
+    assert_eq!(d.inverse_mod_pow(6).unwrap(), poly("-1-x^2-x^4"));
+    assert_eq!(n.div_mod_pow(&d, 8).unwrap(), poly("x"));
+    assert!(d.inverse_mod_pow(0).unwrap().is_zero());
+    assert!(poly("x").inverse_mod_pow(0).is_none());
+    assert!(poly("2+x").inverse_mod_pow(3).is_none());
+    assert!(n.div_mod_pow(&d.zero(), 2).is_none());
+    assert!(n.div_mod_pow(&poly("1+y"), 3).is_none());
+    assert!(n.zero().div_mod_pow(&d, 3).unwrap().is_zero());
+    let q = poly("2-x")
+        .map_coeff(|c| c.into(), Q)
+        .inverse_mod_pow(3)
+        .unwrap();
+    assert_eq!(
+        q.coefficients(),
+        &[(1, 2), (1, 4), (1, 8)].map(Rational::from)
+    );
+}
+
+#[test]
+fn division_mod_pow_finite_field_identity() {
+    let poly = |s: &str, p| {
+        parse!(s)
+            .to_polynomial::<_, u16>(&Zp::new(p), None)
+            .to_univariate_from_univariate(0)
+    };
+    let num = poly("1+x^3+x^10", 7);
+    let den = poly("3+x+2*x^5", 7);
+    assert!(num.div_mod_pow(&poly("1+x", 11), 3).is_none());
+    for n in 0..20 {
+        let modulus = den.monomial(den.ring.one(), n);
+        let q = num.div_mod_pow(&den, n).unwrap();
+        assert!(q.coefficients().len() <= n);
+        assert_eq!((&q * &den).rem(&modulus), num.rem(&modulus));
+    }
+}
