@@ -27,7 +27,8 @@ use crate::{
 };
 
 use super::{
-    EuclideanDomain, Field, InternalOrdering, OrderedRing, Ring, SampleableRing, SelfRing,
+    EuclideanDomain, Field, InternalOrdering, OrderedRing, PowerError, Ring, RootRing,
+    SampleableRing, SelfRing,
     finite_field::{
         FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, Mersenne32,
         Mersenne64, PrimeIteratorU64, ToFiniteField, Two, Z2, Zp, Zp64,
@@ -2506,6 +2507,30 @@ impl RingOps<&<Self as Set>::Element> for IntegerRing {
     }
 }
 
+impl RootRing for IntegerRing {
+    /// Use the nonnegative root for even degrees and the real root for odd degrees.
+    fn try_root(&self, a: &Integer, n: u64) -> Result<Integer, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if a.is_negative() && n.is_multiple_of(2) {
+            return Err(PowerError::NoRoot);
+        }
+        if n == 1 || a.significant_bits() <= 1 {
+            return Ok(a.clone());
+        }
+        if n >= a.significant_bits() {
+            return Err(PowerError::NoRoot);
+        }
+        let magnitude = a.abs();
+        let root = magnitude.root(n.try_into().map_err(|_| PowerError::ExponentOverflow)?);
+        if root.pow(n) != magnitude {
+            return Err(PowerError::NoRoot);
+        }
+        Ok(if a.is_negative() { -root } else { root })
+    }
+}
+
 impl Ring for IntegerRing {
     fn negative_magnitude(&self, value: &Integer) -> Option<Integer> {
         value.negative_magnitude()
@@ -2522,8 +2547,8 @@ impl Ring for IntegerRing {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        n
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        n.into()
     }
 
     #[inline]
@@ -4025,6 +4050,13 @@ impl RingOps<&<Self as Set>::Element> for MultiPrecisionIntegerRing {
     }
 }
 
+impl RootRing for MultiPrecisionIntegerRing {
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        Z.try_root(&Integer::from(a.clone()), n)
+            .map(Integer::to_multi_prec)
+    }
+}
+
 impl Ring for MultiPrecisionIntegerRing {
     #[inline]
     fn zero(&self) -> Self::Element {
@@ -4037,8 +4069,8 @@ impl Ring for MultiPrecisionIntegerRing {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        n.to_multi_prec()
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        n.into().to_multi_prec()
     }
 
     #[inline]

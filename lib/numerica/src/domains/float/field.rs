@@ -341,8 +341,8 @@ impl<T: Scalar + Hash + Eq + InternalOrdering> Ring for FloatField<T> {
     }
 
     #[inline(always)]
-    fn nth(&self, n: Integer) -> Self::Element {
-        self.rep.from_rational(&n.into())
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        self.rep.from_rational(&super::Rational::from(n))
     }
 
     #[inline(always)]
@@ -871,13 +871,13 @@ mod tests {
 
         let double_field = FloatField::<DoubleFloat>::new();
         assert_eq!(
-            double_field.try_sign(&double_field.nth(1.into())),
+            double_field.try_sign(&double_field.nth(1)),
             Ok(Ordering::Greater)
         );
 
         let float_field = FloatField::<Float>::new(128);
         assert_eq!(
-            float_field.try_sign(&float_field.nth((-1).into())),
+            float_field.try_sign(&float_field.nth(-1)),
             Ok(Ordering::Less)
         );
     }

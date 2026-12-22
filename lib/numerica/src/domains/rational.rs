@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    EuclideanDomain, Field, InternalOrdering, OrderedRing, Ring, SampleableRing, SelfRing,
-    UniformlySampleableRing, UpgradeToField,
+    EuclideanDomain, Field, InternalOrdering, OrderedRing, PowerError, Ring, RootRing,
+    SampleableRing, SelfRing, UniformlySampleableRing, UpgradeToField,
     finite_field::{
         FiniteField, FiniteFieldCore, FiniteFieldWorkspace, PrimeIteratorU64, ToFiniteField, Two,
         Z2, Zp,
@@ -618,6 +618,17 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
     }
 }
 
+impl<R: EuclideanDomain + FractionNormalization + RootRing> RootRing for FractionField<R> {
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        if n == 1 {
+            return Ok(a.clone());
+        }
+        let numerator = self.ring.try_root(&a.numerator, n)?;
+        let denominator = self.ring.try_root(&a.denominator, n)?;
+        Ok(self.to_element(numerator, denominator, false))
+    }
+}
+
 impl<R: EuclideanDomain + FractionNormalization> Ring for FractionField<R> {
     #[inline]
     fn kernels(&self) -> crate::kernels::RingKernels<'_, Self::Element> {
@@ -647,7 +658,7 @@ impl<R: EuclideanDomain + FractionNormalization> Ring for FractionField<R> {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
         Fraction {
             numerator: self.ring.nth(n),
             denominator: self.ring.one(),
@@ -976,6 +987,12 @@ impl<T: Into<Integer>> From<T> for Rational {
             numerator: value.into(),
             denominator: 1.into(),
         }
+    }
+}
+
+impl From<&Rational> for Rational {
+    fn from(value: &Rational) -> Self {
+        value.clone()
     }
 }
 
@@ -1765,7 +1782,7 @@ mod test {
     #[test]
     fn fraction_int() {
         let f = FractionField::new(Z);
-        let b = f.nth((-3).into());
+        let b = f.nth(-3);
         let d = crate::arith!(f, &(&100 + &b) / &b);
         assert_eq!(d, f.to_element((-97).into(), 3.into(), false));
     }

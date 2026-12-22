@@ -23,7 +23,8 @@ use crate::printer::legacy::{PrintOptions, PrintState};
 
 use super::integer::Z;
 use super::{
-    EuclideanDomain, Field, InternalOrdering, Ring, SampleableRing, UniformlySampleableRing,
+    EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing, SampleableRing,
+    UniformlySampleableRing,
 };
 
 pub use lanes::{Zp64LaneElement, Zp64Lanes, Zp64x4, Zp64x8};
@@ -218,6 +219,64 @@ impl<U: FiniteFieldWorkspace> FiniteField<U>
 where
     Self: FiniteFieldCore<U>,
 {
+    // Field sizes and exponents can exceed a machine word.
+    fn pow_integer(&self, a: &<Self as Set>::Element, mut e: Integer) -> <Self as Set>::Element {
+        if let Some(e) = e.to_u64() {
+            return self.pow(a, e);
+        }
+        let mut base = a.clone();
+        let mut result = self.one();
+        while !e.is_zero() {
+            if &e % 2 == 1 {
+                self.mul_assign(&mut result, &base);
+            }
+            e >>= 1u32;
+            base = self.mul(&base, &base);
+        }
+        result
+    }
+
+    // Tonelli-Shanks for a known nonzero quadratic residue, p = 1 mod 4.
+    fn sqrt_residue(
+        &self,
+        a: &<Self as Set>::Element,
+        order: Integer,
+    ) -> Result<<Self as Set>::Element, PowerError> {
+        let mut odd = order.clone();
+        let mut s = 0;
+        while &odd % 2 == 0 {
+            odd >>= 1u32;
+            s += 1;
+        }
+        let half = order >> 1u32;
+        let mut z = self.nth(2);
+        while self.is_one(&self.pow_integer(&z, half.clone())) {
+            self.add_assign(&mut z, &self.one());
+        }
+        let mut c = self.pow_integer(&z, odd.clone());
+        let mut x = self.pow_integer(a, (&odd + 1) >> 1u32);
+        let mut t = self.pow_integer(a, odd);
+        while !self.is_one(&t) {
+            let mut i = 0;
+            let mut u = t.clone();
+            while !self.is_one(&u) {
+                i += 1;
+                if i >= s {
+                    return Err(PowerError::Unsupported);
+                }
+                u = self.mul(&u, &u);
+            }
+            for _ in 0..s - i - 1 {
+                c = self.mul(&c, &c);
+            }
+            self.mul_assign(&mut x, &c);
+            c = self.mul(&c, &c);
+            self.mul_assign(&mut t, &c);
+            s = i;
+        }
+        Ok(x)
+    }
+
     fn write_representative(
         &self,
         element: &<Self as Set>::Element,
@@ -239,6 +298,46 @@ where
         } else {
             self.to_integer(element)
         }
+    }
+}
+
+/// Prime fields support unique roots, square roots and powers invertible
+/// on their image. Non-prime moduli only support the trivial cases.
+impl<U: FiniteFieldWorkspace> RootRing for FiniteField<U>
+where
+    Self: FiniteFieldCore<U>,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if n == 1 || self.is_zero(a) || self.is_one(a) {
+            return Ok(a.clone());
+        }
+        if !self.is_prime {
+            return Err(PowerError::Unsupported);
+        }
+        let order = self.characteristic() - 1;
+        let degree = Integer::from(n);
+        // The n-th powers form a subgroup of this order. Membership decides
+        // existence even when we do not know how to construct the root.
+        let gcd = degree.gcd(&order);
+        let image_order = &order / &gcd;
+        if !gcd.is_one() && !self.is_one(&self.pow_integer(a, image_order.clone())) {
+            return Err(PowerError::NoRoot);
+        }
+        // Invert the power map on its image whenever possible. This includes
+        // every unique root, and e.g. square roots for p = 3 mod 4.
+        if degree.gcd(&image_order).is_one() {
+            return Ok(self.pow_integer(a, degree.mod_inverse(&image_order)));
+        }
+        // If the image has even order, both signs of a square root are
+        // (n/2)-th powers. Either sign therefore works for the next step.
+        if n.is_multiple_of(2) && &image_order % 2 == 0 {
+            let root = self.sqrt_residue(a, order)?;
+            return self.try_root(&root, n / 2);
+        }
+        Err(PowerError::Unsupported)
     }
 }
 
@@ -276,7 +375,7 @@ where
             "sampling policy has no field representatives"
         );
         if let (Some(lower), Some(upper)) = (lower.to_u64(), upper.to_u64()) {
-            self.nth(rng.random_range(lower..=upper).into())
+            self.nth(rng.random_range(lower..=upper))
         } else {
             self.nth(Z.sample(rng, &(lower..=upper)))
         }
@@ -614,7 +713,8 @@ impl Ring for Zp {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        let n = n.into();
         // A small integer such as a literal. `to_element` reduces any `u32`, so
         // that the bound is a constant.
         if let Integer::Single(s) = n
@@ -1310,7 +1410,8 @@ impl Ring for Zp64 {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        let n = n.into();
         // A small integer such as a literal. `to_element` reduces any `u64`, as the
         // Montgomery reduction of `s * R^2` only needs `s < 2^64`, so that the
         // bound is a constant.
@@ -1703,8 +1804,8 @@ impl Ring for FiniteField<Two> {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        (n % 2i32).to_i64().unwrap() as u8
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        (n.into() % 2i32).to_i64().unwrap() as u8
     }
 
     /// Compute b^e % n.
@@ -2023,8 +2124,8 @@ impl Ring for FiniteField<Mersenne32> {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        self.to_element(Mersenne32(n.to_finite_field(self)))
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        self.to_element(Mersenne32(n.into().to_finite_field(self)))
     }
 
     /// Compute b^e % n.
@@ -2396,8 +2497,8 @@ impl Ring for FiniteField<Mersenne64> {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        self.to_element(Mersenne64(n.to_finite_field(self)))
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        self.to_element(Mersenne64(n.into().to_finite_field(self)))
     }
 
     /// Compute b^e % n.
@@ -2755,8 +2856,8 @@ impl Ring for FiniteField<Integer> {
     }
 
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
-        self.to_element(n)
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        self.to_element(n.into())
     }
 
     fn pow(&self, b: &Self::Element, mut e: u64) -> Self::Element {
@@ -3102,8 +3203,8 @@ impl Ring for FiniteField<MultiPrecisionInteger> {
         self.one.clone()
     }
 
-    fn nth(&self, n: Integer) -> Self::Element {
-        self.to_element(n.to_multi_prec())
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        self.to_element(n.into().to_multi_prec())
     }
 
     fn pow(&self, b: &Self::Element, mut e: u64) -> Self::Element {
@@ -4043,7 +4144,7 @@ mod test {
                 let expected = Integer::from(v % p);
                 assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
                 if let Ok(s) = i64::try_from(v) {
-                    assert_eq!(field.to_integer(&field.nth(Integer::from(s))), expected);
+                    assert_eq!(field.to_integer(&field.nth(s)), expected);
                     let r = Integer::from(-s).to_finite_field(&field);
                     assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
                 }
@@ -4055,7 +4156,7 @@ mod test {
                 let v = v as u32;
                 let expected = Integer::from(v % p);
                 assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
-                assert_eq!(field.to_integer(&field.nth(Integer::from(v))), expected);
+                assert_eq!(field.to_integer(&field.nth(v)), expected);
                 let r = Integer::from(-i64::from(v)).to_finite_field(&field);
                 assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
             }
@@ -5051,6 +5152,52 @@ mod test {
             &right,
             &right_indices,
             radix.pow(3),
+        );
+    }
+
+    #[test]
+    fn finite_field_roots() {
+        use super::{Mersenne32, Mersenne64, PowerError, RootRing, Zp64x4};
+        for p in [3, 5, 7, 11, 13, 17, 19, 29, 41, 97] {
+            let f = Zp::new(p);
+            for n in 1u64..=12 {
+                let powers: Vec<_> = (0..p).map(|i| f.pow(&f.nth(i), n)).collect();
+                for i in 0..p {
+                    let a = f.nth(i);
+                    match f.try_root(&a, n) {
+                        Ok(r) => assert_eq!(f.pow(&r, n), a),
+                        Err(PowerError::NoRoot) => assert!(!powers.contains(&a)),
+                        Err(PowerError::Unsupported) => {
+                            assert!(powers.contains(&a));
+                            assert!(!n.is_power_of_two());
+                            assert!(powers.iter().filter(|x| **x == a).count() > 1);
+                        }
+                        Err(e) => panic!("unexpected root error {e}"),
+                    }
+                }
+            }
+        }
+        fn check<F: RootRing>(f: F) {
+            let a = f.nth(7);
+            let square = f.pow(&a, 2);
+            assert_eq!(f.pow(&f.try_root(&square, 2).unwrap(), 2), square);
+            assert_eq!(f.try_root(&a, 0), Err(PowerError::ZeroDegree));
+        }
+        check(Z2);
+        check(Zp64::new(18446744073709551557));
+        check(FiniteField::<Mersenne32>::new(Mersenne32::new()));
+        check(FiniteField::<Mersenne64>::new(Mersenne64::new()));
+        let p: Integer = (Integer::one() << 127u32) - 1;
+        check(FiniteField::<Integer>::new(p.clone()));
+        check(FiniteField::<MultiPrecisionInteger>::new(p.to_multi_prec()));
+        let ring = Zp::new_non_prime(15);
+        assert_eq!(ring.try_root(&ring.nth(4), 2), Err(PowerError::Unsupported));
+        let lanes = Zp64x4::new(17);
+        let squares = lanes.to_element([0, 1, 4, 9]);
+        assert_eq!(lanes.pow(&lanes.try_root(&squares, 2).unwrap(), 2), squares);
+        assert_eq!(
+            lanes.try_root(&lanes.to_element([0, 1, 3, 9]), 2),
+            Err(PowerError::NoRoot)
         );
     }
 

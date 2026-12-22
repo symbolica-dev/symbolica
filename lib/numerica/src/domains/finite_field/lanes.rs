@@ -8,7 +8,8 @@ use rand::RngCore;
 use super::{FiniteFieldCore, FiniteFieldElement, FiniteFieldSamplingPolicy, Zp64};
 use crate::domains::integer::Integer;
 use crate::domains::{
-    InternalOrdering, Ring, RingOps, SampleableRing, Set, UniformlySampleableRing,
+    InternalOrdering, PowerError, Ring, RingOps, RootRing, SampleableRing, Set,
+    UniformlySampleableRing,
 };
 use crate::printer::{
     NumberOptions, NumberState, Printed,
@@ -341,6 +342,16 @@ impl<const N: usize> RingOps<&Zp64LaneElement<N>> for Zp64Lanes<N> {
     }
 }
 
+impl<const N: usize> RootRing for Zp64Lanes<N> {
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        let mut result = self.zero();
+        for i in 0..N {
+            result.set_lane(i, self.field.try_root(&a.lane(i), n)?);
+        }
+        Ok(result)
+    }
+}
+
 impl<const N: usize> Ring for Zp64Lanes<N> {
     #[inline]
     fn zero(&self) -> Self::Element {
@@ -354,7 +365,7 @@ impl<const N: usize> Ring for Zp64Lanes<N> {
 
     /// Embed `n` in every lane.
     #[inline]
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
         Zp64LaneElement::splat(&self.field.nth(n))
     }
 
@@ -1160,7 +1171,7 @@ mod test {
 
         assert_eq!(ring.zero(), ring.to_element([0; 4]));
         assert_eq!(ring.one(), ring.to_element([1; 4]));
-        assert_eq!(ring.nth(Integer::from(-3)), ring.to_element([p - 3; 4]));
+        assert_eq!(ring.nth(-3), ring.to_element([p - 3; 4]));
         let large = Integer::from(u64::MAX) * Integer::from(u64::MAX);
         assert_eq!(
             ring.nth(large.clone()),

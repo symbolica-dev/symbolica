@@ -357,7 +357,7 @@ macro_rules! __arith {
     (@emit $r:ident [&mut $($x:tt)+]) => { &mut $crate::__arith!(@emit $r [$($x)+]) };
     (@emit $r:ident [& $($x:tt)+]) => { &$crate::__arith!(@emit $r [$($x)+]) };
     (@emit $r:ident [* $($x:tt)+]) => { *$crate::__arith!(@emit $r [$($x)+]) };
-    (@emit $r:ident [$n:literal]) => { $crate::domains::Ring::nth($r, ($n).into()) };
+    (@emit $r:ident [$n:literal]) => { $crate::domains::Ring::nth($r, $n) };
     (@emit $r:ident [($($group:tt)+)]) => {
         $crate::__arith!(@parse $r; $($group)+)
     };

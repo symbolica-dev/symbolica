@@ -23,7 +23,7 @@ pub mod integer;
 mod polynomial_layouts;
 pub mod rational;
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
 use std::ops::{Add, Deref, Div, Mul, RangeInclusive, Sub};
@@ -31,6 +31,7 @@ use std::ops::{Add, Deref, Div, Mul, RangeInclusive, Sub};
 use rand_core::RngCore;
 
 use integer::{Integer, Z};
+use rational::Rational;
 
 use crate::kernels::RingKernels;
 use crate::printer::legacy::{PrintOptions, PrintState};
@@ -179,6 +180,35 @@ fn add_products_with_sum<'a, R: Ring + ?Sized, I>(
     *accumulator = ring.sum(std::iter::once(first).chain(products));
 }
 
+/// Failure to compute a root or a rational power in the current ring.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PowerError {
+    /// No root of this degree exists in the ring.
+    NoRoot,
+    /// The implementation cannot decide or construct this root.
+    Unsupported,
+    /// The degree of a root must be positive.
+    ZeroDegree,
+    /// Negative powers require an invertible element.
+    NonInvertible,
+    /// The exponent exceeds the supported range.
+    ExponentOverflow,
+}
+
+impl Display for PowerError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoRoot => "no such root exists in this ring",
+            Self::Unsupported => "this ring does not support the requested root",
+            Self::ZeroDegree => "root degree must be positive",
+            Self::NonInvertible => "negative powers require an invertible element",
+            Self::ExponentOverflow => "exponent exceeds the supported range",
+        })
+    }
+}
+
+impl std::error::Error for PowerError {}
+
 /// A ring is a set with two binary operations, addition and multiplication.
 /// Examples of rings include the integers, rational numbers, and polynomials.
 ///
@@ -203,6 +233,7 @@ fn add_products_with_sum<'a, R: Ring + ?Sized, I>(
 ///
 /// An extension of the ring trait is the [`EuclideanDomain`] trait, which adds the ability to compute remainders, quotients, and gcds.
 /// Another extension is the [`Field`] trait, which adds the ability to divide and invert elements.
+/// [`RootRing`] provides fallible root extraction and rational powers.
 /// Random sampling is provided separately by [`SampleableRing`].
 pub trait Ring:
     Set + RingOps<<Self as Set>::Element> + for<'a> RingOps<&'a <Self as Set>::Element>
@@ -252,7 +283,14 @@ pub trait Ring:
     /// Embed the integer `n` as `n * 1`.
     ///
     /// In a field extension, the result lies in its prime subfield.
-    fn nth(&self, n: Integer) -> Self::Element;
+    ///
+    /// ```
+    /// use numerica::domains::{Ring, integer::Integer, rational::Q};
+    /// assert_eq!(Q.nth(-3), Q.nth(Integer::from(-3)));
+    /// assert_eq!(Q.nth(4u64), Q.pow(&Q.nth(2), 2));
+    /// ```
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element;
+
     /// Uniformly sample a small integer from an inclusive range and embed it in this ring.
     ///
     /// # Panics
@@ -282,6 +320,7 @@ pub trait Ring:
     }
     /// Return `b` raised to the power of `e`.
     fn pow(&self, b: &Self::Element, e: u64) -> Self::Element;
+
     /// Return `true` iff `a` is the additive identity `0`.
     fn is_zero(&self, a: &Self::Element) -> bool;
     /// Return `true` iff `a` is the multiplicative identity `1`.
@@ -442,6 +481,62 @@ pub trait Ring:
         Self: Sized,
     {
         WrappedRingElement::new(self, element)
+    }
+}
+
+/// A ring with an algorithm for extracting roots without extending the ring.
+/// Implementations may support only certain degrees or elements. They must
+/// distinguish a proven absence of roots from an unsupported case.
+pub trait RootRing: Ring {
+    /// Return one `n`th root of `a` in this ring. Reuse this root if the choice
+    /// among multiple roots must be consistent.
+    /// [`PowerError::NoRoot`] rules out a root in this ring.
+    /// [`PowerError::Unsupported`] makes no claim about existence.
+    ///
+    /// ```
+    /// use numerica::domains::{PowerError, RootRing, integer::Z};
+    /// assert_eq!(Z.try_root(&27.into(), 3), Ok(3.into()));
+    /// assert_eq!(Z.try_root(&28.into(), 3), Err(PowerError::NoRoot));
+    /// ```
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError>;
+
+    /// Raise `base` to an integer or rational exponent in this ring.
+    /// Only fractional exponents `p/q` require a [`q`th root](Self::try_root).
+    /// Negative exponents require a unit. The default accepts `|p|` up to `u32::MAX` and
+    /// denominators up to `u64::MAX`.
+    ///
+    /// ```
+    /// use numerica::domains::{PowerError, Ring, RootRing, rational::Q};
+    /// assert_eq!(Q.try_pow(&Q.nth(2), -3), Ok((1, 8).into()));
+    /// assert_eq!(Q.try_pow(&(4, 9).into(), (-3, 2)), Ok((27, 8).into()));
+    /// assert_eq!(Q.try_pow(&Q.nth(2), (1, 2)), Err(PowerError::NoRoot));
+    /// ```
+    fn try_pow(
+        &self,
+        base: &Self::Element,
+        exp: impl Into<Rational>,
+    ) -> Result<Self::Element, PowerError> {
+        let exp = exp.into();
+        let power =
+            u32::try_from(exp.numerator_ref().abs()).map_err(|_| PowerError::ExponentOverflow)?;
+        if power == 0 {
+            return Ok(self.one());
+        }
+        let mut factor = if exp.is_integer() {
+            Cow::Borrowed(base)
+        } else {
+            let degree =
+                u64::try_from(exp.denominator()).map_err(|_| PowerError::ExponentOverflow)?;
+            Cow::Owned(self.try_root(base, degree)?)
+        };
+        if exp.is_negative() {
+            factor = Cow::Owned(self.try_inv(&factor).ok_or(PowerError::NonInvertible)?);
+        }
+        Ok(if power == 1 {
+            factor.into_owned()
+        } else {
+            self.pow(&factor, power.into())
+        })
     }
 }
 
@@ -864,10 +959,53 @@ mod tests {
     use rand_xoshiro::Xoshiro256PlusPlus;
 
     use crate::domains::{
-        Field, Ring, SampleableRing,
+        Field, PowerError, Ring, RootRing, SampleableRing,
         integer::{Integer, Z},
         rational::{Q, Rational},
     };
+
+    #[test]
+    fn exact_roots_and_rational_powers() {
+        assert_eq!(Z.try_root(&0.into(), 0), Err(PowerError::ZeroDegree));
+        assert_eq!(Z.try_root(&0.into(), 3), Ok(0.into()));
+        assert_eq!(Z.try_root(&(-8).into(), 3), Ok((-2).into()));
+        assert_eq!(Z.try_root(&(-4).into(), 2), Err(PowerError::NoRoot));
+        assert_eq!(Z.try_root(&15.into(), 2), Err(PowerError::NoRoot));
+        assert_eq!(Z.try_root(&2.into(), u64::MAX), Err(PowerError::NoRoot));
+        let large = Integer::from(3).pow(100);
+        assert_eq!(Z.try_root(&large.pow(3), 3), Ok(large));
+        assert_eq!(Z.try_pow(&(-8).into(), (2, 3)), Ok(4.into()));
+        assert_eq!(
+            Z.try_pow(&4.into(), (-1, 2)),
+            Err(PowerError::NonInvertible)
+        );
+        assert_eq!(Z.try_pow(&(-1).into(), -3), Ok((-1).into()));
+        assert_eq!(
+            Z.try_pow(&2.into(), 1u64 << 32),
+            Err(PowerError::ExponentOverflow)
+        );
+        assert_eq!(Q.try_pow(&0.into(), 0), Ok(Q.one()));
+        assert_eq!(
+            Q.try_pow(&0.into(), (-1, 2)),
+            Err(PowerError::NonInvertible)
+        );
+        assert_eq!(Q.try_pow(&(4, 9).into(), (-3, 2)), Ok((27, 8).into()));
+        assert_eq!(Q.try_root(&(-8, 27).into(), 3), Ok((-2, 3).into()));
+        assert_eq!(Q.try_root(&(4, 3).into(), 2), Err(PowerError::NoRoot));
+    }
+
+    #[test]
+    fn power_accepts_integer_and_rational_exponents() {
+        let base = Rational::from(4);
+        let power = Integer::from(3);
+        let exp = Rational::from((3, 2));
+        assert_eq!(Q.try_pow(&base, 3u64), Ok(Q.pow(&base, 3)));
+        assert_eq!(Q.try_pow(&base, &power), Ok(64.into()));
+        assert_eq!(Q.try_pow(&base, power), Ok(64.into()));
+        assert_eq!(Q.try_pow(&base, (-6, 2)), Ok((1, 64).into()));
+        assert_eq!(Q.try_pow(&base, &exp), Ok(8.into()));
+        assert_eq!(Q.try_pow(&base, exp), Ok(8.into()));
+    }
 
     #[test]
     fn ring_sum_and_product_use_their_identities_and_owned_elements() {
