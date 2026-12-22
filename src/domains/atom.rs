@@ -296,8 +296,8 @@ impl Ring for AtomField {
         }
     }
 
-    fn nth(&self, n: Integer) -> Self::Element {
-        Atom::num(n)
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+        Atom::num(n.into())
     }
 
     fn characteristic(&self) -> Integer {

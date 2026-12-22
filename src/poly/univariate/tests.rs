@@ -274,7 +274,7 @@ fn check_pade_recovery<F: crate::domains::Field>(field: F, degrees: &[(usize, us
         UnivariatePolynomial::from_coefficients(
             &field,
             (0..=degree)
-                .map(|_| field.nth(rng.random_range(1..=7).into()))
+                .map(|_| field.nth(rng.random_range(1..=7)))
                 .collect(),
             PolyVariable::Temporary(0).into(),
         )
@@ -316,11 +316,7 @@ fn check_pade_recovery<F: crate::domains::Field>(field: F, degrees: &[(usize, us
                 .all(|c| field.is_zero(c))
         );
 
-        let point = field.nth(
-            StdRng::seed_from_u64((order + n) as u64)
-                .random_range(10..=1000)
-                .into(),
-        );
+        let point = field.nth(StdRng::seed_from_u64((order + n) as u64).random_range(10..=1000));
         assert!(!field.is_zero(&den.evaluate(&point)));
         let agrees = |p: &super::PadeApproximant<UnivariatePolynomial<F>>| {
             field.mul(&p.numerator.evaluate(&point), &den.evaluate(&point))

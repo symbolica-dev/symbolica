@@ -466,7 +466,7 @@ mod tests {
     fn fp_poly(field: &Zp64, c: &[i64]) -> UnivariatePolynomial<Zp64> {
         UnivariatePolynomial::from_coefficients(
             field,
-            c.iter().map(|&c| field.nth(c.into())).collect(),
+            c.iter().map(|&c| field.nth(c)).collect(),
             variable(),
         )
     }
@@ -515,10 +515,10 @@ mod tests {
         .unwrap();
         let a = split
             .element_from_coefficients(
-                vec![field.nth(3.into())],
+                vec![field.nth(3)],
                 vec![
-                    (0, vec![field.nth(2.into()), field.one(), field.one()]),
-                    (1, vec![field.one(), field.nth(2.into())]),
+                    (0, vec![field.nth(2), field.one(), field.one()]),
+                    (1, vec![field.one(), field.nth(2)]),
                 ],
             )
             .unwrap();

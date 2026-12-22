@@ -181,7 +181,7 @@ fn mapped_irreducible_factor_cancels_after_splitting_modulo_a_prime() {
     let fp = |c: &[i64]| {
         UnivariatePolynomial::from_coefficients(
             &field,
-            c.iter().map(|&c| field.nth(c.into())).collect(),
+            c.iter().map(|&c| field.nth(c)).collect(),
             x.clone(),
         )
     };
@@ -275,7 +275,7 @@ fn fused_add_sub_products_preserve_cancellation_and_composite_bases() {
     let values = vec![
         ring.zero(),
         ring.one(),
-        ring.nth((-1).into()),
+        ring.nth(-1),
         ring.element_from_polynomial(&poly(&x, &[1, 0, 1])),
         ring.inv_factor_power(0, 2),
         ring.try_from_fraction(&poly(&x, &[1, 1]), &poly(&x, &[-1, 0, 1]))
@@ -309,7 +309,7 @@ fn nonlinear_division_recurrence_handles_high_poles_and_unequal_degrees() {
         let polynomial = |c: &[i64]| {
             UnivariatePolynomial::from_coefficients(
                 &field,
-                c.iter().map(|&c| field.nth(c.into())).collect(),
+                c.iter().map(|&c| field.nth(c)).collect(),
                 x.clone(),
             )
         };
@@ -330,7 +330,7 @@ fn nonlinear_division_recurrence_handles_high_poles_and_unequal_degrees() {
                 }
                 for exponent in [1, 4, 16] {
                     let coefficients = (0..ring.factor(h).degree() * exponent)
-                        .map(|i| field.nth(((i as i64 % 5) - 2).into()))
+                        .map(|i| field.nth((i as i64 % 5) - 2))
                         .collect();
                     let a = ring
                         .element_from_coefficients(vec![field.one()], vec![(h, coefficients)])
@@ -502,7 +502,7 @@ fn next_random(state: &mut u64, bound: usize) -> i64 {
 
 /// A polynomial in [variable] with integer coefficients.
 fn polynomial<F: Field>(field: &F, coefficients: &[i64]) -> UnivariatePolynomial<F> {
-    let coefficients = coefficients.iter().map(|&c| field.nth(c.into())).collect();
+    let coefficients = coefficients.iter().map(|&c| field.nth(c)).collect();
     UnivariatePolynomial::from_coefficients(field, coefficients, variable())
 }
 
@@ -668,7 +668,7 @@ where
         );
         assert_eq!(&ring.try_from_fraction(n, d).unwrap(), a);
         for p in 100..103 {
-            let p = field.nth(p.into());
+            let p = field.nth(p);
             let value = field.div(
                 &dense::evaluate(field, &n.coefficients, &p),
                 &dense::evaluate(field, &d.coefficients, &p),
@@ -847,9 +847,9 @@ fn supplied_basis_checks_agree_with_pairwise_gcds() {
                         _ => rng.random_range(1..=max_degree),
                     };
                     let mut c: Vec<_> = (0..degree)
-                        .map(|_| field.nth(rng.random_range(-2..=2).into()))
+                        .map(|_| field.nth(rng.random_range(-2..=2)))
                         .collect();
-                    c.push(field.nth(rng.random_range(1..=2).into()));
+                    c.push(field.nth(rng.random_range(1..=2)));
                     UnivariatePolynomial::from_coefficients(&field, c, x.clone())
                 })
                 .collect();
@@ -905,7 +905,7 @@ fn concurrent_first_uses_of_inverses_agree_with_one_thread() {
     let polynomial = |c: &[i64]| {
         UnivariatePolynomial::from_coefficients(
             &field,
-            c.iter().map(|&c| field.nth(c.into())).collect(),
+            c.iter().map(|&c| field.nth(c)).collect(),
             x.clone(),
         )
     };
@@ -932,7 +932,7 @@ fn concurrent_first_uses_of_inverses_agree_with_one_thread() {
             ring.sum((0..3).map(|_| {
                 let factor = rng.random_range(0..factors.len());
                 let mut a = ring.inv_factor_power(factor, rng.random_range(1..4));
-                ring.mul_scalar_assign(&mut a, &field.nth(rng.random_range(1..100).into()));
+                ring.mul_scalar_assign(&mut a, &field.nth(rng.random_range(1..100)));
                 a
             }))
         };

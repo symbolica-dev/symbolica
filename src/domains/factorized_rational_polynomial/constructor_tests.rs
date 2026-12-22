@@ -250,8 +250,8 @@ fn unfactored_field_associates_merge_after_monic_normalization() {
     let duplicate = FactorizedRationalPolynomial::from_num_den(
         base.one(),
         vec![
-            (base.clone().mul_coeff(field.nth(3.into())), 2),
-            (base.mul_coeff(field.nth(5.into())), 3),
+            (base.clone().mul_coeff(field.nth(3)), 2),
+            (base.mul_coeff(field.nth(5)), 3),
         ],
         &field,
         false,
@@ -271,7 +271,7 @@ fn unfactored_field_associates_merge_after_monic_normalization() {
         base.one(),
         vec![
             (base.clone().mul_coeff(field.generator()), 2),
-            (base.mul_coeff(field.nth(3.into())), 3),
+            (base.mul_coeff(field.nth(3)), 3),
         ],
         &field,
         false,

@@ -745,8 +745,8 @@ impl<R: Ring> RingEvaluator<R> {
     /// let mut evaluator = parse!("x^2").evaluator(&[parse!("x")]).build()
     ///     .unwrap().into_ring_evaluator(&ring).unwrap();
     /// let mut out = vec![ring.zero()];
-    /// evaluator.evaluate(&[ring.nth(2.into())], &mut out);
-    /// assert_eq!(out, vec![ring.nth(4.into())]);
+    /// evaluator.evaluate(&[ring.nth(2)], &mut out);
+    /// assert_eq!(out, vec![ring.nth(4)]);
     /// ```
     ///
     /// Evaluate at four sample points at once in a lane ring:

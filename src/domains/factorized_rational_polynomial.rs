@@ -1021,7 +1021,7 @@ where
         }
     }
 
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
         let c = self.ring.nth(n);
         // Zero has an empty numerator, rather than a zero coefficient.
         if self.ring.is_zero(&c) {
@@ -1769,8 +1769,8 @@ mod test {
         let a = parse!("3 (x^2 + 19) / (4 (x + 44)(x-4)(x+4)) ")
             .to_factorized_rational_polynomial::<_, _, u8>(&Q, &Z, None);
         let f = Zp::new(17);
-        let res = a.evaluate_with_coeff_map(|c| c.to_finite_field(&f), &[f.nth(3.into())], &f);
-        assert_eq!(res, f.nth(5.into()));
+        let res = a.evaluate_with_coeff_map(|c| c.to_finite_field(&f), &[f.nth(3)], &f);
+        assert_eq!(res, f.nth(5));
     }
 
     fn sum_term(s: &str) -> FactorizedRationalPolynomial<IntegerRing, u16> {
@@ -1845,7 +1845,7 @@ mod test {
         let p: FactorizedRationalPolynomial<_, u16> =
             parse!("fz_x/(fz_y-1)").to_factorized_rational_polynomial(&Z, &Z, Some(vars));
         let field = FactorizedRationalPolynomialField::new_from_poly(&p.numerator);
-        let zero = field.nth(0.into());
+        let zero = field.nth(0);
         assert!(field.is_zero(&zero));
         assert!(field.is_zero(&field.sub(&zero, &zero)));
         assert!(field.is_zero(&field.mul(&p, &zero)));

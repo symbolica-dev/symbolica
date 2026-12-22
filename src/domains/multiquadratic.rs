@@ -749,7 +749,7 @@ impl Ring for MultiquadraticField {
     fn one(&self) -> Self::Element {
         self.constant(1)
     }
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
         self.constant(n)
     }
     fn is_zero(&self, a: &Self::Element) -> bool {

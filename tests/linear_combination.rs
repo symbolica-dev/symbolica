@@ -198,9 +198,8 @@ fn scaling_fused_addition_and_field_division() {
     assert_eq!(assigned, expected);
     assert_eq!(value.add_scaled(&other, &Z.zero()), value);
 
-    let rational =
-        LinearCombination::from_terms(vec![(1, Q.nth(3.into())), (2, Q.nth((-4).into()))], Q);
-    let divisor = Q.nth(2.into());
+    let rational = LinearCombination::from_terms(vec![(1, Q.nth(3)), (2, Q.nth(-4))], Q);
+    let divisor = Q.nth(2);
     let divided = &rational / &divisor;
     assert_eq!(divided, rational.clone() / &divisor);
     assert_eq!(&divided * &divisor, rational);
@@ -804,7 +803,7 @@ impl Ring for RecordingMod6 {
     fn one(&self) -> u64 {
         Mod6.one()
     }
-    fn nth(&self, n: Integer) -> u64 {
+    fn nth(&self, n: impl Into<Integer>) -> u64 {
         Mod6.nth(n)
     }
     fn pow(&self, b: &u64, e: u64) -> u64 {
@@ -973,8 +972,8 @@ impl Ring for Mod6 {
     fn one(&self) -> u64 {
         1
     }
-    fn nth(&self, n: Integer) -> u64 {
-        let residue = Z.rem(&n, &Integer::from(6));
+    fn nth(&self, n: impl Into<Integer>) -> u64 {
+        let residue = Z.rem(&n.into(), &Integer::from(6));
         residue.to_i64().unwrap().rem_euclid(6) as u64
     }
     fn pow(&self, b: &u64, mut e: u64) -> u64 {

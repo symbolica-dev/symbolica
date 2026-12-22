@@ -7,7 +7,7 @@ fn galois_prime_downgrade_checks_membership() {
     let base = Zp::new(5);
     let extension = base.upgrade(2);
     let embedding = base.embedding_into(&extension);
-    for value in [base.zero(), base.nth(2.into())] {
+    for value in [base.zero(), base.nth(2)] {
         let upgraded = base.upgrade_element(&value, &embedding);
         assert_eq!(
             base.try_downgrade_element(&upgraded, &embedding),
@@ -48,7 +48,7 @@ fn check_galois_extension_embedding<U: FiniteFieldWorkspace>(
         elements = elements
             .iter()
             .flat_map(|e| (0..p).map(move |c| (e.clone(), c)))
-            .map(|(mut e, c)| arith!(field, e += &power * &field.nth(c.into()), e))
+            .map(|(mut e, c)| arith!(field, e += &power * &field.nth(c), e))
             .collect();
     }
     assert_eq!(elements.len(), (p as usize).pow(k as u32));
@@ -144,7 +144,7 @@ fn to_alg() {
     let ext = b.as_view().embedding_field().unwrap();
     let alg = b.as_view().to_algebraic(&ext).unwrap();
     assert_eq!(ext.embedding.index(), Some(0));
-    assert_eq!(ext.pow(&alg, 3), ext.nth(4.into()));
+    assert_eq!(ext.pow(&alg, 3), ext.nth(4));
 
     let b = crate::parse!("root(1-10*x^2+x^4,3)+1");
     let ext = b.as_view().embedding_field().unwrap();
@@ -167,8 +167,8 @@ fn to_alg() {
         .to_algebraic(&ext)
         .unwrap();
     let alg = b.as_view().to_algebraic(&ext).unwrap();
-    assert_eq!(ext.pow(&complex_cube_root, 3), ext.nth(2.into()));
-    assert_eq!(ext.mul(&sqrt3, &sqrt3), ext.nth(3.into()));
+    assert_eq!(ext.pow(&complex_cube_root, 3), ext.nth(2));
+    assert_eq!(ext.mul(&sqrt3, &sqrt3), ext.nth(3));
     assert_eq!(alg, ext.add(&complex_cube_root, &sqrt3));
 
     let b = crate::parse!("sqrt(2)+1𝑖");
@@ -183,7 +183,7 @@ fn to_alg() {
         ext.mul(&imaginary_unit, &imaginary_unit),
         ext.neg(&ext.one())
     );
-    assert_eq!(ext.mul(&sqrt2, &sqrt2), ext.nth(2.into()));
+    assert_eq!(ext.mul(&sqrt2, &sqrt2), ext.nth(2));
     assert_eq!(alg, ext.add(&sqrt2, &imaginary_unit));
 
     let b = crate::parse!("2+3𝑖");
@@ -223,14 +223,8 @@ fn algebraic_context_conversion() {
         .get(&crate::parse!("sqrt(3)"))
         .unwrap()
         .clone();
-    assert_eq!(
-        context.field().mul(&sqrt2, &sqrt2),
-        context.field().nth(2.into())
-    );
-    assert_eq!(
-        context.field().mul(&sqrt3, &sqrt3),
-        context.field().nth(3.into())
-    );
+    assert_eq!(context.field().mul(&sqrt2, &sqrt2), context.field().nth(2));
+    assert_eq!(context.field().mul(&sqrt3, &sqrt3), context.field().nth(3));
 
     assert_eq!(
         polynomial.get_constant(),
@@ -330,7 +324,7 @@ fn algebraic_context_selects_positive_multiquadratic_conjugates() {
     assert_eq!(field.poly().degree(0), 8);
     for (generator, radicand) in generators.iter().zip([2, 3, 21]) {
         let image = context.image(generator).unwrap();
-        assert_eq!(field.mul(image, image), field.nth(radicand.into()));
+        assert_eq!(field.mul(image, image), field.nth(radicand));
         assert!(field.is_positive_real(image).unwrap());
     }
 }
@@ -343,15 +337,9 @@ fn algebraic_context_adjoins_high_degree_rational_root() {
         .unwrap();
 
     let sqrt_2 = context.image(&generators[0]).unwrap();
-    assert_eq!(
-        context.field().mul(sqrt_2, sqrt_2),
-        context.field().nth(2.into())
-    );
+    assert_eq!(context.field().mul(sqrt_2, sqrt_2), context.field().nth(2));
     let seventh_root = context.image(&generators[1]).unwrap();
-    assert_eq!(
-        context.field().pow(seventh_root, 7),
-        context.field().nth(4.into())
-    );
+    assert_eq!(context.field().pow(seventh_root, 7), context.field().nth(4));
     assert_eq!(
         context
             .field()
@@ -383,14 +371,8 @@ fn algebraic_context_adjoins_selected_rational_root() {
         let root_image = context.image(&root).unwrap();
 
         assert_eq!(context.field().poly().degree(0), 8);
-        assert_eq!(
-            context.field().pow(sqrt_2_image, 2),
-            context.field().nth(2.into())
-        );
-        assert_eq!(
-            context.field().pow(root_image, 4),
-            context.field().nth(7.into())
-        );
+        assert_eq!(context.field().pow(sqrt_2_image, 2), context.field().nth(2));
+        assert_eq!(context.field().pow(root_image, 4), context.field().nth(7));
         assert_eq!(
             context
                 .field()
@@ -717,8 +699,8 @@ fn adjoin_with_embedding() {
         let (sqrt23, r1, r2) = sqrt2.adjoin_with_embedding(&sqrt3, Some(symbol!("gamma").into()));
 
         assert_eq!(sqrt23.embedding.index(), Some(expected_embedding));
-        assert_eq!(sqrt23.mul(&r1, &r1), sqrt23.nth(2.into()));
-        assert_eq!(sqrt23.mul(&r2, &r2), sqrt23.nth(3.into()));
+        assert_eq!(sqrt23.mul(&r1, &r1), sqrt23.nth(2));
+        assert_eq!(sqrt23.mul(&r2, &r2), sqrt23.nth(3));
     }
 }
 
@@ -739,8 +721,8 @@ fn adjoin_with_all_embeddings_from_degree_one_extension() {
             extension.poly().get_vars_ref(),
             &[crate::poly::PolyVariable::from(gamma)]
         );
-        assert_eq!(&old_generator, &extension.nth(2.into()));
-        assert_eq!(extension.pow(&new_generator, 3), extension.nth(3.into()));
+        assert_eq!(&old_generator, &extension.nth(2));
+        assert_eq!(extension.pow(&new_generator, 3), extension.nth(3));
     }
 }
 
@@ -792,7 +774,7 @@ fn adjoin_with_complex_embedding() {
         let (extension, r1, r2) = sqrt2.adjoin_with_embedding(&i, Some(symbol!("gamma").into()));
 
         assert_eq!(extension.embedding.index(), Some(expected_embedding));
-        assert_eq!(extension.mul(&r1, &r1), extension.nth(2.into()));
+        assert_eq!(extension.mul(&r1, &r1), extension.nth(2));
         assert_eq!(extension.mul(&r2, &r2), extension.neg(&extension.one()));
         let imaginary_unit = if i_embedding == 1 {
             r2.clone()
@@ -1006,14 +988,8 @@ fn extension_sampling_nested_degree_bounds_are_local() {
 fn extension_nth_preserves_integer_embedding() {
     let field = AlgebraicExtension::galois_field(Zp::new(3), 2, PolyVariable::Temporary(0));
     for n in [-10, -1, 0, 1, 2, 3, 4, 10] {
-        assert_eq!(
-            field.nth(n.into()),
-            field.constant(field.poly.ring().nth(n.into()))
-        );
-        assert_eq!(
-            field.nth((n + 1).into()),
-            field.add(&field.nth(n.into()), &field.one())
-        );
+        assert_eq!(field.nth(n), field.constant(field.poly.ring().nth(n)));
+        assert_eq!(field.nth(n + 1), field.add(&field.nth(n), &field.one()));
     }
 }
 
@@ -1068,7 +1044,7 @@ fn finite_extension_coefficient_conversion_is_a_homomorphism() {
         check_coefficient_homomorphism(&field, &real);
         // `n * 1` agrees with the conversion of `n`
         for n in -30..30 {
-            assert_eq!(field.element_from_integer(n.into()), field.nth(n.into()));
+            assert_eq!(field.element_from_integer(n.into()), field.nth(n));
         }
     }
 
@@ -1557,10 +1533,7 @@ fn rational_conversion_adjoins_generators() {
         )
         .unwrap();
     let sqrt_3 = context.image(&sqrt_3).unwrap();
-    assert_eq!(
-        context.field().pow(sqrt_3, 2),
-        context.field().nth(3.into())
-    );
+    assert_eq!(context.field().pow(sqrt_3, 2), context.field().nth(3));
     assert_eq!(rational.numerator.factor().len(), 2);
 }
 

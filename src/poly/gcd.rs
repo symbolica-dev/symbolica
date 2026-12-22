@@ -11137,12 +11137,12 @@ mod tests {
 
         assert_eq!(left.univariate_gcd(&right), factor);
         assert_eq!(
-            left.univariate_gcd(&left.constant(field.nth(Integer::from(3)))),
+            left.univariate_gcd(&left.constant(field.nth(3))),
             left.one()
         );
         assert_eq!(
-            left.constant(field.nth(Integer::from(3)))
-                .univariate_gcd(&left.constant(field.nth(Integer::from(5)))),
+            left.constant(field.nth(3))
+                .univariate_gcd(&left.constant(field.nth(5))),
             left.one()
         );
         assert_eq!(left.zero().univariate_gcd(&left), left);

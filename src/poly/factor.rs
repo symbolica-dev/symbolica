@@ -13856,7 +13856,7 @@ mod test {
             .to_polynomial::<_, u8>(&field, vars);
         let x = 1;
         let y = 3;
-        let base_points = vec![(0, field.nth(2.into())), (2, field.nth(3.into()))];
+        let base_points = vec![(0, field.nth(2)), (2, field.nth(3))];
         let mut cache = MultivariatePolynomial::sample_cache(&poly, &[], &[]);
         let images = poly.evaluate_geometric_bivariate_images(x, y, &base_points, 4, &mut cache);
 
@@ -13885,7 +13885,7 @@ mod test {
         let left = parse!("1+x+z*y+w*x^2*y").to_polynomial::<_, u8>(&field, vars.clone());
         let right = parse!("2+y+w*x+z*x*y^2").to_polynomial::<_, u8>(&field, vars);
         let product = &left * &right;
-        let base_points = vec![(0, field.nth(2.into())), (2, field.nth(3.into()))];
+        let base_points = vec![(0, field.nth(2)), (2, field.nth(3))];
         let factors = [left.clone(), right.clone()];
         let mut cache = MultivariatePolynomial::sample_cache(&product, &factors, &[]);
         let left_images =
@@ -18317,7 +18317,7 @@ mod test {
             expected_orbits[0].clone(),
             expected_orbits[1].clone(),
         ];
-        let scalar = base.nth(2.into());
+        let scalar = base.nth(2);
         let product = expected
             .iter()
             .fold(expected[0].one(), |product, factor| product * factor)
@@ -18377,7 +18377,7 @@ mod test {
         );
         assert!(
             product
-                .mul_coeff(base.nth(2.into()))
+                .mul_coeff(base.nth(2))
                 .try_recombine_galois_factors(factors, &base.embedding_into(&field))
                 .is_none()
         );
@@ -18396,10 +18396,10 @@ mod test {
             .expand()
             .to_polynomial::<_, u16>(&field, variables);
         assert_eq!(polynomial.factor(), vec![(polynomial.clone(), 1)]);
-        let scaled = polynomial.clone().mul_coeff(field.nth(2.into()));
+        let scaled = polynomial.clone().mul_coeff(field.nth(2));
         assert_eq!(
             scaled.factor(),
-            vec![(scaled.constant(field.nth(2.into())), 1), (polynomial, 1)]
+            vec![(scaled.constant(field.nth(2)), 1), (polynomial, 1)]
         );
     }
 
@@ -18479,7 +18479,7 @@ mod test {
         let poly = |s: &str| parse!(s).to_polynomial::<_, u16>(&field, vars.clone());
         let f = poly("(1+y*(z-1))*((2+y)*x+1)+w-1");
         let g = poly("(2+y+z)*x+y+w");
-        let product = (&f * &g).mul_coeff(field.nth(7.into()));
+        let product = (&f * &g).mul_coeff(field.nth(7));
         let factors = product
             .recombine_bivariate_factors(
                 vec![poly("(2+y)*x+1"), poly("(3+y)*x+y+1")],
@@ -18731,7 +18731,7 @@ mod test {
         let y = parse!("y").to_polynomial::<_, u8>(&field, Some(vars.clone()));
         let a = x.constant(alpha);
         let one = x.one();
-        let two = x.constant(field.nth(2u64.into()));
+        let two = x.constant(field.nth(2u64));
         for (p, expected) in [
             (&x + &a, true),
             (&(&two * &x) + &one, true),
@@ -18958,7 +18958,7 @@ mod test {
         let x = parse!("x").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
         let y = parse!("y").to_polynomial::<_, u8>(&gf9, Some(variables.clone()));
         let a = x.constant(gf9.generator());
-        let two = x.constant(gf9.nth(2u64.into()));
+        let two = x.constant(gf9.nth(2u64));
         let x_plus_a = &x + &a;
         for poly in [
             x.zero(),

@@ -544,7 +544,7 @@ impl<R: Ring> Ring for UnivariatePolynomialRing<R> {
         self.zero().one()
     }
 
-    fn nth(&self, n: Integer) -> Self::Element {
+    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
         self.zero().constant(self.ring.nth(n))
     }
 
