@@ -16,7 +16,8 @@ use crate::{
     arith,
     atom::Atom,
     domains::{
-        EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, SelfRing, Set,
+        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RingOps, RootRing,
+        SampleableRing, SelfRing, Set,
         algebraic::{AlgebraicExtension, AlgebraicNumber},
         finite_field::{FiniteFieldCore, Zp, Zp64},
         float::{Complex, ElementaryFunctions, F64, FloatField, Numeric, Scalar},
@@ -532,6 +533,15 @@ impl<R: Ring> RingOps<&UnivariatePolynomial<R>> for UnivariatePolynomialRing<R> 
 
     fn neg(&self, a: &Self::Element) -> Self::Element {
         a.clone().neg()
+    }
+}
+
+impl<R: RootRing> RootRing for UnivariatePolynomialRing<R>
+where
+    MultivariatePolynomial<R, u32>: Factorize,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        a.try_root(n)
     }
 }
 
@@ -1062,6 +1072,23 @@ impl<F: Ring> UnivariatePolynomial<F> {
         }
 
         poly
+    }
+
+    /// Return a polynomial whose `n`th power equals `self`, using the same
+    /// algorithms as [`MultivariatePolynomial::try_root`].
+    pub fn try_root(&self, n: u64) -> Result<Self, PowerError>
+    where
+        MultivariatePolynomial<F, u32>: Factorize,
+        F: RootRing,
+    {
+        if self.degree() > i32::MAX as usize {
+            return Err(PowerError::ExponentOverflow);
+        }
+        Ok(self
+            .clone()
+            .to_multivariate::<u32>()
+            .try_root(n)?
+            .to_univariate_from_univariate(0))
     }
 
     /// Divide exactly by `div`, returning `None` when the division is not exact

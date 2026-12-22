@@ -15,8 +15,8 @@ use crate::{
     GLOBAL_SETTINGS, arith,
     combinatorics::CombinationIterator,
     domains::{
-        EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SampleableRing, Set,
-        UniformlySampleableRing,
+        EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RingOps, RootRing,
+        SampleableRing, Set, UniformlySampleableRing,
         algebraic::{AlgebraicExtension, GaloisField, GaloisFieldEmbedding},
         finite_field::{
             FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldSamplingPolicy,
@@ -2290,13 +2290,13 @@ impl<E: PositiveExponent> PackedSparsePolynomialSquareContext<E> {
 /// lexicographic order. The heap merges products of recovered nonleading root
 /// terms with the input. Any unmatched leading coefficient determines the next
 /// root term after exact division by twice the root's leading coefficient.
-struct SparsePolynomialSquareRootContext<E> {
+struct SparsePolynomialSquareRootContext<F: RootRing, E> {
     input_monomials: Vec<u64>,
     root_monomials: Vec<u64>,
     root_exponents: Vec<E>,
     maximum_root_exponents: Vec<E>,
-    root_coefficients: Vec<Integer>,
-    pending_products: HashMap<u64, Integer>,
+    root_coefficients: Vec<F::Element>,
+    pending_products: HashMap<u64, F::Element>,
     product_heap: BinaryHeap<u64>,
     product_count: usize,
     maximum_pair_products: usize,
@@ -2304,7 +2304,7 @@ struct SparsePolynomialSquareRootContext<E> {
     next_root_exponents: Vec<E>,
 }
 
-impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
+impl<F: RootRing, E: PositiveExponent> SparsePolynomialSquareRootContext<F, E> {
     fn new(nvars: usize, input_terms: usize) -> Self {
         Self {
             input_monomials: Vec::with_capacity(input_terms),
@@ -2323,7 +2323,7 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
 
     /// Accumulate one known product of recovered root terms. Off-diagonal
     /// products occur twice in the square.
-    fn accumulate_product(&mut self, left: usize, right: usize, doubled: bool) -> bool {
+    fn accumulate_product(&mut self, ring: &F, left: usize, right: usize, doubled: bool) -> bool {
         #[cfg(debug_assertions)]
         {
             let nvars = self.current_exponents.len();
@@ -2343,16 +2343,16 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
                     return false;
                 }
                 self.product_heap.push(monomial);
-                entry.insert(Integer::zero())
+                entry.insert(ring.zero())
             }
         };
-        Z.add_mul_assign(
+        ring.add_mul_assign(
             coefficient,
             &self.root_coefficients[left],
             &self.root_coefficients[right],
         );
         if doubled {
-            Z.add_mul_assign(
+            ring.add_mul_assign(
                 coefficient,
                 &self.root_coefficients[left],
                 &self.root_coefficients[right],
@@ -2366,8 +2366,8 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
     /// square-free-decomposition fallback for an unsupported size or layout.
     fn reconstruct(
         mut self,
-        polynomial: &MultivariatePolynomial<IntegerRing, E, LexOrder>,
-    ) -> Option<ExactPolynomialSquareRoot<MultivariatePolynomial<IntegerRing, E, LexOrder>>> {
+        polynomial: &MultivariatePolynomial<F, E>,
+    ) -> Option<ExactPolynomialSquareRoot<MultivariatePolynomial<F, E>>> {
         if polynomial.is_zero() {
             return Some(ExactPolynomialSquareRoot::Root(polynomial.zero()));
         }
@@ -2388,14 +2388,13 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
         self.input_monomials
             .extend(polynomial.exponents_iter().map(E::pack));
 
-        let leading_coefficient = polynomial.lcoeff();
-        if leading_coefficient.is_negative() {
-            return Some(ExactPolynomialSquareRoot::NotSquare);
-        }
-        let root_leading_coefficient = leading_coefficient.root(2);
-        if &root_leading_coefficient * &root_leading_coefficient != leading_coefficient {
-            return Some(ExactPolynomialSquareRoot::NotSquare);
-        }
+        let ring = polynomial.ring();
+        let root_leading_coefficient =
+            match ring.try_root(polynomial.coefficients.last().unwrap(), 2) {
+                Ok(root) => root,
+                Err(PowerError::NoRoot) => return Some(ExactPolynomialSquareRoot::NotSquare),
+                Err(_) => return None,
+            };
 
         for (root_exponent, exponent) in self
             .next_root_exponents
@@ -2412,7 +2411,9 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
             .extend_from_slice(&self.next_root_exponents);
         self.root_coefficients.push(root_leading_coefficient);
 
-        let denominator = &self.root_coefficients[0] * &Integer::from(2);
+        let denominator = ring.add(&self.root_coefficients[0], &self.root_coefficients[0]);
+        // Reuse the inverse over fields. Nonunits in Z require exact division.
+        let inverse = ring.try_inv(&denominator);
         let leading_exponents = self.next_root_exponents.clone();
         let mut input_length = polynomial.nterms() - 1;
 
@@ -2432,13 +2433,16 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
                 input_length -= 1;
                 polynomial.coefficients[input_length].clone()
             } else {
-                Integer::zero()
+                ring.zero()
             };
             if product_monomial == Some(monomial) {
                 self.product_heap.pop();
-                residual -= &self.pending_products.remove(&monomial).unwrap();
+                ring.sub_assign(
+                    &mut residual,
+                    &self.pending_products.remove(&monomial).unwrap(),
+                );
             }
-            if residual.is_zero() {
+            if ring.is_zero(&residual) {
                 continue;
             }
 
@@ -2470,12 +2474,13 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
                 return Some(ExactPolynomialSquareRoot::NotSquare);
             }
 
-            let Some(root_coefficient) = Z.try_div_owned(residual, &denominator) else {
+            let root_coefficient = if let Some(inv) = &inverse {
+                ring.mul(&residual, inv)
+            } else if let Some(quotient) = ring.try_div_owned(residual, &denominator) {
+                quotient
+            } else {
                 return Some(ExactPolynomialSquareRoot::NotSquare);
             };
-            if root_coefficient.is_zero() {
-                return Some(ExactPolynomialSquareRoot::NotSquare);
-            }
 
             let root_index = self.root_coefficients.len();
             if self.product_count.saturating_add(root_index) > self.maximum_pair_products
@@ -2489,19 +2494,17 @@ impl<E: PositiveExponent> SparsePolynomialSquareRootContext<E> {
             self.root_coefficients.push(root_coefficient);
 
             for previous in 1..root_index {
-                if !self.accumulate_product(previous, root_index, true) {
+                if !self.accumulate_product(ring, previous, root_index, true) {
                     return None;
                 }
             }
-            if !self.accumulate_product(root_index, root_index, false) {
+            if !self.accumulate_product(ring, root_index, root_index, false) {
                 return None;
             }
         }
 
         let mut root = polynomial.zero_with_capacity(self.root_coefficients.len());
-        for index in (0..self.root_coefficients.len()).rev() {
-            let coefficient =
-                std::mem::replace(&mut self.root_coefficients[index], Integer::zero());
+        for (index, coefficient) in self.root_coefficients.into_iter().enumerate().rev() {
             root.append_monomial_back(
                 coefficient,
                 &self.root_exponents[index * polynomial.nvars()..(index + 1) * polynomial.nvars()],
@@ -2800,6 +2803,71 @@ pub trait Factorize: Sized {
 }
 
 impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
+    /// Return a polynomial whose `n`th power equals `self`.
+    /// Square roots use sparse reconstruction, or termwise extraction in
+    /// characteristic two. Other degrees and unsupported sparse layouts use
+    /// square-free factorization.
+    /// No extension of the coefficient ring is made.
+    pub fn try_root(&self, n: u64) -> Result<Self, PowerError>
+    where
+        Self: Factorize,
+        F: RootRing,
+    {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if n == 1 || self.is_zero() {
+            return Ok(self.clone());
+        }
+        if self.is_constant() {
+            return self
+                .ring()
+                .try_root(&self.get_constant(), n)
+                .map(|c| self.constant(c));
+        }
+        if n == 2 {
+            if self.ring().characteristic() == 2 {
+                // Frobenius squares each term separately, including its coefficient.
+                if self.exponents.iter().any(|e| e.to_u32() % 2 != 0) {
+                    return Err(PowerError::NoRoot);
+                }
+                let mut root = self.map_exp(|e| E::from_u32(e.to_u32() / 2));
+                for c in &mut root.coefficients {
+                    *c = self.ring().try_root(c, 2)?;
+                }
+                return Ok(root);
+            }
+            if let Some(result) =
+                SparsePolynomialSquareRootContext::new(self.nvars(), self.nterms())
+                    .reconstruct(self)
+            {
+                return match result {
+                    ExactPolynomialSquareRoot::Root(root) => Ok(root),
+                    ExactPolynomialSquareRoot::NotSquare => Err(PowerError::NoRoot),
+                };
+            }
+        }
+        let factors = self.square_free_factorization();
+        // Check multiplicities first, even if the coefficient ring cannot
+        // decide whether the constant has a root.
+        if factors
+            .iter()
+            .any(|(f, m)| !f.is_constant() && !(*m as u64).is_multiple_of(n))
+        {
+            return Err(PowerError::NoRoot);
+        }
+        let mut root = self.one();
+        for (f, m) in factors {
+            if f.is_constant() {
+                debug_assert_eq!(m, 1);
+                root = root.mul_coeff(self.ring().try_root(&f.get_constant(), n)?);
+            } else {
+                root = root * &f.pow((m as u64 / n) as usize);
+            }
+        }
+        Ok(root)
+    }
+
     /// Assemble normalized sub-results. Constants are raised to their multiplicities
     /// before being combined, and never participate in the nonconstant factor list.
     /// The combined constant is the first entry and has multiplicity 1, which every
@@ -14698,6 +14766,52 @@ mod test {
         assert_eq!(factors.len(), 1);
         BIVARIATE_SAMPLE_FACTORIZATIONS.with(|count| assert_eq!(count.get(), 1));
         BIVARIATE_FIRST_SAMPLE_ACCEPTANCES.with(|count| assert_eq!(count.get(), 0));
+    }
+
+    #[test]
+    fn polynomial_square_roots() {
+        use crate::domains::PowerError;
+
+        let q = parse!("3/5*x^2 - 2/7*x*y + y^2").to_polynomial::<_, u16>(&Q, None);
+        let square = q.pow(2);
+        assert_eq!(square.try_root(2), Ok(q.clone()));
+        assert_eq!((square + q.one()).try_root(2), Err(PowerError::NoRoot));
+
+        let field = Zp::new(17);
+        let p = parse!("3*x^2 + 7*x*y + y^2").to_polynomial::<_, u16>(&field, None);
+        let square = p.pow(2);
+        assert_eq!(square.try_root(2).unwrap().pow(2), square);
+
+        let p = parse!("x^2 + x*y + y^3").to_polynomial::<_, u16>(&Z2, None);
+        assert_eq!(p.pow(2).try_root(2), Ok(p.clone()));
+        assert_eq!(p.try_root(2), Err(PowerError::NoRoot));
+
+        // Exponents above 255 require the square-free fallback.
+        let p = parse!("2*x^130 - 3").to_polynomial::<_, u16>(&Z, None);
+        assert_eq!(p.pow(2).try_root(2), Ok(p));
+    }
+
+    #[test]
+    fn polynomial_roots_by_square_free_factorization() {
+        use crate::{
+            domains::{PowerError, RootRing},
+            poly::polynomial::PolynomialRing,
+        };
+        let p = parse!("-2*x*(x+y)^2*(x-1)").to_polynomial::<_, u16>(&Z, None);
+        let ring = PolynomialRing::from_poly(&p);
+        assert_eq!(ring.try_pow(&p.pow(3), (1, 3)), Ok(p.clone()));
+        assert_eq!(p.zero().try_root(3), Ok(p.zero()));
+        assert_eq!(p.try_root(0), Err(PowerError::ZeroDegree));
+        assert_eq!(p.try_root(2), Err(PowerError::NoRoot));
+        assert_eq!(
+            p.pow(2).mul_coeff(2.into()).try_root(2),
+            Err(PowerError::NoRoot)
+        );
+        let q = parse!("3/5*(x+y)*(x-1)^2").to_polynomial::<_, u16>(&Q, None);
+        assert_eq!(q.pow(4).try_root(4), Ok(q));
+        let f = Zp::new(3);
+        let a = parse!("2*x*(x+y)").to_polynomial::<_, u16>(&f, None);
+        assert_eq!(a.pow(3).try_root(3), Ok(a));
     }
 
     #[test]
