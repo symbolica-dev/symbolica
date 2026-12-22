@@ -12,9 +12,145 @@ use std::collections::BTreeSet;
 
 type Poly<R, E, O> = MultivariatePolynomial<R, E, O>;
 
+// A shifted polynomial has the same coefficient vector as its source. Thus
+// a learned batch needs only source indices, the column of each term, and
+// the expected support of each row returned to the simplification cache.
+struct Batch {
+    sources: Vec<usize>,
+    columns: Vec<usize>,
+    skip: Vec<bool>,
+    outputs: Vec<Vec<u32>>,
+}
+
+pub(super) struct Trace<E> {
+    inputs: Vec<Vec<E>>,
+    batches: Vec<Batch>,
+    entries: usize,
+    pub(super) result: Vec<(usize, Vec<E>)>,
+}
+
+impl<E: Exponent> Trace<E> {
+    fn learn<O: MonomialOrder>(image: Vec<Poly<Zp, E, O>>) -> (Vec<Poly<Zp, E, O>>, Self) {
+        let mut trace = Self {
+            inputs: image.iter().map(|p| p.exponents.clone()).collect(),
+            batches: vec![],
+            entries: 0,
+            result: vec![],
+        };
+        // Specialization already unified the variables and removed zero inputs.
+        let mut basis = GroebnerBasis::from_system(image, false);
+        basis.f4(false, Some(&mut trace));
+        (basis.reduce_basis().into_system(), trace)
+    }
+
+    pub(super) fn record<C>(
+        &mut self,
+        sources: &mut Vec<usize>,
+        columns: &mut Vec<usize>,
+        heads: &[usize],
+        rows: &[Vec<(C, usize)>],
+    ) -> bool {
+        // Limit retained matrix indices. A large computation must not have
+        // to keep all previous matrices resident in order to finish.
+        self.entries +=
+            sources.len() + columns.len() + heads.len() + rows.iter().map(Vec::len).sum::<usize>();
+        if self.entries > (64 << 20) / size_of::<usize>() {
+            self.batches.clear();
+            return false;
+        }
+        self.batches.push(Batch {
+            sources: std::mem::take(sources),
+            columns: std::mem::take(columns),
+            skip: heads.iter().map(|&n| n == 1).collect(),
+            outputs: rows
+                .iter()
+                .map(|row| row.iter().map(|&(_, j)| j as u32).collect())
+                .collect(),
+        });
+        true
+    }
+
+    fn replay<O: MonomialOrder>(&self, image: &[Poly<Zp, E, O>]) -> Option<Vec<Poly<Zp, E, O>>> {
+        // A disappearing term, even in an intermediate row, invalidates
+        // the learned column assignments. Never pad it or shift later terms.
+        if !image.iter().map(|p| &p.exponents).eq(&self.inputs) {
+            return None;
+        }
+        let field = image[0].ring();
+        let mut coefficients: Vec<Vec<u32>> = image
+            .iter()
+            .map(|p| {
+                let inverse = field.inv(p.max_coeff());
+                p.coefficients
+                    .iter()
+                    .map(|c| field.from_element(&field.mul(c, &inverse)))
+                    .collect()
+            })
+            .collect();
+        let mut rows = vec![];
+        let mut buffer = vec![];
+        let mut pivots = vec![];
+        for batch in &self.batches {
+            rows.resize_with(batch.sources.len(), Vec::new);
+            let mut columns = batch.columns.as_slice();
+            for (row, &source) in rows.iter_mut().zip(&batch.sources) {
+                let values = &coefficients[source];
+                let (cols, rest) = columns.split_at(values.len());
+                columns = rest;
+                row.clear();
+                row.extend(
+                    values
+                        .iter()
+                        .copied()
+                        .zip(cols.iter().map(|&j| j as u32))
+                        .rev(),
+                );
+            }
+            debug_assert!(columns.is_empty());
+            super::eliminate_zp(
+                &mut rows,
+                batch.skip.len(),
+                field.get_prime(),
+                &mut buffer,
+                &mut pivots,
+                false,
+            );
+            let mut expected = batch.outputs.iter();
+            for row in &rows {
+                if row.is_empty() || batch.skip[row[0].1 as usize] {
+                    continue;
+                }
+                if !row.iter().map(|(_, j)| j).eq(expected.next()?) {
+                    return None;
+                }
+                coefficients.push(row.iter().rev().map(|&(c, _)| c).collect());
+            }
+            if expected.next().is_some() {
+                return None;
+            }
+        }
+        let system = self
+            .result
+            .iter()
+            .map(|(source, exponents)| {
+                let mut p = image[0].zero_with_capacity(coefficients[*source].len());
+                p.exponents.clone_from(exponents);
+                p.coefficients
+                    .extend(coefficients[*source].iter().map(|&c| field.to_element(c)));
+                p
+            })
+            .collect();
+        Some(
+            GroebnerBasis::from_system(system, false)
+                .reduce_basis()
+                .into_system(),
+        )
+    }
+}
+
 impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
     pub(super) fn modular_f4(ideal: &[Poly<RationalField, E, O>], print_stats: bool) -> Self {
-        // The specialized F4 elimination uses signed i64 for products and p^2.
+        // Use 31-bit images so dense pivot tails can use the SIMD kernel.
         let mut rng = rand::rng();
         let primes = std::iter::repeat_with(|| rng.random_range(1_u32 << 30..1_u32 << 31) | 1)
             .filter(|&p| Integer::from(p).is_prime(0))
@@ -47,6 +183,8 @@ impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
         let mut candidate: Option<Vec<Poly<RationalField, E, O>>> = None;
         let mut checks = 0;
         let mut votes = 0;
+        let mut plan: Option<Trace<E>> = None;
+        let mut attempts = 0;
         for prime in primes {
             if !used.insert(prime) {
                 continue;
@@ -55,7 +193,27 @@ impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
             let Some(image) = specialize(&input, &field) else {
                 continue;
             };
-            let basis = GroebnerBasis::direct_f4(&image, false).into_system();
+            let basis = if candidate.is_some() {
+                // Both verification images must be independent of the learned run.
+                GroebnerBasis::direct_f4(&image, false).into_system()
+            } else if let Some(basis) = plan.as_ref().and_then(|t| t.replay(&image)) {
+                if print_stats {
+                    println!("Replayed F4 modulo {prime}");
+                }
+                basis
+            } else if attempts < 2 {
+                // Allow relearning once if the first image was unlucky.
+                attempts += 1;
+                let (basis, trace) = Trace::learn(image);
+                plan = (!trace.result.is_empty()).then_some(trace);
+                if plan.is_none() {
+                    attempts = 2;
+                }
+                basis
+            } else {
+                plan = None;
+                GroebnerBasis::direct_f4(&image, false).into_system()
+            };
 
             // Boyer-Moore majority vote on leading monomials. A bad first
             // prime must not determine the shape of every subsequent lift.
@@ -211,6 +369,29 @@ mod tests {
 
     fn primes() -> impl Iterator<Item = u32> {
         PrimeIteratorU64::new(1 << 30).take(32).map(|p| p as u32)
+    }
+
+    #[test]
+    fn replay_matches_fresh_images_and_detects_lost_terms() {
+        let input = [polynomial("2*x^2-y/3+5"), polynomial("x*y+7*x-1")];
+        let first = specialize(&input, &Zp::new(65521)).unwrap();
+        let (_, trace) = Trace::learn(first);
+        assert!(trace.batches.len() > 1);
+        for prime in [101, 1009, 2013265921] {
+            let image = specialize(&input, &Zp::new(prime)).unwrap();
+            let actual = trace.replay(&image).unwrap();
+            assert_eq!(actual, GroebnerBasis::compute(&image).system());
+        }
+        let missing = specialize(&input, &Zp::new(7)).unwrap();
+        assert!(trace.replay(&missing).is_none());
+
+        // Identical input supports, but the second row reduces to zero only
+        // modulo 7. Both directions must fall back to a fresh computation.
+        let input = [polynomial("x+y"), polynomial("x+8*y")];
+        let good = specialize(&input, &Zp::new(101)).unwrap();
+        let bad = specialize(&input, &Zp::new(7)).unwrap();
+        assert!(Trace::learn(good.clone()).1.replay(&bad).is_none());
+        assert!(Trace::learn(bad).1.replay(&good).is_none());
     }
 
     #[test]
