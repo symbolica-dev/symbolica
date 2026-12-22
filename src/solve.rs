@@ -31,7 +31,8 @@ use crate::{
     evaluate::{EvaluationDomain, FunctionMap, OptimizationSettings},
     id::ConditionResult,
     poly::{
-        GrevLexOrder, LexOrder, PolyVariable, PositiveExponent, groebner::GroebnerBasis,
+        GrevLexOrder, LexOrder, PolyVariable, PositiveExponent,
+        groebner::{GroebnerBasis, GroebnerBasisOptions},
         polynomial::MultivariatePolynomial,
     },
     tensors::matrix::{Matrix, MatrixError},
@@ -441,9 +442,9 @@ impl AtomView<'_> {
             ));
         }
 
-        let basis = GroebnerBasis::new(&polynomials, false);
+        let basis = GroebnerBasis::compute(&polynomials);
         if basis
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
@@ -451,7 +452,7 @@ impl AtomView<'_> {
         }
 
         let leading_monomials = basis
-            .system
+            .system()
             .iter()
             .filter(|polynomial| !polynomial.is_zero())
             .map(|polynomial| polynomial.max_exp().to_vec())
@@ -876,7 +877,10 @@ impl AtomView<'_> {
                 polynomials.push(relation.reorder::<GrevLexOrder>());
             }
         }
-        let basis = GroebnerBasis::new(&polynomials, false);
+        // Exact solving must not depend on probabilistic reconstruction.
+        let basis = GroebnerBasisOptions::new()
+            .modular(false)
+            .compute(&polynomials);
         let basis =
             match basis.change_order::<LexOrder>() {
                 Ok(basis) => basis,

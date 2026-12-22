@@ -135,6 +135,30 @@ impl_stub_type!(&mut PythonPolynomial = PythonPolynomial);
 #[cfg(feature = "python_stubgen")]
 impl_stub_type!(OneOrMultiple<PythonExpression> = PythonExpression | Vec<PythonExpression>);
 
+// Python stores all polynomials in lex order, even when the requested
+// basis was computed in grevlex order. Reordering its terms for storage
+// is separate from changing the basis with FGLM.
+fn compute_groebner_basis<F: Field + 'static>(
+    system: impl Iterator<Item = MultivariatePolynomial<F, u16>>,
+    grevlex: bool,
+    options: GroebnerBasisOptions,
+) -> Vec<MultivariatePolynomial<F, u16>> {
+    if grevlex {
+        let ideal = system
+            .map(|p| p.reorder::<GrevLexOrder>())
+            .collect::<Vec<_>>();
+        options
+            .compute(&ideal)
+            .into_system()
+            .into_iter()
+            .map(|p| p.reorder::<LexOrder>())
+            .collect()
+    } else {
+        let ideal = system.collect::<Vec<_>>();
+        options.compute(&ideal).into_system()
+    }
+}
+
 fn as_univariate<F: Field>(
     poly: &MultivariatePolynomial<F, u16>,
 ) -> PyResult<UnivariatePolynomial<F>> {
@@ -1720,6 +1744,9 @@ impl PythonPolynomial {
     ///
     /// If `print_stats=True` intermediate statistics will be printed.
     ///
+    /// By default, modular F4 checks the reconstructed basis against two
+    /// fresh random primes. Use `modular=False` for deterministic arithmetic.
+    ///
     /// Examples
     /// --------
     /// >>> basis = Polynomial.groebner_basis(
@@ -1733,6 +1760,10 @@ impl PythonPolynomial {
     /// >>> for p in basis:
     /// >>>     print(p)
     ///
+    /// >>> ideal = [E("x^2-y").to_polynomial(), E("x*y-1").to_polynomial()]
+    /// >>> lex = Polynomial.groebner_basis(ideal, grevlex=False, use_fglm=True)
+    /// >>> direct = Polynomial.groebner_basis(ideal, modular=False)
+    ///
     /// Parameters
     /// ----------
     /// system: Sequence[Polynomial]
@@ -1741,34 +1772,36 @@ impl PythonPolynomial {
     ///     Whether graded reverse lexicographic ordering should be used.
     /// print_stats: bool
     ///     Whether Groebner basis statistics should be printed during computation.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    /// modular: bool
+    ///     Use modular F4 with rational reconstruction and probabilistic
+    ///     verification (default). Set `modular=False` for direct rational F4.
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, modular = true, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        modular: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.into_iter().map(|p| p.poly).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .modular(modular)
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.
@@ -3344,34 +3377,31 @@ impl PythonFiniteFieldPolynomial {
     ///     If `True`, reverse graded lexicographical ordering is used, otherwise the ordering is lexicographical.
     /// print_stats: bool
     ///     If `True`, intermediate statistics will be printed.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.
@@ -4757,34 +4787,34 @@ impl PythonPrimeTwoPolynomial {
     /// otherwise the ordering is lexicographical.
     ///
     /// If `print_stats=True` intermediate statistics will be printed.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    ///
+    /// Parameters
+    /// ----------
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.
@@ -5910,34 +5940,34 @@ impl PythonGaloisFieldPrimeTwoPolynomial {
     /// otherwise the ordering is lexicographical.
     ///
     /// If `print_stats=True` intermediate statistics will be printed.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    ///
+    /// Parameters
+    /// ----------
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.
@@ -7055,34 +7085,34 @@ impl PythonGaloisFieldPolynomial {
     /// otherwise the ordering is lexicographical.
     ///
     /// If `print_stats=True` intermediate statistics will be printed.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    ///
+    /// Parameters
+    /// ----------
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.
@@ -8275,34 +8305,31 @@ impl PythonNumberFieldPolynomial {
     ///     Whether graded reverse lexicographic ordering should be used.
     /// print_stats: bool
     ///     Whether Groebner basis statistics should be printed during computation.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false))]
+    /// use_fglm: bool
+    ///     With `grevlex=False`, compute in grevlex order first and convert
+    ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
+    ///     compute in lex order instead. Ignored when `grevlex=True`.
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, use_fglm = false))]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
         system: Vec<Self>,
         grevlex: bool,
         print_stats: bool,
+        use_fglm: bool,
     ) -> Vec<Self> {
-        if grevlex {
-            let grevlex_ideal: Vec<_> = system
-                .iter()
-                .map(|p| p.poly.reorder::<GrevLexOrder>())
-                .collect();
-            let gb = detach(_cls.py(), || {
-                GroebnerBasis::new(&grevlex_ideal, print_stats)
-            });
-
-            gb.system
-                .into_iter()
-                .map(|p| Self {
-                    poly: p.reorder::<LexOrder>(),
-                })
-                .collect()
-        } else {
-            let ideal: Vec<_> = system.iter().map(|p| p.poly.clone()).collect();
-            let gb = detach(_cls.py(), || GroebnerBasis::new(&ideal, print_stats));
-            gb.system.into_iter().map(|p| Self { poly: p }).collect()
-        }
+        detach(_cls.py(), || {
+            compute_groebner_basis(
+                system.into_iter().map(|p| p.poly),
+                grevlex,
+                GroebnerBasisOptions::new()
+                    .use_fglm(use_fglm)
+                    .print_stats(print_stats),
+            )
+            .into_iter()
+            .map(|poly| Self { poly })
+            .collect()
+        })
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.

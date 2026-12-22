@@ -1,5 +1,9 @@
 //! Compute Groebner bases for polynomial ideals.
 //!
+//! [`GroebnerBasis::compute`] uses modular F4 with rational reconstruction over
+//! the rationals and direct F4 over other fields. [`GroebnerBasisOptions`]
+//! configures direct arithmetic, FGLM order conversion and progress reporting.
+//!
 //! # Examples
 //! ```
 //! use symbolica::prelude::*;
@@ -20,7 +24,7 @@
 //! .collect();
 //!
 //! // compute the Groebner basis with lex ordering
-//! let gb = GroebnerBasis::new(&ideal, false);
+//! let gb = GroebnerBasis::compute(&ideal);
 //!
 //! // verify the result is correct
 //! let res = [
@@ -40,8 +44,10 @@
 //! })
 //! .collect();
 //!
-//! assert_eq!(gb.system, res);
+//! assert_eq!(gb.system(), res);
 //! ```
+
+mod modular;
 
 use std::{
     any::TypeId, cmp::Ordering, collections::BTreeSet, marker::PhantomData, rc::Rc, sync::Arc,
@@ -66,8 +72,8 @@ use crate::{
 };
 
 use super::{
-    Exponent, LexOrder, MonomialOrder, PolyVariable, PositiveExponent, factor::Factorize,
-    polynomial::MultivariatePolynomial,
+    Exponent, GrevLexOrder, LexOrder, MonomialOrder, PolyVariable, PositiveExponent,
+    factor::Factorize, polynomial::MultivariatePolynomial,
 };
 
 #[derive(Debug)]
@@ -131,11 +137,109 @@ pub struct MonomialData {
     column: usize,
 }
 
-/// A Groebner basis for a polynomial ideal.
+/// Reusable options for computing a Gröbner basis.
+///
+/// [`Self::compute`] takes the ideal last, so the same options can be used
+/// for different coefficient fields and monomial orders.
+///
+/// ```
+/// use symbolica::prelude::*;
+///
+/// let ideal = ["x^2-y", "x*y-1"]
+///     .map(|s| parse!(s).to_polynomial::<_, u16>(&Q, None));
+/// let options = GroebnerBasisOptions::new().modular(false).use_fglm(true);
+/// let lex = options.compute(&ideal);
+/// assert_eq!(lex.system(), GroebnerBasis::compute(&ideal).system());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "call .compute(&ideal) to compute a basis"]
+pub struct GroebnerBasisOptions {
+    modular: bool,
+    use_fglm: bool,
+    print_stats: bool,
+}
+
+impl Default for GroebnerBasisOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GroebnerBasisOptions {
+    /// Use modular F4 over the rationals and direct F4 elsewhere, with
+    /// order conversion and progress reporting disabled.
+    pub const fn new() -> Self {
+        Self {
+            modular: true,
+            use_fglm: false,
+            print_stats: false,
+        }
+    }
+
+    /// Use modular F4 over the rationals (default true). Set to false for
+    /// direct, exact arithmetic. Other fields always use direct F4.
+    pub fn modular(mut self, enabled: bool) -> Self {
+        self.modular = enabled;
+        self
+    }
+
+    /// For lex output, compute in grevlex first and try [FGLM](GroebnerBasis::change_order)
+    /// (default false). If conversion fails, for example for a positive-dimensional
+    /// ideal, recompute in lex order. Other target orders ignore this option.
+    pub fn use_fglm(mut self, enabled: bool) -> Self {
+        self.use_fglm = enabled;
+        self
+    }
+
+    /// Print progress and any fallback decisions (default false).
+    pub fn print_stats(mut self, enabled: bool) -> Self {
+        self.print_stats = enabled;
+        self
+    }
+
+    /// Compute a reduced basis in the monomial order of the input.
+    pub fn compute<R: Echelonize, E: PositiveExponent, O: MonomialOrder + 'static>(
+        &self,
+        ideal: &[MultivariatePolynomial<R, E, O>],
+    ) -> GroebnerBasis<R, E, O> {
+        if self.use_fglm && TypeId::of::<O>() == TypeId::of::<LexOrder>() {
+            let grevlex = ideal
+                .iter()
+                .map(|p| p.reorder::<GrevLexOrder>())
+                .collect::<Vec<_>>();
+            let basis = GroebnerBasis::compute_f4(&grevlex, self);
+            match basis.change_order::<O>() {
+                Ok(lex) => {
+                    if self.print_stats {
+                        println!("FGLM converted grevlex to lex");
+                    }
+                    return lex;
+                }
+                Err(reason) if self.print_stats => {
+                    println!("FGLM unavailable ({reason}), computing in lex order");
+                }
+                Err(_) => {}
+            }
+        }
+        GroebnerBasis::compute_f4(ideal, self)
+    }
+}
+
+/// A Gröbner basis for a polynomial ideal.
+///
+/// Use [`Self::compute`] for the defaults or [`GroebnerBasisOptions`] to choose
+/// the algorithm. Borrow the polynomials with [`Self::system`] or take
+/// ownership with [`Self::into_system`].
 pub struct GroebnerBasis<R: Field, E: Exponent, O: MonomialOrder> {
-    /// The polynomials forming the basis, with a shared coefficient ring and variable order.
+    /// Retained for source compatibility with direct field access and struct literals.
+    #[doc(hidden)]
+    #[deprecated(note = "use system() to borrow the basis or into_system() to take ownership")]
     pub system: Vec<MultivariatePolynomial<R, E, O>>,
-    /// Whether basis construction reports progress statistics.
+    /// Retained for source compatibility. Reporting is configured before construction.
+    #[doc(hidden)]
+    #[deprecated(
+        note = "set progress reporting with GroebnerBasisOptions::new().print_stats(true).compute(ideal)"
+    )]
     pub print_stats: bool,
 }
 
@@ -766,37 +870,60 @@ impl<E: Exponent, O: MonomialOrder> Ord for OrderedMonomial<E, O> {
 }
 
 impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
-    /// Construct a Groebner basis for a polynomial ideal.
+    /// Compute a reduced Gröbner basis in the monomial order of the input.
+    ///
+    /// Over the rationals, modular F4 reconstructs coefficients from 31-bit
+    /// prime images. The result must agree with two fresh prime images and
+    /// reduce all generators to zero. Verification is probabilistic. If lifting
+    /// does not converge within 128 primes, computation falls back to direct F4.
+    /// Other fields always use direct F4.
     ///
     /// Zero generators are ignored. The zero ideal has an empty basis.
+    /// To control variable order, give all generators the same variable map.
+    /// Otherwise the maps are unified with [`MultivariatePolynomial::unify_variables_list`].
     ///
-    /// The variable order of the generators determines the monomial order.
-    /// To control it, give all generators the same variable map. Otherwise
-    /// the maps are unified with [`MultivariatePolynomial::unify_variables_list`].
-    ///
-    /// Progress can be monitored with `print_stats`.
-    pub fn new(
+    /// See [`GroebnerBasisOptions`] for exact rational computation and progress reporting.
+    pub fn compute(ideal: &[MultivariatePolynomial<R, E, O>]) -> Self {
+        Self::compute_f4(ideal, &GroebnerBasisOptions::new())
+    }
+
+    /// Compute using direct F4, preserving the original constructor's behavior.
+    /// Use [`Self::compute`] to opt into the new defaults.
+    #[deprecated(
+        note = "use GroebnerBasis::compute(ideal) or GroebnerBasisOptions::new().modular(false).print_stats(print_stats).compute(ideal) for the original behavior"
+    )]
+    pub fn new(ideal: &[MultivariatePolynomial<R, E, O>], print_stats: bool) -> Self {
+        Self::direct_f4(ideal, print_stats)
+    }
+
+    fn compute_f4(
         ideal: &[MultivariatePolynomial<R, E, O>],
-        print_stats: bool,
-    ) -> GroebnerBasis<R, E, O> {
+        options: &GroebnerBasisOptions,
+    ) -> Self {
+        if options.modular && TypeId::of::<R>() == TypeId::of::<RationalField>() {
+            // SAFETY: R is exactly RationalField. E and O are unchanged in
+            // both conversions, so the input and output types are identical.
+            unsafe {
+                let ideal = &*(ideal as *const [MultivariatePolynomial<R, E, O>]
+                    as *const [MultivariatePolynomial<RationalField, E, O>]);
+                let basis = GroebnerBasis::modular_f4(ideal, options.print_stats);
+                std::mem::transmute::<GroebnerBasis<RationalField, E, O>, Self>(basis)
+            }
+        } else {
+            Self::direct_f4(ideal, options.print_stats)
+        }
+    }
+
+    fn direct_f4(ideal: &[MultivariatePolynomial<R, E, O>], print_stats: bool) -> Self {
         let mut ideal = ideal.to_vec();
         MultivariatePolynomial::unify_variables_list(&mut ideal);
         // F4 normalizes every generator by its leading coefficient. Preserve
         // the common variable map, then remove zeros before that division.
         ideal.retain(|polynomial| !polynomial.is_zero());
-        if ideal.is_empty() {
-            return GroebnerBasis {
-                system: Vec::new(),
-                print_stats,
-            };
+        let mut b = Self::from_system(ideal, print_stats);
+        if !b.system().is_empty() {
+            b.f4(print_stats);
         }
-
-        let mut b = GroebnerBasis {
-            system: ideal,
-            print_stats,
-        };
-
-        b.f4();
         b.reduce_basis()
     }
 
@@ -824,7 +951,8 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
     ///
     /// Adapted from [A new efficient algorithm for computing Gröbner bases (F4)](https://doi.org/10.1016/S0022-4049(99)00005-5) by Jean-Charles Faugére.
     ///
-    fn f4(&mut self) {
+    #[allow(deprecated)] // Mutates the basis in place during construction.
+    fn f4(&mut self, print_stats: bool) {
         let nvars = self.system[0].nvars();
         let field = self.system[0].ring().clone();
 
@@ -857,7 +985,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
             // select the critical pairs with the lowest lcm degree
             let lowest_lcm_deg = critical_pairs.iter().map(|x| x.degree).min().unwrap();
 
-            if self.print_stats {
+            if print_stats {
                 println!(
                     "Iteration {}:\n\tDegree={}, Basis length={}, Critical pairs={}",
                     iter_count,
@@ -975,7 +1103,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 sorted_monomial_indices.push(i);
             }
 
-            if self.print_stats {
+            if print_stats {
                 println!(
                     "\tMonomials in use={}/{}",
                     sorted_monomial_indices.len(),
@@ -1023,7 +1151,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 &mut buffer,
                 &mut zp_buffer,
                 &mut pivots,
-                self.print_stats,
+                print_stats,
             );
 
             // perform simplifications using a copy of the current basis, as the basis may be modified in-place
@@ -1167,6 +1295,31 @@ impl<R: Field, E: Exponent, O: MonomialOrder> MultivariatePolynomial<R, E, O> {
 }
 
 impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
+    #[allow(deprecated)]
+    fn from_system(system: Vec<MultivariatePolynomial<R, E, O>>, print_stats: bool) -> Self {
+        Self {
+            system,
+            print_stats,
+        }
+    }
+
+    #[allow(deprecated)]
+    fn report_stats(&self) -> bool {
+        self.print_stats
+    }
+
+    /// Borrow the polynomials of this basis in their shared variable order.
+    #[allow(deprecated)]
+    pub fn system(&self) -> &[MultivariatePolynomial<R, E, O>] {
+        &self.system
+    }
+
+    /// Consume the basis and return its polynomials without cloning.
+    #[allow(deprecated)]
+    pub fn into_system(self) -> Vec<MultivariatePolynomial<R, E, O>> {
+        self.system
+    }
+
     /// Add a new polynomial to the basis, updating and filtering the existing
     /// basis and critical pairs, based on Gebauer and Moeller's redundant pair criteria.
     ///
@@ -1229,6 +1382,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
     /// Reduce the basis by removing redundant generators, reducing each
     /// remaining polynomial by the others, and making leading coefficients one.
     /// The input is expected to already be a Gröbner basis.
+    #[allow(deprecated)] // Consumes and replaces the stored polynomials.
     pub fn reduce_basis(mut self) -> Self {
         // filter lead-reducible polynomials
         let mut res = vec![true; self.system.len()];
@@ -1267,10 +1421,7 @@ impl<R: Field, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
 
         basis.sort_by(|p1, p2| p2.max_exp().cmp(p1.max_exp()));
 
-        GroebnerBasis {
-            system: basis,
-            print_stats: self.print_stats,
-        }
+        Self::from_system(basis, self.print_stats)
     }
 
     /// Test whether every pair's S-polynomial reduces to zero against `system`.
@@ -1370,45 +1521,42 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
     ///             .reorder::<GrevLexOrder>()
     ///     })
     ///     .collect::<Vec<_>>();
-    /// let grevlex = GroebnerBasis::new(&ideal, false);
+    /// let grevlex = GroebnerBasis::compute(&ideal);
     /// let lex = grevlex.change_order::<LexOrder>().unwrap();
     ///
-    /// assert!(GroebnerBasis::is_groebner_basis(&lex.system));
+    /// assert!(GroebnerBasis::is_groebner_basis(lex.system()));
     /// ```
     pub fn change_order<O2: MonomialOrder>(&self) -> Result<GroebnerBasis<R, E, O2>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err("FGLM requires a non-empty zero-dimensional basis".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
-            .any(|polynomial| polynomial.variables() != self.system[0].variables())
+            .any(|polynomial| polynomial.variables() != self.system()[0].variables())
         {
             return Err("FGLM requires a unified variable map".to_string());
         }
 
-        let field = self.system[0].ring().clone();
-        let variables = self.system[0].variables().clone();
+        let field = self.system()[0].ring().clone();
+        let variables = self.system()[0].variables().clone();
         let nvars = variables.len();
 
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             let mut one = MultivariatePolynomial::<R, E, O2>::new(&field, Some(1), variables);
             one.append_monomial(field.one(), &vec![E::zero(); nvars]);
-            return Ok(GroebnerBasis {
-                system: vec![one],
-                print_stats: self.print_stats,
-            });
+            return Ok(GroebnerBasis::from_system(vec![one], self.report_stats()));
         }
         if nvars == 0 {
             return Err("FGLM requires at least one polynomial variable".to_string());
         }
 
         let leading_monomials = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| !polynomial.is_zero())
             .map(|polynomial| polynomial.max_exp().to_vec())
@@ -1498,7 +1646,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             .map(|(index, monomial)| (monomial, index))
             .collect::<HashMap<_, _>>();
 
-        let prototype = &self.system[0];
+        let prototype = &self.system()[0];
         let mut normal_form_cache: HashMap<Vec<E>, Vec<R::Element>> = HashMap::default();
         let mut normal_form_vector = |monomial: &[E]| -> Result<Vec<R::Element>, String> {
             if let Some(vector) = normal_form_cache.get(monomial) {
@@ -1507,7 +1655,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
 
             let remainder = prototype
                 .monomial(field.one(), monomial.to_vec())
-                .reduce(&self.system);
+                .reduce(self.system());
             let mut vector = vec![field.zero(); quotient_dimension];
             for term in &remainder {
                 let index = source_indices.get(term.exponents).ok_or_else(|| {
@@ -1592,11 +1740,7 @@ impl<R: Field, E: PositiveExponent, O: MonomialOrder> GroebnerBasis<R, E, O> {
             ));
         }
 
-        Ok(GroebnerBasis {
-            system: target_basis,
-            print_stats: self.print_stats,
-        }
-        .reduce_basis())
+        Ok(GroebnerBasis::from_system(target_basis, self.report_stats()).reduce_basis())
     }
 }
 
@@ -1720,7 +1864,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
     ///     .iter()
     ///     .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
     ///     .collect();
-    /// let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+    /// let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
     ///
     /// assert_eq!(solutions.len(), 2);
     /// assert!(solutions.iter().all(|solution| solution.len() == 2));
@@ -1738,7 +1882,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
         &self,
         rational_roots_only: bool,
     ) -> Result<Vec<PolynomialSolution<RationalField>>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err(
                 "Cannot enumerate the solutions of an empty, positive-dimensional basis"
                     .to_string(),
@@ -1746,19 +1890,19 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
         }
 
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             return Ok(Vec::new());
         }
 
-        let variables = self.system[0].variables().clone();
+        let variables = self.system()[0].variables().clone();
         if variables.is_empty() {
             return Err("The Gröbner basis has no variables".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| polynomial.variables() != &variables)
         {
@@ -1767,7 +1911,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
         let last = variables.len() - 1;
         let elimination_polynomial = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| {
                 polynomial.degree(last) > E::zero()
@@ -1829,7 +1973,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalField, E, LexOrder> {
 
         for target in (0..last).rev() {
             let candidates = self
-                .system
+                .system()
                 .iter()
                 .filter(|polynomial| {
                     polynomial.degree(target) > E::zero()
@@ -2311,26 +2455,26 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
         &self,
         rational_roots_only: bool,
     ) -> Result<Vec<ParametricSolution<E>>, String> {
-        if self.system.is_empty() {
+        if self.system().is_empty() {
             return Err(
                 "Cannot enumerate the solutions of an empty, positive-dimensional basis"
                     .to_string(),
             );
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| !polynomial.is_zero() && polynomial.is_constant())
         {
             return Ok(Vec::new());
         }
 
-        let variables = self.system[0].variables().clone();
+        let variables = self.system()[0].variables().clone();
         if variables.is_empty() {
             return Err("The Gröbner basis has no variables".to_string());
         }
         if self
-            .system
+            .system()
             .iter()
             .any(|polynomial| polynomial.variables() != &variables)
         {
@@ -2339,7 +2483,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
         let last = variables.len() - 1;
         let elimination_polynomial = self
-            .system
+            .system()
             .iter()
             .filter(|polynomial| {
                 polynomial.degree(last) > E::zero()
@@ -2368,7 +2512,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
                 ));
                 let extension = Arc::new(Self::parametric_extension(
                     field,
-                    &self.system,
+                    self.system(),
                     elimination_polynomial,
                     last,
                 ));
@@ -2389,7 +2533,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
             let field = AlgebraicQuotient::new(factor);
             let extension = Arc::new(Self::parametric_extension(
                 field,
-                &self.system,
+                self.system(),
                 elimination_polynomial,
                 last,
             ));
@@ -2407,7 +2551,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
         for target in (0..last).rev() {
             let candidates = self
-                .system
+                .system()
                 .iter()
                 .filter(|polynomial| {
                     polynomial.degree(target) > E::zero()
@@ -2889,7 +3033,8 @@ mod test {
         domains::{Ring, RingOps, algebraic::AlgebraicContext, finite_field::Zp, rational::Q},
         parse,
         poly::{
-            GrevLexOrder, LexOrder, PolyVariable, groebner::GroebnerBasis,
+            GrevLexOrder, LexOrder, PolyVariable,
+            groebner::{GroebnerBasis, GroebnerBasisOptions},
             polynomial::MultivariatePolynomial,
         },
         symbol,
@@ -2914,7 +3059,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         let sqrt_two = parse!("2^(1/2)");
@@ -2974,7 +3119,7 @@ mod test {
             .collect();
 
         // compute the Groebner basis with lex ordering
-        let gb = GroebnerBasis::new(&ideal, false);
+        let gb = GroebnerBasis::compute(&ideal);
 
         let res = [
             "v4+v3+v2+v1",
@@ -2993,11 +3138,11 @@ mod test {
             })
             .collect();
 
-        assert_eq!(gb.system, res);
+        assert_eq!(gb.system(), res);
 
         // compute the Groebner basis with grevlex ordering by converting the polynomials
         let grevlex_ideal: Vec<_> = ideal.iter().map(|p| p.reorder::<GrevLexOrder>()).collect();
-        let gb = GroebnerBasis::new(&grevlex_ideal, false);
+        let gb = GroebnerBasis::compute(&grevlex_ideal);
 
         let res = [
             "v4+v3+v2+v1",
@@ -3018,19 +3163,19 @@ mod test {
             })
             .collect();
 
-        assert_eq!(gb.system, res);
+        assert_eq!(gb.system(), res);
     }
 
     #[test]
-    fn rational_field_uses_default_echelonization() {
+    fn direct_rational_basis_uses_default_echelonization() {
         let ideal: Vec<MultivariatePolynomial<_, u16>> = ["x+y", "x-y"]
             .iter()
             .map(|x| parse!(x).expand().to_polynomial(&Q, None))
             .collect();
 
-        let gb = GroebnerBasis::new(&ideal, false);
+        let gb = GroebnerBasisOptions::new().modular(false).compute(&ideal);
 
-        assert!(ideal.iter().all(|p| p.reduce(&gb.system).is_zero()));
+        assert!(ideal.iter().all(|p| p.reduce(gb.system()).is_zero()));
     }
 
     #[test]
@@ -3076,6 +3221,52 @@ mod test {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn legacy_constructor_and_struct_literal_still_work() {
+        let ideal = [parse!("2*x-1").to_polynomial::<_, u16>(&Q, None)];
+        let legacy = GroebnerBasis::new(&ideal, true);
+        assert!(legacy.print_stats);
+        let basis = GroebnerBasis {
+            system: legacy.system,
+            print_stats: false,
+        };
+        let direct = GroebnerBasisOptions::new().modular(false).compute(&ideal);
+        assert_eq!(basis.system(), direct.system());
+        assert_eq!(
+            basis.into_system(),
+            GroebnerBasis::compute(&ideal).into_system()
+        );
+    }
+
+    #[test]
+    fn builder_preserves_target_order_and_supports_fglm_fallback() {
+        let vars = Arc::new(vec![
+            PolyVariable::from(symbol!("x")),
+            PolyVariable::from(symbol!("y")),
+        ]);
+        for system in [
+            ["x^2-y", "x*y-1"], // zero-dimensional
+            ["x^2", "x*y"],     // positive-dimensional
+            ["x", "x-1"],       // unit ideal
+            ["0", "0"],         // zero ideal
+        ] {
+            let ideal = system.map(|s| parse!(s).to_polynomial::<_, u16>(&Q, Some(vars.clone())));
+            let grevlex = ideal.each_ref().map(|p| p.reorder::<GrevLexOrder>());
+            let direct = GroebnerBasisOptions::new().modular(false);
+            let lex_expected = direct.compute(&ideal);
+            let grevlex_expected = direct.compute(&grevlex);
+            for modular in [false, true] {
+                let options = GroebnerBasisOptions::new().modular(modular).use_fglm(true);
+                assert_eq!(options.compute(&ideal).system(), lex_expected.system());
+                assert_eq!(
+                    options.compute(&grevlex).system(),
+                    grevlex_expected.system()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn change_order_converts_grevlex_basis_to_lex() {
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3089,16 +3280,16 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let grevlex_basis = GroebnerBasis::new(&ideal_grevlex, false);
+        let grevlex_basis = GroebnerBasis::compute(&ideal_grevlex);
         let converted = grevlex_basis.change_order::<LexOrder>().unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
 
-        assert_eq!(converted.system, direct_lex.system);
-        assert!(GroebnerBasis::is_groebner_basis(&converted.system));
+        assert_eq!(converted.system(), direct_lex.system());
+        assert!(GroebnerBasis::is_groebner_basis(converted.system()));
         assert!(
             ideal_lex
                 .iter()
-                .all(|polynomial| polynomial.reduce(&converted.system).is_zero())
+                .all(|polynomial| polynomial.reduce(converted.system()).is_zero())
         );
     }
 
@@ -3108,17 +3299,17 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let lex_basis = GroebnerBasis::new(&ideal_lex, false);
+        let lex_basis = GroebnerBasis::compute(&ideal_lex);
 
         let converted = lex_basis.change_order::<GrevLexOrder>().unwrap();
         let ideal_grevlex = ideal_lex
             .iter()
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
-        let direct_grevlex = GroebnerBasis::new(&ideal_grevlex, false);
+        let direct_grevlex = GroebnerBasis::compute(&ideal_grevlex);
 
-        assert_eq!(converted.system, direct_grevlex.system);
-        assert!(GroebnerBasis::is_groebner_basis(&converted.system));
+        assert_eq!(converted.system(), direct_grevlex.system());
+        assert!(GroebnerBasis::is_groebner_basis(converted.system()));
     }
 
     #[test]
@@ -3133,11 +3324,11 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let converted = GroebnerBasis::new(&ideal_grevlex, false)
+        let converted = GroebnerBasis::compute(&ideal_grevlex)
             .change_order::<LexOrder>()
             .unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
-        assert_eq!(converted.system, direct_lex.system);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
+        assert_eq!(converted.system(), direct_lex.system());
     }
 
     #[test]
@@ -3151,11 +3342,11 @@ mod test {
             .map(|polynomial| polynomial.reorder::<GrevLexOrder>())
             .collect::<Vec<_>>();
 
-        let converted = GroebnerBasis::new(&ideal_grevlex, false)
+        let converted = GroebnerBasis::compute(&ideal_grevlex)
             .change_order::<LexOrder>()
             .unwrap();
-        let direct_lex = GroebnerBasis::new(&ideal_lex, false);
-        assert_eq!(converted.system, direct_lex.system);
+        let direct_lex = GroebnerBasis::compute(&ideal_lex);
+        assert_eq!(converted.system(), direct_lex.system());
     }
 
     #[test]
@@ -3165,7 +3356,7 @@ mod test {
                 .to_polynomial::<_, u16>(&Q, None)
                 .reorder::<GrevLexOrder>(),
         ];
-        let error = GroebnerBasis::new(&ideal, false)
+        let error = GroebnerBasis::compute(&ideal)
             .change_order::<LexOrder>()
             .err()
             .unwrap();
@@ -3182,11 +3373,11 @@ mod test {
                     .reorder::<GrevLexOrder>()
             })
             .collect::<Vec<_>>();
-        let converted = GroebnerBasis::new(&ideal, false)
+        let converted = GroebnerBasis::compute(&ideal)
             .change_order::<LexOrder>()
             .unwrap();
-        assert_eq!(converted.system.len(), 1);
-        assert!(converted.system[0].is_one());
+        assert_eq!(converted.system().len(), 1);
+        assert!(converted.system()[0].is_one());
     }
 
     #[test]
@@ -3195,7 +3386,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3235,7 +3426,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 2);
         for solution in solutions {
@@ -3277,7 +3468,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
 
@@ -3315,9 +3506,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 2);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3366,9 +3555,7 @@ mod test {
                     .unwrap()
             })
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 2);
 
         let a = PolyVariable::from(symbol!("a"));
@@ -3412,9 +3599,7 @@ mod test {
                         .unwrap()
                 })
                 .collect();
-            let solutions = GroebnerBasis::new(&ideal, false)
-                .solve_parametric()
-                .unwrap();
+            let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
             assert!(!solutions.is_empty());
             let mut point = ahash::HashMap::default();
             point.insert(a.clone(), value.into());
@@ -3451,9 +3636,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3495,9 +3678,7 @@ mod test {
             })
             .collect();
 
-        let solutions = GroebnerBasis::new(&ideal, false)
-            .solve_parametric()
-            .unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve_parametric().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let x = PolyVariable::from(symbol!("x"));
@@ -3517,7 +3698,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3538,7 +3719,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         for solution in solutions {
@@ -3559,7 +3740,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, Some(variables.clone())))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         assert_eq!(solutions.len(), 4);
         for solution in solutions {
@@ -3578,7 +3759,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3602,7 +3783,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = atom_solutions(GroebnerBasis::new(&ideal, false).solve().unwrap());
+        let solutions = atom_solutions(GroebnerBasis::compute(&ideal).solve().unwrap());
 
         let x = PolyVariable::from(symbol!("x"));
         let y = PolyVariable::from(symbol!("y"));
@@ -3617,7 +3798,7 @@ mod test {
             .iter()
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
-        let solutions = GroebnerBasis::new(&ideal, false).solve().unwrap();
+        let solutions = GroebnerBasis::compute(&ideal).solve().unwrap();
         assert_eq!(solutions.len(), 4);
 
         let positive_dimensional: Vec<MultivariatePolynomial<_, u16>> = ["x-y"]
@@ -3625,7 +3806,7 @@ mod test {
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
         assert!(
-            GroebnerBasis::new(&positive_dimensional, false)
+            GroebnerBasis::compute(&positive_dimensional)
                 .solve()
                 .is_err()
         );
@@ -3635,14 +3816,14 @@ mod test {
             .map(|polynomial| parse!(polynomial).to_polynomial(&Q, None))
             .collect();
         assert!(
-            GroebnerBasis::new(&inconsistent, false)
+            GroebnerBasis::compute(&inconsistent)
                 .solve()
                 .unwrap()
                 .is_empty()
         );
 
         let empty: Vec<MultivariatePolynomial<_, u16>> = Vec::new();
-        assert!(GroebnerBasis::new(&empty, false).solve().is_err());
+        assert!(GroebnerBasis::compute(&empty).solve().is_err());
     }
 
     #[test]
@@ -3663,10 +3844,10 @@ mod test {
                 })
                 .collect();
 
-        let basis = GroebnerBasis::new(&ideal, false);
+        let basis = GroebnerBasis::compute(&ideal);
 
         assert!(
-            GroebnerBasis::is_groebner_basis(&basis.system),
+            GroebnerBasis::is_groebner_basis(basis.system()),
             "F4 returned an incomplete basis"
         );
     }
@@ -3677,7 +3858,10 @@ mod f4_cache_tests {
     use crate::{
         atom::{Atom, AtomCore},
         domains::rational::Q,
-        poly::{PolyVariable, groebner::GroebnerBasis},
+        poly::{
+            PolyVariable,
+            groebner::{GroebnerBasis, GroebnerBasisOptions},
+        },
         symbol,
     };
     use std::sync::Arc;
@@ -3696,13 +3880,13 @@ mod f4_cache_tests {
                 .unwrap()
         };
         let input = ["x^2-x-z", "u-x*u-1", "2*x*v-v-1"].map(parse);
-        let basis = GroebnerBasis::new(&input, false);
-        assert!(GroebnerBasis::is_groebner_basis(&basis.system));
-        assert!(input.iter().all(|f| f.reduce(&basis.system).is_zero()));
+        let basis = GroebnerBasisOptions::new().modular(false).compute(&input);
+        assert!(GroebnerBasis::is_groebner_basis(basis.system()));
+        assert!(input.iter().all(|f| f.reduce(basis.system()).is_zero()));
         // This eliminant was lost when the same reduced row replaced two
         // cached multiples even though only one had entered the matrix.
-        assert!(parse("(z+1/4)*v^2-1/4").reduce(&basis.system).is_zero());
-        assert!(!parse("1").reduce(&basis.system).is_zero());
+        assert!(parse("(z+1/4)*v^2-1/4").reduce(basis.system()).is_zero());
+        assert!(!parse("1").reduce(basis.system()).is_zero());
     }
 }
 
@@ -3731,11 +3915,11 @@ mod zero_generator_tests {
         .map(|p| p.to_polynomial(&Q, Some(variables.clone())))
         .collect();
         let zero = Atom::Zero.to_polynomial(&Q, Some(variables));
-        let expected = GroebnerBasis::new(&polynomials, false).system;
+        let expected = GroebnerBasis::compute(&polynomials).into_system();
         for position in 0..=polynomials.len() {
             let mut with_zero = polynomials.clone();
             with_zero.insert(position, zero.clone());
-            assert_eq!(GroebnerBasis::new(&with_zero, false).system, expected);
+            assert_eq!(GroebnerBasis::compute(&with_zero).system(), expected);
         }
     }
 
@@ -3743,7 +3927,7 @@ mod zero_generator_tests {
     fn zero_ideal_has_an_empty_basis() {
         let zero: MultivariatePolynomial<_, u16> = Atom::Zero.to_polynomial(&Q, None);
         for ideal in [vec![], vec![zero.clone()], vec![zero.clone(), zero]] {
-            assert!(GroebnerBasis::new(&ideal, false).system.is_empty());
+            assert!(GroebnerBasis::compute(&ideal).system().is_empty());
         }
     }
 }

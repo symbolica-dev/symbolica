@@ -21,7 +21,7 @@ use crate::{
         GrevLexOrder, LexOrder, PolyVariable, PositiveExponent,
         factor::Factorize,
         gcd::PolynomialGCD,
-        groebner::{Echelonize, GroebnerBasis},
+        groebner::{Echelonize, GroebnerBasisOptions},
         polynomial::{MultivariatePolynomial, PolynomialRing},
         univariate::UnivariatePolynomial,
     },
@@ -1592,14 +1592,15 @@ where
             exp[var] = E::zero();
         }
 
-        let g = GroebnerBasis::new(&system, false);
+        // Preserve an exact decomposition when the upgraded field is Q.
+        let g = GroebnerBasisOptions::new().modular(false).compute(&system);
         let res = r
             .map_coeff(
                 |c| r.ring().upgrade_element(c.clone()),
                 r.ring().clone().upgrade(),
             )
             .reorder::<GrevLexOrder>()
-            .reduce(&g.system)
+            .reduce(g.system())
             .reorder::<LexOrder>();
 
         let fc = fs

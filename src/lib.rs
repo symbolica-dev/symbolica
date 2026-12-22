@@ -185,8 +185,8 @@ pub mod prelude {
         factor::Factorize,
         gcd::PolynomialGCD,
         groebner::{
-            GroebnerBasis, ParameterField, ParametricExtension, ParametricRoot, ParametricSolution,
-            PolynomialSolution,
+            GroebnerBasis, GroebnerBasisOptions, ParameterField, ParametricExtension,
+            ParametricRoot, ParametricSolution, PolynomialSolution,
         },
         polynomial::{
             MultivariatePolynomial, PolynomialRing, PolynomialSamplingPolicy,
