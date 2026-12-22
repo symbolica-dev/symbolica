@@ -833,7 +833,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
         let mut critical_pairs = vec![];
 
         for (i, f) in self.system.drain(..).enumerate() {
-            let poly = Rc::new(f.clone().make_monic());
+            let poly = Rc::new(f.make_monic());
             simplifications.push(vec![(vec![E::zero(); nvars], poly.clone())]);
             Self::update(&mut basis, &mut critical_pairs, poly, i);
         }
@@ -951,10 +951,6 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                         }
 
                         let pp = Self::simplify(&mut simplifications[*index], &exp);
-                        selected_multiples
-                            .entry(*index)
-                            .or_default()
-                            .insert(exp.clone());
                         new_polys.push(pp);
                     }
                 }
@@ -1010,6 +1006,13 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                     .column = column;
             }
 
+            // A head shared by multiple inputs can simplify the selected multiples.
+            // A unique head is already cached by simplify and stays unchanged.
+            let mut input_heads = vec![0usize; sorted_monomial_indices.len()];
+            for p in &selected_polys {
+                input_heads[all_monomials[p.max_exp()].column] += 1;
+            }
+
             echelonize(
                 &mut matrix,
                 &mut zp_matrix,
@@ -1027,21 +1030,23 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
             let simplification_basis = basis.clone();
 
             // construct new polynomials
-            for m in &matrix {
-                let lmi = sorted_monomial_indices[m[0].1];
-                let lm = &current_monomials[lmi * nvars..(lmi + 1) * nvars];
+            for m in &mut matrix {
+                let inputs = input_heads[m[0].1];
+                if inputs == 1 {
+                    continue;
+                }
 
                 // create the new polynomial in the proper order
                 let mut poly = selected_polys[0].zero_with_capacity(m.len());
-                for (coeff, col) in m.iter().rev() {
-                    let index = sorted_monomial_indices[*col];
+                for (coeff, col) in m.drain(..).rev() {
+                    let index = sorted_monomial_indices[col];
                     let exp = &current_monomials[index * nvars..(index + 1) * nvars];
-                    poly.append_monomial(coeff.clone(), exp);
+                    poly.append_monomial_back(coeff, exp);
                 }
 
                 let poly = Rc::new(poly);
 
-                if selected_polys.iter().all(|p| p.max_exp() != lm) {
+                if inputs == 0 {
                     let new_index = simplifications.len();
                     simplifications.push(vec![(vec![E::zero(); nvars], poly.clone())]);
 
@@ -2569,7 +2574,7 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
 }
 
 #[inline(never)]
-fn echelonize_default<R: Field, E: Exponent, O: MonomialOrder>(
+fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
     matrix: &mut Vec<Vec<(R::Element, usize)>>,
     selected_polys: &mut Vec<Rc<MultivariatePolynomial<R, E, O>>>,
     all_monomials: &HashMap<Vec<E>, MonomialData>,
@@ -2621,60 +2626,71 @@ fn echelonize_default<R: Field, E: Exponent, O: MonomialOrder>(
         println!("\tPivots={}, rows to reduce={}", pc, matrix.len() - pc);
     }
 
+    let mut new_pivots = Vec::new();
     for r in 0..matrix.len() {
-        if matrix[r].is_empty() {
+        let head = matrix[r][0].1;
+        if pivots[head] == Some(r) {
             continue;
         }
 
-        // do not reduce pivots
-        if pivots.contains(&Some(r)) {
-            continue;
-        }
-
-        // copy row into the buffer
-        for (coeff, col) in &*matrix[r] {
-            buffer[*col] = coeff.clone();
-        }
-
-        for i in 0..buffer.len() {
-            if field.is_zero(&buffer[i]) {
-                continue;
-            }
-
-            let Some(pivot_index) = pivots[i] else {
-                continue;
-            };
-
-            let pivot: &Vec<(R::Element, usize)> = &matrix[pivot_index];
-            let c = buffer[i].clone();
-
-            buffer[i] = field.zero();
-
-            for (coeff, col) in pivot.iter().skip(1) {
-                field.sub_mul_assign(&mut buffer[*col], coeff, &c);
-            }
-        }
-
-        matrix[r].clear();
-
-        for (col, coeff) in buffer.iter_mut().enumerate() {
-            if !field.is_zero(coeff) {
-                matrix[r].push((coeff.clone(), col));
-                *coeff = field.zero();
-            }
-        }
-
+        reduce_row(matrix, r, head, field, buffer, pivots);
         if let Some((coeff, col)) = matrix[r].first() {
             pivots[*col] = Some(r);
-            let inv_pivot = field.inv(coeff);
+            if TypeId::of::<R>() == TypeId::of::<RationalField>() {
+                new_pivots.push((*col, r));
+            }
 
+            let inv_pivot = field.inv(coeff);
             for (coeff, _) in &mut matrix[r] {
                 field.mul_assign(coeff, &inv_pivot);
             }
         }
     }
 
+    // Over Q, carrying unreduced tails into subsequent batches can cause
+    // severe coefficient growth. Back-substitute only the new pivots, in
+    // decreasing column order. Input pivots remain sparse and unchanged.
+    new_pivots.sort_unstable();
+    for (col, r) in new_pivots.into_iter().rev() {
+        if matrix[r].iter().skip(1).any(|&(_, c)| pivots[c].is_some()) {
+            reduce_row(matrix, r, col + 1, field, buffer, pivots);
+        }
+    }
+
     matrix.retain(|r| !r.is_empty());
+}
+
+// Eliminate from start onwards, preserving the leading entry during back
+// substitution. Pivot tails only touch later columns, so we can emit each
+// surviving coefficient immediately and leave the scratch buffer zeroed.
+fn reduce_row<R: Field>(
+    matrix: &mut [Vec<(R::Element, usize)>],
+    r: usize,
+    start: usize,
+    field: &R,
+    buffer: &mut [R::Element],
+    pivots: &[Option<usize>],
+) {
+    let mut row = std::mem::take(&mut matrix[r]);
+    let keep = usize::from(row[0].1 < start);
+    for (coeff, col) in row.drain(keep..) {
+        buffer[col] = coeff;
+    }
+
+    for i in start..buffer.len() {
+        if field.is_zero(&buffer[i]) {
+            continue;
+        }
+        let c = std::mem::replace(&mut buffer[i], field.zero());
+        if let Some(pivot) = pivots[i] {
+            for (coeff, col) in matrix[pivot].iter().skip(1) {
+                field.sub_mul_assign(&mut buffer[*col], coeff, &c);
+            }
+        } else {
+            row.push((c, i));
+        }
+    }
+    matrix[r] = row;
 }
 
 /// Specialized 32-bit finite field echelonization based on
@@ -2745,27 +2761,8 @@ fn echelonize_zp<E: Exponent, O: MonomialOrder>(
     }
 
     for r in 0..integer_matrix.len() {
-        if integer_matrix[r].is_empty() {
-            continue;
-        }
-
-        if let Some((coeff, col)) = integer_matrix[r].first_mut()
-            && pivots[*col].is_none()
-        {
-            pivots[*col] = Some(r);
-
-            if *coeff != 1 {
-                let inv_pivot = u32_inv(*coeff as u32, field.get_prime());
-
-                for (coeff, _) in &mut integer_matrix[r] {
-                    *coeff *= inv_pivot as i64;
-                    *coeff %= field.get_prime() as i64;
-                }
-            }
-        }
-
-        // do not reduce pivots
-        if pivots.contains(&Some(r)) {
+        let head = integer_matrix[r][0].1;
+        if pivots[head] == Some(r) {
             continue;
         }
 
@@ -2774,7 +2771,8 @@ fn echelonize_zp<E: Exponent, O: MonomialOrder>(
             buffer[*col] = *coeff;
         }
 
-        for i in 0..buffer.len() {
+        integer_matrix[r].clear();
+        for i in head..buffer.len() {
             if buffer[i] != 0 {
                 buffer[i] %= p;
             }
@@ -2784,7 +2782,8 @@ fn echelonize_zp<E: Exponent, O: MonomialOrder>(
             }
 
             let Some(pivot_index) = pivots[i] else {
-                // keep on reducing this new pivot
+                integer_matrix[r].push((buffer[i], i));
+                buffer[i] = 0;
                 continue;
             };
 
@@ -2806,15 +2805,6 @@ fn echelonize_zp<E: Exponent, O: MonomialOrder>(
                 }
 
                 buffer[*col] = t;
-            }
-        }
-
-        integer_matrix[r].clear();
-
-        for (col, coeff) in buffer.iter_mut().enumerate() {
-            if *coeff != 0 {
-                integer_matrix[r].push((*coeff, col));
-                *coeff = 0;
             }
         }
 
@@ -3041,6 +3031,48 @@ mod test {
         let gb = GroebnerBasis::new(&ideal, false);
 
         assert!(ideal.iter().all(|p| p.reduce(&gb.system).is_zero()));
+    }
+
+    #[test]
+    fn rational_batch_back_substitutes_new_pivots_only() {
+        use std::rc::Rc;
+
+        // All three rows start at x^4. The second row introduces x^3
+        // before the third introduces x^2, so its tail needs a second pass.
+        let mut polys = ["x^4+x^2", "x^4+x^3+2*x^2", "x^4+3*x^2+x+1"]
+            .map(|s| Rc::new(parse!(s).to_polynomial::<_, u16>(&Q, None)))
+            .to_vec();
+        let columns = (0..5)
+            .map(|column| {
+                (
+                    vec![4 - column as u16],
+                    super::MonomialData {
+                        present: true,
+                        column,
+                    },
+                )
+            })
+            .collect();
+        let mut matrix = Vec::new();
+        super::echelonize_default(
+            &mut matrix,
+            &mut polys,
+            &columns,
+            &[0, 1, 2, 3, 4],
+            &Q,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+        );
+        let half = super::Rational::new(1, 2);
+        assert_eq!(
+            matrix,
+            vec![
+                vec![(1.into(), 0), (1.into(), 2)],
+                vec![(1.into(), 1), (-half.clone(), 3), (-half.clone(), 4)],
+                vec![(1.into(), 2), (half.clone(), 3), (half, 4)],
+            ]
+        );
     }
 
     #[test]
