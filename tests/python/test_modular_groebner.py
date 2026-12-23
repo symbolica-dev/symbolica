@@ -13,6 +13,39 @@ def test_modular_groebner_is_default(grevlex, capfd):
     assert default == direct
 
 
+@pytest.mark.parametrize("count", [1, 4])
+def test_verification_primes(count, capfd):
+    # One prime suffices to reconstruct this basis. The rest verify it.
+    ideal = [E("x+y").to_polynomial()]
+    basis = Polynomial.groebner_basis(
+        ideal, print_stats=True, verification_primes=count
+    )
+    assert f"Modular F4 verified after {count + 1} primes" in capfd.readouterr().out
+    assert basis == Polynomial.groebner_basis(ideal, modular=False)
+
+
+@pytest.mark.parametrize("count", [0, -1])
+def test_verification_primes_must_be_positive(count):
+    with pytest.raises(ValueError, match="verification_primes"):
+        Polynomial.groebner_basis([], verification_primes=count)
+
+
+def test_certified_groebner(capfd):
+    # Enough quadratic pairs to exercise modular lifting in certified mode.
+    ideal = [E(f"x{i}*x{j}-1").to_polynomial() for i in range(6) for j in range(i, 6)]
+    certified = Polynomial.groebner_basis(
+        ideal, print_stats=True, certified=True, verification_primes=4
+    )
+    output = capfd.readouterr().out
+    assert "Certified F4 batch" in output
+    assert "Modular F4 verified" not in output
+    direct = Polynomial.groebner_basis(
+        ideal, print_stats=True, modular=False, certified=True, verification_primes=4
+    )
+    assert "Certified F4 batch" not in capfd.readouterr().out
+    assert certified == direct
+
+
 @pytest.mark.parametrize("modular", [True, False])
 def test_lex_via_fglm(modular, capfd):
     ideal = [E(s).to_polynomial() for s in ("x^2-y", "x*y-1")]
@@ -28,7 +61,9 @@ def test_lex_via_fglm(modular, capfd):
 
 def test_fglm_positive_dimensional_fallback(capfd):
     ideal = [E(s).to_polynomial() for s in ("x^2", "x*y")]
-    lex = Polynomial.groebner_basis(ideal, grevlex=False, use_fglm=True, print_stats=True)
+    lex = Polynomial.groebner_basis(
+        ideal, grevlex=False, use_fglm=True, print_stats=True
+    )
     assert "FGLM unavailable" in capfd.readouterr().out
     assert lex == Polynomial.groebner_basis(ideal, grevlex=False, modular=False)
 
