@@ -1745,7 +1745,8 @@ impl PythonPolynomial {
     /// If `print_stats=True` intermediate statistics will be printed.
     ///
     /// By default, modular F4 checks the reconstructed basis against two
-    /// fresh random primes. Use `modular=False` for deterministic arithmetic.
+    /// fresh random primes. For exact results, use `certified=True` for
+    /// certified modular F4 or `modular=False` for direct rational F4.
     ///
     /// Examples
     /// --------
@@ -1762,6 +1763,8 @@ impl PythonPolynomial {
     ///
     /// >>> ideal = [E("x^2-y").to_polynomial(), E("x*y-1").to_polynomial()]
     /// >>> lex = Polynomial.groebner_basis(ideal, grevlex=False, use_fglm=True)
+    /// >>> checked = Polynomial.groebner_basis(ideal, verification_primes=4)
+    /// >>> exact = Polynomial.groebner_basis(ideal, certified=True)
     /// >>> direct = Polynomial.groebner_basis(ideal, modular=False)
     ///
     /// Parameters
@@ -1773,13 +1776,19 @@ impl PythonPolynomial {
     /// print_stats: bool
     ///     Whether Groebner basis statistics should be printed during computation.
     /// modular: bool
-    ///     Use modular F4 with rational reconstruction and probabilistic
-    ///     verification (default). Set `modular=False` for direct rational F4.
+    ///     Use modular F4 by default. Set `modular=False` for direct rational F4.
+    /// certified: bool
+    ///     Certify each reconstructed F4 batch over the rationals (default False).
+    ///     Ignored when `modular=False`.
+    /// verification_primes: int
+    ///     Number of fresh primes used for probabilistic verification (default 2).
+    ///     Must be positive. Ignored when `certified=True` or `modular=False`.
     /// use_fglm: bool
     ///     With `grevlex=False`, compute in grevlex order first and convert
     ///     to lex with FGLM for zero-dimensional systems. If conversion fails,
     ///     compute in lex order instead. Ignored when `grevlex=True`.
-    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, modular = true, use_fglm = false))]
+    #[pyo3(signature = (system, grevlex = true, print_stats = false, *, modular = true, certified = false, verification_primes = 2, use_fglm = false))]
+    #[allow(clippy::too_many_arguments)]
     #[classmethod]
     pub fn groebner_basis(
         _cls: &Bound<'_, PyType>,
@@ -1787,21 +1796,30 @@ impl PythonPolynomial {
         grevlex: bool,
         print_stats: bool,
         modular: bool,
+        certified: bool,
+        verification_primes: isize,
         use_fglm: bool,
-    ) -> Vec<Self> {
-        detach(_cls.py(), || {
+    ) -> PyResult<Vec<Self>> {
+        if verification_primes < 1 {
+            return Err(exceptions::PyValueError::new_err(
+                "verification_primes must be positive",
+            ));
+        }
+        Ok(detach(_cls.py(), || {
             compute_groebner_basis(
                 system.into_iter().map(|p| p.poly),
                 grevlex,
                 GroebnerBasisOptions::new()
                     .modular(modular)
+                    .certified(certified)
+                    .verification_primes(verification_primes as usize)
                     .use_fglm(use_fglm)
                     .print_stats(print_stats),
             )
             .into_iter()
             .map(|poly| Self { poly })
             .collect()
-        })
+        }))
     }
 
     /// Completely reduce the polynomial w.r.t. the polynomials `system`.

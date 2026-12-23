@@ -10752,6 +10752,8 @@ class Polynomial:
         print_stats: bool = False,
         *,
         modular: bool = True,
+        certified: bool = False,
+        verification_primes: int = 2,
         use_fglm: bool = False,
     ) -> list[Polynomial]:
         """
@@ -10763,7 +10765,8 @@ class Polynomial:
         If `print_stats=True` intermediate statistics will be printed.
 
         By default, modular F4 checks the reconstructed basis against two
-        fresh random primes. Use `modular=False` for deterministic arithmetic.
+        fresh random primes. For exact results, use `certified=True` for
+        certified modular F4 or `modular=False` for direct rational F4.
 
         Examples
         --------
@@ -10780,6 +10783,8 @@ class Polynomial:
 
         >>> ideal = [E("x^2-y").to_polynomial(), E("x*y-1").to_polynomial()]
         >>> lex = Polynomial.groebner_basis(ideal, grevlex=False, use_fglm=True)
+        >>> checked = Polynomial.groebner_basis(ideal, verification_primes=4)
+        >>> exact = Polynomial.groebner_basis(ideal, certified=True)
         >>> direct = Polynomial.groebner_basis(ideal, modular=False)
 
         Parameters
@@ -10791,8 +10796,13 @@ class Polynomial:
         print_stats: bool
             Whether Groebner basis statistics should be printed during computation.
         modular: bool
-            Use modular F4 with rational reconstruction and probabilistic
-            verification (default). Set `modular=False` for direct rational F4.
+            Use modular F4 by default. Set `modular=False` for direct rational F4.
+        certified: bool
+            Certify each reconstructed F4 batch over the rationals (default False).
+            Ignored when `modular=False`.
+        verification_primes: int
+            Number of fresh primes used for probabilistic verification (default 2).
+            Must be positive. Ignored when `certified=True` or `modular=False`.
         use_fglm: bool
             With `grevlex=False`, compute in grevlex order first and convert
             to lex with FGLM for zero-dimensional systems. If conversion fails,
