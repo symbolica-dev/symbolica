@@ -3,7 +3,7 @@
 //! Use these types when implementing a ring or callback that accepts
 //! explicit settings and an initial state. To display values in Symbolica,
 //! use `value.render()` or `value.render().with(&options)`.
-use super::{ColorMode, PrintMode, PrintUserData, PrinterOrder, TERMINAL_OUTPUT};
+use super::{ColorMode, PrintMode, PrintUserData, TERMINAL_OUTPUT};
 use crate::domains::{Ring, SelfRing};
 use ahash::HashMap;
 use std::borrow::Cow;
@@ -68,12 +68,11 @@ impl PrintOptions {
 }
 
 /// Choose an output format, numeric precision and appearance for printed values.
+/// Keep the 3.0.2 field set intact for callers constructing this struct by literal.
 #[derive(Debug, Clone)]
 pub struct PrintOptions {
     /// The overall print mode.
     pub mode: PrintMode,
-    /// Priority of per-render and symbol-specific printers.
-    pub printer_order: PrinterOrder,
     /// The maximum line length before splitting into multiple lines. If None, no splitting is done.
     pub max_line_length: Option<usize>,
     /// The number of spaces to use for indentation.
@@ -108,8 +107,6 @@ pub struct PrintOptions {
     pub function_brackets: (char, char),
     /// Whether to print the exponent of numbers as a superscript.
     pub num_exp_as_superscript: bool,
-    /// Use Unicode subscripts for exact integer indices in plain output.
-    pub num_sub_as_subscript: bool,
     /// Whether to print the tracked precision of floating point coefficients.
     pub print_precision: bool,
     /// Preserve floating-point values, precisions and error estimates in
@@ -134,18 +131,6 @@ pub struct PrintOptions {
 }
 
 impl PrintOptions {
-    /// Select the priority of per-render and symbol-specific printers.
-    pub const fn printer_order(mut self, order: PrinterOrder) -> Self {
-        self.printer_order = order;
-        self
-    }
-
-    /// Use Unicode subscripts for exact integer indices in plain output.
-    pub const fn num_sub_as_subscript(mut self, enabled: bool) -> Self {
-        self.num_sub_as_subscript = enabled;
-        self
-    }
-
     /// Print an expression as a bounded MathML fragment, suitable for embedding
     /// inside a `<math>` element. Custom printers should also return fragments.
     pub fn mathml() -> Self {
@@ -177,8 +162,6 @@ impl PrintOptions {
             multiplication_operator: '*',
             double_star_for_exponentiation: false,
             function_brackets: ('(', ')'),
-            printer_order: PrinterOrder::ScopedFirst,
-            num_sub_as_subscript: false,
             num_exp_as_superscript: false,
             mode: PrintMode::Symbolica,
             print_precision: false,
@@ -273,12 +256,10 @@ impl PrintOptions {
         }
     }
 
-    /// Default human-readable output. Use Unicode integer scripts at a terminal
+    /// Default human-readable output. Use Unicode integer superscripts at a terminal
     /// and ordinary text when standard output is redirected.
     pub fn for_display() -> Self {
-        Self::new()
-            .num_exp_as_superscript(*TERMINAL_OUTPUT)
-            .num_sub_as_subscript(*TERMINAL_OUTPUT)
+        Self::new().num_exp_as_superscript(*TERMINAL_OUTPUT)
     }
 
     /// Apply the formatting flags from `write!` or `println!` to the display defaults.

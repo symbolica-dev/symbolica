@@ -172,6 +172,14 @@ fn scopes_restore_after_errors() {
 }
 
 #[test]
+fn legacy_options_use_render_defaults_for_new_settings() {
+    let options = RenderOptions::from(PrintOptions::new().num_exp_as_superscript(true));
+    assert!(options.style.num_exp_as_superscript);
+    assert!(!options.style.num_sub_as_subscript);
+    assert_eq!(options.printer_order, PrinterOrder::ScopedFirst);
+}
+
+#[test]
 fn contextual_and_legacy_registration_coexist() {
     let x = symbol!(
         "tower::contextual",

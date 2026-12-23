@@ -1744,8 +1744,8 @@ fn map_arg_uses_the_selected_child_layout_once_without_mutating_it() {
         "hat(q)^(1)"
     );
     assert_eq!(called, 1);
-    let opts = PrintOptions::mathml().printer_order(PrinterOrder::RegisteredFirst);
-    let html = Render::new(opts.clone())
+    let opts = RenderOptions::mathml().printer_order(PrinterOrder::RegisteredFirst);
+    let html = Render::new(opts)
         .with_print(|_, _| -> Option<P> { panic!("already handled") })
         .mathml(&expr, &MathMlLimits::new().strict(true))
         .unwrap();

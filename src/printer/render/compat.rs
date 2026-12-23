@@ -25,7 +25,7 @@ impl From<PrintOptions> for RenderOptions {
                 double_star_for_exponentiation: o.double_star_for_exponentiation,
                 function_brackets: o.function_brackets,
                 num_exp_as_superscript: o.num_exp_as_superscript,
-                num_sub_as_subscript: o.num_sub_as_subscript,
+                num_sub_as_subscript: false,
             },
             namespaces: NamespaceOptions {
                 hide_namespace: o.hide_namespace,
@@ -35,7 +35,7 @@ impl From<PrintOptions> for RenderOptions {
             },
             print_ring: o.print_ring,
             explicit_rational_polynomial: o.explicit_rational_polynomial,
-            printer_order: o.printer_order,
+            printer_order: PrinterOrder::ScopedFirst,
             custom_print_mode: o.custom_print_mode,
         }
     }
@@ -49,7 +49,6 @@ impl RenderOptions {
     pub(crate) fn into_legacy(self) -> PrintOptions {
         PrintOptions {
             mode: self.mode,
-            printer_order: self.printer_order,
             max_line_length: self.layout.max_line_length,
             indentation: self.layout.indentation,
             fill_indented_lines: self.layout.fill_indented_lines,
@@ -64,7 +63,6 @@ impl RenderOptions {
             double_star_for_exponentiation: self.style.double_star_for_exponentiation,
             function_brackets: self.style.function_brackets,
             num_exp_as_superscript: self.style.num_exp_as_superscript,
-            num_sub_as_subscript: self.style.num_sub_as_subscript,
             print_ring: self.print_ring,
             explicit_rational_polynomial: self.explicit_rational_polynomial,
             symmetric_representation_for_finite_field: self.numbers.symmetric_finite_field,

@@ -21,6 +21,47 @@ use numerica::{
 };
 
 #[test]
+#[allow(deprecated)]
+fn print_options_accepts_a_complete_3_0_2_literal() {
+    use numerica::printer::{ColorMode, PrintMode, PrintOptions};
+
+    // Intentionally omit struct update syntax, as in Symbolica 3.0.2's Python bindings.
+    let options = PrintOptions {
+        mode: PrintMode::Symbolica,
+        max_line_length: None,
+        indentation: 4,
+        fill_indented_lines: true,
+        terms_on_new_line: false,
+        color_mode: ColorMode::Never,
+        color_top_level_sum: false,
+        color_builtin_symbols: false,
+        bracket_level_colors: None,
+        print_ring: true,
+        symmetric_representation_for_finite_field: false,
+        explicit_rational_polynomial: false,
+        number_thousands_separator: None,
+        multiplication_operator: '*',
+        double_star_for_exponentiation: false,
+        function_brackets: ('(', ')'),
+        num_exp_as_superscript: false,
+        print_precision: false,
+        lossless_floats: false,
+        precision: None,
+        pretty_matrix: false,
+        hide_namespace: None,
+        hide_all_namespaces: true,
+        include_attributes: false,
+        color_namespace: false,
+        max_terms: None,
+        custom_print_mode: Default::default(),
+    };
+    assert_eq!(
+        options.format_value(&Integer::from(42), Default::default()),
+        "42"
+    );
+}
+
+#[test]
 fn nan_preserves_precision_and_components() {
     assert!(0.0_f64.nan().unwrap().is_nan());
     assert!(F64(0.0).nan().unwrap().to_f64().is_nan());
