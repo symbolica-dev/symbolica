@@ -1,6 +1,6 @@
 //! Multi-prime F4 for rational ideals.
 
-use super::{Exponent, GroebnerBasis, MonomialOrder, MultivariatePolynomial};
+use super::{Exponent, GroebnerBasis, GroebnerBasisOptions, MonomialOrder, MultivariatePolynomial};
 use crate::domains::{
     Field, Ring, RingOps,
     finite_field::{FiniteFieldCore, ToFiniteField, Zp},
@@ -39,7 +39,7 @@ impl<E: Exponent> Trace<E> {
         };
         // Specialization already unified the variables and removed zero inputs.
         let mut basis = GroebnerBasis::from_system(image, false);
-        basis.f4(false, Some(&mut trace));
+        basis.f4(GroebnerBasisOptions::new(), Some(&mut trace));
         (basis.reduce_basis().into_system(), trace)
     }
 
@@ -149,25 +149,30 @@ impl<E: Exponent> Trace<E> {
 }
 
 impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
-    pub(super) fn modular_f4(ideal: &[Poly<RationalField, E, O>], print_stats: bool) -> Self {
+    pub(super) fn modular_f4(
+        ideal: &[Poly<RationalField, E, O>],
+        options: &GroebnerBasisOptions,
+    ) -> Self {
         // Use 31-bit images so dense pivot tails can use the SIMD kernel.
         let mut rng = rand::rng();
         let primes = std::iter::repeat_with(|| rng.random_range(1_u32 << 30..1_u32 << 31) | 1)
             .filter(|&p| Integer::from(p).is_prime(0))
-            .take(128);
-        Self::try_modular(ideal, print_stats, primes).unwrap_or_else(|| {
-            if print_stats {
+            // Keep the default budget of 128 draws and allow room for extra checks.
+            .take(126usize.saturating_add(options.verification_primes));
+        Self::try_modular(ideal, options, primes).unwrap_or_else(|| {
+            if options.print_stats {
                 println!("Modular F4 did not converge, using direct rational F4");
             }
-            Self::direct_f4(ideal, print_stats)
+            Self::direct_f4(ideal, options.print_stats)
         })
     }
 
     fn try_modular(
         ideal: &[Poly<RationalField, E, O>],
-        print_stats: bool,
+        options: &GroebnerBasisOptions,
         primes: impl Iterator<Item = u32>,
     ) -> Option<Self> {
+        let print_stats = options.print_stats;
         let mut input = ideal.to_vec();
         Poly::unify_variables_list(&mut input);
         input.retain(|p| !p.is_zero());
@@ -194,7 +199,7 @@ impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
                 continue;
             };
             let basis = if candidate.is_some() {
-                // Both verification images must be independent of the learned run.
+                // Compute every verification image independently of the learned run.
                 GroebnerBasis::direct_f4(&image, false).into_system()
             } else if let Some(basis) = plan.as_ref().and_then(|t| t.replay(&image)) {
                 if print_stats {
@@ -232,7 +237,7 @@ impl<E: Exponent, O: MonomialOrder> GroebnerBasis<RationalField, E, O> {
                 && specialize(&system, &field).is_some_and(|s| s == basis)
             {
                 checks += 1;
-                if checks == 2 {
+                if checks == options.verification_primes {
                     if input.iter().all(|f| f.reduce(&system).is_zero()) {
                         if print_stats {
                             println!("Modular F4 verified after {} primes", used.len());
@@ -353,7 +358,6 @@ mod tests {
         atom::AtomCore,
         domains::finite_field::PrimeIteratorU64,
         parse,
-        poly::groebner::GroebnerBasisOptions,
         poly::{GrevLexOrder, LexOrder, PolyVariable},
         symbol,
     };
@@ -400,7 +404,8 @@ mod tests {
             polynomial("x^2 - y/3"),
             polynomial("x*y + 12345678901234567890123456789012345678901234567890/17"),
         ];
-        let check = GroebnerBasis::try_modular(&input, false, primes()).unwrap();
+        let check =
+            GroebnerBasis::try_modular(&input, &GroebnerBasisOptions::new(), primes()).unwrap();
         assert_eq!(
             check.system(),
             GroebnerBasisOptions::new()
@@ -409,7 +414,8 @@ mod tests {
                 .system()
         );
         let grev = input.map(|p| p.reorder::<GrevLexOrder>());
-        let check = GroebnerBasis::try_modular(&grev, false, primes()).unwrap();
+        let check =
+            GroebnerBasis::try_modular(&grev, &GroebnerBasisOptions::new(), primes()).unwrap();
         assert_eq!(
             check.system(),
             GroebnerBasisOptions::new()
@@ -426,7 +432,8 @@ mod tests {
         // The next two each erase a different tail term.
         let input = [polynomial("3*x + 7*y/5 - 11")];
         let stream = [3, 5, 7, 11].into_iter().chain(primes());
-        let check = GroebnerBasis::try_modular(&input, false, stream).unwrap();
+        let check =
+            GroebnerBasis::try_modular(&input, &GroebnerBasisOptions::new(), stream).unwrap();
         assert_eq!(check.system(), vec![polynomial("x+7*y/15-11/3")]);
     }
 
@@ -434,9 +441,37 @@ mod tests {
     fn unlucky_first_leading_ideal() {
         // The two generators coincide modulo 7.
         let input = [polynomial("x+y"), polynomial("x+8*y")];
-        let check =
-            GroebnerBasis::try_modular(&input, false, [7].into_iter().chain(primes())).unwrap();
+        let check = GroebnerBasis::try_modular(
+            &input,
+            &GroebnerBasisOptions::new(),
+            [7].into_iter().chain(primes()),
+        )
+        .unwrap();
         assert_eq!(check.system(), vec![polynomial("x"), polynomial("y")]);
+    }
+
+    #[test]
+    fn verification_count_controls_acceptance() {
+        let input = [polynomial("x + y")];
+        let default = GroebnerBasisOptions::default();
+        assert!(default.modular && !default.certified);
+        for (options, count) in [
+            (default, 2),
+            (default.verification_primes(1), 1),
+            (default.verification_primes(4), 4),
+        ] {
+            // The first prime reconstructs x + y. Only later primes count as checks.
+            let mut stream = primes();
+            let basis = GroebnerBasis::try_modular(&input, &options, &mut stream).unwrap();
+            assert_eq!(basis.system(), input);
+            assert_eq!(stream.next(), primes().nth(1 + count));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one verification prime is required")]
+    fn rejects_zero_verification_primes() {
+        let _ = GroebnerBasisOptions::new().verification_primes(0);
     }
 
     #[test]
@@ -444,15 +479,19 @@ mod tests {
         let input = [polynomial("x + y")];
         let p = primes().next().unwrap();
         let stream = [p, p].into_iter().chain(primes().take(2));
-        assert!(GroebnerBasis::try_modular(&input, false, stream).is_none());
-        assert!(GroebnerBasis::try_modular(&input, false, primes().take(3)).is_some());
+        assert!(GroebnerBasis::try_modular(&input, &GroebnerBasisOptions::new(), stream).is_none());
+        assert!(
+            GroebnerBasis::try_modular(&input, &GroebnerBasisOptions::new(), primes().take(3))
+                .is_some()
+        );
     }
 
     #[test]
     fn rejects_early_candidate_with_missing_coefficient() {
         let p = primes().next().unwrap();
         let input = [polynomial(&format!("x+{p}*y"))];
-        let check = GroebnerBasis::try_modular(&input, false, primes()).unwrap();
+        let check =
+            GroebnerBasis::try_modular(&input, &GroebnerBasisOptions::new(), primes()).unwrap();
         assert_eq!(check.system(), input);
     }
 

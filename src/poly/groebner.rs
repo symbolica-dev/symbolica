@@ -2,7 +2,7 @@
 //!
 //! [`GroebnerBasis::compute`] uses modular F4 with rational reconstruction over
 //! the rationals and direct F4 over other fields. [`GroebnerBasisOptions`]
-//! configures direct arithmetic, FGLM order conversion and progress reporting.
+//! configures verification, direct arithmetic, FGLM order conversion and progress reporting.
 //!
 //! # Examples
 //! ```
@@ -47,6 +47,7 @@
 //! assert_eq!(gb.system(), res);
 //! ```
 
+mod certified;
 mod modular;
 
 use std::{
@@ -61,7 +62,7 @@ use crate::{
     domains::{
         Field, InternalOrdering, Ring, RingOps, Set,
         algebraic::{AlgebraicExtension, AlgebraicNumber, AlgebraicQuotient},
-        finite_field::{FiniteFieldCore, Zp},
+        finite_field::{FiniteFieldCore, Zp, Zp64},
         integer::IntegerRing,
         rational::{Q, Rational, RationalField},
         rational_polynomial::{RationalPolynomial, RationalPolynomialField},
@@ -205,7 +206,7 @@ impl<'a, E: Exponent> DivisorIndex<'a, E> {
 ///
 /// let ideal = ["x^2-y", "x*y-1"]
 ///     .map(|s| parse!(s).to_polynomial::<_, u16>(&Q, None));
-/// let options = GroebnerBasisOptions::new().modular(false).use_fglm(true);
+/// let options = GroebnerBasisOptions::new().verification_primes(4).use_fglm(true);
 /// let lex = options.compute(&ideal);
 /// assert_eq!(lex.system(), GroebnerBasis::compute(&ideal).system());
 /// ```
@@ -213,6 +214,8 @@ impl<'a, E: Exponent> DivisorIndex<'a, E> {
 #[must_use = "call .compute(&ideal) to compute a basis"]
 pub struct GroebnerBasisOptions {
     modular: bool,
+    certified: bool,
+    verification_primes: usize,
     use_fglm: bool,
     print_stats: bool,
 }
@@ -224,11 +227,14 @@ impl Default for GroebnerBasisOptions {
 }
 
 impl GroebnerBasisOptions {
-    /// Use modular F4 over the rationals and direct F4 elsewhere, with
-    /// order conversion and progress reporting disabled.
+    /// Use probabilistic modular F4 with two verification primes over the
+    /// rationals and direct F4 elsewhere. Order conversion and progress
+    /// reporting are disabled.
     pub const fn new() -> Self {
         Self {
             modular: true,
+            certified: false,
+            verification_primes: 2,
             use_fglm: false,
             print_stats: false,
         }
@@ -238,6 +244,28 @@ impl GroebnerBasisOptions {
     /// direct, exact arithmetic. Other fields always use direct F4.
     pub fn modular(mut self, enabled: bool) -> Self {
         self.modular = enabled;
+        self
+    }
+
+    /// Require exact results over the rationals (default false). With modular
+    /// arithmetic enabled, reconstruct and certify the row space of each F4
+    /// batch over Q. Small batches and failed lifts use direct elimination.
+    /// Has no effect on other fields or when modular arithmetic is disabled.
+    pub fn certified(mut self, enabled: bool) -> Self {
+        self.certified = enabled;
+        self
+    }
+
+    /// Set how many fresh, distinct primes must confirm a reconstructed
+    /// basis in probabilistic modular F4 over the rationals (default 2).
+    /// Each check recomputes the basis independently. Certified and direct
+    /// F4 ignore this setting.
+    ///
+    /// # Panics
+    /// Panics if `count` is zero.
+    pub fn verification_primes(mut self, count: usize) -> Self {
+        assert!(count > 0, "at least one verification prime is required");
+        self.verification_primes = count;
         self
     }
 
@@ -934,8 +962,10 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
     /// prime images. Later images can reuse symbolic preprocessing while
     /// the input and intermediate monomials match. The result must agree
     /// with two fresh, independently computed prime images and reduce all
-    /// generators to zero. Verification is probabilistic. If lifting
-    /// does not converge within 128 primes, computation falls back to direct F4.
+    /// generators to zero. Verification is probabilistic by default. Use
+    /// [`GroebnerBasisOptions::verification_primes`] to change the number of
+    /// checks. If lifting does not converge within the prime budget (128 by
+    /// default), computation falls back to direct F4.
     /// Other fields always use direct F4.
     ///
     /// Zero generators are ignored. The zero ideal has an empty basis.
@@ -960,29 +990,44 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
         ideal: &[MultivariatePolynomial<R, E, O>],
         options: &GroebnerBasisOptions,
     ) -> Self {
-        if options.modular && TypeId::of::<R>() == TypeId::of::<RationalField>() {
+        if options.modular
+            && !options.certified
+            && TypeId::of::<R>() == TypeId::of::<RationalField>()
+        {
             // SAFETY: R is exactly RationalField. E and O are unchanged in
             // both conversions, so the input and output types are identical.
             unsafe {
                 let ideal = &*(ideal as *const [MultivariatePolynomial<R, E, O>]
                     as *const [MultivariatePolynomial<RationalField, E, O>]);
-                let basis = GroebnerBasis::modular_f4(ideal, options.print_stats);
+                let basis = GroebnerBasis::modular_f4(ideal, options);
                 std::mem::transmute::<GroebnerBasis<RationalField, E, O>, Self>(basis)
             }
         } else {
-            Self::direct_f4(ideal, options.print_stats)
+            Self::f4_with_options(ideal, *options)
         }
     }
 
     fn direct_f4(ideal: &[MultivariatePolynomial<R, E, O>], print_stats: bool) -> Self {
+        Self::f4_with_options(
+            ideal,
+            GroebnerBasisOptions::new()
+                .modular(false)
+                .print_stats(print_stats),
+        )
+    }
+
+    fn f4_with_options(
+        ideal: &[MultivariatePolynomial<R, E, O>],
+        options: GroebnerBasisOptions,
+    ) -> Self {
         let mut ideal = ideal.to_vec();
         MultivariatePolynomial::unify_variables_list(&mut ideal);
         // F4 normalizes every generator by its leading coefficient. Preserve
         // the common variable map, then remove zeros before that division.
         ideal.retain(|polynomial| !polynomial.is_zero());
-        let mut b = Self::from_system(ideal, print_stats);
+        let mut b = Self::from_system(ideal, options.print_stats);
         if !b.system().is_empty() {
-            b.f4(print_stats, None);
+            b.f4(options, None);
         }
         b.reduce_basis()
     }
@@ -1017,7 +1062,8 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
     /// Adapted from [A new efficient algorithm for computing Gröbner bases (F4)](https://doi.org/10.1016/S0022-4049(99)00005-5) by Jean-Charles Faugére.
     ///
     #[allow(deprecated)] // Mutates the basis in place during construction.
-    fn f4(&mut self, print_stats: bool, mut trace: Option<&mut modular::Trace<E>>) {
+    fn f4(&mut self, options: GroebnerBasisOptions, mut trace: Option<&mut modular::Trace<E>>) {
+        let print_stats = options.print_stats;
         let nvars = self.system[0].nvars();
         let field = self.system[0].ring().clone();
 
@@ -1207,7 +1253,7 @@ impl<R: Field + Echelonize, E: Exponent, O: MonomialOrder> GroebnerBasis<R, E, O
                 &mut buffer,
                 &mut zp_buffer,
                 &mut pivots,
-                print_stats,
+                options,
             );
 
             if let Some(plan) = trace.as_deref_mut()
@@ -2751,8 +2797,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
 
 /// Marker for fields that can be echelonized by the F4 implementation.
 ///
-/// All `'static` fields use the default sparse row reduction. `Zp` is detected
-/// at the call site and routed through a specialized 32-bit finite-field path.
+/// The sparse elimination specializes for `Zp` and `Zp64` at compile time.
 pub trait Echelonize: Field + 'static {}
 
 impl<R: Field + 'static> Echelonize for R {}
@@ -2767,7 +2812,7 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
     buffer: &mut Vec<R::Element>,
     zp_buffer: &mut Vec<u64>,
     pivots: &mut Vec<Option<usize>>,
-    print_stats: bool,
+    options: GroebnerBasisOptions,
 ) {
     // A sparse entry fits in eight bytes on the prime-field fast path.
     if TypeId::of::<R>() == TypeId::of::<Zp>() && u32::try_from(input_heads.len()).is_ok() {
@@ -2785,7 +2830,7 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
                 &*(field as *const R as *const Zp),
                 zp_buffer,
                 pivots,
-                print_stats,
+                options.print_stats,
             );
         }
     } else {
@@ -2797,7 +2842,7 @@ fn echelonize<R: Echelonize, E: Exponent, O: MonomialOrder>(
             field,
             buffer,
             pivots,
-            print_stats,
+            options,
         );
     }
 }
@@ -2811,7 +2856,7 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
     field: &R,
     buffer: &mut Vec<R::Element>,
     pivots: &mut Vec<Option<usize>>,
-    print_stats: bool,
+    options: GroebnerBasisOptions,
 ) {
     matrix.resize(selected_polys.len(), vec![]);
     let mut remaining = columns;
@@ -2857,8 +2902,24 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         }
     }
 
-    if print_stats {
+    if options.print_stats {
         println!("\tPivots={}, rows to reduce={}", pc, matrix.len() - pc);
+    }
+
+    // The number of non-pivot rows bounds the size of the elimination
+    // problem. On small Cyclic and Katsura batches direct reduction costs
+    // less than constructing prime images and checking the lifted rows.
+    const MIN_CERTIFIED_ROWS: usize = 24;
+    if options.certified
+        && options.modular
+        && matrix.len() - pc >= MIN_CERTIFIED_ROWS
+        && u32::try_from(width).is_ok()
+        && TypeId::of::<R>() == TypeId::of::<RationalField>()
+    {
+        let rows = (matrix as &mut dyn std::any::Any).downcast_mut().unwrap();
+        if certified::echelonize(rows, pivots, options.print_stats) {
+            return;
+        }
     }
 
     let mut new_pivots = Vec::new();
@@ -2871,7 +2932,9 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         reduce_row(matrix, r, head, field, buffer, pivots);
         if let Some((coeff, col)) = matrix[r].first() {
             pivots[*col] = Some(r);
-            if TypeId::of::<R>() == TypeId::of::<RationalField>() {
+            if TypeId::of::<R>() == TypeId::of::<RationalField>()
+                || TypeId::of::<R>() == TypeId::of::<Zp64>()
+            {
                 new_pivots.push((*col, r));
             }
 
@@ -2882,8 +2945,8 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
         }
     }
 
-    // Over Q, carrying unreduced tails into subsequent batches can cause
-    // severe coefficient growth. Back-substitute only the new pivots, in
+    // Control coefficient growth over Q and reduce later matrix sizes
+    // over Zp64. Back-substitute only the new pivots, in
     // decreasing column order. Input pivots remain sparse and unchanged.
     new_pivots.sort_unstable();
     for (col, r) in new_pivots.into_iter().rev() {
@@ -2898,7 +2961,7 @@ fn echelonize_default<R: Echelonize, E: Exponent, O: MonomialOrder>(
 // Eliminate from start onwards, preserving the leading entry during back
 // substitution. Pivot tails only touch later columns, so we can emit each
 // surviving coefficient immediately and leave the scratch buffer zeroed.
-fn reduce_row<R: Field>(
+fn reduce_row<R: Echelonize>(
     matrix: &mut [Vec<(R::Element, usize)>],
     r: usize,
     start: usize,
@@ -2918,8 +2981,17 @@ fn reduce_row<R: Field>(
         }
         let c = std::mem::replace(&mut buffer[i], field.zero());
         if let Some(pivot) = pivots[i] {
-            for (coeff, col) in matrix[pivot].iter().skip(1) {
-                field.sub_mul_assign(&mut buffer[*col], coeff, &c);
+            if TypeId::of::<R>() == TypeId::of::<Zp64>() {
+                // Negate once per pivot. Zp64's Montgomery multiply-add has
+                // branchless correction, unlike subtraction on each entry.
+                let factor = field.neg(&c);
+                for (coeff, col) in &matrix[pivot][1..] {
+                    field.add_mul_assign(&mut buffer[*col], coeff, &factor);
+                }
+            } else {
+                for (coeff, col) in &matrix[pivot][1..] {
+                    field.sub_mul_assign(&mut buffer[*col], coeff, &c);
+                }
             }
         } else {
             row.push((c, i));
@@ -3371,6 +3443,33 @@ mod test {
     }
 
     #[test]
+    fn zp64_matches_exact_reduction_at_small_and_full_width_primes() {
+        use crate::domains::finite_field::{ToFiniteField, Zp64};
+        let input = ["x^2+3*y*z+2", "y^2+7*x*z-1", "z^2-2*x*y+3"].map(|s| {
+            parse!(s)
+                .to_polynomial::<_, u16>(&Q, None)
+                .reorder::<GrevLexOrder>()
+        });
+        let reference = GroebnerBasisOptions::new().modular(false).compute(&input);
+        for p in [65521, (1_u64 << 61) - 1, 18_446_744_073_709_551_557] {
+            let field = Zp64::new(p);
+            let image = |poly: &MultivariatePolynomial<_, u16, GrevLexOrder>| {
+                poly.map_coeff(
+                    |c: &super::Rational| c.to_finite_field(&field),
+                    field.clone(),
+                )
+            };
+            let polys = input.iter().map(image).collect::<Vec<_>>();
+            let basis = GroebnerBasis::compute(&polys);
+            assert_eq!(
+                basis.system(),
+                reference.system().iter().map(image).collect::<Vec<_>>()
+            );
+            assert!(GroebnerBasis::is_groebner_basis(basis.system()));
+        }
+    }
+
+    #[test]
     fn prime_back_substitution_only_changes_new_pivots() {
         let mut rows = vec![
             vec![(1, 0), (1, 3)],
@@ -3434,7 +3533,7 @@ mod test {
                     &f,
                     &mut vec![],
                     &mut vec![],
-                    false,
+                    GroebnerBasisOptions::new(),
                 );
                 // Generic prime-field elimination stops after the forward
                 // pass. Interreduce the new rows using field arithmetic.
@@ -3522,7 +3621,7 @@ mod test {
             &Q,
             &mut Vec::new(),
             &mut Vec::new(),
-            false,
+            GroebnerBasisOptions::new(),
         );
         let half = super::Rational::new(1, 2);
         assert_eq!(

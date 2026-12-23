@@ -877,9 +877,9 @@ impl AtomView<'_> {
                 polynomials.push(relation.reorder::<GrevLexOrder>());
             }
         }
-        // Exact solving must not depend on probabilistic reconstruction.
+        // Only accept reconstructed rows after exact row-space certification.
         let basis = GroebnerBasisOptions::new()
-            .modular(false)
+            .certified(true)
             .compute(&polynomials);
         let basis =
             match basis.change_order::<LexOrder>() {
@@ -1615,6 +1615,30 @@ mod test {
                 (y_value.clone().pow(Atom::num(2)) - Atom::num(2)).expand(),
                 Atom::Zero
             );
+        }
+    }
+
+    #[test]
+    fn exact_solve_handles_many_quadratic_pairs() {
+        // Every pairwise product is one, including the squares. The only
+        // two solutions have all coordinates equal to the same sign.
+        let variables = (0..6)
+            .map(|i| Atom::var(symbol!(format!("x{i}"))))
+            .collect::<Vec<_>>();
+        let mut equations = Vec::new();
+        for (i, x) in variables.iter().enumerate() {
+            for y in &variables[i..] {
+                equations.push(x * y - Atom::num(1));
+            }
+        }
+        let solutions = Atom::solve(&equations).wrt(&variables).unwrap();
+        assert_eq!(solutions.len(), 2);
+        for sign in [-1, 1] {
+            assert!(solutions.iter().any(|s| {
+                s.coordinates()
+                    .iter()
+                    .all(|(_, value)| value == &Atom::num(sign))
+            }));
         }
     }
 
