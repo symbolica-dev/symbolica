@@ -1,8 +1,5 @@
-use numerica::domains::{
-    SelfRing,
-    float::{Complex, ErrorPropagatingFloat, Float, Magnitude},
-};
-use numerica::printer::{PrintOptions, PrintState};
+use numerica::domains::float::{Complex, ErrorPropagatingFloat, Float, Magnitude};
+use numerica::printer::legacy::{PrintOptions, PrintState};
 
 #[test]
 fn lossless_scalar_and_complex_text_preserves_metadata() {
@@ -36,8 +33,8 @@ fn lossless_scalar_and_complex_text_preserves_metadata() {
             assert!(ErrorPropagatingFloat::parse(&text, Some(53)).is_err());
             let complex = Complex::new(value, ErrorPropagatingFloat::exact_zero(83));
             let mut text = String::new();
-            complex
-                .format(&PrintOptions::file(), PrintState::new(), &mut text)
+            PrintOptions::file()
+                .write_value(&complex, PrintState::new(), &mut text)
                 .unwrap();
             let restored = Complex::<ErrorPropagatingFloat<Float>>::parse_lossless(&text).unwrap();
             assert_eq!(

@@ -10,7 +10,8 @@ use simba::scalar::{ComplexField, RealField};
 use xprec::{CompensatedArithmetic, Df64};
 
 use super::{
-    Constructible, FixedPrecision, Float, FloatLike, Magnitude, Real, RealLike, SingleFloat,
+    Conjugate, Constructible, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric,
+    RealScalar, Scalar,
 };
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -46,11 +47,8 @@ impl<'de> serde::Deserialize<'de> for DoubleFloat {
         D: serde::Deserializer<'de>,
     {
         let [hi, lo] = <[f64; 2]>::deserialize(deserializer)?;
-        if hi + lo == hi || !hi.is_finite() {
-            Ok(DoubleFloat(unsafe { Df64::new_full(hi, lo) }))
-        } else {
-            Err(serde::de::Error::custom("invalid Df64 hi/lo pair"))
-        }
+        Self::from_checked_parts(hi, lo)
+            .ok_or_else(|| serde::de::Error::custom("invalid Df64 hi/lo pair"))
     }
 }
 
@@ -73,17 +71,19 @@ impl<Context> bincode::Decode<Context> for DoubleFloat {
     ) -> Result<Self, bincode::error::DecodeError> {
         let [hi, lo] = <[f64; 2]>::decode(decoder)?;
 
-        if hi + lo == hi || !hi.is_finite() {
-            return Ok(DoubleFloat(unsafe { Df64::new_full(hi, lo) }));
-        }
-
-        Err(bincode::error::DecodeError::Other(
+        Self::from_checked_parts(hi, lo).ok_or(bincode::error::DecodeError::Other(
             "Failed to decode DoubleFloat",
         ))
     }
 }
 
 impl DoubleFloat {
+    #[cfg(any(feature = "serde", feature = "bincode"))]
+    fn from_checked_parts(hi: f64, lo: f64) -> Option<Self> {
+        // Df64::new_full only checks this precondition in debug builds.
+        (hi + lo == hi || !hi.is_finite()).then(|| Self(Df64::new_full(hi, lo)))
+    }
+
     pub fn into_inner(self) -> Df64 {
         self.0
     }
@@ -144,7 +144,24 @@ impl DoubleFloat {
     }
 }
 
-impl FloatLike for DoubleFloat {
+impl Conjugate for DoubleFloat {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        *self
+    }
+}
+
+impl Numeric for DoubleFloat {
+    #[inline(always)]
+    fn is_self_conjugate(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn real_sign(&self) -> Option<std::cmp::Ordering> {
+        self.partial_cmp(&self.zero())
+    }
+
     fn nan(&self) -> Option<Self> {
         Some(f64::NAN.into())
     }
@@ -404,7 +421,7 @@ impl DivAssign<DoubleFloat> for DoubleFloat {
     }
 }
 
-impl SingleFloat for DoubleFloat {
+impl Scalar for DoubleFloat {
     #[inline(always)]
     fn is_zero(&self) -> bool {
         self.0 == Df64::ZERO
@@ -426,7 +443,7 @@ impl SingleFloat for DoubleFloat {
     }
 }
 
-impl RealLike for DoubleFloat {
+impl RealScalar for DoubleFloat {
     #[inline]
     fn minimum_roundoff(&self) -> super::Magnitude {
         super::Magnitude::from_f64(f64::from_bits(1)).scale_pow2(-1)
@@ -491,7 +508,24 @@ impl RealLike for DoubleFloat {
             };
         }
 
-        Integer::from_f64((self.0.round()).hi())
+        // The value is hi + lo with hi = fl(hi + lo), so |lo| <= ulp(hi) / 2.
+        let (hi, lo) = (self.0.hi(), self.0.lo());
+        let floor = hi.floor();
+        if floor == hi {
+            // A half-integer lo needs ulp(hi) >= 1, and then hi is even (a
+            // tie of hi + lo rounds to even hi), so hi + round_ties_even(lo)
+            // is also the even neighbour on a tie.
+            Integer::from_f64(hi) + Integer::from_f64(lo.round_ties_even())
+        } else {
+            // Then |hi| < 2^52 and hi + lo lies strictly between floor and
+            // floor + 1. The midpoint floor + 0.5 is exact, and so is hi minus
+            // it when hi is within a factor 2 of it (Sterbenz); otherwise that
+            // difference exceeds 1/4 in magnitude and lo cannot flip its sign.
+            // (`hi - floor` alone may round: -(1/2 - 2^-54) + 1 gives 1/2.)
+            let above_half = (hi - (floor + 0.5)) + lo;
+            let up = above_half > 0. || above_half == 0. && floor % 2. != 0.;
+            Integer::from_f64(if up { floor + 1. } else { floor })
+        }
     }
 }
 
@@ -517,7 +551,30 @@ impl Constructible for DoubleFloat {
     }
 }
 
-impl Real for DoubleFloat {
+impl ElementaryFunctions for DoubleFloat {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
+    #[inline]
+    fn expm1(&self) -> Self {
+        if self.is_fully_zero() || !self.0.hi().is_finite() {
+            return self.0.hi().exp_m1().into();
+        }
+        self.0.exp_m1().into()
+    }
+
+    #[inline]
+    fn sin_cos(&self) -> (Self, Self) {
+        if !self.0.hi().is_finite() {
+            let (sin, cos) = self.0.hi().sin_cos();
+            return (sin.into(), cos.into());
+        }
+        let (sin, cos) = self.0.sin_cos();
+        (sin.into(), cos.into())
+    }
+
     #[inline(always)]
     fn log1p(&self) -> Self {
         self.0.ln_1p().into()
@@ -555,11 +612,6 @@ impl Real for DoubleFloat {
     #[inline(always)]
     fn i(&self) -> Option<Self> {
         None
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        *self
     }
 
     #[inline(always)]

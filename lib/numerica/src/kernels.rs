@@ -147,6 +147,13 @@ pub trait PolynomialKernels<E> {
         false
     }
 
+    /// Prefer two dense convolutions per column to a direct
+    /// Vandermonde solve on geometric nodes. The direct solve shares
+    /// synthetic divisions across columns. A kernel can still decline a product.
+    fn prefer_geometric_vandermonde(&self, _nodes: usize, _columns: usize) -> bool {
+        true
+    }
+
     /// Prefer Brown's subresultant sequence to Lazard-Ducos for a univariate resultant.
     /// Coefficients are dense and ordered from constant to leading coefficient.
     /// This changes only the algorithm; both paths compute the exact resultant.

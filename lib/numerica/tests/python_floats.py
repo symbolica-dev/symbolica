@@ -5,16 +5,21 @@ import importlib
 import math
 import os
 import random
-import re
-from pathlib import Path
 import unittest
 from decimal import Decimal, localcontext, ROUND_DOWN
+from xml.etree import ElementTree
 
 module = importlib.import_module(os.environ.get("NUMERICA_PYTHON_MODULE", "numerica"))
 Float, ComplexFloat = module.Float, module.ComplexFloat
 
 
 class PythonFloats(unittest.TestCase):
+    def mathml(self, value):
+        root = ElementTree.fromstring(value._repr_html_())
+        self.assertEqual(root.tag, "{http://www.w3.org/1998/Math/MathML}math")
+        self.assertEqual(root.get("display"), "block")
+        return root
+
     def test_rich_display_preserves_precision(self):
         class Pretty:
             def __init__(self):
@@ -35,7 +40,13 @@ class PythonFloats(unittest.TestCase):
             context.prec = 3
             for value, latex in values:
                 with self.subTest(value=type(value).__name__):
-                    self.assertEqual(value._repr_html_(), f"<pre>{str(value)}</pre>")
+                    root = self.mathml(value)
+                    numbers = [n.text for n in root.findall(".//{*}mn")]
+                    if value is real:
+                        self.assertEqual(numbers, [real_text])
+                    else:
+                        self.assertEqual(numbers, [real_text, imag_text.lstrip("-")])
+                        self.assertEqual(str(value), f"({real_text}{imag_text}j)")
                     self.assertEqual(value._repr_latex_(), latex)
                     pretty = Pretty()
                     value._repr_pretty_(pretty, False)
@@ -45,21 +56,44 @@ class PythonFloats(unittest.TestCase):
                     self.assertEqual(pretty.output, "...")
 
     def test_rich_display_scientific_notation_and_special_values(self):
-        for text, expected in [
-            ("1.25e100", r"1.25\times 10^{100}"),
-            ("-1.25e-100", r"-1.25\times 10^{-100}"),
-            ("-0", "-0"),
-            ("Infinity", r"\infty"),
-            ("-Infinity", r"-\infty"),
-            ("NaN", r"\mathrm{NaN}"),
+        for text, expected, rendered in [
+            ("1.25e100", r"1.25\times 10^{100}", "1.25×10100"),
+            ("-1.25e-100", r"-1.25\times 10^{-100}", "−1.25×10−100"),
+            ("-0", "-0", "−0"),
+            ("Infinity", r"\infty", "∞"),
+            ("-Infinity", r"-\infty", "−∞"),
+            ("NaN", r"\mathrm{NaN}", "NaN"),
         ]:
             value = Float(text, decimal_digits=80)
             with self.subTest(value=text):
                 self.assertEqual(value._repr_latex_(), f"$${expected}$$")
-                self.assertEqual(value._repr_html_(), f"<pre>{str(value)}</pre>")
+                root = self.mathml(value)
+                self.assertEqual("".join(root.itertext()), rendered)
+                if "e" in text:
+                    power = root.find(".//{*}msup")
+                    self.assertEqual(power[0].text, "10")
+                    self.assertEqual("".join(power[1].itertext()), text.split("e")[1].replace("-", "−"))
                 complex_value = ComplexFloat(2, value)
                 sign = "" if expected.startswith("-") else "+"
                 self.assertEqual(complex_value._repr_latex_(), f"$$2{sign}{expected}\\,i$$")
+
+                html = self.mathml(complex_value)
+                self.assertEqual("".join(html.itertext()),
+                                 "2" if text == "-0" else f"2{sign}{rendered}\u2062𝑖")
+
+    def test_complex_mathml_signs_and_units(self):
+        for real, imag, expected in [
+            (0, 0, "0"), (-2, 0, "−2"), (0, 1, "𝑖"), (0, -1, "−𝑖"),
+            (3, 1, "3+𝑖"), (-3, -1, "−3−𝑖"), (0, -2, "−2\u2062𝑖"),
+            (-3, 2, "−3+2\u2062𝑖"), (3, -2, "3−2\u2062𝑖"),
+        ]:
+            with self.subTest(real=real, imag=imag):
+                value = ComplexFloat(real, imag)
+                root = self.mathml(value)
+                self.assertEqual("".join(root.itertext()), expected)
+                self.assertEqual([i.text for i in root.findall(".//{*}mi")],
+                                 ["𝑖"] if imag else [])
+                self.assertEqual(str(value), f"({real}{imag:+d}j)")
 
     def test_constructors_and_precision(self):
         self.assertEqual(Float(), 0)
@@ -223,17 +257,22 @@ class PythonFloats(unittest.TestCase):
 
 class CompleteFloatAPI(unittest.TestCase):
     def test_trait_surface_is_exposed(self):
-        source = (Path(__file__).parents[1] / "src/domains/float.rs").read_text()
-        for cls, traits in [(Float, ["FloatLike", "SingleFloat", "RealLike", "Real"]),
-                            (ComplexFloat, ["FloatLike", "SingleFloat", "Real"])]:
-            for trait in traits:
-                body = source.split(f"pub trait {trait}:", 1)[1].split("\n}", 1)[0]
-                for name in re.findall(r"    fn (\w+)", body):
-                    # These Rust trait methods are not part of the Python API.
-                    if name in {"real_cmp", "needs_rescaling", "copy_sign"}:
-                        continue
-                    with self.subTest(cls=cls.__name__, trait=trait, method=name):
-                        self.assertTrue(callable(getattr(cls, name, None)))
+        # Pin the Python contract independently of Rust trait names and Rust-only helpers.
+        shared = (
+            "set_from", "mul_add", "neg", "zero", "nan", "new_zero", "one", "new_one",
+            "pow", "inv", "from_usize", "from_i64", "get_precision", "with_precision",
+            "get_epsilon", "fixed_precision", "sample_unit", "is_fully_zero",
+            "is_zero", "is_one", "is_finite", "from_rational",
+            "pi", "e", "euler", "phi", "i", "conj", "conjugate", "norm", "hypot",
+            "log1p", "sqrt", "log", "exp", "sin", "cos", "tan", "asin", "acos",
+            "atan", "atan2", "sinh", "cosh", "tanh", "sech", "csch", "asinh",
+            "acosh", "atanh", "powf",
+        )
+        real_only = ("to_usize_clamped", "to_f64", "round_to_nearest_integer")
+        for cls, methods in [(Float, shared + real_only), (ComplexFloat, shared)]:
+            for name in methods:
+                with self.subTest(cls=cls.__name__, method=name):
+                    self.assertTrue(callable(getattr(cls, name, None)))
 
     def test_constants_have_requested_accuracy(self):
         values = {

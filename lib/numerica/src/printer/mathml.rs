@@ -1,8 +1,85 @@
-//! Safe MathML tokens for coefficient domains without a structural renderer.
-use super::{ColorMode, PrintMode, PrintOptions, PrintState};
+//! Format numeric coefficients and escape text for MathML.
+use super::{
+    ColorMode, NumberState, PrintMode,
+    legacy::{PrintOptions, PrintState},
+};
 use crate::domains::Ring;
 
-pub fn escape(text: &str) -> String {
+// Scroll HTML containers, not the MathML root: a scrollport on inline math can
+// clip glyph ink and create miniature scrollbars in grid layouts.
+// The font size defaults to 21px. Set the inherited CSS custom property
+// `--symbolica-math-font-size` on any ancestor to override it.
+pub const MATH_OPEN: &str = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" displaystyle=\"true\" style=\"font-family:'STIX Two Math',math;font-size:var(--symbolica-math-font-size,21px);font-synthesis:none\">";
+pub const MATH_CLOSE: &str = "</math>";
+
+/// Wrap a MathML fragment in a block-level math element.
+pub fn document(fragment: &str) -> String {
+    let open = MATH_OPEN
+        .replace("<math ", "<math display=\"block\" ")
+        .replace(
+            "font-synthesis:none",
+            "font-synthesis:none;display:block;text-align:left",
+        );
+    format!("{open}{fragment}{MATH_CLOSE}")
+}
+
+/// Render a non-real complex number from MathML fragments. Omit a zero real
+/// part and the magnitude of a unit imaginary coefficient.
+pub fn complex(real: Option<&str>, negative: bool, magnitude: Option<&str>) -> String {
+    let sign = if negative {
+        "<mo>−</mo>"
+    } else if real.is_some() {
+        "<mo>+</mo>"
+    } else {
+        ""
+    };
+    let unit = "<mi>𝑖</mi>";
+    let imaginary = match magnitude {
+        Some(m) => format!("<mrow>{m}<mo>&#x2062;</mo>{unit}</mrow>"),
+        None => unit.to_owned(),
+    };
+    format!("<mrow>{}{sign}{imaginary}</mrow>", real.unwrap_or_default())
+}
+
+/// Shared display settings for standalone scalars and their embedding application.
+#[cfg(feature = "python")]
+pub mod python {
+    /// The CSS custom property that sets the MathML font size. Unset, the MathML
+    /// root falls back to [`DEFAULT_FONT_SIZE`], so notebook CSS may also set it.
+    pub const FONT_SIZE_PROPERTY: &str = "--symbolica-math-font-size";
+    pub const DEFAULT_FONT_SIZE: f64 = 21.;
+    /// The session-wide MathML font size in CSS pixels, set from Python.
+    static FONT_SIZE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
+    pub fn set_font_size(size: Option<f64>) {
+        *FONT_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = size;
+    }
+
+    /// The font size for one output: its own, else the session-wide one. `None`
+    /// keeps the default, or a size set by the notebook through CSS.
+    pub fn resolved_font_size(size: Option<f64>) -> Option<f64> {
+        size.or_else(|| *FONT_SIZE.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// The inline declaration of the resolved font size, if any.
+    pub fn font_size_declaration(size: Option<f64>) -> String {
+        resolved_font_size(size)
+            .map(|size| format!("{FONT_SIZE_PROPERTY}:{size}px;"))
+            .unwrap_or_default()
+    }
+
+    /// Apply the resolved font size to MathML without its own HTML container.
+    pub fn sized_html(html: String, size: Option<f64>) -> String {
+        let declaration = font_size_declaration(size);
+        if declaration.is_empty() {
+            html
+        } else {
+            format!("<span style=\"display:contents;{declaration}\">{html}</span>")
+        }
+    }
+}
+
+fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -10,13 +87,13 @@ pub fn escape(text: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-pub fn token(tag: &str, text: &str) -> String {
+fn token(tag: &str, text: &str) -> String {
     format!("<{tag}>{}</{tag}>", escape(text))
 }
 
 /// Format an unsigned decimal number as MathML, using a multiplication sign and
-/// a power of ten for scientific notation. Preserve the mantissa verbatim;
-/// signs on the whole number belong to the enclosing expression.
+/// a power of ten for scientific notation. All mantissa digits are preserved.
+/// Pass the sign separately when printing a signed number.
 ///
 /// Return `None` for text outside decimal/scientific notation.
 pub fn number(text: &str) -> Option<String> {
@@ -62,68 +139,108 @@ pub fn number(text: &str) -> Option<String> {
     }
 }
 
-/// Preserve exact domain notation as text, while giving ordinary numbers,
-/// signs and rational coefficients their mathematical structure.
-pub fn coefficient<R: Ring, W: std::fmt::Write>(
-    ring: &R,
-    element: &R::Element,
-    opts: &PrintOptions,
-    state: PrintState,
-    f: &mut W,
-) -> Result<bool, std::fmt::Error> {
-    let mut plain = opts.clone();
-    plain.mode = PrintMode::Symbolica;
-    plain.color_mode = ColorMode::Never;
-    plain.num_exp_as_superscript = false;
-    plain.max_line_length = None;
-    struct BoundedText(String);
-    impl std::fmt::Write for BoundedText {
-        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            if self.0.len().saturating_add(value.len()) > 4096 {
-                return Err(std::fmt::Error);
+/// Accept the unsigned spellings used by both the native and Python decimal printers.
+pub fn float(text: &str) -> Option<String> {
+    match text {
+        "inf" | "Infinity" => Some("<mi>∞</mi>".to_owned()),
+        "NaN" => Some("<mi>NaN</mi>".to_owned()),
+        _ => number(text),
+    }
+}
+
+impl PrintOptions {
+    pub(crate) fn write_scalar_mathml<R: Ring>(
+        &self,
+        ring: &R,
+        element: &R::Element,
+        state: PrintState,
+        f: &mut impl std::fmt::Write,
+    ) -> Result<bool, std::fmt::Error> {
+        let mut plain = self.clone();
+        plain.mode = PrintMode::Symbolica;
+        plain.color_mode = ColorMode::Never;
+        plain.num_exp_as_superscript = false;
+        plain.max_line_length = None;
+        state.write_mathml_literal(f, |text| plain.write_element(ring, element, state, text))
+    }
+}
+
+pub(crate) struct BoundedText(String);
+
+impl std::fmt::Write for BoundedText {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if self.0.len().saturating_add(value.len()) > 4096 {
+            return Err(std::fmt::Error);
+        }
+        self.0.push_str(value);
+        Ok(())
+    }
+}
+
+impl PrintState {
+    pub(crate) fn write_mathml_literal(
+        self,
+        f: &mut impl std::fmt::Write,
+        write: impl FnOnce(&mut BoundedText) -> Result<bool, std::fmt::Error>,
+    ) -> Result<bool, std::fmt::Error> {
+        let mut text = BoundedText(String::new());
+        let Ok(suppressed) = write(&mut text) else {
+            if self.in_sum {
+                f.write_str("<mo form=\"infix\">+</mo>")?;
             }
-            self.0.push_str(value);
-            Ok(())
-        }
+            f.write_str("<mtext>⋯</mtext>")?;
+            return Ok(false);
+        };
+        NumberState::from(self).write_mathml(&text.0, f)?;
+        Ok(suppressed)
     }
-    let mut text = BoundedText(String::new());
-    let Ok(suppressed) = ring.format(element, &plain, state, &mut text) else {
-        if state.in_sum {
-            f.write_str("<mo form=\"infix\">+</mo>")?;
-        }
-        f.write_str("<mtext>⋯</mtext>")?;
-        return Ok(false);
-    };
-    let text = text.0;
-    let (sign, body) = if let Some(rest) = text.strip_prefix('-') {
-        (
-            if state.in_sum {
-                "<mo form=\"infix\">−</mo>"
-            } else {
-                "<mo>−</mo>"
-            },
-            rest,
-        )
-    } else if let Some(rest) = text.strip_prefix('+') {
-        ("<mo form=\"infix\">+</mo>", rest)
-    } else {
-        ("", text.as_str())
-    };
-    f.write_str(sign)?;
-    if !body.is_empty() {
-        let integer = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
-        if let Some(number) = number(body) {
-            f.write_str(&number)?;
-        } else if let Some((num, den)) = body.split_once('/')
-            && integer(num)
-            && integer(den)
-        {
-            write!(f, "<mfrac>{}{}</mfrac>", token("mn", num), token("mn", den))?;
+}
+
+impl NumberState {
+    /// Write a signed coefficient as MathML. Decimal numbers, scientific notation,
+    /// non-finite floats and integer fractions such as `-3/4` use mathematical
+    /// notation. Other text is escaped and displayed literally. Set `signed`
+    /// to print a leading minus as subtraction.
+    pub fn write_mathml<W: std::fmt::Write>(self, text: &str, f: &mut W) -> std::fmt::Result {
+        let (sign, body) = if let Some(rest) = text.strip_prefix('-') {
+            (
+                if self.signed {
+                    "<mo form=\"infix\">−</mo>"
+                } else {
+                    "<mo>−</mo>"
+                },
+                rest,
+            )
+        } else if let Some(rest) = text.strip_prefix('+') {
+            ("<mo form=\"infix\">+</mo>", rest)
         } else {
-            f.write_str(&token("mtext", body))?;
+            ("", text)
+        };
+        // A unary minus and its operand must occupy a single slot in a
+        // fraction or a script. In a sum the sign is a separate infix operator.
+        let group = !self.signed && !sign.is_empty() && !body.is_empty();
+        if group {
+            f.write_str("<mrow>")?;
         }
+        f.write_str(sign)?;
+        if !body.is_empty() {
+            let integer = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+            if let Some(number) = float(body) {
+                f.write_str(&number)?;
+            } else if let Some((num, den)) = body.split_once('/')
+                && integer(num)
+                && integer(den)
+            {
+                write!(f, "<mfrac>{}{}</mfrac>", token("mn", num), token("mn", den))?;
+            } else {
+                f.write_str(&token("mtext", body))?;
+            }
+        }
+        if group {
+            f.write_str("</mrow>")?;
+        }
+        Ok(())
     }
-    Ok(suppressed)
 }
 
 #[cfg(test)]
@@ -166,19 +283,16 @@ mod tests {
 
     #[test]
     fn floating_ring_coefficients_use_the_same_scientific_structure() {
-        use crate::domains::{
-            Ring,
-            float::{Float, FloatField},
-        };
-        use crate::printer::{PrintOptions, PrintState};
+        use crate::domains::float::{Float, FloatField};
+        use crate::printer::legacy::{PrintOptions, PrintState};
 
         let field = FloatField::<Float>::new(53);
         let value = Float::parse("-4.21359549995700e+100", Some(53)).unwrap();
         let mut state = PrintState::new();
         state.in_sum = true;
         let mut html = String::new();
-        field
-            .format_mathml(&value, &PrintOptions::new(), state, &mut html)
+        PrintOptions::mathml()
+            .write_element(&field, &value, state, &mut html)
             .unwrap();
         assert!(
             html.starts_with("<mo form=\"infix\">−</mo><mrow><mn>4.21359549995700</mn>"),

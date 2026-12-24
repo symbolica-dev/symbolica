@@ -11,13 +11,13 @@ use xprec::{CompensatedArithmetic, Df64};
 #[cfg(feature = "float-mpfr")]
 use crate::domains::backend::float::CompleteRound;
 
-use super::{DoubleFloat, FloatLike, Magnitude, Real, RealLike, SingleFloat};
+use super::{Conjugate, DoubleFloat, ElementaryFunctions, Magnitude, Numeric, RealScalar, Scalar};
 use crate::domains::{
     InternalOrdering,
     backend::float::{
         Assign, Constant, MultiPrecisionFloat, MultiPrecisionFloatInteger,
         MultiPrecisionFloatMagnitude, MultiPrecisionFloatRational, MultiPrecisionFloatRounding,
-        Pow, RoundingDirection,
+        MultiPrecisionFloatUnary, Pow, RoundingDirection,
     },
     integer::Integer,
     rational::Rational,
@@ -729,6 +729,16 @@ impl Float {
         self.0.div_round(&rhs.0, prec, direction).into()
     }
 
+    /// Raises `self` to the power `exponent`, rounding the result to `prec`
+    /// binary digits in `direction`.
+    ///
+    /// Both operands are treated as their exact represented values. Unlike
+    /// [`ElementaryFunctions::powf`], the output precision is independent of the
+    /// input precisions and the size of the exponent.
+    pub fn powf_round(&self, exponent: &Self, prec: u32, direction: RoundingDirection) -> Self {
+        self.0.powf_round(&exponent.0, prec, direction).into()
+    }
+
     /// Converts the exact rational `value` to `prec` binary digits, rounding
     /// in `direction`.
     ///
@@ -905,7 +915,24 @@ impl From<MultiPrecisionFloat> for Float {
     }
 }
 
-impl FloatLike for Float {
+impl Conjugate for Float {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl Numeric for Float {
+    #[inline(always)]
+    fn is_self_conjugate(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn real_sign(&self) -> Option<std::cmp::Ordering> {
+        self.0.partial_cmp(&self.zero().0)
+    }
+
     fn nan(&self) -> Option<Self> {
         Some(Float::with_val(self.prec(), f64::NAN))
     }
@@ -1015,7 +1042,7 @@ impl FloatLike for Float {
     }
 }
 
-impl SingleFloat for Float {
+impl Scalar for Float {
     #[inline(always)]
     fn is_zero(&self) -> bool {
         self.0 == 0.
@@ -1037,7 +1064,7 @@ impl SingleFloat for Float {
     }
 }
 
-impl RealLike for Float {
+impl RealScalar for Float {
     #[inline]
     fn zero_with_prec_hint(prec: u32) -> Self {
         // Allocate at the final precision instead of creating a one-bit zero
@@ -1045,12 +1072,60 @@ impl RealLike for Float {
         Float::new(prec)
     }
 
+    #[cfg(feature = "float-mpfr")]
+    #[inline]
+    fn mul_integer_coefficient(&self, rhs: &Self, coefficient: &Integer) -> Self {
+        // Match Mul<&Float>: units preserve the precision of the other operand.
+        // A rounded coefficient may no longer equal the supplied integer hint.
+        if let Integer::Single(value) = coefficient
+            && *value != 0
+            && self.0 == *value
+            && self.unit_sign().is_none()
+            && rhs.unit_sign().is_none()
+        {
+            let precision = self.prec().min(rhs.prec());
+            return MultiPrecisionFloat::with_val(precision, &rhs.0 * *value).into();
+        }
+
+        self.clone() * rhs
+    }
+
+    #[cfg(feature = "float-mpfr")]
+    fn div_round_to_nearest_integer(&self, rhs: &Self) -> Integer {
+        // MPFR can round a quotient directly to a short significand without
+        // rounding either operand first. Away from half-integers, that is enough
+        // to determine the integer even when the operands have thousands of bits.
+        if self.prec().min(rhs.prec()) > f64::MANTISSA_DIGITS {
+            let quotient =
+                MultiPrecisionFloat::with_val(f64::MANTISSA_DIGITS, &self.0 / &rhs.0).to_f64();
+            // Below 2^52 every half-integer is exactly representable. Any
+            // rounding ambiguity therefore lands on a half-integer and falls
+            // back to the original full-precision division. Larger quotients
+            // may lose integer bits and must also use the fallback.
+            if quotient.abs() < (1u64 << 52) as f64 && quotient.fract().abs() != 0.5 {
+                return Integer::from_f64(quotient.round());
+            }
+        }
+
+        (self.clone() / rhs).round_to_nearest_integer()
+    }
+
     fn to_usize_clamped(&self) -> usize {
-        self.0
-            .to_integer()
-            .unwrap()
-            .to_usize()
-            .unwrap_or(usize::MAX)
+        // Truncate toward zero like `f64 as usize` and `DoubleFloat`: NaN and
+        // negative values give 0, values beyond the range `usize::MAX`.
+        if self.0.is_nan() || self.0.is_sign_negative() {
+            return 0;
+        }
+        match self.0.get_exp() {
+            None if self.0.is_zero() => 0,
+            None => usize::MAX,
+            Some(e) if e <= 0 => 0,
+            Some(e) if e > usize::BITS as i32 => usize::MAX,
+            Some(_) => {
+                let (num, den) = self.0.to_integer_ratio().unwrap();
+                (num / den).to_usize().unwrap_or(usize::MAX)
+            }
+        }
     }
 
     fn to_f64(&self) -> f64 {
@@ -1073,7 +1148,52 @@ impl RealLike for Float {
     }
 }
 
-impl Real for Float {
+impl ElementaryFunctions for Float {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
+    #[inline]
+    fn expm1(&self) -> Self {
+        #[cfg(feature = "float-mpfr")]
+        {
+            self.0.clone().exp_m1().into()
+        }
+        #[cfg(not(feature = "float-mpfr"))]
+        {
+            if self.is_zero() {
+                return self.clone();
+            }
+            if self.0.clone().abs().to_f64() < 0.5 {
+                // exp(x)-1 = 2*exp(x/2)*sinh(x/2), without cancellation near zero.
+                let half = self.0.clone() / 2i64;
+                if half.is_zero() {
+                    return self.clone();
+                }
+                (half.clone().sinh() * half.exp() * 2i64).into()
+            } else {
+                (self.0.clone().exp() - 1.0).into()
+            }
+        }
+    }
+
+    #[inline]
+    fn sin_cos(&self) -> (Self, Self) {
+        #[cfg(feature = "float-mpfr")]
+        {
+            let (sin, cos) = self
+                .0
+                .clone()
+                .sin_cos(MultiPrecisionFloat::new(self.prec()));
+            (sin.into(), cos.into())
+        }
+        #[cfg(not(feature = "float-mpfr"))]
+        {
+            (self.sin(), self.cos())
+        }
+    }
+
     #[cfg(feature = "float-mpfr")]
     #[inline(always)]
     fn log1p(&self) -> Self {
@@ -1115,18 +1235,13 @@ impl Real for Float {
     }
 
     #[inline(always)]
-    fn conj(&self) -> Self {
-        self.clone()
-    }
-
-    #[inline(always)]
     fn norm(&self) -> Self {
         self.0.clone().abs().into()
     }
 
     #[inline(always)]
     fn sqrt(&self) -> Self {
-        MultiPrecisionFloat::with_val(self.prec() + 1, self.0.sqrt_ref()).into()
+        self.0.sqrt_at_prec(self.prec() + 1).into()
     }
 
     #[inline(always)]
@@ -1135,11 +1250,9 @@ impl Real for Float {
         if let Some(e) = self.0.get_exp()
             && !(0..2).contains(&e)
         {
-            MultiPrecisionFloat::with_val(
-                self.0.prec() + e.unsigned_abs().ilog2() + 1,
-                self.0.ln_ref(),
-            )
-            .into()
+            self.0
+                .ln_at_prec(self.0.prec() + e.unsigned_abs().ilog2() + 1)
+                .into()
         } else {
             self.0.clone().ln().into()
         }
@@ -1149,11 +1262,9 @@ impl Real for Float {
     fn exp(&self) -> Self {
         if let Some(e) = self.0.get_exp() {
             // Exp grows in precision when e < 0
-            MultiPrecisionFloat::with_val(
-                1.max(self.0.prec() as i32 - e + 1) as u32,
-                self.0.exp_ref(),
-            )
-            .into()
+            self.0
+                .exp_at_prec(1.max(self.0.prec() as i32 - e + 1) as u32)
+                .into()
         } else {
             self.0.clone().exp().into()
         }
@@ -1240,11 +1351,10 @@ impl Real for Float {
         if let Some(e) = self.0.get_exp()
             && e > 0
         {
-            return MultiPrecisionFloat::with_val(
-                self.0.prec() + 3 * e.unsigned_abs() + 1,
-                self.0.tanh_ref(),
-            )
-            .into();
+            return self
+                .0
+                .tanh_at_prec(self.0.prec() + 3 * e.unsigned_abs() + 1)
+                .into();
         }
 
         self.0.clone().tanh().into()
@@ -1267,27 +1377,27 @@ impl Real for Float {
 
     #[inline]
     fn powf(&self, e: &Self) -> Self {
-        let mut c = self.0.clone();
+        let mut prec = self.0.prec();
         if let Some(exp) = e.0.get_exp()
             && let Some(eb) = self.0.get_exp()
         {
             // eb is (over)estimate of ln(self)
             // TODO: prevent taking the wrong branch when self = 1
-            if eb == 0 {
-                c.set_prec(1.max((self.0.prec() as i32 - exp + 1) as u32));
+            prec = if eb == 0 {
+                1.max(self.0.prec() as i32 - exp + 1) as u32
             } else {
-                c.set_prec(
-                    1.max(
-                        (self.0.prec() as i32)
-                            .min((e.0.prec() as i32) + eb.unsigned_abs().ilog2() as i32)
-                            - exp
-                            + 1,
-                    ) as u32,
-                );
-            }
+                1.max(
+                    (self.0.prec() as i32)
+                        .min((e.0.prec() as i32) + eb.unsigned_abs().ilog2() as i32)
+                        - exp
+                        + 1,
+                ) as u32
+            };
         }
 
-        c.pow(&e.0).into()
+        // Round only the result to `prec`: an error in the base is amplified
+        // by `|e|`, so rounding the base to `prec` first would lose `exp` bits.
+        MultiPrecisionFloat::with_val(prec, Pow::pow(&self.0, &e.0)).into()
     }
 }
 
@@ -1300,7 +1410,7 @@ impl Rational {
 
 #[cfg(test)]
 mod precision_tests {
-    use super::{Float, Magnitude, RealLike};
+    use super::{Float, Magnitude, RealScalar};
 
     #[test]
     fn absolute_magnitude_preserves_extended_exponents() {

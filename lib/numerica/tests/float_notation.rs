@@ -1,6 +1,6 @@
 use numerica::{
-    domains::{SelfRing, float::Float},
-    printer::{PrintOptions, PrintState},
+    domains::float::Float,
+    printer::legacy::{PrintOptions, PrintState},
 };
 
 #[test]
@@ -17,8 +17,8 @@ fn default_display_and_plain_output_follow_mpfr_notation() {
         let value = Float::from(input);
         assert_eq!(value.to_string(), expected, "{input}");
         let mut plain = String::new();
-        value
-            .format(&PrintOptions::file(), PrintState::new(), &mut plain)
+        PrintOptions::file()
+            .write_value(&value, PrintState::new(), &mut plain)
             .unwrap();
         assert_eq!(plain, expected, "{input}");
     }
