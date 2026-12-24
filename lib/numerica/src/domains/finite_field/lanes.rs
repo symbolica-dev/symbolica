@@ -365,7 +365,7 @@ impl<const N: usize> Ring for Zp64Lanes<N> {
 
     /// Embed `n` in every lane.
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         Zp64LaneElement::splat(&self.field.nth(n))
     }
 
@@ -1171,7 +1171,7 @@ mod test {
 
         assert_eq!(ring.zero(), ring.to_element([0; 4]));
         assert_eq!(ring.one(), ring.to_element([1; 4]));
-        assert_eq!(ring.nth(-3), ring.to_element([p - 3; 4]));
+        assert_eq!(ring.nth((-3).into()), ring.to_element([p - 3; 4]));
         let large = Integer::from(u64::MAX) * Integer::from(u64::MAX);
         assert_eq!(
             ring.nth(large.clone()),

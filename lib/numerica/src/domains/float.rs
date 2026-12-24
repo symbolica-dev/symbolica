@@ -125,16 +125,6 @@ pub trait Numeric:
         self.is_fully_zero() && !self.has_error()
     }
 
-    /// Return the complex conjugate.
-    fn conj(&self) -> Self;
-
-    /// Compute `self * conj(self)`, preserving the numeric domain.
-    /// Use [ElementaryFunctions::norm] instead of taking the square root of this value, as the squared norm may overflow.
-    #[inline]
-    fn norm_squared(&self) -> Self {
-        self.clone() * self.conj()
-    }
-
     /// Set this value from another value. May reuse memory.
     fn set_from(&mut self, other: &Self);
 
@@ -201,6 +191,21 @@ pub trait Numeric:
 
     /// Return true if the number is exactly equal to zero (in all components).
     fn is_fully_zero(&self) -> bool;
+}
+
+/// Conjugation for numeric types, including exact values without elementary functions.
+///
+/// For dual numbers, conjugate every coefficient, including the derivatives.
+pub trait Conjugate: Numeric {
+    /// Return the complex conjugate.
+    fn conjugate(&self) -> Self;
+
+    /// Compute `self * conjugate(self)`, preserving the numeric domain.
+    /// Use [ElementaryFunctions::norm] for the magnitude to avoid overflow in the square.
+    #[inline]
+    fn norm_squared(&self) -> Self {
+        self.clone() * self.conjugate()
+    }
 }
 
 fn pow_by_squaring<T: Numeric>(base: &T, mut e: u64) -> T {
@@ -334,6 +339,10 @@ pub trait ElementaryFunctions: Numeric {
     fn phi(&self) -> Self;
     /// The imaginary unit, if it exists.
     fn i(&self) -> Option<Self>;
+
+    /// Return the complex conjugate. Retained for existing implementations.
+    #[deprecated(note = "Use Conjugate::conjugate instead")]
+    fn conj(&self) -> Self;
 
     /// The absolute value, or magnitude, of a number.
     fn norm(&self) -> Self;

@@ -8,7 +8,8 @@ use std::{
 use rand::Rng;
 
 use super::{
-    Complex, ElementaryFunctions, Float, Magnitude, Numeric, RealScalar, RoundingDirection, Scalar,
+    Complex, Conjugate, ElementaryFunctions, Float, Magnitude, Numeric, RealScalar,
+    RoundingDirection, Scalar,
 };
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -462,6 +463,12 @@ impl LowerExp for RealBall {
     }
 }
 
+impl Conjugate for RealBall {
+    fn conjugate(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Numeric for RealBall {
     fn is_self_conjugate(&self) -> bool {
         true
@@ -503,10 +510,6 @@ impl Numeric for RealBall {
             (zero, if left > right { left } else { right })
         };
         Self::from_outward_bounds(lower, upper, prec)
-    }
-
-    fn conj(&self) -> Self {
-        self.clone()
     }
 
     fn nan(&self) -> Option<Self> {
@@ -694,6 +697,11 @@ mod magnitude_tests {
 }
 
 impl ElementaryFunctions for RealBall {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     fn pi(&self) -> Self {
         Self::from_rounded_value(self.center.pi(), self.get_precision())
     }

@@ -20,6 +20,32 @@ use numerica::{
     },
 };
 
+#[cfg(feature = "float-astro")]
+#[test]
+fn astro_unary_refs_return_owned_values_at_input_precision() {
+    use numerica::domains::backend::float::MultiPrecisionFloat;
+
+    let results: [MultiPrecisionFloat; 4] = {
+        let x = MultiPrecisionFloat::with_val(53, 4);
+        [x.sqrt_ref(), x.ln_ref(), x.exp_ref(), x.tanh_ref()]
+    };
+    assert!(results.iter().all(|value| value.prec() == 53));
+    let x = MultiPrecisionFloat::with_val(53, 4);
+    assert_eq!(results[0], MultiPrecisionFloat::with_val(53, 2));
+    assert_eq!(results[1], x.clone().ln());
+    assert_eq!(results[2], x.clone().exp());
+    assert_eq!(results[3], x.tanh());
+}
+
+#[test]
+fn nth_infers_integer_for_downstream_conversions() {
+    fn embed<R: Ring>(ring: &R, n: i64) -> R::Element {
+        ring.nth(n.into())
+    }
+
+    assert_eq!(embed(&Q, -3), Q.nth(Integer::from(-3)));
+}
+
 #[test]
 #[allow(deprecated)]
 fn print_options_accepts_a_complete_3_0_2_literal() {

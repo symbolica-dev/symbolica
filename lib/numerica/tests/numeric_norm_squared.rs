@@ -2,14 +2,14 @@ use numerica::{
     create_hyperdual_from_components,
     domains::{
         dual::HyperDual,
-        float::{Complex, ElementaryFunctions, Numeric},
+        float::{Complex, Conjugate, ElementaryFunctions},
         rational::Rational,
     },
 };
 
 create_hyperdual_from_components!(SecondOrder, [[0], [1], [2]]);
 
-fn squared_norm<T: Numeric>(value: &T) -> T {
+fn squared_norm<T: Conjugate>(value: &T) -> T {
     value.norm_squared()
 }
 
@@ -18,18 +18,37 @@ fn complex(re: i64, im: i64) -> Complex<Rational> {
 }
 
 #[test]
+#[allow(deprecated)]
+fn legacy_conjugation_keeps_its_original_bound_and_dispatch() {
+    use numerica::domains::float::Real;
+
+    fn legacy<T: Real>(x: &T) -> T {
+        assert_eq!(x.conj(), <T as Real>::conj(x));
+        x.conj()
+    }
+
+    let z = Complex::new(3.0, 4.0);
+    assert_eq!(legacy(&z), z.conjugate());
+    let dual = SecondOrder {
+        values: [z, Complex::new(0.0, 1.0), Complex::new(-2.0, -3.0)],
+    };
+    // Dual equality only checks the primal value.
+    assert_eq!(legacy(&dual).values, dual.conjugate().values);
+}
+
+#[test]
 fn exact_real_and_complex_values_need_no_elementary_functions() {
     let rational = Rational::from((-3, 2));
     assert_eq!(squared_norm(&rational), Rational::from((9, 4)));
-    assert_eq!(rational.conj(), rational);
+    assert_eq!(rational.conjugate(), rational);
 
     let value = Complex::new(Rational::from((3, 2)), Rational::from((-2, 3)));
     let expected = Complex::new(Rational::from((97, 36)), Rational::from(0));
     let concrete: Rational = value.norm_squared();
     assert_eq!(concrete, expected.re);
     assert_eq!(squared_norm(&value), expected);
-    assert_eq!(Numeric::norm_squared(&value), expected);
-    assert_eq!(Numeric::conj(&value).im, Rational::from((2, 3)));
+    assert_eq!(Conjugate::norm_squared(&value), expected);
+    assert_eq!(Conjugate::conjugate(&value).im, Rational::from((2, 3)));
 }
 
 #[test]

@@ -2,7 +2,7 @@ use std::fmt::LowerExp;
 
 use rand::Rng;
 
-use super::{Constructible, Numeric, RealScalar, Scalar};
+use super::{Conjugate, Constructible, Numeric, RealScalar, Scalar};
 use super::{Float, Magnitude, RoundingDirection};
 use crate::domains::{integer::Integer, rational::Rational};
 
@@ -23,6 +23,13 @@ impl LowerExp for Rational {
     }
 }
 
+impl Conjugate for Rational {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Numeric for Rational {
     #[inline(always)]
     fn is_self_conjugate(&self) -> bool {
@@ -38,11 +45,6 @@ impl Numeric for Rational {
         } else {
             std::cmp::Ordering::Greater
         })
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        self.clone()
     }
 
     fn set_from(&mut self, other: &Self) {

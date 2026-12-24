@@ -7,8 +7,8 @@ use std::{
 use rand::Rng;
 
 use super::{
-    Constructible, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric, RealScalar,
-    RoundingDirection, Scalar,
+    Conjugate, Constructible, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric,
+    RealScalar, RoundingDirection, Scalar,
 };
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -1795,6 +1795,13 @@ impl<const N: usize> From<Rational> for FixedFloat<N> {
     }
 }
 
+impl<const N: usize> Conjugate for FixedFloat<N> {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        *self
+    }
+}
+
 impl<const N: usize> Numeric for FixedFloat<N> {
     #[inline(always)]
     fn is_self_conjugate(&self) -> bool {
@@ -1823,11 +1830,6 @@ impl<const N: usize> Numeric for FixedFloat<N> {
     #[inline(always)]
     fn needs_rescaling(&self) -> bool {
         self.is_zero()
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        *self
     }
 
     #[inline(always)]
@@ -2040,6 +2042,11 @@ impl<const N: usize> FixedPrecision for FixedFloat<N> {
 }
 
 impl<const N: usize> ElementaryFunctions for FixedFloat<N> {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     #[inline(always)]
     fn pi(&self) -> Self {
         if N <= 4 {
@@ -2586,7 +2593,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        domains::float::{Complex, FloatField},
+        domains::{
+            backend::float::MultiPrecisionFloatUnary,
+            float::{Complex, FloatField},
+        },
         tensors::matrix::Matrix,
     };
 
@@ -2778,12 +2788,7 @@ mod tests {
                 assert_eq!((a * b).to_float(), fa.mul_round(&fb, p, near));
                 assert_eq!((a / b).to_float(), fa.div_round(&fb, p, near));
                 assert_eq!(a / a, FixedFloat::<N>::ONE);
-                let root = Float::from_raw(
-                    crate::domains::backend::float::MultiPrecisionFloat::with_val(
-                        2 * p + 32,
-                        fa.as_raw().sqrt_ref(),
-                    ),
-                );
+                let root = Float::from_raw(fa.as_raw().sqrt_at_prec(2 * p + 32));
                 assert_eq!(a.try_sqrt().unwrap(), FixedFloat::from_float(&root));
             }
         }
@@ -2858,12 +2863,7 @@ mod tests {
                 assert_eq!((a - b).to_float(), fa.sub_round(&fb, p, near));
                 assert_eq!((a * b).to_float(), fa.mul_round(&fb, p, near));
                 assert_eq!((a / b).to_float(), fa.div_round(&fb, p, near));
-                let root = Float::from_raw(
-                    crate::domains::backend::float::MultiPrecisionFloat::with_val(
-                        2 * p + 32,
-                        a.abs().to_float().as_raw().sqrt_ref(),
-                    ),
-                );
+                let root = Float::from_raw(a.abs().to_float().as_raw().sqrt_at_prec(2 * p + 32));
                 assert_eq!(a.abs().try_sqrt().unwrap(), FixedFloat::from_float(&root));
                 assert_eq!(a.round_to_nearest_integer(), fa.round_to_nearest_integer());
                 assert_eq!(a.to_f64().to_bits(), fa.to_f64().to_bits());
@@ -2985,22 +2985,12 @@ mod tests {
             let fa_pos = a_pos.to_float();
             #[cfg(feature = "float-mpfr")]
             {
-                let expected_sqrt = Float::from_raw(
-                    crate::domains::backend::float::MultiPrecisionFloat::with_val(
-                        256,
-                        fa_pos.as_raw().sqrt_ref(),
-                    ),
-                );
+                let expected_sqrt = Float::from_raw(fa_pos.as_raw().sqrt_at_prec(256));
                 assert_eq!(root.to_float(), expected_sqrt);
             }
             #[cfg(feature = "float-astro")]
             {
-                let high_sqrt = Float::from_raw(
-                    crate::domains::backend::float::MultiPrecisionFloat::with_val(
-                        540,
-                        fa_pos.as_raw().sqrt_ref(),
-                    ),
-                );
+                let high_sqrt = Float::from_raw(fa_pos.as_raw().sqrt_at_prec(540));
                 assert_eq!(root, Float256::from_float(&high_sqrt));
             }
             total_checks += 1;

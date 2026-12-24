@@ -249,7 +249,7 @@ where
             s += 1;
         }
         let half = order >> 1u32;
-        let mut z = self.nth(2);
+        let mut z = self.nth(2.into());
         while self.is_one(&self.pow_integer(&z, half.clone())) {
             self.add_assign(&mut z, &self.one());
         }
@@ -375,7 +375,7 @@ where
             "sampling policy has no field representatives"
         );
         if let (Some(lower), Some(upper)) = (lower.to_u64(), upper.to_u64()) {
-            self.nth(rng.random_range(lower..=upper))
+            self.nth(rng.random_range(lower..=upper).into())
         } else {
             self.nth(Z.sample(rng, &(lower..=upper)))
         }
@@ -713,8 +713,7 @@ impl Ring for Zp {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        let n = n.into();
+    fn nth(&self, n: Integer) -> Self::Element {
         // A small integer such as a literal. `to_element` reduces any `u32`, so
         // that the bound is a constant.
         if let Integer::Single(s) = n
@@ -1410,8 +1409,7 @@ impl Ring for Zp64 {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        let n = n.into();
+    fn nth(&self, n: Integer) -> Self::Element {
         // A small integer such as a literal. `to_element` reduces any `u64`, as the
         // Montgomery reduction of `s * R^2` only needs `s < 2^64`, so that the
         // bound is a constant.
@@ -1804,8 +1802,8 @@ impl Ring for FiniteField<Two> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        (n.into() % 2i32).to_i64().unwrap() as u8
+    fn nth(&self, n: Integer) -> Self::Element {
+        (n % 2i32).to_i64().unwrap() as u8
     }
 
     /// Compute b^e % n.
@@ -2124,8 +2122,8 @@ impl Ring for FiniteField<Mersenne32> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        self.to_element(Mersenne32(n.into().to_finite_field(self)))
+    fn nth(&self, n: Integer) -> Self::Element {
+        self.to_element(Mersenne32(n.to_finite_field(self)))
     }
 
     /// Compute b^e % n.
@@ -2497,8 +2495,8 @@ impl Ring for FiniteField<Mersenne64> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        self.to_element(Mersenne64(n.into().to_finite_field(self)))
+    fn nth(&self, n: Integer) -> Self::Element {
+        self.to_element(Mersenne64(n.to_finite_field(self)))
     }
 
     /// Compute b^e % n.
@@ -2856,8 +2854,8 @@ impl Ring for FiniteField<Integer> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        self.to_element(n.into())
+    fn nth(&self, n: Integer) -> Self::Element {
+        self.to_element(n)
     }
 
     fn pow(&self, b: &Self::Element, mut e: u64) -> Self::Element {
@@ -3203,8 +3201,8 @@ impl Ring for FiniteField<MultiPrecisionInteger> {
         self.one.clone()
     }
 
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        self.to_element(n.into().to_multi_prec())
+    fn nth(&self, n: Integer) -> Self::Element {
+        self.to_element(n.to_multi_prec())
     }
 
     fn pow(&self, b: &Self::Element, mut e: u64) -> Self::Element {
@@ -4144,7 +4142,7 @@ mod test {
                 let expected = Integer::from(v % p);
                 assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
                 if let Ok(s) = i64::try_from(v) {
-                    assert_eq!(field.to_integer(&field.nth(s)), expected);
+                    assert_eq!(field.to_integer(&field.nth(s.into())), expected);
                     let r = Integer::from(-s).to_finite_field(&field);
                     assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
                 }
@@ -4156,7 +4154,7 @@ mod test {
                 let v = v as u32;
                 let expected = Integer::from(v % p);
                 assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
-                assert_eq!(field.to_integer(&field.nth(v)), expected);
+                assert_eq!(field.to_integer(&field.nth(v.into())), expected);
                 let r = Integer::from(-i64::from(v)).to_finite_field(&field);
                 assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
             }
@@ -5161,9 +5159,9 @@ mod test {
         for p in [3, 5, 7, 11, 13, 17, 19, 29, 41, 97] {
             let f = Zp::new(p);
             for n in 1u64..=12 {
-                let powers: Vec<_> = (0..p).map(|i| f.pow(&f.nth(i), n)).collect();
+                let powers: Vec<_> = (0..p).map(|i| f.pow(&f.nth(i.into()), n)).collect();
                 for i in 0..p {
-                    let a = f.nth(i);
+                    let a = f.nth(i.into());
                     match f.try_root(&a, n) {
                         Ok(r) => assert_eq!(f.pow(&r, n), a),
                         Err(PowerError::NoRoot) => assert!(!powers.contains(&a)),
@@ -5178,7 +5176,7 @@ mod test {
             }
         }
         fn check<F: RootRing>(f: F) {
-            let a = f.nth(7);
+            let a = f.nth(7.into());
             let square = f.pow(&a, 2);
             assert_eq!(f.pow(&f.try_root(&square, 2).unwrap(), 2), square);
             assert_eq!(f.try_root(&a, 0), Err(PowerError::ZeroDegree));
@@ -5191,7 +5189,10 @@ mod test {
         check(FiniteField::<Integer>::new(p.clone()));
         check(FiniteField::<MultiPrecisionInteger>::new(p.to_multi_prec()));
         let ring = Zp::new_non_prime(15);
-        assert_eq!(ring.try_root(&ring.nth(4), 2), Err(PowerError::Unsupported));
+        assert_eq!(
+            ring.try_root(&ring.nth(4.into()), 2),
+            Err(PowerError::Unsupported)
+        );
         let lanes = Zp64x4::new(17);
         let squares = lanes.to_element([0, 1, 4, 9]);
         assert_eq!(lanes.pow(&lanes.try_root(&squares, 2).unwrap(), 2), squares);

@@ -1,11 +1,18 @@
 use rand::Rng;
 use wide::{f64x2, f64x4, f64x8};
 
-use super::{ElementaryFunctions, Numeric};
+use super::{Conjugate, ElementaryFunctions, Numeric};
 use crate::domains::rational::Rational;
 
 macro_rules! simd_impl {
     ($t:ty) => {
+        impl Conjugate for $t {
+            #[inline(always)]
+            fn conjugate(&self) -> Self {
+                (*self)
+            }
+        }
+
         impl Numeric for $t {
             #[inline(always)]
             fn is_self_conjugate(&self) -> bool {
@@ -20,11 +27,6 @@ macro_rules! simd_impl {
                     .iter()
                     .all(|lane| lane.partial_cmp(&0.0) == Some(sign))
                     .then_some(sign)
-            }
-
-            #[inline(always)]
-            fn conj(&self) -> Self {
-                (*self)
             }
 
             fn nan(&self) -> Option<Self> {
@@ -104,6 +106,11 @@ macro_rules! simd_impl {
         }
 
         impl ElementaryFunctions for $t {
+            #[inline]
+            fn conj(&self) -> Self {
+                self.conjugate()
+            }
+
             #[inline]
             fn expm1(&self) -> Self {
                 // Preserve scalar libm behavior for tiny and exceptional lanes.

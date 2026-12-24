@@ -6,7 +6,7 @@ use std::{
 
 use rand::Rng;
 
-use super::{Constructible, ElementaryFunctions, FixedPrecision, Numeric, Scalar};
+use super::{Conjugate, Constructible, ElementaryFunctions, FixedPrecision, Numeric, Scalar};
 use super::{DoubleFloat, ErrorPropagatingFloat, Float, RealScalar};
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -166,7 +166,7 @@ impl<T: Numeric> Complex<T> {
     }
 
     /// Compute the squared magnitude in the component type.
-    /// Use [`Numeric::norm_squared`](super::Numeric::norm_squared) for a complex result.
+    /// Use [`Conjugate::norm_squared`] for a complex result.
     #[inline]
     pub fn norm_squared(&self) -> T {
         self.re.clone() * &self.re + self.im.clone() * &self.im
@@ -875,6 +875,20 @@ impl<T: Scalar> Scalar for Complex<T> {
     }
 }
 
+impl<T: Numeric> Conjugate for Complex<T> {
+    #[inline]
+    fn conjugate(&self) -> Self {
+        Complex::conj(self)
+    }
+
+    #[inline]
+    fn norm_squared(&self) -> Self {
+        let re = Complex::norm_squared(self);
+        let im = re.zero();
+        Self::new(re, im)
+    }
+}
+
 impl<T: Numeric> Numeric for Complex<T> {
     #[inline]
     fn is_self_conjugate(&self) -> bool {
@@ -888,18 +902,6 @@ impl<T: Numeric> Numeric for Complex<T> {
         } else {
             None
         }
-    }
-
-    #[inline]
-    fn conj(&self) -> Self {
-        Complex::conj(self)
-    }
-
-    #[inline]
-    fn norm_squared(&self) -> Self {
-        let re = Complex::norm_squared(self);
-        let im = re.zero();
-        Self::new(re, im)
     }
 
     fn nan(&self) -> Option<Self> {
@@ -1043,6 +1045,11 @@ impl<T: Numeric> Numeric for Complex<T> {
 
 /// Following the same conventions and formulas as num::Complex.
 impl<T: ElementaryFunctions> ElementaryFunctions for Complex<T> {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     #[inline]
     fn pi(&self) -> Self {
         Complex::new(self.re.pi(), self.im.zero())

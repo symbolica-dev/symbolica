@@ -39,7 +39,7 @@ use std::sync::Arc;
 use ahash::HashMap;
 
 use crate::domains::{
-    float::{Constructible, ElementaryFunctions, Numeric, Scalar},
+    float::{Conjugate, Constructible, ElementaryFunctions, Numeric, Scalar},
     rational::Rational,
 };
 
@@ -846,6 +846,15 @@ macro_rules! create_hyperdual_from_components {
             }
         }
 
+        impl<T: $crate::domains::float::Conjugate> $crate::domains::float::Conjugate for $t<T> {
+            #[inline]
+            fn conjugate(&self) -> Self {
+                Self {
+                    values: self.values.each_ref().map(T::conjugate),
+                }
+            }
+        }
+
         impl<T: $crate::domains::float::Numeric> $crate::domains::float::Numeric for $t<T> {
             #[inline]
             fn is_exact_zero(&self) -> bool {
@@ -872,16 +881,6 @@ macro_rules! create_hyperdual_from_components {
                     return None;
                 }
                 Some(sign)
-            }
-
-            #[inline(always)]
-            fn conj(&self) -> Self {
-                // assume variable is real
-                let mut r = self.clone();
-                for x in &mut r.values {
-                    *x = x.conj();
-                }
-                r
             }
 
             fn nan(&self) -> Option<Self> {
@@ -1093,6 +1092,14 @@ macro_rules! create_hyperdual_from_components {
                 Some(res)
             }
 
+            #[allow(deprecated)]
+            #[inline]
+            fn conj(&self) -> Self {
+                Self {
+                    values: self.values.each_ref().map(T::conj),
+                }
+            }
+
             #[inline(always)]
             fn norm(&self) -> Self {
                 use $crate::domains::float::Numeric;
@@ -1118,7 +1125,9 @@ macro_rules! create_hyperdual_from_components {
                 // coefficients. Normalize first to avoid squaring the primal
                 // magnitude, which can overflow or underflow.
                 let normalized = self.clone() * &n.inv();
-                let mut squared = normalized.norm_squared();
+                #[allow(deprecated)]
+                let conjugate = normalized.conj();
+                let mut squared = normalized * conjugate;
                 squared.values[0] = n.one();
                 let mut result = squared.sqrt() * &n;
                 result.values[0] = n;
@@ -2032,6 +2041,16 @@ impl<T: Numeric> std::ops::DivAssign<HyperDual<T>> for HyperDual<T> {
     }
 }
 
+impl<T: Conjugate> Conjugate for HyperDual<T> {
+    #[inline]
+    fn conjugate(&self) -> Self {
+        Self {
+            values: self.values.iter().map(T::conjugate).collect(),
+            shape: self.shape.clone(),
+        }
+    }
+}
+
 impl<T: Numeric> Numeric for HyperDual<T> {
     #[inline]
     fn is_exact_zero(&self) -> bool {
@@ -2058,16 +2077,6 @@ impl<T: Numeric> Numeric for HyperDual<T> {
             return None;
         }
         Some(sign)
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        // assume variable is real
-        let mut r = self.clone();
-        for x in &mut r.values {
-            *x = x.conj();
-        }
-        r
     }
 
     fn nan(&self) -> Option<Self> {
@@ -2284,6 +2293,15 @@ impl<T: ElementaryFunctions> ElementaryFunctions for HyperDual<T> {
         Some(res)
     }
 
+    #[allow(deprecated)]
+    #[inline]
+    fn conj(&self) -> Self {
+        Self {
+            values: self.values.iter().map(T::conj).collect(),
+            shape: self.shape.clone(),
+        }
+    }
+
     #[inline(always)]
     fn norm(&self) -> Self {
         // A real Taylor series has norm +/-self away from zero. Check every
@@ -2306,7 +2324,9 @@ impl<T: ElementaryFunctions> ElementaryFunctions for HyperDual<T> {
         // Normalize before forming the squared norm, preserving the scalar
         // norm's range while differentiating complex coefficients correctly.
         let normalized = self.clone() * &n.inv();
-        let mut squared = normalized.norm_squared();
+        #[allow(deprecated)]
+        let conjugate = normalized.conj();
+        let mut squared = normalized * conjugate;
         squared.values[0] = n.one();
         let mut result = squared.sqrt() * &n;
         result.values[0] = n;

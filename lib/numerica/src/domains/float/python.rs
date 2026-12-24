@@ -931,7 +931,7 @@ impl PythonFloat {
     }
     /// Alias for conjugate().
     fn conj(&self) -> Self {
-        Self(self.0.conj())
+        self.conjugate()
     }
     /// Return the additive inverse, equivalent to -self.
     fn neg(&self) -> Self {
@@ -1841,7 +1841,7 @@ impl PythonComplexFloat {
     }
     /// Alias for conjugate().
     fn conj(&self) -> Self {
-        Self(self.0.conj())
+        self.conjugate()
     }
     /// Return the additive inverse, equivalent to -self.
     fn neg(&self) -> Self {

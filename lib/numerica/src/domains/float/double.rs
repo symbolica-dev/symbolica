@@ -10,8 +10,8 @@ use simba::scalar::{ComplexField, RealField};
 use xprec::{CompensatedArithmetic, Df64};
 
 use super::{
-    Constructible, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric, RealScalar,
-    Scalar,
+    Conjugate, Constructible, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric,
+    RealScalar, Scalar,
 };
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -145,6 +145,13 @@ impl DoubleFloat {
     }
 }
 
+impl Conjugate for DoubleFloat {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        *self
+    }
+}
+
 impl Numeric for DoubleFloat {
     #[inline(always)]
     fn is_self_conjugate(&self) -> bool {
@@ -154,11 +161,6 @@ impl Numeric for DoubleFloat {
     #[inline]
     fn real_sign(&self) -> Option<std::cmp::Ordering> {
         self.partial_cmp(&self.zero())
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        *self
     }
 
     fn nan(&self) -> Option<Self> {
@@ -551,6 +553,11 @@ impl Constructible for DoubleFloat {
 }
 
 impl ElementaryFunctions for DoubleFloat {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     #[inline]
     fn expm1(&self) -> Self {
         if self.is_fully_zero() || !self.0.hi().is_finite() {

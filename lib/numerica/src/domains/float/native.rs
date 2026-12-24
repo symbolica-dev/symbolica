@@ -6,8 +6,17 @@ use std::{
 
 use rand::Rng;
 
-use super::{Constructible, ElementaryFunctions, FixedPrecision, Numeric, RealScalar, Scalar};
+use super::{
+    Conjugate, Constructible, ElementaryFunctions, FixedPrecision, Numeric, RealScalar, Scalar,
+};
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
+
+impl Conjugate for f64 {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        *self
+    }
+}
 
 impl Numeric for f64 {
     #[inline(always)]
@@ -18,11 +27,6 @@ impl Numeric for f64 {
     #[inline]
     fn real_sign(&self) -> Option<std::cmp::Ordering> {
         self.partial_cmp(&0.0)
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        *self
     }
 
     fn nan(&self) -> Option<Self> {
@@ -192,6 +196,11 @@ impl Constructible for f64 {
 }
 
 impl ElementaryFunctions for f64 {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     #[inline(always)]
     fn expm1(&self) -> Self {
         (*self).exp_m1()
@@ -363,6 +372,13 @@ impl F64 {
     }
 }
 
+impl Conjugate for F64 {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        *self
+    }
+}
+
 impl Numeric for F64 {
     #[inline(always)]
     fn is_self_conjugate(&self) -> bool {
@@ -372,11 +388,6 @@ impl Numeric for F64 {
     #[inline]
     fn real_sign(&self) -> Option<std::cmp::Ordering> {
         self.0.partial_cmp(&0.0)
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        *self
     }
 
     fn nan(&self) -> Option<Self> {
@@ -681,6 +692,11 @@ impl Constructible for F64 {
 }
 
 impl ElementaryFunctions for F64 {
+    #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
     #[inline(always)]
     fn expm1(&self) -> Self {
         self.0.exp_m1().into()

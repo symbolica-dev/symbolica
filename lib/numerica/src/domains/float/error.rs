@@ -8,7 +8,8 @@ use std::{
 use rand::Rng;
 
 use super::{
-    Complex, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric, RealScalar, Scalar,
+    Complex, Conjugate, ElementaryFunctions, FixedPrecision, Float, Magnitude, Numeric, RealScalar,
+    Scalar,
 };
 use crate::domains::{InternalOrdering, integer::Integer, rational::Rational};
 
@@ -915,6 +916,15 @@ impl<T: Numeric + PartialOrd> PartialOrd for ErrorPropagatingFloat<T> {
     }
 }
 
+impl<T: RealScalar + Conjugate> Conjugate for ErrorPropagatingFloat<T> {
+    fn conjugate(&self) -> Self {
+        ErrorPropagatingFloat {
+            abs_err: self.abs_err,
+            value: self.value.conjugate(),
+        }
+    }
+}
+
 impl<T: RealScalar> Numeric for ErrorPropagatingFloat<T> {
     fn is_self_conjugate(&self) -> bool {
         self.value.is_self_conjugate()
@@ -925,13 +935,6 @@ impl<T: RealScalar> Numeric for ErrorPropagatingFloat<T> {
             None
         } else {
             self.value.real_sign()
-        }
-    }
-
-    fn conj(&self) -> Self {
-        ErrorPropagatingFloat {
-            abs_err: self.abs_err,
-            value: self.value.conj(),
         }
     }
 
@@ -1173,6 +1176,14 @@ impl<T: RealScalar> RealScalar for ErrorPropagatingFloat<T> {
 }
 
 impl<T: ElementaryFunctions + RealScalar> ElementaryFunctions for ErrorPropagatingFloat<T> {
+    #[allow(deprecated)]
+    fn conj(&self) -> Self {
+        Self {
+            abs_err: self.abs_err,
+            value: self.value.conj(),
+        }
+    }
+
     fn pi(&self) -> Self {
         let v = self.value.pi();
         ErrorPropagatingFloat {

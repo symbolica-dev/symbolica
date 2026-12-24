@@ -2547,8 +2547,8 @@ impl Ring for IntegerRing {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        n.into()
+    fn nth(&self, n: Integer) -> Self::Element {
+        n
     }
 
     #[inline]
@@ -4069,8 +4069,8 @@ impl Ring for MultiPrecisionIntegerRing {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
-        n.into().to_multi_prec()
+    fn nth(&self, n: Integer) -> Self::Element {
+        n.to_multi_prec()
     }
 
     #[inline]

@@ -11,13 +11,13 @@ use xprec::{CompensatedArithmetic, Df64};
 #[cfg(feature = "float-mpfr")]
 use crate::domains::backend::float::CompleteRound;
 
-use super::{DoubleFloat, ElementaryFunctions, Magnitude, Numeric, RealScalar, Scalar};
+use super::{Conjugate, DoubleFloat, ElementaryFunctions, Magnitude, Numeric, RealScalar, Scalar};
 use crate::domains::{
     InternalOrdering,
     backend::float::{
         Assign, Constant, MultiPrecisionFloat, MultiPrecisionFloatInteger,
         MultiPrecisionFloatMagnitude, MultiPrecisionFloatRational, MultiPrecisionFloatRounding,
-        Pow, RoundingDirection,
+        MultiPrecisionFloatUnary, Pow, RoundingDirection,
     },
     integer::Integer,
     rational::Rational,
@@ -915,6 +915,13 @@ impl From<MultiPrecisionFloat> for Float {
     }
 }
 
+impl Conjugate for Float {
+    #[inline(always)]
+    fn conjugate(&self) -> Self {
+        self.clone()
+    }
+}
+
 impl Numeric for Float {
     #[inline(always)]
     fn is_self_conjugate(&self) -> bool {
@@ -924,11 +931,6 @@ impl Numeric for Float {
     #[inline]
     fn real_sign(&self) -> Option<std::cmp::Ordering> {
         self.0.partial_cmp(&self.zero().0)
-    }
-
-    #[inline(always)]
-    fn conj(&self) -> Self {
-        self.clone()
     }
 
     fn nan(&self) -> Option<Self> {
@@ -1110,6 +1112,11 @@ impl RealScalar for Float {
 
 impl ElementaryFunctions for Float {
     #[inline]
+    fn conj(&self) -> Self {
+        self.conjugate()
+    }
+
+    #[inline]
     fn expm1(&self) -> Self {
         #[cfg(feature = "float-mpfr")]
         {
@@ -1196,7 +1203,7 @@ impl ElementaryFunctions for Float {
 
     #[inline(always)]
     fn sqrt(&self) -> Self {
-        MultiPrecisionFloat::with_val(self.prec() + 1, self.0.sqrt_ref()).into()
+        self.0.sqrt_at_prec(self.prec() + 1).into()
     }
 
     #[inline(always)]
@@ -1205,11 +1212,9 @@ impl ElementaryFunctions for Float {
         if let Some(e) = self.0.get_exp()
             && !(0..2).contains(&e)
         {
-            MultiPrecisionFloat::with_val(
-                self.0.prec() + e.unsigned_abs().ilog2() + 1,
-                self.0.ln_ref(),
-            )
-            .into()
+            self.0
+                .ln_at_prec(self.0.prec() + e.unsigned_abs().ilog2() + 1)
+                .into()
         } else {
             self.0.clone().ln().into()
         }
@@ -1219,11 +1224,9 @@ impl ElementaryFunctions for Float {
     fn exp(&self) -> Self {
         if let Some(e) = self.0.get_exp() {
             // Exp grows in precision when e < 0
-            MultiPrecisionFloat::with_val(
-                1.max(self.0.prec() as i32 - e + 1) as u32,
-                self.0.exp_ref(),
-            )
-            .into()
+            self.0
+                .exp_at_prec(1.max(self.0.prec() as i32 - e + 1) as u32)
+                .into()
         } else {
             self.0.clone().exp().into()
         }
@@ -1310,11 +1313,10 @@ impl ElementaryFunctions for Float {
         if let Some(e) = self.0.get_exp()
             && e > 0
         {
-            return MultiPrecisionFloat::with_val(
-                self.0.prec() + 3 * e.unsigned_abs() + 1,
-                self.0.tanh_ref(),
-            )
-            .into();
+            return self
+                .0
+                .tanh_at_prec(self.0.prec() + 3 * e.unsigned_abs() + 1)
+                .into();
         }
 
         self.0.clone().tanh().into()

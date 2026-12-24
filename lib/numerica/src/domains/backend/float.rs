@@ -19,6 +19,33 @@ pub use rug::{
     ops::{CompleteRound, Pow},
 };
 
+/// Evaluate at the result precision, which can differ from the input precision.
+pub(crate) trait MultiPrecisionFloatUnary {
+    fn sqrt_at_prec(&self, prec: u32) -> Self;
+    fn ln_at_prec(&self, prec: u32) -> Self;
+    fn exp_at_prec(&self, prec: u32) -> Self;
+    fn tanh_at_prec(&self, prec: u32) -> Self;
+}
+
+#[cfg(feature = "float-mpfr")]
+impl MultiPrecisionFloatUnary for MultiPrecisionFloat {
+    fn sqrt_at_prec(&self, prec: u32) -> Self {
+        Self::with_val(prec, self.sqrt_ref())
+    }
+
+    fn ln_at_prec(&self, prec: u32) -> Self {
+        Self::with_val(prec, self.ln_ref())
+    }
+
+    fn exp_at_prec(&self, prec: u32) -> Self {
+        Self::with_val(prec, self.exp_ref())
+    }
+
+    fn tanh_at_prec(&self, prec: u32) -> Self {
+        Self::with_val(prec, self.tanh_ref())
+    }
+}
+
 /// A compact upper estimate of the absolute value, preserving the backend exponent.
 pub(crate) trait MultiPrecisionFloatMagnitude {
     fn absolute_magnitude(&self) -> crate::domains::float::Magnitude;
@@ -1105,6 +1132,24 @@ mod astro {
         round_words(&magnitude_words(&quotient), negative, -shift - 1, p, rm)
     }
 
+    impl super::MultiPrecisionFloatUnary for MultiPrecisionFloat {
+        fn sqrt_at_prec(&self, prec: u32) -> Self {
+            self.unary_at_prec(prec, |x, p, rm, _| x.sqrt(p, rm))
+        }
+
+        fn ln_at_prec(&self, prec: u32) -> Self {
+            self.unary_at_prec(prec, BigFloat::ln)
+        }
+
+        fn exp_at_prec(&self, prec: u32) -> Self {
+            self.unary_at_prec(prec, BigFloat::exp)
+        }
+
+        fn tanh_at_prec(&self, prec: u32) -> Self {
+            self.unary_at_prec(prec, BigFloat::tanh)
+        }
+    }
+
     impl super::MultiPrecisionFloatRounding for MultiPrecisionFloat {
         fn add_round(&self, rhs: &Self, prec: u32, direction: RoundingDirection) -> Self {
             MultiPrecisionFloat {
@@ -1741,6 +1786,19 @@ mod astro {
             Self { value, prec }
         }
 
+        // Astro rounds to whole limbs. Compute with 64 guard bits before
+        // rounding to the requested bit count, even when reducing precision.
+        fn unary_at_prec(
+            &self,
+            prec: u32,
+            f: impl FnOnce(&BigFloat, usize, RoundingMode, &mut Consts) -> BigFloat,
+        ) -> Self {
+            let value = with_constants(|constants| {
+                f(&self.value, guard_precision(prec), ROUNDING_MODE, constants)
+            });
+            rounded_value(value, prec)
+        }
+
         fn unary(
             &self,
             f: impl FnOnce(&BigFloat, usize, RoundingMode, &mut Consts) -> BigFloat,
@@ -1818,32 +1876,24 @@ mod astro {
             )))
         }
 
-        pub fn sqrt_ref(&self) -> UnaryIncomplete<'_> {
-            UnaryIncomplete {
-                arg: self,
-                f: |x, p, rm, _| x.sqrt(p, rm),
-            }
+        /// Compute the square root at the input precision.
+        pub fn sqrt_ref(&self) -> Self {
+            self.unary(|x, p, rm, _| x.sqrt(p, rm))
         }
 
-        pub fn ln_ref(&self) -> UnaryIncomplete<'_> {
-            UnaryIncomplete {
-                arg: self,
-                f: BigFloat::ln,
-            }
+        /// Compute the natural logarithm at the input precision.
+        pub fn ln_ref(&self) -> Self {
+            self.unary(BigFloat::ln)
         }
 
-        pub fn exp_ref(&self) -> UnaryIncomplete<'_> {
-            UnaryIncomplete {
-                arg: self,
-                f: BigFloat::exp,
-            }
+        /// Compute the exponential at the input precision.
+        pub fn exp_ref(&self) -> Self {
+            self.unary(BigFloat::exp)
         }
 
-        pub fn tanh_ref(&self) -> UnaryIncomplete<'_> {
-            UnaryIncomplete {
-                arg: self,
-                f: BigFloat::tanh,
-            }
+        /// Compute the hyperbolic tangent at the input precision.
+        pub fn tanh_ref(&self) -> Self {
+            self.unary(BigFloat::tanh)
         }
 
         pub fn ln(self) -> Self {
@@ -2181,32 +2231,6 @@ mod astro {
         }
     }
 
-    /// A unary function of a float that is evaluated at the precision it is
-    /// assigned to, like rug's incomplete values: `with_val(p, x.exp_ref())`
-    /// computes `exp(x)` to `p` bits, not to `x.prec()` bits.
-    pub struct UnaryIncomplete<'a> {
-        arg: &'a MultiPrecisionFloat,
-        f: fn(&BigFloat, usize, RoundingMode, &mut Consts) -> BigFloat,
-    }
-
-    impl IntoMultiPrecisionFloat for UnaryIncomplete<'_> {
-        /// Astro rounds to whole limbs, which can leave as few as one guard
-        /// bit for the final rounding to `prec`; evaluating with 64 guard bits
-        /// makes that second rounding correct except within `2^-64` units of a
-        /// tie.
-        fn into_float(self, prec: u32) -> MultiPrecisionFloat {
-            let value = with_constants(|constants| {
-                (self.f)(
-                    &self.arg.value,
-                    guard_precision(prec),
-                    ROUNDING_MODE,
-                    constants,
-                )
-            });
-            rounded_value(value, prec)
-        }
-    }
-
     /// `base^exp` evaluated at the precision it is assigned to, like rug's
     /// `PowIncomplete`.
     pub struct PowIncomplete<'a> {
@@ -2231,7 +2255,7 @@ mod astro {
         /// `|e| < 2^exp(e)`, rounding the base to `w` bits changes `base^e` by
         /// a relative `2^exp(e) 2^-w <= 2^-(prec + 64)`, so the cost follows
         /// `prec` rather than the base's precision. Widening is exact and
-        /// gives the final rounding guard bits, as in `UnaryIncomplete`.
+        /// gives the final rounding guard bits, as in `unary_at_prec`.
         fn into_float(self, prec: u32) -> MultiPrecisionFloat {
             let guard = prec.saturating_add(64);
             let needed = self

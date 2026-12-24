@@ -286,10 +286,10 @@ pub trait Ring:
     ///
     /// ```
     /// use numerica::domains::{Ring, integer::Integer, rational::Q};
-    /// assert_eq!(Q.nth(-3), Q.nth(Integer::from(-3)));
-    /// assert_eq!(Q.nth(4u64), Q.pow(&Q.nth(2), 2));
+    /// assert_eq!(Q.nth((-3).into()), Q.nth(Integer::from(-3)));
+    /// assert_eq!(Q.nth(4u64.into()), Q.pow(&Q.nth(2.into()), 2));
     /// ```
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element;
+    fn nth(&self, n: Integer) -> Self::Element;
 
     /// Uniformly sample a small integer from an inclusive range and embed it in this ring.
     ///
@@ -507,9 +507,9 @@ pub trait RootRing: Ring {
     ///
     /// ```
     /// use numerica::domains::{PowerError, Ring, RootRing, rational::Q};
-    /// assert_eq!(Q.try_pow(&Q.nth(2), -3), Ok((1, 8).into()));
+    /// assert_eq!(Q.try_pow(&Q.nth(2.into()), -3), Ok((1, 8).into()));
     /// assert_eq!(Q.try_pow(&(4, 9).into(), (-3, 2)), Ok((27, 8).into()));
-    /// assert_eq!(Q.try_pow(&Q.nth(2), (1, 2)), Err(PowerError::NoRoot));
+    /// assert_eq!(Q.try_pow(&Q.nth(2.into()), (1, 2)), Err(PowerError::NoRoot));
     /// ```
     fn try_pow(
         &self,

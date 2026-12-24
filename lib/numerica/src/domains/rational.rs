@@ -658,7 +658,7 @@ impl<R: EuclideanDomain + FractionNormalization> Ring for FractionField<R> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         Fraction {
             numerator: self.ring.nth(n),
             denominator: self.ring.one(),
@@ -1782,7 +1782,7 @@ mod test {
     #[test]
     fn fraction_int() {
         let f = FractionField::new(Z);
-        let b = f.nth(-3);
+        let b = f.nth((-3).into());
         let d = crate::arith!(f, &(&100 + &b) / &b);
         assert_eq!(d, f.to_element((-97).into(), 3.into(), false));
     }
