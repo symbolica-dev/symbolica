@@ -160,8 +160,8 @@ fn nonunit_leading_coefficient_uses_generic_division() {
     let extension = AlgebraicExtension::new(parse!("a^2-2").to_polynomial(&Z, None));
     let variables = Arc::new(vec![PolyVariable::Temporary(0)]);
     let mut divisor = MultivariatePolynomial::<_, u16>::new(&extension, None, variables);
-    divisor.append_monomial(extension.nth(2), &[0]);
-    divisor.append_monomial(extension.nth(2), &[1]);
+    divisor.append_monomial(extension.nth(2.into()), &[0]);
+    divisor.append_monomial(extension.nth(2.into()), &[1]);
     let quotient = divisor.one().mul_exp(&[1]) + divisor.one();
     let dividend = &quotient * &divisor;
     assert_eq!(

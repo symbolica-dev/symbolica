@@ -606,7 +606,7 @@ mod basis {
             let poly = |c: &[i64]| {
                 Poly::from_coefficients(
                     &field,
-                    c.iter().map(|&c| field.nth(c)).collect(),
+                    c.iter().map(|&c| field.nth(c.into())).collect(),
                     variable.clone(),
                 )
             };
@@ -689,7 +689,7 @@ mod basis {
             let elements = self.import(&ring);
             assert_eq!(self.import(&self.factorizing_ring()), elements);
             // Compare values at x = -3, which is not a pole.
-            let x = self.field.nth(-3);
+            let x = self.field.nth((-3).into());
             let value = |a: &PartialFraction<F>| ring.evaluate(a, &x).unwrap();
             let fractions: Vec<_> = self
                 .fractions

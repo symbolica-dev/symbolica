@@ -133,9 +133,9 @@ pub mod prelude {
             Zp64,
         },
         float::{
-            Complex, Constructible, DoubleFloat, ElementaryFunctions, ErrorPropagatingFloat, F64,
-            FixedFloat, FixedFloatError, Float, Float128, Float192, Float256, Float256Error,
-            Numeric, RealScalar, Scalar,
+            Complex, Conjugate, Constructible, DoubleFloat, ElementaryFunctions,
+            ErrorPropagatingFloat, F64, FixedFloat, FixedFloatError, Float, Float128, Float192,
+            Float256, Float256Error, Numeric, RealScalar, Scalar,
         },
         integer::{Integer, IntegerRing, Z},
         multiquadratic::{MultiquadraticField, MultiquadraticNumber},

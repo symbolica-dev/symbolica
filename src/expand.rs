@@ -764,8 +764,12 @@ mod test {
         };
 
         let field = Zp64::new(5);
-        let coefficient =
-            |n: i64| Atom::num(Coefficient::from_finite_field(field.clone(), field.nth(n)));
+        let coefficient = |n: i64| {
+            Atom::num(Coefficient::from_finite_field(
+                field.clone(),
+                field.nth(n.into()),
+            ))
+        };
         let [x, y, z] = [parse!("x"), parse!("y"), parse!("z")];
         let base = coefficient(2) * &x + coefficient(3) * &y + coefficient(4) * &z;
         // Mixed field and integer arithmetic is unsupported, as in the

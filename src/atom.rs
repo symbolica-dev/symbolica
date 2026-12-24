@@ -600,8 +600,8 @@ impl EvaluationInfo {
     /// let field = Zp64::new(17);
     /// let mut evaluator = parse!("square_mod(x) + square_mod(3)")
     ///     .evaluator(&[parse!("x")]).build().unwrap().into_ring_evaluator(&field).unwrap();
-    /// assert_eq!(evaluator.evaluate_single(&[field.nth(4)]),
-    ///            field.nth(8));
+    /// assert_eq!(evaluator.evaluate_single(&[field.nth(4.into())]),
+    ///            field.nth(8.into()));
     /// ```
     pub fn register_ring<R: Ring + 'static>(
         mut self,

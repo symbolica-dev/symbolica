@@ -148,7 +148,7 @@ fn sum_agrees_with_repeated_addition() {
 fn arithmetic_agrees_with_rational_polynomials_over_zp() {
     let x = variable();
     let field = Zp64::new(1_000_000_007);
-    let e = |v: i64| field.nth(v);
+    let e = |v: i64| field.nth(v.into());
     let poly = |c: &[i64]| {
         UnivariatePolynomial::from_coefficients(
             &field,
@@ -345,7 +345,7 @@ fn conversions() {
     );
 
     // Units and inverses.
-    let unit = ring.mul(&ring.nth(3), &ring.inv_factor_power(4, 2));
+    let unit = ring.mul(&ring.nth(3.into()), &ring.inv_factor_power(4, 2));
     let inverse = ring.try_inv(&unit).unwrap();
     assert!(ring.is_one(&ring.mul(&unit, &inverse)));
     // Inverting (x + 3)/(x + 2) discovers x + 3 in the seeded basis.
@@ -646,7 +646,7 @@ fn zp_ring(prime: u64, factors: &[&[i64]]) -> (PartialFractionRing<Zp64>, Zp64) 
         .map(|c| {
             UnivariatePolynomial::from_coefficients(
                 &field,
-                c.iter().map(|&v| field.nth(v)).collect(),
+                c.iter().map(|&v| field.nth(v.into())).collect(),
                 x.clone(),
             )
         })
@@ -788,7 +788,7 @@ fn factorizing_ring_used_from_several_threads() {
                 let poly = |c: &[u64]| {
                     UnivariatePolynomial::from_coefficients(
                         &field,
-                        c.iter().map(|&v| field.nth(v)).collect(),
+                        c.iter().map(|&v| field.nth(v.into())).collect(),
                         x.clone(),
                     )
                 };
@@ -984,7 +984,7 @@ fn arithmetic_agrees_with_fractions_over_small_fields() {
             let polynomials: Vec<_> = (1..=4)
                 .map(|len| {
                     let c = (0..len)
-                        .map(|_| field.nth(rng.random_range(0..prime)))
+                        .map(|_| field.nth(rng.random_range(0..prime).into()))
                         .collect();
                     UnivariatePolynomial::from_coefficients(&field, c, ring.variable().clone())
                 })
@@ -993,8 +993,8 @@ fn arithmetic_agrees_with_fractions_over_small_fields() {
             check_random_against_fractions(&ring, &mut rng, iterations, 6, &polynomials, |rng| {
                 match rng.random_range(0..10) {
                     0..3 => field.zero(),
-                    3..7 => field.nth(rng.random_range(0..3.min(prime))),
-                    _ => field.nth(rng.random_range(0..prime)),
+                    3..7 => field.nth(rng.random_range(0..3.min(prime)).into()),
+                    _ => field.nth(rng.random_range(0..prime).into()),
                 }
             });
         };

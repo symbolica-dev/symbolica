@@ -606,6 +606,7 @@ impl<T: ElementaryFunctions> ExpressionEvaluator<T> {
                 Symbol::COS_ID => stack[*r] = stack[*arg].cos(),
                 Symbol::SQRT_ID => stack[*r] = stack[*arg].sqrt(),
                 Symbol::ABS_ID => stack[*r] = stack[*arg].norm(),
+                #[allow(deprecated, reason = "keep the ElementaryFunctions bound")]
                 Symbol::CONJ_ID => stack[*r] = stack[*arg].conj(),
                 _ => unreachable!(),
             },
@@ -745,8 +746,8 @@ impl<R: Ring> RingEvaluator<R> {
     /// let mut evaluator = parse!("x^2").evaluator(&[parse!("x")]).build()
     ///     .unwrap().into_ring_evaluator(&ring).unwrap();
     /// let mut out = vec![ring.zero()];
-    /// evaluator.evaluate(&[ring.nth(2)], &mut out);
-    /// assert_eq!(out, vec![ring.nth(4)]);
+    /// evaluator.evaluate(&[ring.nth(2.into())], &mut out);
+    /// assert_eq!(out, vec![ring.nth(4.into())]);
     /// ```
     ///
     /// Evaluate at four sample points at once in a lane ring:

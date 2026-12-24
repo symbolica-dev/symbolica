@@ -2333,7 +2333,7 @@ impl<E: PositiveExponent> GroebnerBasis<RationalPolynomialField<IntegerRing, E>,
                 + shifted
                     .variable(&extension.poly().get_vars_ref()[0])
                     .unwrap()
-                    * &shifted.constant(shifted.ring().nth(shift as u64));
+                    * &shifted.constant(shifted.ring().nth((shift as u64).into()));
 
             for norm_factor in norm_factors {
                 let mut norm_factor = norm_factor.to_number_field(&extension);

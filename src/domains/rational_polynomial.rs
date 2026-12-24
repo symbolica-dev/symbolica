@@ -941,7 +941,7 @@ where
         }
     }
 
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         let mut r = self.one();
         r.numerator = r.numerator.mul_coeff(self.ring.nth(n));
         r
@@ -1757,11 +1757,11 @@ where
 
                 d_exp[i - 1] = d_exp[i - 1].clone()
                     + s_cor
-                    + t_cor.derivative().div_coeff(&(t_cor.ring.nth(i)));
+                    + t_cor.derivative().div_coeff(&(t_cor.ring.nth(i.into())));
 
                 let t_full = Self::from_univariate(t_cor);
 
-                let r = -(&t_full / &(&rat_field.nth(i) * &p_full.pow(i as u64)));
+                let r = -(&t_full / &(&rat_field.nth(i.into()) * &p_full.pow(i as u64)));
                 if !r.is_zero() {
                     v.push(&r * &constant);
                 }
@@ -2059,8 +2059,8 @@ mod test {
     fn eval_map() {
         let a = parse!(" (x^2 + 19) / (x + 44) ").to_rational_polynomial::<_, _, u8>(&Z, &Z, None);
         let f = Zp::new(17);
-        let res = a.evaluate_with_coeff_map(|c| c.to_finite_field(&f), &[f.nth(3)], &f);
-        assert_eq!(res, f.nth(10));
+        let res = a.evaluate_with_coeff_map(|c| c.to_finite_field(&f), &[f.nth(3.into())], &f);
+        assert_eq!(res, f.nth(10.into()));
     }
 
     #[test]

@@ -16,7 +16,7 @@ fn polynomial<F: Ring>(
     );
     let mut result = MultivariatePolynomial::new(ring, None, variables);
     for &(coefficient, exponents) in terms {
-        result.append_monomial(ring.nth(coefficient), exponents);
+        result.append_monomial(ring.nth(coefficient.into()), exponents);
     }
     result.check_consistency();
     result
@@ -49,8 +49,8 @@ fn replace_multiple_uses_original_indices_and_preserves_unused_variables() {
             (5, &[0, 0, 0, 0, 0]),
         ],
     );
-    let two = Z.nth(2);
-    let minus_one = Z.nth(-1);
+    let two = Z.nth(2.into());
+    let minus_one = Z.nth((-1).into());
     let points = [(3, &minus_one), (0, &two)];
     let kept = polynomial(
         &Z,
@@ -144,7 +144,7 @@ fn check_replace_all<F: Ring>(ring: &F) {
     let cancelling = polynomial(ring, &[4, 1, 7], &[(1, &[1, 0, 0]), (-1, &[0, 1, 0])]);
     for input in [p.zero(), p.one(), p, cancelling] {
         for values in [[0, 0, 0], [2, -1, 3], [1, 1, 1]] {
-            let values = values.map(|value| ring.nth(value));
+            let values = values.map(|value| ring.nth(value.into()));
             let points = [(2, &values[2]), (0, &values[0]), (1, &values[1])];
             let value = input.replace_all(&values);
             assert_polynomial(
@@ -175,7 +175,7 @@ fn replace_multiple_supports_sparse_exponents_above_i32_max() {
         &[(1, &[degree, 3]), (3, &[0, 3]), (-4, &[degree - 1, 3])],
     );
     for (value, coefficient) in [(1, 0), (-1, -2)] {
-        let value = Z.nth(value);
+        let value = Z.nth(value.into());
         assert_polynomial(
             &p.replace_multiple(&[(0, &value)], true),
             &polynomial(&Z, &[2], &[(coefficient, &[3])]),
@@ -197,7 +197,7 @@ fn check_shifts<F: Ring>(ring: &F) {
     );
     let zero = ring.zero();
     let one = ring.one();
-    let minus_two = ring.nth(-2);
+    let minus_two = ring.nth((-2).into());
     for input in [p.zero(), p.one(), p] {
         let cases: &[&[(usize, &F::Element)]] = &[
             &[],

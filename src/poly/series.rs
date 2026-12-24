@@ -2088,21 +2088,21 @@ mod tests {
         );
         let s = base.monomial(field.one(), (1, 3).into());
         assert_eq!(
-            s.clone().rescale_with_roots(field.nth(2)),
+            s.clone().rescale_with_roots(field.nth(2.into())),
             Err(SeriesError::Rescale(PowerError::NoRoot))
         );
         // 8 is a cube, but cubing is not invertible on the cubes modulo 19.
         assert_eq!(
-            s.rescale_with_roots(field.nth(8)),
+            s.rescale_with_roots(field.nth(8.into())),
             Err(SeriesError::Rescale(PowerError::Unsupported))
         );
         let t = base
             .monomial(field.one(), (1, 2).into())
-            .rescale_with_roots(field.nth(4))
+            .rescale_with_roots(field.nth(4.into()))
             .unwrap();
         assert_eq!(
             field.pow(&t.coefficient((1, 2).into()).unwrap(), 2),
-            field.nth(4)
+            field.nth(4.into())
         );
     }
 

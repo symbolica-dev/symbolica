@@ -3063,7 +3063,7 @@ impl<F: Field> Ring for PartialFractionRing<F> {
         self.sum_nonzero(elements)
     }
 
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         self.element_from_dense(vec![self.field.nth(n)])
     }
 

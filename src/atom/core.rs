@@ -1000,7 +1000,7 @@ pub trait AtomCore: private::Sealed + Sized {
     /// let x = parse!("x");
     /// let mut const_map = HashMap::new();
     /// let r = Zp::new(5);
-    /// const_map.insert(x.clone(), r.nth(3));
+    /// const_map.insert(x.clone(), r.nth(3.into()));
     /// let result = expr.evaluate_in_ring(&const_map, &r).unwrap();
     /// assert_eq!(result, r.zero());
     /// ```
@@ -1481,7 +1481,7 @@ pub trait AtomCore: private::Sealed + Sized {
     /// let sqrt_2 = context.image(&sqrt_2).unwrap();
     ///
     /// assert_eq!(polynomial.factor().len(), 2);
-    /// assert_eq!(context.field().pow(sqrt_2, 2), context.field().nth(2));
+    /// assert_eq!(context.field().pow(sqrt_2, 2), context.field().nth(2.into()));
     /// ```
     fn to_polynomial_in_algebraic_extension<E: Exponent>(
         &self,

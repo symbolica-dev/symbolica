@@ -386,7 +386,7 @@ where
     .to_polynomial(ring, variables)
     .pow(polynomial.power as usize);
     if polynomial.constant != 0 {
-        result = result.add_constant(ring.nth(polynomial.constant));
+        result = result.add_constant(ring.nth(Integer::from(polynomial.constant)));
     }
     result
 }
@@ -417,7 +417,7 @@ where
     let mut polynomial =
         MultivariatePolynomial::new(ring, Some(coefficients.len()), template.variables().clone());
     for (exponent, &coefficient) in coefficients.iter().enumerate() {
-        let coefficient = ring.nth(coefficient);
+        let coefficient = ring.nth(Integer::from(coefficient));
         if !ring.is_zero(&coefficient) {
             polynomial.append_monomial_back(coefficient, &[exponent as u16]);
         }

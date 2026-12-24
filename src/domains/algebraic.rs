@@ -582,11 +582,11 @@ impl<R: Ring> Root<R> {
 /// let sqrt_3_image = context.image(&sqrt_3).unwrap();
 /// assert_eq!(
 ///     context.field().mul(sqrt_2_image, sqrt_2_image),
-///     context.field().nth(2),
+///     context.field().nth(2.into()),
 /// );
 /// assert_eq!(
 ///     context.field().mul(sqrt_3_image, sqrt_3_image),
-///     context.field().nth(3),
+///     context.field().nth(3.into()),
 /// );
 /// ```
 #[derive(Clone)]
@@ -824,7 +824,7 @@ where
         {
             poly.clear();
             for (i, c) in coeffs.iter().enumerate() {
-                poly.append_monomial(poly.ring().nth(*c), &[i as u16]);
+                poly.append_monomial(poly.ring().nth((*c).into()), &[i as u16]);
             }
 
             poly.is_irreducible()
@@ -2328,7 +2328,7 @@ impl<R: EuclideanDomain> Ring for AlgebraicExtension<R> {
         }
     }
 
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         AlgebraicNumber {
             poly: self.poly.constant(self.poly.ring().nth(n)),
         }
@@ -2699,7 +2699,7 @@ impl<R: EuclideanDomain> Ring for AlgebraicQuotient<R> {
         self.as_extension().one()
     }
 
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         self.as_extension().nth(n)
     }
 
@@ -2997,7 +2997,10 @@ impl<R: Field + PolynomialGCD<u16>> AlgebraicExtension<R> {
             let gcd = shifted.univariate_gcd(&old_minimal_polynomial);
             arith!(field, -(&gcd.get_constant() / &gcd.lcoeff()))
         };
-        let mut new_generator = arith!(field, field.generator() - &old_generator * &field.nth(s));
+        let mut new_generator = arith!(
+            field,
+            field.generator() - &old_generator * &field.nth(s.into())
+        );
 
         if let Some(variable) = &new_symbol {
             let old_variable = &field.poly.get_vars_ref()[0];
@@ -3132,7 +3135,7 @@ impl<R: Field + PolynomialGCD<E>, E: PositiveExponent>
                 // construct f(x-s*a)
                 let alpha_poly = f.variable(&self.get_vars_ref()[v]).unwrap()
                     - f.variable(&self.ring().poly.variables()[0]).unwrap()
-                        * &f.constant(f.ring().nth(s));
+                        * &f.constant(f.ring().nth(s.into()));
                 let g_multi = f.clone().replace_with_poly(v, &alpha_poly);
                 let g_uni = g_multi.to_univariate(alpha);
 

@@ -177,7 +177,7 @@ fn evaluate_rational_powers_in_ring() {
     let root = parse!("2^(1/2)")
         .evaluate_in_ring(&HashMap::<Atom, _>::new(), field)
         .unwrap();
-    assert_eq!(field.pow(&root, 2), field.nth(2));
+    assert_eq!(field.pow(&root, 2), field.nth(2.into()));
     let mut evaluator = parse!("2^(1/2)")
         .evaluator(&[] as &[Atom])
         .build()

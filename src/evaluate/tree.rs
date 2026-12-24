@@ -4537,6 +4537,7 @@ impl<T: ElementaryFunctions> EvalTree<T> {
                     Symbol::COS_ID => arg.cos(),
                     Symbol::SQRT_ID => arg.sqrt(),
                     Symbol::ABS_ID => arg.norm(),
+                    #[allow(deprecated, reason = "keep the ElementaryFunctions bound")]
                     Symbol::CONJ_ID => arg.conj(),
                     _ => unreachable!(),
                 }
@@ -5102,6 +5103,7 @@ impl<'a> AtomView<'a> {
                         Symbol::SIN_ID => arg_eval.sin(),
                         Symbol::COS_ID => arg_eval.cos(),
                         Symbol::ABS_ID => arg_eval.norm(),
+                        #[allow(deprecated, reason = "keep the ElementaryFunctions bound")]
                         Symbol::CONJ_ID => arg_eval.conj(),
                         _ => unreachable!(),
                     });

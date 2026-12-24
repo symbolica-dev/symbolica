@@ -642,7 +642,7 @@ impl<R: Ring, E: Exponent> Ring for PolynomialRing<R, E> {
     }
 
     #[inline]
-    fn nth(&self, n: impl Into<Integer>) -> Self::Element {
+    fn nth(&self, n: Integer) -> Self::Element {
         self.zero().constant(self.ring.nth(n))
     }
 
@@ -2585,7 +2585,10 @@ impl<F: Ring, E: Exponent, O: MonomialOrder> MultivariatePolynomial<F, E, O> {
                 exp.copy_from_slice(x.exponents);
                 let pow = exp[var].to_i32() as u64;
                 exp[var] = exp[var] - E::one();
-                res.append_monomial(self.ring().mul(x.coefficient, &self.ring().nth(pow)), &exp);
+                res.append_monomial(
+                    self.ring().mul(x.coefficient, &self.ring().nth(pow.into())),
+                    &exp,
+                );
             }
         }
 
@@ -3931,7 +3934,8 @@ impl<F: Ring, E: PositiveExponent> MultivariatePolynomial<F, E, LexOrder> {
         let mut exp = E::one();
         while exp < pow {
             exp = exp * E::from_u32(2);
-            let h = g.clone().mul_coeff(self.ring().nth(2)) - self * &(&g * &g).mod_var(var, exp);
+            let h = g.clone().mul_coeff(self.ring().nth(2.into()))
+                - self * &(&g * &g).mod_var(var, exp);
             g = h.mod_var(var, exp);
         }
         g
@@ -8991,7 +8995,7 @@ mod test {
 
         for variable in 0..3 {
             for value in [-1, 1, 7] {
-                let shift = field.nth(value);
+                let shift = field.nth(value.into());
                 let direct = polynomial.shift_var(variable, &shift);
                 let cached = polynomial.shift_var_cached(variable, &shift);
                 direct.check_consistency();

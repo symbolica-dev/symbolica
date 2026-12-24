@@ -121,7 +121,7 @@ fn algebraic_coefficients_remain_exact() {
         .position(|exponent| *exponent == 1)
         .unwrap();
     let first = (&x + &x.one()).mul_coeff(field.generator());
-    let second = &x + &x.constant(field.nth(2));
+    let second = &x + &x.constant(field.nth(2.into()));
     let input = Factored::from_num_den(&x + &x.one(), vec![(first, 3), (second, 2)], &field, false);
     assert_reconstructs(&input, variable, true);
 }
@@ -135,7 +135,7 @@ fn wide_linear_power_is_never_materialized() {
         denominator.numerator.nterms() == 8 && *power >= 31 && denominator.denominators.is_empty()
     }));
     for value in [2, 3, 5] {
-        let values = vec![Q.nth(value); input.numerator.nvars()];
+        let values = vec![Q.nth(value.into()); input.numerator.nvars()];
         let evaluate = |f: &Factored<IntegerRing, u16>| {
             f.evaluate_with_coeff_map(|c| Q.to_element_numerator(c.clone()), &values, &Q)
         };
@@ -166,7 +166,7 @@ fn wide_parameter_leading_powers_remain_factored_in_monic_residues() {
         assert_eq!(denominator.denominators[0].1, 1);
     }
     for value in [2, 3] {
-        let values = vec![Q.nth(value); input.numerator.nvars()];
+        let values = vec![Q.nth(value.into()); input.numerator.nvars()];
         let evaluate = |f: &Factored<IntegerRing, u16>| {
             f.evaluate_with_coeff_map(|c| Q.to_element_numerator(c.clone()), &values, &Q)
         };
