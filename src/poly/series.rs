@@ -40,14 +40,6 @@ mod rational;
 /// Errors that can occur during series expansion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SeriesError {
-    /// The variable index is outside the polynomial's variable list.
-    InvalidVariableIndex(usize),
-    /// The rational function depends on other polynomial variables.
-    NotUnivariateIn(PolyVariable),
-    /// The expansion point depends on the variable being expanded.
-    VariableExpansionPoint(PolyVariable),
-    /// The shift or truncation order does not fit in the series representation.
-    OrderOverflow,
     /// The requested relative truncation depth is not positive.
     NonPositiveRelativeDepth {
         /// The rejected truncation depth.
@@ -106,19 +98,6 @@ pub enum SeriesError {
     },
     /// Raising the series to zero would require representing one at infinite precision.
     ZeroPowerRequiresInfinitePrecision,
-    /// Padé reconstruction requires an unramified series.
-    RamifiedPadeReconstruction {
-        /// The ramification of the input series.
-        ramification: usize,
-    },
-    /// Arithmetic requires a common coefficient field, variable and expansion point.
-    IncompatibleSeries,
-    /// A change of variable requires a nonzero scale.
-    ZeroScale,
-    /// Rescaling the nonzero terms requires a root of the given degree.
-    ScaleRootRequired(u64),
-    /// The coefficient ring could not compute a required power of the scale.
-    Rescale(PowerError),
     /// A series inversion or division has a zero divisor.
     DivisionByZero,
 }
@@ -128,15 +107,6 @@ impl std::error::Error for SeriesError {}
 impl std::fmt::Display for SeriesError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SeriesError::InvalidVariableIndex(i) => {
-                write!(f, "invalid polynomial variable index {i}")
-            }
-            SeriesError::NotUnivariateIn(v) => write!(
-                f,
-                "rational function is not univariate in {v}, use series_with_parameters"
-            ),
-            SeriesError::VariableExpansionPoint(v) => write!(f, "expansion point depends on {v}"),
-            SeriesError::OrderOverflow => f.write_str("series order is too large"),
             SeriesError::NonPositiveRelativeDepth { depth } => {
                 write!(f, "relative series depth must be positive, got {depth:?}")
             }
@@ -190,22 +160,88 @@ impl std::fmt::Display for SeriesError {
             SeriesError::ZeroPowerRequiresInfinitePrecision => f.write_str(
                 "cannot raise series to the power of zero, as this generates infinite precision 1",
             ),
-            SeriesError::RamifiedPadeReconstruction { ramification } => write!(
-                f,
-                "Padé reconstruction requires integer powers on a unit grid, got ramification {ramification}"
-            ),
-            SeriesError::IncompatibleSeries => {
-                f.write_str("series have different fields, variables or expansion points")
-            }
-            SeriesError::ZeroScale => f.write_str("variable scale must be nonzero"),
-            SeriesError::ScaleRootRequired(degree) => write!(
-                f,
-                "fractional powers require a root of degree {degree} of the scale. Use rescale_with_roots"
-            ),
-            SeriesError::Rescale(error) => write!(f, "cannot rescale series because {error}"),
             SeriesError::DivisionByZero => {
                 f.write_str("cannot invert a series with no known nonzero coefficient")
             }
+        }
+    }
+}
+
+/// Errors from rational function expansion, checked series arithmetic,
+/// rescaling and Padé reconstruction.
+///
+/// Shared expansion failures retain their original [`SeriesError`] so that
+/// callers can propagate both kinds of errors with `?`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SeriesOperationError {
+    /// An error shared with symbolic series expansion.
+    Expansion(SeriesError),
+    /// The variable index is outside the polynomial's variable list.
+    InvalidVariableIndex(usize),
+    /// The rational function depends on other polynomial variables.
+    NotUnivariateIn(PolyVariable),
+    /// The expansion point depends on the variable being expanded.
+    VariableExpansionPoint(PolyVariable),
+    /// The shift or truncation order does not fit in the series representation.
+    OrderOverflow,
+    /// Padé reconstruction requires an unramified series.
+    RamifiedPadeReconstruction {
+        /// The ramification of the input series.
+        ramification: usize,
+    },
+    /// Arithmetic requires a common coefficient field, variable and expansion point.
+    IncompatibleSeries,
+    /// A change of variable requires a nonzero scale.
+    ZeroScale,
+    /// Rescaling the nonzero terms requires a root of the given degree.
+    ScaleRootRequired(u64),
+    /// The coefficient ring could not compute a required power of the scale.
+    Rescale(PowerError),
+}
+
+impl From<SeriesError> for SeriesOperationError {
+    fn from(error: SeriesError) -> Self {
+        Self::Expansion(error)
+    }
+}
+
+impl std::error::Error for SeriesOperationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Expansion(error) => Some(error),
+            Self::Rescale(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SeriesOperationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Expansion(error) => std::fmt::Display::fmt(error, f),
+            Self::InvalidVariableIndex(i) => {
+                write!(f, "invalid polynomial variable index {i}")
+            }
+            Self::NotUnivariateIn(v) => write!(
+                f,
+                "rational function is not univariate in {v}, use series_with_parameters"
+            ),
+            Self::VariableExpansionPoint(v) => write!(f, "expansion point depends on {v}"),
+            Self::OrderOverflow => f.write_str("series order is too large"),
+            Self::RamifiedPadeReconstruction { ramification } => write!(
+                f,
+                "Padé reconstruction requires integer powers on a unit grid, got ramification {ramification}"
+            ),
+            Self::IncompatibleSeries => {
+                f.write_str("series have different fields, variables or expansion points")
+            }
+            Self::ZeroScale => f.write_str("variable scale must be nonzero"),
+            Self::ScaleRootRequired(degree) => write!(
+                f,
+                "fractional powers require a root of degree {degree} of the scale. Use rescale_with_roots"
+            ),
+            Self::Rescale(error) => write!(f, "cannot rescale series because {error}"),
         }
     }
 }
@@ -785,9 +821,9 @@ impl<F: Ring> Series<F> {
     /// assert_eq!(s.coefficient((-1).into()), Some((-2).into()));
     /// assert_eq!(s.coefficient(0.into()), Some(1.into()));
     /// ```
-    pub fn rescale(self, scale: impl Into<F::Element>) -> Result<Self, SeriesError> {
+    pub fn rescale(self, scale: impl Into<F::Element>) -> Result<Self, SeriesOperationError> {
         self.rescale_impl(scale.into(), |_, _, n| {
-            Err(SeriesError::ScaleRootRequired(n))
+            Err(SeriesOperationError::ScaleRootRequired(n))
         })
     }
 
@@ -804,22 +840,25 @@ impl<F: Ring> Series<F> {
     /// let t = s.rescale_with_roots(Atom::num(4)).unwrap();
     /// assert_eq!(t.coefficient((1, 2).into()), Some(Atom::num(2)));
     /// ```
-    pub fn rescale_with_roots(self, scale: impl Into<F::Element>) -> Result<Self, SeriesError>
+    pub fn rescale_with_roots(
+        self,
+        scale: impl Into<F::Element>,
+    ) -> Result<Self, SeriesOperationError>
     where
         F: RootRing,
     {
         self.rescale_impl(scale.into(), |ring, a, n| {
-            ring.try_root(a, n).map_err(SeriesError::Rescale)
+            ring.try_root(a, n).map_err(SeriesOperationError::Rescale)
         })
     }
 
     fn rescale_impl(
         mut self,
         scale: F::Element,
-        root: impl FnOnce(&F, &F::Element, u64) -> Result<F::Element, SeriesError>,
-    ) -> Result<Self, SeriesError> {
+        root: impl FnOnce(&F, &F::Element, u64) -> Result<F::Element, SeriesOperationError>,
+    ) -> Result<Self, SeriesOperationError> {
         if self.field.is_zero(&scale) {
-            return Err(SeriesError::ZeroScale);
+            return Err(SeriesOperationError::ZeroScale);
         }
         self.expansion_point = self.field.zero();
         if self.is_zero() || self.field.is_one(&scale) {
@@ -845,12 +884,12 @@ impl<F: Ring> Series<F> {
             root(&self.field, &scale, degree)?
         };
         let first = u32::try_from(self.shift.unsigned_abs() as u64 / stride)
-            .map_err(|_| SeriesError::Rescale(PowerError::ExponentOverflow))?;
+            .map_err(|_| SeriesOperationError::Rescale(PowerError::ExponentOverflow))?;
         let mut power = if self.shift < 0 {
             let inverse = self
                 .field
                 .try_inv(&step)
-                .ok_or(SeriesError::Rescale(PowerError::NonInvertible))?;
+                .ok_or(SeriesOperationError::Rescale(PowerError::NonInvertible))?;
             self.field.pow(&inverse, first.into())
         } else {
             self.field.pow(&step, first.into())
@@ -1493,7 +1532,7 @@ impl<F: Field> Series<F> {
     /// assert_eq!(inverse.coefficient((-1).into()), Some((1, 2).into()));
     /// assert_eq!(inverse.absolute_order(), 3);
     /// ```
-    pub fn inv(&self) -> Result<Self, SeriesError> {
+    pub fn inv(&self) -> Result<Self, SeriesOperationError> {
         self.one().try_div(self)
     }
 
@@ -1501,16 +1540,26 @@ impl<F: Field> Series<F> {
     /// The quotient uses the common exponent grid, the difference of the
     /// valuations and the smaller relative precision. A zero numerator
     /// retains its known absolute order shifted by the divisor's valuation.
-    /// Returns [`SeriesError::DivisionByZero`] for a divisor with no known
-    /// nonzero term. The `/` operator panics on errors.
-    pub fn try_div(&self, rhs: &Self) -> Result<Self, SeriesError> {
-        use SeriesError::OrderOverflow;
+    /// Returns [`SeriesError::DivisionByZero`] wrapped in
+    /// [`SeriesOperationError::Expansion`] for a divisor with no known nonzero term.
+    /// The `/` operator panics on errors.
+    pub fn try_div(&self, rhs: &Self) -> Result<Self, SeriesOperationError> {
         if self.field != rhs.field
             || self.variable != rhs.variable
             || self.expansion_point != rhs.expansion_point
         {
-            return Err(SeriesError::IncompatibleSeries);
+            return Err(SeriesOperationError::IncompatibleSeries);
         }
+        self.div_compatible(rhs, || SeriesOperationError::OrderOverflow)
+    }
+
+    // The mixed Atom/Series operators already share an expansion context
+    // and report overflow through the original expansion error type.
+    fn div_compatible<E: From<SeriesError>>(
+        &self,
+        rhs: &Self,
+        overflow: impl Fn() -> E,
+    ) -> Result<Self, E> {
         // A symbolic leading coefficient can vanish after exact cancellation.
         let (start, inverse) = rhs
             .coefficients
@@ -1523,7 +1572,7 @@ impl<F: Field> Series<F> {
             .lcm(&Integer::from(rhs.ramification as i64))
             .to_i64()
             .and_then(|r| usize::try_from(r).ok())
-            .ok_or(OrderOverflow)?;
+            .ok_or_else(&overflow)?;
         let a = ram / self.ramification;
         let b = ram / rhs.ramification;
         // Refine in wide units before selecting the common precision.
@@ -1537,15 +1586,15 @@ impl<F: Field> Series<F> {
             order = order.min((rhs.order - start) as i128 * b as i128);
         }
         if order >= i64::MAX as i128 || i64::try_from(shift + order).is_err() {
-            return Err(OrderOverflow);
+            return Err(overflow());
         }
-        let order = usize::try_from(order).map_err(|_| OrderOverflow)?;
+        let order = usize::try_from(order).map_err(|_| overflow())?;
         let mut result = Self {
             coefficients: Vec::new(),
             variable: self.variable.clone(),
             expansion_point: self.expansion_point.clone(),
             field: self.field.clone(),
-            shift: shift.try_into().map_err(|_| OrderOverflow)?,
+            shift: shift.try_into().map_err(|_| overflow())?,
             order,
             ramification: ram,
         };
@@ -1568,7 +1617,7 @@ impl<F: Field> Series<F> {
         result
             .coefficients
             .try_reserve_exact(len)
-            .map_err(|_| OrderOverflow)?;
+            .map_err(|_| overflow())?;
         for (i, c) in self.coefficients.iter().take(order.div_ceil(a)).enumerate() {
             result.coefficients.resize_with(i * a, || self.field.zero());
             result.coefficients.push(c.clone());
@@ -1592,7 +1641,7 @@ impl<F: Field> Series<F> {
     /// with no known orders or a ramification other than one gives an error.
     pub fn rational_reconstruct(
         &self,
-    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesError> {
+    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesOperationError> {
         self.rational_reconstruct_with(&self.field, Clone::clone)
     }
 
@@ -1602,9 +1651,9 @@ impl<F: Field> Series<F> {
         &self,
         field: &F,
         normalize: impl Fn(&F::Element) -> F::Element,
-    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesError> {
+    ) -> Result<PadeApproximant<UnivariatePolynomial<F>>, SeriesOperationError> {
         if self.ramification != 1 {
-            return Err(SeriesError::RamifiedPadeReconstruction {
+            return Err(SeriesOperationError::RamifiedPadeReconstruction {
                 ramification: self.ramification,
             });
         }
@@ -1654,6 +1703,20 @@ impl<F: Field> Series<F> {
 }
 
 impl Series<AtomField> {
+    pub(crate) fn div_for_expansion(&self, rhs: &Self) -> Result<Self, SeriesError> {
+        self.div_compatible(rhs, || match self.variable.as_ref() {
+            variable @ (PolyVariable::Temporary(_) | PolyVariable::Power(_)) => {
+                SeriesError::NonIndeterminateSeriesVariable {
+                    variable: variable.clone(),
+                }
+            }
+            variable => SeriesError::UnsupportedLargeExponent {
+                expression: (variable.to_atom() - &self.expansion_point)
+                    .pow(self.get_trailing_exponent() - rhs.get_trailing_exponent()),
+            },
+        })
+    }
+
     /// Remove coefficients at the lowest powers that the zero test proves zero.
     pub(crate) fn normalize_trailing_coefficient(&mut self) {
         let zeros = self
@@ -2075,7 +2138,7 @@ mod tests {
 
     #[test]
     fn rescale_finite_field_roots() {
-        use super::{PowerError, SeriesError};
+        use super::{PowerError, SeriesOperationError};
         use crate::domains::{Ring, finite_field::Zp};
 
         let field = Zp::new(19);
@@ -2089,12 +2152,12 @@ mod tests {
         let s = base.monomial(field.one(), (1, 3).into());
         assert_eq!(
             s.clone().rescale_with_roots(field.nth(2.into())),
-            Err(SeriesError::Rescale(PowerError::NoRoot))
+            Err(SeriesOperationError::Rescale(PowerError::NoRoot))
         );
         // 8 is a cube, but cubing is not invertible on the cubes modulo 19.
         assert_eq!(
             s.rescale_with_roots(field.nth(8.into())),
-            Err(SeriesError::Rescale(PowerError::Unsupported))
+            Err(SeriesOperationError::Rescale(PowerError::Unsupported))
         );
         let t = base
             .monomial(field.one(), (1, 2).into())
@@ -2108,7 +2171,7 @@ mod tests {
 
     #[test]
     fn rescale_over_integers() {
-        use super::{PowerError, SeriesError};
+        use super::{PowerError, SeriesOperationError};
         use crate::domains::integer::Z;
 
         let base = Series::new(
@@ -2132,21 +2195,21 @@ mod tests {
         let pole = base.monomial(3.into(), (-1).into());
         assert_eq!(
             pole.clone().rescale(2),
-            Err(SeriesError::Rescale(PowerError::NonInvertible))
+            Err(SeriesOperationError::Rescale(PowerError::NonInvertible))
         );
         assert_eq!(
             pole.rescale(-1).unwrap().coefficient((-1).into()),
             Some((-3).into())
         );
-        assert_eq!(base.zero().rescale(0), Err(SeriesError::ZeroScale));
+        assert_eq!(base.zero().rescale(0), Err(SeriesOperationError::ZeroScale));
         let fractional = base.monomial(1.into(), (-1, 2).into());
         assert_eq!(
             fractional.clone().rescale_with_roots(2),
-            Err(SeriesError::Rescale(PowerError::NoRoot))
+            Err(SeriesOperationError::Rescale(PowerError::NoRoot))
         );
         assert_eq!(
             fractional.clone().rescale_with_roots(4),
-            Err(SeriesError::Rescale(PowerError::NonInvertible))
+            Err(SeriesOperationError::Rescale(PowerError::NonInvertible))
         );
         let cube = base
             .monomial(3.into(), (2, 3).into())
@@ -2175,7 +2238,7 @@ mod tests {
         let order = s.absolute_order();
         assert_eq!(
             s.clone().rescale(4),
-            Err(super::SeriesError::ScaleRootRequired(2))
+            Err(super::SeriesOperationError::ScaleRootRequired(2))
         );
         let t = s.rescale_with_roots(4).unwrap();
         assert_eq!(t.absolute_order(), order);
@@ -2228,20 +2291,26 @@ mod tests {
 
     #[test]
     fn division_rejects_invalid_series() {
-        use super::SeriesError;
+        use super::SeriesOperationError;
         let v: Arc<super::PolyVariable> = Arc::new(symbol!("division_x").into());
         let s = Series::new(&Q, None, v.clone(), 0.into(), 5.into()).one();
-        assert_eq!(s.zero().inv(), Err(SeriesError::DivisionByZero));
-        assert_eq!(s.try_div(&s.zero()), Err(SeriesError::DivisionByZero));
+        assert_eq!(
+            s.zero().inv(),
+            Err(super::SeriesError::DivisionByZero.into())
+        );
+        assert_eq!(
+            s.try_div(&s.zero()),
+            Err(super::SeriesError::DivisionByZero.into())
+        );
         let t = Series::new(&Q, None, v, 1.into(), 5.into()).one();
-        assert_eq!(s.try_div(&t), Err(SeriesError::IncompatibleSeries));
+        assert_eq!(s.try_div(&t), Err(SeriesOperationError::IncompatibleSeries));
         assert_eq!(
             s.try_div(&s.clone().with_variable(symbol!("division_y"))),
-            Err(SeriesError::IncompatibleSeries)
+            Err(SeriesOperationError::IncompatibleSeries)
         );
         assert_eq!(
             s.mul_exp_units(isize::MIN).inv(),
-            Err(SeriesError::OrderOverflow)
+            Err(SeriesOperationError::OrderOverflow)
         );
     }
 
@@ -2312,12 +2381,14 @@ mod tests {
         empty.shift = 0;
         assert!(matches!(
             empty.rational_reconstruct(),
-            Err(super::SeriesError::NonPositiveRelativeDepth { .. })
+            Err(super::SeriesOperationError::Expansion(
+                super::SeriesError::NonPositiveRelativeDepth { .. }
+            ))
         ));
         let ramified = base.monomial(1.into(), (1, 2).into());
         assert_eq!(
             ramified.rational_reconstruct(),
-            Err(super::SeriesError::RamifiedPadeReconstruction { ramification: 2 })
+            Err(super::SeriesOperationError::RamifiedPadeReconstruction { ramification: 2 })
         );
     }
 

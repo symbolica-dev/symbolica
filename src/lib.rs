@@ -193,7 +193,7 @@ pub mod prelude {
             PositiveRealRootCountError,
         },
         reconstruction::RationalReconstruction,
-        series::{Series, SeriesDepth},
+        series::{Series, SeriesDepth, SeriesOperationError},
         univariate::{
             CauchyApproximant, PadeApproximant, UnivariatePolynomial, UnivariatePolynomialRing,
             UnivariatePolynomialSamplingPolicy,

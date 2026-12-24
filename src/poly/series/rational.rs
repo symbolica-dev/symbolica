@@ -1,5 +1,5 @@
 //! Direct Laurent expansion of polynomial quotients.
-use super::{PolyVariable, Series, SeriesDepth, SeriesError};
+use super::{PolyVariable, Series, SeriesDepth, SeriesError, SeriesOperationError};
 use crate::{
     domains::{
         EuclideanDomain, Field, Ring, Set, UpgradeToField,
@@ -29,8 +29,12 @@ impl<R: Ring, E: PositiveExponent> FactorizedRationalPolynomial<R, E> {
     }
 }
 
-fn expansion_variable(vars: &[PolyVariable], var: usize) -> Result<&PolyVariable, SeriesError> {
-    vars.get(var).ok_or(SeriesError::InvalidVariableIndex(var))
+fn expansion_variable(
+    vars: &[PolyVariable],
+    var: usize,
+) -> Result<&PolyVariable, SeriesOperationError> {
+    vars.get(var)
+        .ok_or(SeriesOperationError::InvalidVariableIndex(var))
 }
 
 impl<R: UpgradeToField, E: PositiveExponent> RationalPolynomial<R, E> {
@@ -56,10 +60,10 @@ impl<R: UpgradeToField, E: PositiveExponent> RationalPolynomial<R, E> {
         var: usize,
         expansion_point: impl Into<<R::Upgraded as Set>::Element>,
         depth: impl Into<SeriesDepth>,
-    ) -> Result<Series<R::Upgraded>, SeriesError> {
+    ) -> Result<Series<R::Upgraded>, SeriesOperationError> {
         let variable = expansion_variable(self.get_variables(), var)?;
         if (0..self.get_variables().len()).any(|i| i != var && self.depends_on(i)) {
-            return Err(SeriesError::NotUnivariateIn(variable.clone()));
+            return Err(SeriesOperationError::NotUnivariateIn(variable.clone()));
         }
 
         Series::from_quotient(
@@ -86,7 +90,7 @@ where
         var: usize,
         expansion_point: &Self,
         depth: impl Into<SeriesDepth>,
-    ) -> Result<Series<RationalPolynomialField<R, E>>, SeriesError> {
+    ) -> Result<Series<RationalPolynomialField<R, E>>, SeriesOperationError> {
         let variable = expansion_variable(self.get_variables(), var)?;
         if let Some(i) = expansion_point
             .get_variables()
@@ -94,7 +98,9 @@ where
             .position(|v| v == variable)
             && expansion_point.depends_on(i)
         {
-            return Err(SeriesError::VariableExpansionPoint(variable.clone()));
+            return Err(SeriesOperationError::VariableExpansionPoint(
+                variable.clone(),
+            ));
         }
         let terms = |p: &MultivariatePolynomial<R, E>| {
             p.to_univariate_polynomial_list(var)
@@ -121,10 +127,10 @@ impl<R: UpgradeToField, E: PositiveExponent> FactorizedRationalPolynomial<R, E> 
         var: usize,
         expansion_point: impl Into<<R::Upgraded as Set>::Element>,
         depth: impl Into<SeriesDepth>,
-    ) -> Result<Series<R::Upgraded>, SeriesError> {
+    ) -> Result<Series<R::Upgraded>, SeriesOperationError> {
         let variable = expansion_variable(self.get_variables(), var)?;
         if (0..self.get_variables().len()).any(|i| i != var && self.depends_on(i)) {
-            return Err(SeriesError::NotUnivariateIn(variable.clone()));
+            return Err(SeriesOperationError::NotUnivariateIn(variable.clone()));
         }
 
         let ring = self.numerator.ring();
@@ -162,7 +168,7 @@ where
         var: usize,
         expansion_point: &Self,
         depth: impl Into<SeriesDepth>,
-    ) -> Result<Series<FactorizedRationalPolynomialField<R, E>>, SeriesError> {
+    ) -> Result<Series<FactorizedRationalPolynomialField<R, E>>, SeriesOperationError> {
         let variable = expansion_variable(self.get_variables(), var)?;
         if let Some(i) = expansion_point
             .get_variables()
@@ -170,7 +176,9 @@ where
             .position(|v| v == variable)
             && expansion_point.depends_on(i)
         {
-            return Err(SeriesError::VariableExpansionPoint(variable.clone()));
+            return Err(SeriesOperationError::VariableExpansionPoint(
+                variable.clone(),
+            ));
         }
         let ring = self.numerator.ring();
         let terms = |p: &MultivariatePolynomial<R, E>| {
@@ -258,13 +266,13 @@ impl<F: Field> Series<F> {
         depth: SeriesDepth,
         numerator: impl Iterator<Item = (usize, F::Element)>,
         denominators: impl IntoIterator<Item = (I, usize)>,
-    ) -> Result<Self, SeriesError> {
-        use SeriesError::OrderOverflow;
+    ) -> Result<Self, SeriesOperationError> {
+        use SeriesOperationError::OrderOverflow;
         let requested = depth.order();
         let units = requested.numerator_ref().to_i64().ok_or(OrderOverflow)?;
         let ram = requested.denominator_ref().to_i64().ok_or(OrderOverflow)?;
         if !depth.is_absolute() && units <= 0 {
-            return Err(SeriesError::NonPositiveRelativeDepth { depth });
+            return Err(SeriesError::NonPositiveRelativeDepth { depth }.into());
         }
 
         // Determine the valuation before choosing the relative precision.
@@ -417,7 +425,7 @@ mod tests {
         }
         assert_eq!(
             f.series(0, 4, 2).unwrap().rescale(0),
-            Err(super::SeriesError::ZeroScale)
+            Err(super::SeriesOperationError::ZeroScale)
         );
     }
 
@@ -442,7 +450,10 @@ mod tests {
             .to_finite_field(&other)
             .series(0, other.zero(), 2)
             .unwrap();
-        assert_eq!(s.try_div(&t), Err(super::SeriesError::IncompatibleSeries));
+        assert_eq!(
+            s.try_div(&t),
+            Err(super::SeriesOperationError::IncompatibleSeries)
+        );
     }
 
     #[test]

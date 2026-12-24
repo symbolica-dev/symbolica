@@ -8499,7 +8499,7 @@ impl RationalSeriesInput<'_> {
         depth_denom: i64,
         depth_is_absolute: bool,
     ) -> PyResult<PythonSeries> {
-        use crate::poly::series::{SeriesDepth, SeriesError};
+        use crate::poly::series::{SeriesDepth, SeriesOperationError};
         if depth_denom <= 0 {
             return Err(exceptions::PyValueError::new_err(
                 "depth_denom must be positive",
@@ -8533,7 +8533,7 @@ impl RationalSeriesInput<'_> {
                 }
                 index
             });
-        let error = |e: SeriesError| exceptions::PyValueError::new_err(e.to_string());
+        let error = |e: SeriesOperationError| exceptions::PyValueError::new_err(e.to_string());
         if let Ok(value) = Rational::try_from(&point) {
             let result = match &self {
                 Self::Plain(p) => p.series(var, value, depth.clone()),
@@ -8545,7 +8545,7 @@ impl RationalSeriesInput<'_> {
                         series: s.into_atom_series(Atom::num),
                     });
                 }
-                Err(SeriesError::NotUnivariateIn(_)) => (),
+                Err(SeriesOperationError::NotUnivariateIn(_)) => (),
                 Err(e) => return Err(error(e)),
             }
         }
@@ -8553,7 +8553,7 @@ impl RationalSeriesInput<'_> {
         // polynomial variable, such as sin(x).
         let variable = x.to_atom();
         if point.contains(&variable) {
-            return Err(error(SeriesError::VariableExpansionPoint(x)));
+            return Err(error(SeriesOperationError::VariableExpansionPoint(x)));
         }
         for (i, v) in self.variables().iter().enumerate() {
             if i != var
