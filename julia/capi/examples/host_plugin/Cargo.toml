@@ -1,0 +1,23 @@
+# A minimal host crate: one `cdylib` that exports the whole SymbolicaCAPI C ABI next to its
+# own `demo_ext_*` functions, sharing one Symbolica state. See README.md.
+[package]
+name = "symbolica-host-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+# Member of the SymbolicaCAPI workspace (but not a default member), so that it shares its lock
+# file, profiles, patches and compiled dependencies. A third-party host is its own workspace
+# and copies `[profile.release]` and `[patch.crates-io]` from `../../rust/Cargo.toml`.
+workspace = "../../rust"
+
+[lib]
+name = "symbolica_host_plugin"
+crate-type = ["cdylib"]
+
+[dependencies]
+symbolica-capi = { path = "../../rust" }
+
+# `symbolica::initialize!` expands `inventory::submit!`, which tests `target_os = "qnx"`, a
+# value that recent toolchains no longer know.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
