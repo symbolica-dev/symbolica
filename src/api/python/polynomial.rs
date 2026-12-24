@@ -8600,6 +8600,70 @@ pub struct PythonRationalPolynomial {
     pub poly: RationalPolynomial<IntegerRing, u16>,
 }
 
+#[derive(FromPyObject)]
+pub enum InterpolationValue {
+    Polynomial(PythonPolynomial),
+    Rational(ConvertibleToRationalPolynomial),
+}
+
+#[cfg(feature = "python_stubgen")]
+impl_stub_type!(
+    InterpolationValue = PythonPolynomial | PythonRationalPolynomial | PythonExpression | PyInt
+);
+
+impl InterpolationValue {
+    fn into_poly(self) -> PyResult<RationalPolynomial<IntegerRing, u16>> {
+        match self {
+            Self::Polynomial(p) => {
+                let one = p.poly.one();
+                Ok(RationalPolynomial::from_num_den(p.poly, one, &Z, false))
+            }
+            Self::Rational(r) => Ok(r.to_rational_polynomial()?.poly),
+        }
+    }
+}
+
+// A fixed set of samples has no spare verification points. Check the final
+// candidate at every node, including ones that matched an earlier convergent.
+fn thiele_interpolate<F: Field>(
+    field: &F,
+    x: PolyVariable,
+    points: Vec<F::Element>,
+    values: Vec<F::Element>,
+) -> PyResult<(UnivariatePolynomial<F>, UnivariatePolynomial<F>)> {
+    use crate::interpolation::{ThieleInterpolator, ThieleStatus};
+
+    let mut t = ThieleInterpolator::with_capacity(field, points.len());
+    let mut pending: Vec<_> = points.iter().zip(&values).collect();
+    loop {
+        let before = pending.len();
+        // An agreement can become a disagreement after a later update.
+        // Singular nodes can also become usable after another node.
+        pending.retain(|&(point, value)| {
+            t.check(point, value) || t.push(point.clone(), value.clone()) == ThieleStatus::Unlucky
+        });
+        if pending.is_empty() || pending.len() == before {
+            break;
+        }
+    }
+    if !points.iter().zip(&values).all(|(p, v)| t.check(p, v)) {
+        return Err(exceptions::PyValueError::new_err(
+            "No regular Thiele interpolant for these samples. Try more points or a different order.",
+        ));
+    }
+    let (num, den) = t.candidate().unwrap();
+    if num.len().max(den.len()) > u16::MAX as usize + 1 {
+        return Err(exceptions::PyOverflowError::new_err(
+            "Interpolant degree exceeds u16",
+        ));
+    }
+    let x = Arc::new(x);
+    let poly = |coefficients: &[F::Element]| {
+        UnivariatePolynomial::from_coefficients(field, coefficients.to_vec(), x.clone())
+    };
+    Ok((poly(num), poly(den)))
+}
+
 #[cfg_attr(feature = "python_stubgen", gen_stub_pymethods)]
 #[cfg_attr(not(feature = "python_stubgen"), remove_gen_stub)]
 #[pymethods]
@@ -9214,6 +9278,102 @@ impl PythonRationalPolynomial {
             })?;
 
         Ok(Self { poly: e })
+    }
+
+    /// Interpolate a rational function of `x` from exact samples using Thiele's
+    /// continued fraction. The sample points must be distinct rational numbers.
+    /// Values may depend on parameters other than `x`.
+    ///
+    /// The result agrees with every sample. The interpolant can depend on the
+    /// order of the samples. If a singularity prevents interpolation, try more
+    /// points or a different order.
+    ///
+    /// Examples
+    /// --------
+    /// >>> x = S("x")
+    /// >>> f = RationalPolynomial.interpolate(x, [0, 1, 2], [1, N(3)/2, N(5)/3])
+    /// >>> assert f == ((2*x + 1)/(x + 1)).to_rational_polynomial()
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If the samples are empty, mismatched, invalid or singular.
+    #[classmethod]
+    pub fn interpolate(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        x: PolyVariable,
+        sample_points: Vec<ConvertibleToExpression>,
+        values: Vec<InterpolationValue>,
+    ) -> PyResult<Self> {
+        if sample_points.len() != values.len() || values.is_empty() {
+            return Err(exceptions::PyValueError::new_err(
+                "Sample points and values must have the same nonzero length",
+            ));
+        }
+        let points = sample_points
+            .into_iter()
+            .map(|p| {
+                Rational::try_from(p.to_expression().expr).map_err(|_| {
+                    exceptions::PyValueError::new_err("Sample points must be rational numbers")
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        if points.iter().collect::<HashSet<_>>().len() != points.len() {
+            return Err(exceptions::PyValueError::new_err(
+                "Sample points must be distinct",
+            ));
+        }
+
+        detach(py, move || {
+            let values = values
+                .into_iter()
+                .map(InterpolationValue::into_poly)
+                .collect::<PyResult<Vec<_>>>()?;
+            if values.iter().all(|v| v.is_constant()) {
+                let values = values
+                    .into_iter()
+                    .map(|v| {
+                        Rational::from((v.numerator.get_constant(), v.denominator.get_constant()))
+                    })
+                    .collect();
+                let (num, den) = thiele_interpolate(&Q, x, points, values)?;
+                // Any common factor of Thiele convergents would vanish at a
+                // sample point, which the final checks have ruled out.
+                return Ok(Self {
+                    poly: RationalPolynomial::from_num_den(
+                        num.to_multivariate(),
+                        den.to_multivariate(),
+                        &Z,
+                        false,
+                    ),
+                });
+            }
+
+            let variable = x.to_atom();
+            for v in &values {
+                if v.get_variables()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, var)| v.depends_on(i) && var.to_atom().contains(&variable))
+                {
+                    return Err(exceptions::PyValueError::new_err(
+                        "Sample values must be independent of the interpolation variable",
+                    ));
+                }
+            }
+            let field = RationalPolynomialField::new(Z);
+            let points = points
+                .into_iter()
+                .map(|p| field.div(&field.nth(p.numerator()), &field.nth(p.denominator())))
+                .collect();
+            let (num, den) = thiele_interpolate(&field, x, points, values)?;
+            let mut poly = &RationalPolynomial::from_univariate(num)
+                / &RationalPolynomial::from_univariate(den);
+            // Match the default variable order of Expression.to_rational_polynomial().
+            poly.sort_variables();
+            Ok(Self { poly })
+        })
     }
 
     #[doc = reconstruction::rational_polynomial_reconstruct_doc!()]

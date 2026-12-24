@@ -14632,6 +14632,34 @@ class RationalPolynomial:
             The variable with respect to which to perform the partial-fraction decomposition.
         """
 
+    @classmethod
+    def interpolate(
+        _cls,
+        x: Expression,
+        sample_points: Sequence[Expression | int],
+        values: Sequence[Expression | int | Polynomial | RationalPolynomial],
+    ) -> RationalPolynomial:
+        """
+        Interpolate a rational function of `x` from exact samples using Thiele's
+        continued fraction. The sample points must be distinct rational numbers.
+        Values may depend on parameters other than `x`.
+
+        The result agrees with every sample. The interpolant can depend on the
+        order of the samples. If a singularity prevents interpolation, try more
+        points or a different order.
+
+        Examples
+        --------
+        >>> x = S("x")
+        >>> f = RationalPolynomial.interpolate(x, [0, 1, 2], [1, N(3)/2, N(5)/3])
+        >>> assert f == ((2*x + 1)/(x + 1)).to_rational_polynomial()
+
+        Raises
+        ------
+        ValueError
+            If the samples are empty, mismatched, invalid or singular.
+        """
+
     @overload
     @classmethod
     def reconstruct(

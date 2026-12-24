@@ -13,7 +13,7 @@ TARGETS = {
     ("Integer", "solve_integer_relation"),
     ("Expression", "solve"), ("Solution", "as_dict"), ("SolutionSet", "dimension"),
     (None, "S"), ("Expression", "symbol"), ("Expression", "to_polynomial"),
-    ("Series", "rational_reconstruct"),
+    ("Series", "rational_reconstruct"), ("RationalPolynomial", "interpolate"),
     *((cls, method) for cls in ("Polynomial", "FiniteFieldPolynomial", "NumberFieldPolynomial")
       for method in ("rational_reconstruct_mod_pow", "rational_approximant")),
     ("Series", "get_coefficient"), ("Evaluator", "load"),
