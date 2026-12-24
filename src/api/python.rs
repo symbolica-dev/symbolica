@@ -2508,8 +2508,8 @@ mod formatted_output_tests {
         Python::attach(|py| -> PyResult<()> {
             let class = py.get_type::<PythonFormattedOutput>();
             let output = class.call1(("plain", "<b>rich</b>"))?;
-            assert_eq!(output.str()?.to_str()?, "plain");
-            assert_eq!(output.repr()?.to_str()?, "plain");
+            assert_eq!(output.str()?.to_cow()?, "plain");
+            assert_eq!(output.repr()?.to_cow()?, "plain");
             assert_eq!(
                 output.call_method0("format_plain")?.extract::<String>()?,
                 "plain"

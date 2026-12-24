@@ -206,7 +206,9 @@ impl fmt::Display for Case {
 include!("../fixtures/polynomial/cases.rs");
 
 pub struct Input {
+    #[cfg(feature = "flint_benchmarks")]
     pub names: Vec<String>,
+    #[cfg(feature = "flint_benchmarks")]
     pub integer: IntegerPoly,
     pub rational: RationalPoly,
 }
@@ -217,7 +219,9 @@ pub fn load(case: Case) -> Input {
     assert_eq!(integer.nterms(), case.terms);
     let rational = integer.map_coeff(|c| Rational::from(c), Q);
     Input {
+        #[cfg(feature = "flint_benchmarks")]
         names: input.names,
+        #[cfg(feature = "flint_benchmarks")]
         integer,
         rational,
     }
