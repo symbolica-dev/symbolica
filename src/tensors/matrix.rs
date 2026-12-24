@@ -18,20 +18,24 @@
 //! assert_eq!(r.into_vec(), [4, 0, -1]);
 //! ```
 
+mod vandermonde;
+pub use vandermonde::{TransposedVandermondeMatrix, VandermondeMatrix};
+
 use std::{
     fmt::Display,
     ops::{Add, AddAssign, Index, IndexMut, Mul, MulAssign, Neg, Sub, SubAssign},
 };
 
-use colored::{Color, Colorize};
-
 use crate::{
     domains::{
-        Derivable, EuclideanDomain, Field, InternalOrdering, Ring, SelfRing,
+        Derivable, EuclideanDomain, Field, InternalOrdering, Ring, RingOps, SelfRing,
         integer::{Integer, Z},
-        rational::{Q, Rational},
+        rational::Rational,
     },
-    printer::{PrintOptions, PrintState},
+    printer::{
+        composite::Grid,
+        legacy::{PrintOptions, PrintState},
+    },
     tensors::sparse::SparseMatrix,
 };
 
@@ -67,6 +71,11 @@ impl<F: Ring> Vector<F> {
             data: vec![self.field.zero(); self.data.len()],
             field: self.field.clone(),
         }
+    }
+
+    /// The ring of the vector entries.
+    pub fn field(&self) -> &F {
+        &self.field
     }
 
     pub fn len(&self) -> usize {
@@ -146,6 +155,12 @@ impl<F: Ring> Vector<F> {
             );
         }
 
+        // Round each product separately in float fields so that `v x v` is
+        // exactly zero. The same holds for the closed forms in `det` and `inv`
+        // and the Bareiss step.
+        // A fused `sub_mul_assign` in the Bareiss step would be 3-11% faster
+        // over `Z`, but it turns most exactly singular float matrices into ones
+        // with a determinant of about 1e-12 (see `float_cancellation`).
         Vector {
             data: vec![
                 self.field.sub(
@@ -181,35 +196,7 @@ impl<F: Ring> SelfRing for Vector<F> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if state.in_sum {
-            f.write_char('+')?;
-        }
-
-        if opts.mode.is_latex() {
-            f.write_str("\\begin{pvector}")?;
-
-            for (ri, r) in self.data.iter().enumerate() {
-                self.field.format(r, opts, PrintState::new(), f)?;
-
-                if ri + 1 < self.data.len() {
-                    f.write_str(" & ")?;
-                }
-            }
-
-            f.write_str("\\end{pvector}")?;
-            Ok(false)
-        } else {
-            f.write_char('{')?;
-            for (ri, r) in self.data.iter().enumerate() {
-                self.field.format(r, opts, PrintState::new(), f)?;
-
-                if ri + 1 < self.data.len() {
-                    f.write_char(',')?;
-                }
-            }
-            f.write_char('}')?;
-            Ok(false)
-        }
+        Grid::vector(self).write_legacy(opts, state, f)
     }
 }
 
@@ -518,10 +505,6 @@ impl<F: Field> Vector<F> {
 impl Vector<Z> {
     fn approximate_gram_schmidt(system: &[Self]) -> Option<(Vec<f64>, Vec<f64>)> {
         let dimension = system.len();
-        let width = system.first().map_or(0, Vector::len);
-        if system.iter().any(|vector| vector.len() != width) {
-            return None;
-        }
 
         fn scaled_f64(value: &Integer, scale_bits: u64) -> Option<f64> {
             let bits = value.significant_bits();
@@ -546,7 +529,7 @@ impl Vector<Z> {
             .map(Integer::significant_bits)
             .max()
             .unwrap_or(0);
-        let original = system
+        let mut orthogonal = system
             .iter()
             .map(|vector| {
                 vector
@@ -556,7 +539,6 @@ impl Vector<Z> {
                     .collect::<Option<Vec<_>>>()
             })
             .collect::<Option<Vec<_>>>()?;
-        let mut orthogonal = original.clone();
         let mut mu = vec![0.0_f64; dimension * dimension];
         let mut norms = vec![0.0_f64; dimension];
 
@@ -564,7 +546,8 @@ impl Vector<Z> {
             let (previous, current) = orthogonal.split_at_mut(i);
             let current = &mut current[0];
             for j in 0..i {
-                let numerator = original[i]
+                // Modified Gram–Schmidt projects the residual to limit cancellation.
+                let numerator = current
                     .iter()
                     .zip(&previous[j])
                     .map(|(left, right)| left * right)
@@ -587,26 +570,185 @@ impl Vector<Z> {
         Some((mu, norms))
     }
 
-    /// Apply LLL basis reduction using floating-point Gram-Schmidt data and exact integer row
-    /// operations. Returns `None` if the approximation becomes numerically unreliable.
+    // Fraction-free Gram-Schmidt. With D[j] the leading Gram determinant
+    // through row j (D[-1] = 1), store D[j] on the diagonal and
+    // D[j] * mu[i,j] below it. In verification mode stop at the first
+    // failed inequality so another floating-point pass can start cheaply.
+    fn lll_gram_row(
+        system: &[Self],
+        gram: &[Vec<Integer>],
+        check: Option<&Rational>,
+    ) -> Option<Vec<Integer>> {
+        let i = gram.len();
+        let mut row: Vec<_> = system[..=i].iter().map(|v| system[i].dot(v)).collect();
+        for j in 0..i {
+            let pivot = &gram[j][j];
+            if let Some(delta) = check {
+                if row[j].abs() * 2 > *pivot {
+                    return None;
+                }
+                // Before the last projection row[i] still includes the
+                // component along b*_{i-1}, as required by Lovász.
+                if j + 1 == i && &row[i] * delta.denominator_ref() < pivot * delta.numerator_ref() {
+                    return None;
+                }
+            }
+            for k in j + 1..=i {
+                let cross = if k == i { &row[j] } else { &gram[k][j] };
+                let value = pivot * &row[k] - &row[j] * cross;
+                row[k] = if j == 0 {
+                    value
+                } else {
+                    Z.exact_div_owned(value, &gram[j - 1][j - 1])
+                };
+            }
+        }
+        (!row[i].is_zero()).then_some(row)
+    }
+
+    fn verified_lll_gram(system: &[Self], delta: &Rational) -> Option<Vec<Vec<Integer>>> {
+        let mut gram = Vec::with_capacity(system.len());
+        for _ in system {
+            gram.push(Self::lll_gram_row(system, &gram, Some(delta))?);
+        }
+        Some(gram)
+    }
+
+    fn lll_sub_multiple(system: &mut [Self], k: usize, j: usize, multiple: &Integer) {
+        let (prefix, rest) = system.split_at_mut(k);
+        for (value, base) in rest[0].data.iter_mut().zip(&prefix[j].data) {
+            Z.sub_mul_assign(value, base, multiple);
+        }
+    }
+
+    // Complete the reduction exactly, extending the Gram matrix only when
+    // the current prefix is reduced. A size reduction preserves all D[j].
+    fn exact_lll_pass(system: &mut [Self], delta: &Rational) -> Option<Vec<Vec<Integer>>> {
+        let mut gram = Vec::with_capacity(system.len());
+        let one = Integer::one();
+        let mut k = 1;
+        for _ in 0..system.len() {
+            gram.push(Self::lll_gram_row(system, &gram, None)?);
+            while k < gram.len() {
+                let (prefix, rest) = gram.split_at_mut(k);
+                let (row, later) = rest.split_first_mut().unwrap();
+                for j in (0..k).rev() {
+                    let pivot = &prefix[j][j];
+                    if row[j].abs() * 2 <= *pivot {
+                        continue;
+                    }
+                    let (mut multiple, remainder) = row[j].quot_rem(pivot);
+                    if remainder * 2 > *pivot {
+                        multiple += 1;
+                    }
+                    Self::lll_sub_multiple(system, k, j, &multiple);
+                    for (value, base) in row.iter_mut().zip(&prefix[j]) {
+                        Z.sub_mul_assign(value, base, &multiple);
+                    }
+                }
+
+                // Swapping adjacent rows changes only D[k-1]. Its proposed
+                // value is the projected norm used in the Lovász test,
+                // scaled by D[k-2].
+                let j = k - 1;
+                let prior = if j == 0 { &one } else { &prefix[j - 1][j - 1] };
+                let pivot = &prefix[j][j];
+                let cross = &row[j];
+                let next = Z.exact_div_owned(prior * &row[k] + cross * cross, pivot);
+                if &next * delta.denominator_ref() >= pivot * delta.numerator_ref() {
+                    k += 1;
+                    continue;
+                }
+
+                // Transform the two affected projections of later rows.
+                // The cross term itself is symmetric in the swapped pair.
+                for other in later {
+                    let x = prior * &other[k] + cross * &other[j];
+                    let y = &row[k] * &other[j] - cross * &other[k];
+                    other[j] = Z.exact_div_owned(x, pivot);
+                    other[k] = Z.exact_div_owned(y, pivot);
+                }
+                prefix[j][..j].swap_with_slice(&mut row[..j]);
+                prefix[j][j] = next;
+                system.swap(j, k);
+                k = j.max(1);
+            }
+        }
+        Some(gram)
+    }
+
+    /// Apply LLL basis reduction using floating-point Gram–Schmidt data and exact integer row
+    /// operations. Size reduction and the Lovász condition are verified exactly before returning.
+    /// If floating-point reduction stalls or loses precision, finish the partially reduced basis
+    /// in exact arithmetic. Returns `None` for invalid input or linearly dependent rows.
     ///
-    /// This variant is intended for lattice applications that independently verify their output.
-    /// Use [`Self::basis_reduction`] when an exact reduction is required.
+    /// Use [`Self::basis_reduction`] to perform the entire reduction in exact arithmetic.
     pub fn basis_reduction_approximate(system: &[Self], delta: f64) -> Option<Vec<Vector<Z>>> {
+        let mut result = system.to_vec();
+        Self::reduce_lll_with_gram(&mut result, delta)?;
+        Some(result)
+    }
+
+    /// Reduce as in [`Self::basis_reduction_approximate`], keeping a prefix
+    /// whose integer span contains every lattice vector of squared norm at
+    /// most `max_norm_squared`. The prefix may also contain longer vectors.
+    pub fn basis_reduction_with_removal(
+        system: &[Self],
+        delta: f64,
+        max_norm_squared: &Integer,
+    ) -> Option<Vec<Self>> {
+        let mut result = system.to_vec();
+        let gram = Self::reduce_lll_with_gram(&mut result, delta)?;
+        // If i is the last nonzero coefficient of a lattice vector in
+        // this basis, its projection orthogonal to the preceding rows is
+        // a nonzero integer multiple of b*_i. Compare ||b*_i||² = D[i]/D[i-1]
+        // exactly, and remove only a suffix, even when the norms decrease.
+        let one = Integer::one();
+        for i in (0..gram.len()).rev() {
+            let prior = if i == 0 { &one } else { &gram[i - 1][i - 1] };
+            if gram[i][i] <= prior * max_norm_squared {
+                break;
+            }
+            result.pop();
+        }
+        Some(result)
+    }
+
+    // Keep the exact Gram data already computed during verification or
+    // repair so callers can bound short vectors without a second elimination.
+    fn reduce_lll_with_gram(system: &mut [Self], delta: f64) -> Option<Vec<Vec<Integer>>> {
         if !(0.25..1.0).contains(&delta) {
             return None;
         }
-        if system.len() < 2 {
-            return Some(system.to_vec());
+
+        let width = system.first().map_or(0, Vector::len);
+        if system.len() > width || system.iter().any(|vector| vector.len() != width) {
+            return None;
         }
 
-        let mut result = system.to_vec();
+        let exact_delta = Rational::try_from(delta).ok()?;
+        // A partially reduced basis can be much better conditioned than the input.
+        const PASSES: usize = 3;
+        for pass in 1..=PASSES {
+            if Self::approximate_lll_pass(system, delta).is_none() {
+                break;
+            }
+            if pass < PASSES
+                && let Some(gram) = Self::verified_lll_gram(system, &exact_delta)
+            {
+                return Some(gram);
+            }
+        }
+        Self::exact_lll_pass(system, &exact_delta)
+    }
+
+    fn approximate_lll_pass(result: &mut [Self], delta: f64) -> Option<()> {
         let dimension = result.len();
         let mut k = 1;
         let mut iterations = 0;
         let iteration_limit = dimension.saturating_mul(dimension).saturating_mul(100);
         let refresh_interval = dimension.saturating_mul(10).max(1);
-        let (mut mu, mut norms) = Self::approximate_gram_schmidt(&result)?;
+        let (mut mu, mut norms) = Self::approximate_gram_schmidt(result)?;
 
         while k < dimension {
             iterations += 1;
@@ -619,22 +761,21 @@ impl Vector<Z> {
                 if approximate_multiple.abs() < 1.0 {
                     continue;
                 }
-                if !approximate_multiple.is_finite()
-                    || approximate_multiple < i64::MIN as f64
-                    || approximate_multiple > i64::MAX as f64
-                {
+                if !approximate_multiple.is_finite() {
                     return None;
                 }
-                let integer_multiple = approximate_multiple as i64;
-                let multiple = Integer::from(integer_multiple);
-                for column in 0..result[k].data.len() {
-                    let correction = &result[j].data[column] * &multiple;
-                    result[k].data[column] -= correction;
-                }
+                // Even above 2^53 the rounded f64 denotes an exact integer.
+                // A later pass corrects any low bits lost in the projection.
+                let multiple = if approximate_multiple.abs() < (1_u64 << 63) as f64 {
+                    Integer::from(approximate_multiple as i64)
+                } else {
+                    Integer::from_f64(approximate_multiple)
+                };
+                Self::lll_sub_multiple(result, k, j, &multiple);
                 for i in 0..j {
-                    mu[k * dimension + i] -= integer_multiple as f64 * mu[j * dimension + i];
+                    mu[k * dimension + i] -= approximate_multiple * mu[j * dimension + i];
                 }
-                mu[k * dimension + j] -= integer_multiple as f64;
+                mu[k * dimension + j] -= approximate_multiple;
             }
 
             let adjacent_mu = mu[k * dimension + k - 1];
@@ -668,61 +809,19 @@ impl Vector<Z> {
             }
 
             if iterations % refresh_interval == 0 {
-                (mu, norms) = Self::approximate_gram_schmidt(&result)?;
+                (mu, norms) = Self::approximate_gram_schmidt(result)?;
             }
         }
 
-        Some(result)
+        Some(())
     }
 
-    /// Apply the LLL lattice basis reduction algorithm.
+    /// Apply LLL basis reduction using fraction-free integer arithmetic.
+    /// The input rows must be linearly independent.
     /// `delta` should be a constant between `1/4` and `1`. The most commonly used value is `3/4`.
     pub fn basis_reduction(system: &[Self], delta: Rational) -> Vec<Vector<Z>> {
         let mut res = system.to_vec();
-
-        let mut mus = vec![0.into(); system.len() * system.len()];
-        let mut b: Vec<Vector<Q>> = system
-            .iter()
-            .map(|v| v.map(|e| e.into(), Q))
-            .collect::<Vec<_>>();
-
-        Vector::gram_schmidt(&mut b, &mut mus);
-
-        let mut k = 1;
-        while k < system.len() {
-            for j in (0..k).rev() {
-                if mus[k * system.len() + j].abs() < (1, 2) {
-                    continue;
-                }
-
-                let m = &res[j] * mus[k * system.len() + j].round_to_nearest_integer();
-                res[k] -= &m;
-
-                // reset b
-                for (bb, rr) in b.iter_mut().zip(res.iter()) {
-                    *bb = rr.map(|e| e.into(), Q);
-                }
-
-                Vector::gram_schmidt(&mut b, &mut mus); // TODO: do partial GS
-            }
-
-            if mus[k * system.len() + k]
-                > &mus[(k - 1) * system.len() + (k - 1)]
-                    * &(&delta - &(&mus[k * system.len() + k - 1] * &mus[k * system.len() + k - 1]))
-            {
-                k += 1;
-            } else {
-                res.swap(k, k - 1);
-
-                for (bb, rr) in b.iter_mut().zip(res.iter()) {
-                    *bb = rr.map(|e| e.into(), Q);
-                }
-                Vector::gram_schmidt(&mut b, &mut mus);
-
-                k = 1.max(k - 1);
-            }
-        }
-
+        Self::exact_lll_pass(&mut res, &delta).expect("LLL requires a linearly independent basis");
         res
     }
 }
@@ -765,7 +864,8 @@ impl<F: Ring> IndexMut<usize> for Vector<F> {
 
 impl<F: Ring> Display for Vector<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -1202,33 +1302,40 @@ impl<F: Ring> Matrix<F> {
         )
     }
 
+    fn augmented_width(&self, matrix: &Matrix<F>) -> Result<u32, MatrixError<F>> {
+        if self.nrows != matrix.nrows {
+            return Err(MatrixError::ShapeMismatch);
+        }
+        if self.field != matrix.field {
+            return Err(MatrixError::FieldMismatch);
+        }
+        self.ncols
+            .checked_add(matrix.ncols)
+            .ok_or(MatrixError::ShapeMismatch)
+    }
+
     /// Augment the matrix with another matrix, e.g. create `[A B]` from matrix `A` and `B`.
     ///
     /// Returns an error for different row counts or scalar domains, or if the
     /// combined column count overflows.
     pub fn augment(&self, matrix: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
-        if self.nrows != matrix.nrows {
-            return Err(MatrixError::ShapeMismatch);
-        }
-
-        if self.field != matrix.field {
-            return Err(MatrixError::FieldMismatch);
-        }
-        let ncols = self
-            .ncols
-            .checked_add(matrix.ncols)
+        let ncols = self.augmented_width(matrix)?;
+        let len = self
+            .data
+            .len()
+            .checked_add(matrix.data.len())
             .ok_or(MatrixError::ShapeMismatch)?;
-        let mut m = Matrix::new(self.nrows, ncols, self.field.clone());
-
-        for (r, (r1, r2)) in self.row_iter().zip(matrix.row_iter()).enumerate() {
-            m.data[r * m.ncols as usize..r * m.ncols as usize + self.ncols as usize]
-                .clone_from_slice(r1);
-            m.data[r * m.ncols as usize + self.ncols as usize
-                ..r * m.ncols as usize + m.ncols as usize]
-                .clone_from_slice(r2);
+        let mut data = Vec::with_capacity(len);
+        for (left, right) in self.row_iter().zip(matrix.row_iter()) {
+            data.extend_from_slice(left);
+            data.extend_from_slice(right);
         }
-
-        Ok(m)
+        Ok(Matrix {
+            data,
+            nrows: self.nrows,
+            ncols,
+            field: self.field.clone(),
+        })
     }
 
     /// Split the matrix into two matrices at the `index`-th column.
@@ -1363,75 +1470,10 @@ impl<F: Ring> SelfRing for Matrix<F> {
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
-        mut state: PrintState,
+        state: PrintState,
         f: &mut W,
     ) -> Result<bool, std::fmt::Error> {
-        if state.in_sum {
-            f.write_char('+')?;
-        }
-        state.in_sum = false;
-        state.in_product = false;
-        state.in_exp = false;
-
-        if opts.mode.is_latex() {
-            f.write_str("\\begin{pmatrix}")?;
-
-            for (ri, r) in self.row_iter().enumerate() {
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        f.write_str(" & ")?;
-                    }
-                }
-                if ri + 1 < self.nrows as usize {
-                    f.write_str(r" \\ ")?;
-                }
-            }
-
-            f.write_str("\\end{pmatrix}")?;
-            Ok(false)
-        } else if opts.pretty_matrix {
-            f.write_char('[')?;
-            for (ri, r) in self.row_iter().enumerate() {
-                if ri > 0 {
-                    f.write_char(' ')?;
-                }
-                f.write_char('[')?;
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        write!(f, "{}", ", ".bold().color(Color::BrightMagenta))?;
-                    }
-                }
-                f.write_char(']')?;
-
-                if ri + 1 < self.nrows as usize {
-                    f.write_str(",\n")?;
-                }
-            }
-            f.write_char(']')?;
-            Ok(false)
-        } else {
-            f.write_char('{')?;
-            for (ri, r) in self.row_iter().enumerate() {
-                f.write_char('{')?;
-                for (ci, c) in r.iter().enumerate() {
-                    self.field.format(c, opts, state, f)?;
-
-                    if ci + 1 < self.ncols as usize {
-                        f.write_char(',')?;
-                    }
-                }
-                f.write_char('}')?;
-                if ri + 1 < self.nrows as usize {
-                    f.write_char(',')?;
-                }
-            }
-            f.write_char('}')?;
-            Ok(false)
-        }
+        Grid::matrix(self, opts.pretty_matrix).write_legacy(opts, state, f)
     }
 }
 
@@ -1482,7 +1524,8 @@ impl<F: Ring> IndexMut<(u32, u32)> for Matrix<F> {
 
 impl<F: Ring> Display for Matrix<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.format(&PrintOptions::from_fmt(f), PrintState::from_fmt(f), f)
+        PrintOptions::from_fmt(f)
+            .write_value(self, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -1817,11 +1860,10 @@ impl<F: Field> Matrix<F> {
             m[(r, self.nrows + r)] = self.field.one();
         }
 
-        let rank = m.row_reduce(self.ncols);
-
-        if rank < self.nrows as usize {
+        if m.partial_row_reduce(self.ncols) < self.nrows {
             return Err(MatrixError::Singular);
         }
+        m.back_substitute_rhs(self.ncols);
 
         for r in 0..self.nrows {
             for c in 0..self.ncols {
@@ -1896,14 +1938,18 @@ impl<F: Field> Matrix<F> {
             }
             let x = self[(i, j)].clone();
             let inv_x = self.field.inv(&x);
+            let ncols = self.ncols as usize;
             for k in i + 1..self.nrows {
                 if !self.field.is_zero(&self[(k, j)]) {
                     let s = self.field.mul(&self[(k, j)], &inv_x);
-                    self[(k, j)] = self.field.zero();
-                    for l in j + 1..self.ncols {
-                        let mut e = std::mem::replace(&mut self[(k, l)], zero.clone());
-                        self.field.sub_mul_assign(&mut e, &self[(i, l)], &s);
-                        self[(k, l)] = e;
+                    self[(k, j)] = zero.clone();
+
+                    // borrow the pivot row and row `k > i` at the same time
+                    let (top, bottom) = self.data.split_at_mut(k as usize * ncols);
+                    let pivot_row = &top[i as usize * ncols..(i as usize + 1) * ncols];
+                    let row = &mut bottom[..ncols];
+                    for l in j as usize + 1..ncols {
+                        self.field.sub_mul_assign(&mut row[l], &pivot_row[l], &s);
                     }
                 }
             }
@@ -1931,13 +1977,17 @@ impl<F: Field> Matrix<F> {
                     }
                 }
 
+                let ncols = self.ncols as usize;
                 for k in 0..i {
                     if !self.field.is_zero(&self[(k, j)]) {
                         let scale = std::mem::replace(&mut self[(k, j)], field.zero());
-                        for l in j + 1..self.ncols {
-                            let mut e = std::mem::replace(&mut self[(k, l)], field.zero());
-                            field.sub_mul_assign(&mut e, &self[(i, l)], &scale);
-                            self[(k, l)] = e;
+
+                        // borrow row `k < i` and the pivot row at the same time
+                        let (top, bottom) = self.data.split_at_mut(i as usize * ncols);
+                        let row = &mut top[k as usize * ncols..(k as usize + 1) * ncols];
+                        let pivot_row = &bottom[..ncols];
+                        for l in j as usize + 1..ncols {
+                            field.sub_mul_assign(&mut row[l], &pivot_row[l], &scale);
                         }
                     }
                 }
@@ -1945,7 +1995,35 @@ impl<F: Field> Matrix<F> {
         }
     }
 
-    /// Solve `A * x = b` for `x`, where `A` is `self`.
+    // The leading block is upper triangular with nonzero diagonal. Only
+    // update the right-hand sides, leaving the coefficient block untouched.
+    fn back_substitute_rhs(&mut self, nvars: u32) {
+        let n = nvars as usize;
+        let stride = self.ncols();
+        let f = &self.field;
+        for i in (0..n).rev() {
+            let (above, rest) = self.data.split_at_mut(i * stride);
+            let (coeffs, solution) = rest[..stride].split_at_mut(n);
+            if !f.is_one(&coeffs[i]) {
+                let inv = f.inv(&coeffs[i]);
+                for value in &mut *solution {
+                    f.mul_assign(value, &inv);
+                }
+            }
+            for row in above.chunks_exact_mut(stride) {
+                let (coeffs, rhs) = row.split_at_mut(n);
+                let scale = &coeffs[i];
+                if !f.is_zero(scale) {
+                    for (value, x) in rhs.iter_mut().zip(solution.iter()) {
+                        f.sub_mul_assign(value, x, scale);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Solve `A * x = b` for one column vector `b`, where `A` is `self`.
+    /// Use [`Self::solve_many`] for several right-hand sides.
     pub fn solve(&self, b: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
         if self.nrows != b.nrows {
             return Err(MatrixError::ShapeMismatch);
@@ -1954,35 +2032,63 @@ impl<F: Field> Matrix<F> {
             return Err(MatrixError::RightHandSideIsNotVector);
         }
 
-        let (neqs, nvars) = (self.nrows, self.ncols);
+        self.solve_many(b)
+    }
 
-        let mut m = self.augment(b)?;
-
-        let rank = m.partial_row_reduce(nvars);
-
-        for k in rank..neqs {
-            if !self.field.is_zero(&m[(k, nvars)]) {
-                return Err(MatrixError::Inconsistent);
-            }
+    /// Solve `A * X = rhs` with one Gaussian elimination for all columns.
+    /// For an `m × n` matrix `A` and an `m × k` right-hand side, the result
+    /// is `n × k`. An empty batch (`k = 0`) returns an `n × 0` matrix.
+    ///
+    /// If any column is inconsistent, return [`MatrixError::Inconsistent`].
+    /// Otherwise, if solutions are nonunique, [`MatrixError::Underdetermined`]
+    /// includes the rank of `A` and the reduced augmented matrix with all
+    /// right-hand sides. The row counts and scalar domains must match.
+    ///
+    /// ```
+    /// use numerica::{domains::rational::Q, tensors::matrix::Matrix};
+    /// let a = Matrix::from_linear(vec![0.into(), 2.into(), 1.into(), 3.into()], 2, 2, Q).unwrap();
+    /// let b = Matrix::from_linear(vec![4.into(), 2.into(), 7.into(), 6.into()], 2, 2, Q).unwrap();
+    /// let x = a.solve_many(&b).unwrap();
+    /// assert_eq!(&a * &x, b);
+    /// assert_eq!(x.into_vec(), [1, 3, 2, 1]);
+    /// ```
+    pub fn solve_many(&self, rhs: &Matrix<F>) -> Result<Matrix<F>, MatrixError<F>> {
+        let nvars = self.ncols;
+        if rhs.ncols == 0 {
+            self.augmented_width(rhs)?;
+            return Ok(Matrix::new(nvars, 0, self.field.clone()));
         }
-
-        m.back_substitution(nvars);
-
+        let mut m = self.augment(rhs)?;
+        let rank = m.partial_row_reduce(nvars);
+        // Below the pivots the entire coefficient block is zero.
+        if m.row_iter()
+            .skip(rank as usize)
+            .any(|row| row[self.ncols()..].iter().any(|c| !self.field.is_zero(c)))
+        {
+            return Err(MatrixError::Inconsistent);
+        }
         if rank < nvars {
+            m.back_substitution(nvars);
             return Err(MatrixError::Underdetermined {
                 rank,
                 row_reduced_augmented_matrix: m,
             });
         }
 
-        let result = Matrix {
+        m.back_substitute_rhs(nvars);
+        // Move the solution out without cloning entries or retaining the
+        // much larger augmented allocation for a narrow batch.
+        let mut data = Vec::with_capacity(self.ncols() * rhs.ncols());
+        let mut entries = m.data.into_iter();
+        for _ in 0..nvars {
+            data.extend(entries.by_ref().skip(self.ncols()).take(rhs.ncols()));
+        }
+        Ok(Matrix {
             nrows: nvars,
-            ncols: 1,
-            data: (0..nvars).map(|i| m[(i, nvars)].clone()).collect(),
+            ncols: rhs.ncols,
+            data,
             field: m.field,
-        };
-
-        Ok(result)
+        })
     }
 
     /// Solve `A * x = b` for `x`, where `A` is `self` and return any solution if the
@@ -2028,7 +2134,12 @@ impl<F: Field> Matrix<F> {
 #[cfg(test)]
 mod test {
     use crate::{
-        domains::{integer::Z, rational::Q},
+        domains::{
+            Ring,
+            float::{F64, FloatField},
+            integer::{Integer, Z},
+            rational::Q,
+        },
         tensors::matrix::{Matrix, MatrixError, Vector},
     };
 
@@ -2259,6 +2370,147 @@ mod test {
     }
 
     #[test]
+    fn approximate_basis_reduction_nearly_parallel_rows() {
+        // The other rows retained large projections onto the short first row (#162).
+        let input = [
+            [1, 0, 0, -101366277],
+            [0, 1, 0, 693147181],
+            [0, 0, 1, 1098612289],
+        ]
+        .map(|row| Vector::new(row.into_iter().map(Into::into).collect(), Z));
+
+        let basis = Vector::basis_reduction_approximate(&input, 0.75).unwrap();
+        assert_eq!(basis, Vector::basis_reduction(&input, (3, 4).into()));
+    }
+
+    #[test]
+    fn approximate_basis_reduction_checks_rounding_boundaries() {
+        // Rounding n + 1 to n hides both a size violation after subtracting
+        // the first row and a Lovász violation for the orthogonal pair.
+        let n = 1_i64 << 54;
+        let row = |x: i64, y: i64| Vector::new(vec![x.into(), y.into()], Z);
+        let first = row(n + 1, 0);
+        let size = [first.clone(), row(n / 2, n)];
+        let lovasz = [first, row(0, 3 * n / 4)];
+        // A fresh pass can undo the erroneous subtraction.
+        assert_eq!(
+            Vector::basis_reduction_approximate(&size, 0.75).unwrap(),
+            size
+        );
+        assert_eq!(
+            Vector::basis_reduction_approximate(&lovasz, 0.5625).unwrap(),
+            [lovasz[1].clone(), lovasz[0].clone()]
+        );
+
+        // Equality in either condition is valid.
+        let boundary = [row(n, 0), row(n / 2, 3 * n / 4)];
+        assert!(Vector::basis_reduction_approximate(&boundary, 0.8125).is_some());
+    }
+
+    #[test]
+    fn approximate_basis_reduction_large_multipliers() {
+        // A rounded multiplier can exceed i64 and miss low bits. Even if
+        // the whole short row underflows in f64, exact reduction must work.
+        for bits in [63_u32, 103, 1200] {
+            let n = Integer::one() << bits;
+            for x in [n.clone(), -n] {
+                let short = Vector::new(vec![1.into(), 0.into()], Z);
+                let long = Vector::new(vec![x + 17, 1.into()], Z);
+                let input = [short.clone(), long];
+                if bits <= 103 {
+                    // These multipliers should stay on the floating-point path.
+                    assert!(Vector::approximate_lll_pass(&mut input.clone(), 0.75).is_some());
+                }
+                let basis = Vector::basis_reduction_approximate(&input, 0.75).unwrap();
+                assert_eq!(basis, [short, Vector::new(vec![0.into(), 1.into()], Z)]);
+            }
+        }
+    }
+
+    #[test]
+    fn basis_reduction_recombination_lattice() {
+        // Scaled indicator columns and two 103-bit modular columns, as in
+        // factor recombination. Each pair of leaves sums to zero modulo m.
+        let m = (1_i128 << 103) - 37;
+        let mut input: Vec<Vector<Z>> = Vec::new();
+        let mut seed = 1_u128;
+        for i in 0..12 {
+            let mut row = vec![Integer::zero(); 14];
+            row[i] = 32.into();
+            for (j, value) in row.iter_mut().enumerate().skip(12) {
+                if i < 6 {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    *value = Integer::from((seed >> 26) as i128);
+                } else {
+                    *value = Integer::from(m) - &input[i - 6].data[j];
+                }
+            }
+            input.push(Vector::new(row, Z));
+        }
+        for j in 12..14 {
+            let mut row = vec![Integer::zero(); 14];
+            row[j] = m.into();
+            input.push(Vector::new(row, Z));
+        }
+
+        for basis in [
+            Vector::basis_reduction_approximate(&input, 0.75).unwrap(),
+            Vector::basis_reduction(&input, (3, 4).into()),
+        ] {
+            assert!(Vector::verified_lll_gram(&basis, &(3, 4).into()).is_some());
+            assert_eq!(
+                basis
+                    .iter()
+                    .filter(|v| v.norm_squared() == 2 * 32 * 32)
+                    .count(),
+                6
+            );
+
+            // Membership and equal covolume together prove lattice equality.
+            for row in &basis {
+                for j in 12..14 {
+                    let mut value = row.data[j].clone();
+                    for (x, original) in row.data[..12].iter().zip(&input) {
+                        assert_eq!(x % 32, 0);
+                        value -= (x / 32) * &original.data[j];
+                    }
+                    assert_eq!(value % Integer::from(m), 0);
+                }
+            }
+            let matrix =
+                Matrix::from_nested_vec(basis.into_iter().map(Vector::into_vec).collect(), Z)
+                    .unwrap();
+            assert_eq!(
+                matrix.det().unwrap().abs(),
+                Integer::from(32).pow(12) * Integer::from(m).pow(2)
+            );
+        }
+    }
+
+    #[test]
+    fn basis_reduction_removes_only_a_strict_gram_schmidt_suffix() {
+        // Squared row norms are 16, 13, 100 but GS norms are 16, 9, 100.
+        // Equality at the cutoff and the longer preceding row must survive.
+        let input = [[4, 0, 0], [2, 3, 0], [0, 0, 10]]
+            .map(|row| Vector::new(row.into_iter().map(Into::into).collect(), Z));
+        let reduce =
+            |limit: i64| Vector::basis_reduction_with_removal(&input, 0.75, &limit.into()).unwrap();
+        assert_eq!(reduce(100).len(), 3);
+        assert_eq!(reduce(9).len(), 2);
+        assert!(reduce(8).is_empty());
+    }
+
+    #[test]
+    fn approximate_basis_reduction_rejects_invalid_input() {
+        let row = Vector::new(vec![1.into(), 2.into()], Z);
+        let dependent = Vector::new(vec![3.into(), 6.into()], Z);
+        let ragged = Vector::new(vec![1.into()], Z);
+        assert!(Vector::basis_reduction_approximate(&[row.clone(), dependent], 0.75).is_none());
+        assert!(Vector::basis_reduction_approximate(&[row.clone(), ragged], 0.75).is_none());
+        assert!(Vector::basis_reduction_approximate(&[row], f64::NAN).is_none());
+    }
+
+    #[test]
     fn split_augment() {
         let a = Matrix::from_linear(
             vec![1.into(), 1.into(), 1.into(), 1.into(), 1.into(), 2.into()],
@@ -2302,5 +2554,37 @@ mod test {
 
         let r = a.solve_fraction_free(&rhs).unwrap();
         assert_eq!(r.data, [2, -1, 1]);
+    }
+
+    /// The products in the closed forms must be rounded separately: a fused
+    /// multiply-add does not cancel `a*b - b*a` exactly.
+    #[test]
+    fn float_cancellation() {
+        let f = FloatField::<F64>::new();
+        let x = |v: &[f64]| v.iter().map(|&e| F64::from(e)).collect::<Vec<_>>();
+
+        let v = Vector::new(x(&[0.1, 0.2, 0.3]), f);
+        assert!(v.cross_product(&v).data.iter().all(|e| f.is_zero(e)));
+
+        let m = Matrix::from_linear(x(&[0.1, 0.3, 0.1, 0.3]), 2, 2, f).unwrap();
+        assert!(f.is_zero(&m.det().unwrap()));
+        assert!(matches!(m.inv(), Err(MatrixError::Singular)));
+
+        // Bareiss step: the last row is the sum of the first two. With a fused
+        // multiply-add in the step, the determinant is not exactly zero.
+        #[rustfmt::skip]
+        let m = Matrix::from_linear(
+            x(&[
+                -0.2, 0.4, -0.1, -1.3,
+                -1.3, -0.4, 1.6, 0.5,
+                0.9, -0.1, 0.5, 1.5,
+                -1.5, 0.0, 1.5, -0.8,
+            ]),
+            4,
+            4,
+            f,
+        )
+        .unwrap();
+        assert!(f.is_zero(&m.det().unwrap()));
     }
 }

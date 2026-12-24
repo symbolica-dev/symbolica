@@ -23,7 +23,7 @@ use std::{
 
 use crate::{
     domains::{Field, Ring},
-    printer::{PrintOptions, PrintState},
+    printer::legacy::{PrintOptions, PrintState},
 };
 
 /// A finite sum of coefficient-weighted values, sorted by the values' [`Ord`].
@@ -1008,8 +1008,7 @@ impl<R: Ring, T: Ord + fmt::Display> fmt::Display for LinearCombination<R, T> {
                 f.write_str(" + ")?;
             }
             f.write_str("(")?;
-            self.ring
-                .format(coefficient, &options, PrintState::default(), f)?;
+            options.write_element(&self.ring, coefficient, PrintState::default(), f)?;
             write!(f, ")*({value})")?;
         }
         Ok(())

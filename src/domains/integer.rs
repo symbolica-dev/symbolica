@@ -1,6 +1,7 @@
 //! Arbitrary precision integers.
 
 mod polynomial_kernels;
+mod pslq;
 
 use std::{
     cmp::Ordering,
@@ -15,19 +16,25 @@ use std::{
 use rand::Rng;
 
 use crate::{
+    arith,
     domains::{RingOps, Set},
     kernels::RingKernels,
-    printer::{PrintOptions, PrintState},
+    printer::{
+        IntegerFormat, NumberOptions, NumberState, PrintResult, Printable, PrintableRing, Printed,
+        Printer,
+        legacy::{PrintOptions, PrintState},
+    },
     tensors::matrix::Matrix,
 };
 
 use super::{
-    EuclideanDomain, Field, InternalOrdering, OrderedRing, Ring, SampleableRing, SelfRing,
+    EuclideanDomain, Field, InternalOrdering, OrderedRing, PowerError, Ring, RootRing,
+    SampleableRing, SelfRing,
     finite_field::{
         FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, Mersenne32,
         Mersenne64, PrimeIteratorU64, ToFiniteField, Two, Z2, Zp, Zp64,
     },
-    float::{FloatField, FloatLike, Real, RealLike, SingleFloat},
+    float::{ElementaryFunctions, FloatField, Numeric, RealScalar, Scalar},
     rational::Rational,
 };
 
@@ -276,8 +283,7 @@ impl<Context> bincode::Decode<Context> for Integer {
             }
             2 | 3 => {
                 let b = Vec::<u8>::decode(decoder)?;
-                let val =
-                    mp_from_be_bytes(&b).map_err(|e| bincode::error::DecodeError::Other(e))?;
+                let val = mp_from_be_bytes(&b).map_err(bincode::error::DecodeError::Other)?;
                 Ok(Integer::Large(if variant == 3 { -val } else { val }))
             }
             _ => Err(bincode::error::DecodeError::OtherString(format!(
@@ -570,11 +576,9 @@ impl From<i128> for Integer {
 impl From<isize> for Integer {
     #[inline]
     fn from(value: isize) -> Self {
-        if usize::BITS == 32 {
+        if isize::BITS <= i64::BITS {
             Integer::Single(value as i64)
-        } else if usize::BITS == 64 {
-            Integer::Single(value as i64)
-        } else if usize::BITS == 128 {
+        } else if isize::BITS == i128::BITS {
             Integer::from(value as i128)
         } else {
             Integer::from(MultiPrecisionInteger::from(value))
@@ -675,13 +679,46 @@ impl std::fmt::Debug for Integer {
 }
 
 impl ToFiniteField<u32> for Integer {
+    #[inline(always)]
     fn to_finite_field(&self, field: &Zp) -> <Zp as Set>::Element {
+        // A nonnegative integer of one word, such as a literal, is reduced by
+        // `to_element` itself. This check is inlined and the general reduction
+        // is not.
+        match self {
+            &Integer::Single(n) if (0..=i64::from(u32::MAX)).contains(&n) => {
+                field.to_element(n as u32)
+            }
+            _ => self.reduce_to_zp(field),
+        }
+    }
+}
+
+impl Integer {
+    #[inline(never)]
+    fn reduce_to_zp(&self, field: &Zp) -> <Zp as Set>::Element {
         match self {
             Integer::Single(n) => field.to_element(n.rem_euclid(field.get_prime() as i64) as u32),
             Integer::Double(n) => {
                 field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u32)
             }
             Integer::Large(r) => field.to_element(r.mod_u(field.get_prime())),
+        }
+    }
+
+    #[inline(never)]
+    fn reduce_to_zp64(&self, field: &Zp64) -> <Zp64 as Set>::Element {
+        match self {
+            &Integer::Single(n) => {
+                if field.get_prime() > i64::MAX as u64 {
+                    field.to_element((n as i128).rem_euclid(field.get_prime() as i128) as u64)
+                } else {
+                    field.to_element(n.rem_euclid(field.get_prime() as i64) as u64)
+                }
+            }
+            &Integer::Double(n) => {
+                field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u64)
+            }
+            Integer::Large(r) => field.to_element(r.mod_u64(field.get_prime())),
         }
     }
 }
@@ -757,19 +794,14 @@ impl IntegerModU32Context {
 }
 
 impl ToFiniteField<u64> for Integer {
+    #[inline(always)]
     fn to_finite_field(&self, field: &Zp64) -> <Zp64 as Set>::Element {
+        // A nonnegative integer of one word, such as a literal, is reduced by
+        // `to_element` itself. This check is inlined and the general reduction
+        // is not.
         match self {
-            &Integer::Single(n) => {
-                if field.get_prime() > i64::MAX as u64 {
-                    field.to_element((n as i128).rem_euclid(field.get_prime() as i128) as u64)
-                } else {
-                    field.to_element(n.rem_euclid(field.get_prime() as i64) as u64)
-                }
-            }
-            &Integer::Double(n) => {
-                field.to_element(n.get().rem_euclid(field.get_prime() as i128) as u64)
-            }
-            Integer::Large(r) => field.to_element(r.mod_u64(field.get_prime())),
+            &Integer::Single(n) if n >= 0 => field.to_element(n as u64),
+            _ => self.reduce_to_zp64(field),
         }
     }
 }
@@ -898,11 +930,24 @@ impl Integer {
         Integer::Single(num)
     }
 
+    /// Overwrite `self`, which must not be [`Integer::Large`], without the drop check of the
+    /// old value.
+    ///
+    /// Dropping a `Single` or `Double` does nothing, but the optimizer often cannot see that
+    /// `self` is not `Large` at the assignment, and then keeps a dead check plus the call to
+    /// release a large value on the hot path. If `self` were `Large` after all, its allocation
+    /// would leak, which is safe.
+    #[inline(always)]
+    fn set_small(&mut self, value: Integer) {
+        std::mem::forget(std::mem::replace(self, value));
+    }
+
     #[inline]
     fn simplify(&mut self) -> &mut Self {
         match self {
             Integer::Double(n) => {
-                *self = Integer::from_double(n.get());
+                let n = n.get();
+                self.set_small(Integer::from_double(n));
             }
             Integer::Large(l) => {
                 if let Some(n) = l.to_i64() {
@@ -935,7 +980,7 @@ impl Integer {
             } else {
                 accumulator.checked_add(product)
             } {
-                *self = Integer::from_double(value);
+                self.set_small(Integer::from_double(value));
                 return;
             }
         }
@@ -966,7 +1011,7 @@ impl Integer {
                     accumulator.checked_add(product)
                 }
             {
-                *self = Integer::from_double(value);
+                self.set_small(Integer::from_double(value));
                 return;
             }
         }
@@ -977,7 +1022,7 @@ impl Integer {
                 Integer::Double(n) => MultiPrecisionInteger::from(n.get()),
                 Integer::Large(_) => unreachable!(),
             };
-            *self = Integer::Large(accumulator);
+            self.set_small(Integer::Large(accumulator));
         }
 
         let Integer::Large(accumulator) = self else {
@@ -1235,7 +1280,7 @@ impl Integer {
         // machine-sized integers. `is_prime` above is deterministic for u64,
         // so the composite-modulus requirement is guaranteed here.
         if let Some(c) = self.to_u64() {
-            return Zp64::new_non_prime(c).pollard_brent_rho().into();
+            return Zp64::new_non_prime(c).pollard_brent_rho();
         }
 
         if matches!(self, Integer::Double(_)) {
@@ -1265,12 +1310,14 @@ impl Integer {
         let x_plus_z = field.add(&p.x, &p.z);
         let x_minus_z = field.sub(&p.x, &p.z);
         let u = field.mul(&x_plus_z, &x_plus_z);
-        let v = field.mul(&x_minus_z, &x_minus_z);
+        let mut v = field.mul(&x_minus_z, &x_minus_z);
         let diff = field.sub(&u, &v);
 
+        let x = field.mul(&u, &v);
+        arith!(field, v += a24 * &diff);
         EcmMontgomeryPoint {
-            x: field.mul(&u, &v),
-            z: field.mul(&diff, &field.add(&v, &field.mul(a24, &diff))),
+            x,
+            z: arith!(field, diff * v),
         }
     }
 
@@ -1280,14 +1327,14 @@ impl Integer {
         diff: &EcmMontgomeryPoint,
         field: &FiniteField<MultiPrecisionInteger>,
     ) -> EcmMontgomeryPoint {
-        let u = field.mul(&field.sub(&p.x, &p.z), &field.add(&q.x, &q.z));
-        let v = field.mul(&field.add(&p.x, &p.z), &field.sub(&q.x, &q.z));
+        let u = arith!(field, (&p.x - &p.z) * (&q.x + &q.z));
+        let v = arith!(field, (&p.x + &p.z) * (&q.x - &q.z));
         let add = field.add(&u, &v);
         let sub = field.sub(&u, &v);
 
         EcmMontgomeryPoint {
-            x: field.mul(&diff.z, &field.mul(&add, &add)),
-            z: field.mul(&diff.x, &field.mul(&sub, &sub)),
+            x: arith!(field, &diff.z * &(&add * &add)),
+            z: arith!(field, &diff.x * &(&sub * &sub)),
         }
     }
 
@@ -1375,16 +1422,11 @@ impl Integer {
                     let delta = prime.abs_diff(center) >> 1;
                     if delta < d {
                         let delta = delta as usize;
-                        let f = field.add(
-                            &field.sub(
-                                &field.mul(
-                                    &field.sub(&giant.x, &baby[delta].x),
-                                    &field.add(&giant.z, &baby[delta].z),
-                                ),
-                                &alpha,
-                            ),
-                            &beta[delta],
+                        let mut f = arith!(
+                            field,
+                            (&giant.x - &baby[delta].x) * (&giant.z + &baby[delta].z)
                         );
+                        arith!(field, f -= &alpha, f += &beta[delta]);
                         field.mul_assign(&mut product, &f);
                     }
                 }
@@ -1402,16 +1444,11 @@ impl Integer {
                         let delta = prime.abs_diff(center) >> 1;
                         if delta < d {
                             let delta = delta as usize;
-                            let f = field.add(
-                                &field.sub(
-                                    &field.mul(
-                                        &field.sub(&giant.x, &baby[delta].x),
-                                        &field.add(&giant.z, &baby[delta].z),
-                                    ),
-                                    &alpha,
-                                ),
-                                &beta[delta],
+                            let mut f = arith!(
+                                field,
+                                (&giant.x - &baby[delta].x) * (&giant.z + &baby[delta].z)
                             );
+                            arith!(field, f -= &alpha, f += &beta[delta]);
                             let g = field.to_integer(&f).gcd(n);
                             if g > 1 && g < *n {
                                 return Some(g);
@@ -1451,26 +1488,17 @@ impl Integer {
         Integer,
     > {
         let sigma = field.to_element(sigma.to_multi_prec());
-        let u = field.sub(
-            &field.mul(&sigma, &sigma),
-            &field.to_element(MultiPrecisionInteger::from(5)),
-        );
-        let v = field.mul(&field.to_element(MultiPrecisionInteger::from(4)), &sigma);
-        let u3 = field.mul(&u, &field.mul(&u, &u));
-        let v3 = field.mul(&v, &field.mul(&v, &v));
+        let u = arith!(field, &sigma * &sigma - 5);
+        let v = arith!(field, &4 * &sigma);
+        let u3 = arith!(field, &(&u * &u) * &u);
+        let v3 = arith!(field, &(&v * &v) * &v);
 
         let v_minus_u = field.sub(&v, &u);
-        let numerator = field.mul(
-            &field.mul(&v_minus_u, &field.mul(&v_minus_u, &v_minus_u)),
-            &field.add(
-                &field.mul(&field.to_element(MultiPrecisionInteger::from(3)), &u),
-                &v,
-            ),
+        let numerator = arith!(
+            field,
+            (&(&v_minus_u * &v_minus_u) * &v_minus_u) * (&(&3 * &u) + &v)
         );
-        let denominator = field.mul(
-            &field.to_element(MultiPrecisionInteger::from(16)),
-            &field.mul(&u3, &v),
-        );
+        let denominator = arith!(field, &(&16 * &u3) * &v);
         let g = field.to_integer(&denominator).gcd(n);
         if g > 1 {
             return Err(g);
@@ -1921,7 +1949,7 @@ impl Integer {
             (Integer::Large(r1), Integer::Large(r2)) => Integer::from(r1.clone().gcd(r2)),
             (Integer::Single(r1), Integer::Double(r2))
             | (Integer::Double(r2), Integer::Single(r1)) => {
-                Integer::from_double(gcd_signed_i128(*r1 as i128, r2.get()) as i128)
+                Integer::from(gcd_signed_i128(*r1 as i128, r2.get()))
             }
             (Integer::Double(r1), Integer::Double(r2)) => {
                 let gcd = gcd_signed_i128(r1.get(), r2.get());
@@ -1958,8 +1986,11 @@ impl Integer {
                     )
                 }
             }
-            (Integer::Single(n1), Integer::Large(r2))
-            | (Integer::Large(r2), Integer::Single(n1)) => {
+            (Integer::Double(_) | Integer::Large(_), Integer::Single(_)) => {
+                let (g, t, s) = b.extended_gcd(self);
+                (g, s, t)
+            }
+            (Integer::Single(n1), Integer::Large(r2)) => {
                 let r1 = MultiPrecisionInteger::from(*n1);
                 let (g, s, t) = r1.extended_gcd(r2.clone(), MultiPrecisionInteger::default());
                 (Integer::from(g), Integer::from(s), Integer::from(t))
@@ -1970,11 +2001,10 @@ impl Integer {
                     .extended_gcd(r2.clone(), MultiPrecisionInteger::default());
                 (Integer::from(g), Integer::from(s), Integer::from(t))
             }
-            (Integer::Single(r1), Integer::Double(r2))
-            | (Integer::Double(r2), Integer::Single(r1)) => {
+            (Integer::Single(r1), Integer::Double(r2)) => {
                 let (gcd, t, s) = extended_gcd_i128(*r1 as i128, r2.get());
                 (
-                    Integer::from_double(gcd as i128),
+                    Integer::from(gcd),
                     Integer::from_double(t),
                     Integer::from_double(s),
                 )
@@ -2131,14 +2161,19 @@ impl Integer {
     /// where every element of `a` is less than `max_coeff`, using a specified tolerance and number
     /// of iterations. The parameter `gamma` must be more than or equal to `2/sqrt(3)`.
     ///
+    /// Large, high-precision scalar problems use a native-precision reduction
+    /// matrix with periodic high-precision updates and exact integer transforms.
+    /// Returned relations are checked against the original input values, and
+    /// unsafe native arithmetic falls back to the full-precision solver.
+    ///
     /// If the procedure runs out of iterations, the current best candidate is returned
     /// in [`IntegerRelationError::IterationLimit`]. Initial Hermite reduction does not
     /// count towards `max_iter` and can already find a relation.
     pub fn solve_integer_relation<
-        T: FloatLike
-            + RealLike
-            + Real
-            + SingleFloat
+        T: Numeric
+            + RealScalar
+            + ElementaryFunctions
+            + Scalar
             + std::hash::Hash
             + Eq
             + InternalOrdering
@@ -2184,21 +2219,50 @@ impl Integer {
             }
         }
 
-        let mut b = Matrix::identity(n as u32, IntegerRing);
+        // Each vector stores a column of the exact transformation. Reductions
+        // update whole columns, and pivot exchanges can swap them without
+        // moving their entries.
+        let mut b: Vec<_> = (0..n)
+            .map(|i| {
+                let mut column = vec![Integer::zero(); n];
+                column[i] = Integer::one();
+                column
+            })
+            .collect();
 
-        let relation = |y: &[T], b: &Matrix<IntegerRing>| {
-            let i = y.iter().position(|yy| yy.norm() < tolerance)?;
-            let res = (0..n as u32)
-                .map(|j| b[(j, i as u32)].clone())
-                .collect::<Vec<_>>();
-            if max_coeff
-                .as_ref()
-                .is_none_or(|bound| res.iter().all(|r| &r.abs() <= bound))
-            {
-                Some(res)
-            } else {
-                None
+        let mut max_iter = max_iter;
+        let pslq = pslq::Pslq::new(x, &tolerance);
+        let accelerated = max_iter > 0 && pslq.can_accelerate();
+        if accelerated {
+            match pslq.accelerate(&mut h, &mut y, &mut b, &gamma, max_iter, max_coeff.as_ref()) {
+                pslq::Outcome::Found(relation) => return Ok(relation),
+                pslq::Outcome::Exhausted(relation) => {
+                    return Err(IntegerRelationError::IterationLimit(relation));
+                }
+                pslq::Outcome::Resume(iterations) => max_iter -= iterations,
+                pslq::Outcome::PrecisionLimit => return Err(IntegerRelationError::PrecisionLimit),
             }
+        }
+
+        let mut gamma_power = gamma.clone();
+        let gamma_powers: Vec<_> = (0..n - 1)
+            .map(|_| {
+                let power = gamma_power.clone();
+                gamma_power *= &gamma;
+                power
+            })
+            .collect();
+
+        let relation = |y: &[T], b: &[Vec<Integer>]| {
+            pslq.candidate(y, b, max_coeff.as_ref()).map(|res| {
+                // A fallback keeps the accelerated basis and transformed y.
+                // Check both initial and later candidates against the inputs.
+                if accelerated && !pslq.verified_relation(res) {
+                    Err(IntegerRelationError::PrecisionLimit)
+                } else {
+                    Ok(res.to_vec())
+                }
+            })
         };
 
         macro_rules! hermite_reduction {
@@ -2207,23 +2271,23 @@ impl Integer {
                     return Err(IntegerRelationError::PrecisionLimit);
                 }
 
-                let t = (h[($i, $j)].clone() / &h[($j, $j)]).round_to_nearest_integer();
+                let t = h[($i, $j)].div_round_to_nearest_integer(&h[($j, $j)]);
 
                 if t.is_zero() {
                     continue;
                 }
 
                 let t_f = x[0].from_rational(&(t.clone(), Integer::one()).into());
-                let r = t_f.clone() * &y[$i as usize];
+                let r = t_f.mul_integer_coefficient(&y[$i as usize], &t);
                 y[$j as usize] += r;
 
                 for k in 0..$j + 1 {
-                    let r = t_f.clone() * &h[($j, k)];
+                    let r = t_f.mul_integer_coefficient(&h[($j, k)], &t);
                     h[($i, k)] -= r;
                 }
-                for k in 0..n as u32 {
-                    let r = t.clone() * &b[(k, $i)];
-                    b[(k, $j)] += r;
+                let (before, after) = b.split_at_mut($i as usize);
+                for (target, source) in before[$j as usize].iter_mut().zip(&after[0]) {
+                    target.fused_mul_assign(&t, source, false);
                 }
             };
         }
@@ -2239,31 +2303,27 @@ impl Integer {
         // zero in y. Swapping rows before testing convergence may then put zero
         // on the diagonal of h and incorrectly report a precision failure.
         if let Some(res) = relation(&y, &b) {
-            return Ok(res);
+            return res;
         }
-
+        let mut pivot_scores = vec![x[0].zero(); n - 1];
+        let mut changed_diagonals = 0..n as u32 - 1;
         for i in 0..max_iter {
-            let mut gamma_max = gamma.clone();
-            let ms: Vec<_> = (0..n as u32 - 1)
-                .map(|i| {
-                    if !h[(i, i)].is_finite() {
-                        return Err(IntegerRelationError::PrecisionLimit);
-                    }
-
-                    let r = h[(i, i)].norm() * &gamma_max;
-                    gamma_max *= &gamma;
-                    Ok((i, r))
-                })
-                .collect::<Result<_, _>>()?;
-            let m = ms
+            for j in changed_diagonals.clone() {
+                if !h[(j, j)].is_finite() {
+                    return Err(IntegerRelationError::PrecisionLimit);
+                }
+                pivot_scores[j as usize] = h[(j, j)].norm() * &gamma_powers[j as usize];
+            }
+            let m = pivot_scores
                 .iter()
+                .enumerate()
                 .max_by(|(_, x), (_, y)| x.partial_cmp(y).unwrap())
                 .unwrap()
-                .0;
+                .0 as u32;
 
             y.swap(m as usize, m as usize + 1);
             h.swap_rows(m, m + 1, 0);
-            b.swap_cols(m, m + 1);
+            b.swap(m as usize, m as usize + 1);
 
             // make h lower trapezoidal
             if m < n as u32 - 2 {
@@ -2284,6 +2344,10 @@ impl Integer {
                 }
             }
 
+            // Hermite reduction only changes entries below the diagonal. The
+            // exchange and rotation can change just these two pivot scores.
+            changed_diagonals = m..(m + 2).min(n as u32 - 1);
+
             for i in (m + 1)..n as u32 {
                 for j in (0..i.min(m + 2)).rev() {
                     hermite_reduction!(i, j);
@@ -2291,7 +2355,7 @@ impl Integer {
             }
 
             if let Some(res) = relation(&y, &b) {
-                return Ok(res);
+                return res;
             }
 
             // check the norm of the largest element once in a while
@@ -2307,6 +2371,22 @@ impl Integer {
 
                     if row_norm_sq > norm {
                         norm = row_norm_sq;
+                    }
+
+                    // The maximum row norm can only increase. Once one row
+                    // gives a bound comfortably below the coefficient cap,
+                    // further rows cannot rule out a relation. Keep a rounding
+                    // margin and only use this shortcut for scalar floats.
+                    if norm.real_classify() == Some(std::num::FpCategory::Normal)
+                        && norm.get_precision() >= 32
+                    {
+                        let inverse_norm = norm.sqrt().inv();
+                        if inverse_norm.to_f64().is_finite() {
+                            let bound = inverse_norm.round_to_nearest_integer();
+                            if (bound + Integer::one()) * Integer::from(2) <= *max_coeff {
+                                break;
+                            }
+                        }
                     }
                 }
 
@@ -2327,9 +2407,7 @@ impl Integer {
             })
             .unwrap()
             .0;
-        let res = (0..n as u32)
-            .map(|j| b[(j, min as u32)].clone())
-            .collect::<Vec<_>>();
+        let res = b.swap_remove(min);
 
         Err(IntegerRelationError::IterationLimit(res))
     }
@@ -2431,17 +2509,17 @@ impl RingOps<<Self as Set>::Element> for IntegerRing {
 impl RingOps<&<Self as Set>::Element> for IntegerRing {
     #[inline]
     fn add(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() + b
+        a + b
     }
 
     #[inline]
     fn sub(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() - b
+        a - b
     }
 
     #[inline]
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        a.clone() * b
+        a * b
     }
 
     #[inline]
@@ -2475,7 +2553,35 @@ impl RingOps<&<Self as Set>::Element> for IntegerRing {
     }
 }
 
+impl RootRing for IntegerRing {
+    /// Use the nonnegative root for even degrees and the real root for odd degrees.
+    fn try_root(&self, a: &Integer, n: u64) -> Result<Integer, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if a.is_negative() && n.is_multiple_of(2) {
+            return Err(PowerError::NoRoot);
+        }
+        if n == 1 || a.significant_bits() <= 1 {
+            return Ok(a.clone());
+        }
+        if n >= a.significant_bits() {
+            return Err(PowerError::NoRoot);
+        }
+        let magnitude = a.abs();
+        let root = magnitude.root(n.try_into().map_err(|_| PowerError::ExponentOverflow)?);
+        if root.pow(n) != magnitude {
+            return Err(PowerError::NoRoot);
+        }
+        Ok(if a.is_negative() { -root } else { root })
+    }
+}
+
 impl Ring for IntegerRing {
+    fn negative_magnitude(&self, value: &Integer) -> Option<Integer> {
+        value.negative_magnitude()
+    }
+
     #[inline]
     fn zero(&self) -> Self::Element {
         Integer::zero()
@@ -2672,7 +2778,7 @@ impl Ring for IntegerRing {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        element.format(opts, state, f)
+        element.write_with_options(opts, state, f)
     }
 
     fn has_independent_elements(&self) -> bool {
@@ -2726,6 +2832,10 @@ impl OrderedRing for IntegerRing {
 }
 
 impl SelfRing for Integer {
+    fn negative_magnitude(&self) -> Option<Integer> {
+        self.is_negative().then(|| -self)
+    }
+
     fn is_zero(&self) -> bool {
         self.is_zero()
     }
@@ -2740,56 +2850,77 @@ impl SelfRing for Integer {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        match self {
-            Integer::Single(n) => {
-                if state.suppress_one {
-                    if *n == 1 {
-                        if state.in_sum {
-                            write!(f, "+")?;
-                            return Ok(true);
-                        } else {
-                            write!(f, "")?;
-                            return Ok(true);
-                        }
-                    } else if *n == -1 {
-                        write!(f, "-")?;
-                        return Ok(true);
-                    }
-                }
+        self.write_with_options(opts, state, f)
+    }
+}
 
-                if state.in_sum {
-                    write!(f, "{n:+}")?
-                } else {
-                    write!(f, "{n}")?
-                }
-            }
-            Integer::Double(n) => {
-                if state.in_sum {
-                    write!(f, "{n:+}")?
-                } else {
-                    write!(f, "{n}")?
-                }
-            }
-            Integer::Large(r) => {
-                if opts.explicit_rational_polynomial {
-                    // write the GMP number in hexadecimal representation,
-                    // since the conversion is much faster than for the decimal representation
-                    if r.is_negative() {
-                        write!(f, "-#{:X}", r.as_abs())?
-                    } else if state.in_sum {
-                        write!(f, "+#{r:X}")?
-                    } else {
-                        write!(f, "#{r:X}")?
-                    }
-                } else if state.in_sum {
-                    write!(f, "{r:+}")?
-                } else {
-                    write!(f, "{r}")?
-                }
-            }
+impl<P: Printer> Printable<P> for Integer {
+    fn print_to(&self, p: &mut P) -> PrintResult<P> {
+        p.write_number(|options, state, out| self.write_integer(options, state, out))
+    }
+}
+
+impl<P: Printer> PrintableRing<P> for IntegerRing {
+    fn print_element(&self, value: &Integer, p: &mut P) -> PrintResult<P> {
+        value.print_to(p)
+    }
+}
+
+impl Integer {
+    pub(crate) fn write_with_options(
+        &self,
+        opts: &PrintOptions,
+        state: PrintState,
+        f: &mut impl std::fmt::Write,
+    ) -> Result<bool, Error> {
+        let digits = |out: &mut dyn std::fmt::Write| {
+            self.write_integer(&NumberOptions::from(opts), state.into(), out)
+                .map(|r| r.suppressed_unit)
+        };
+        if opts.mode.is_mathml() {
+            state.write_mathml_literal(f, |text| digits(text))
+        } else {
+            digits(f)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_integer(
+        &self,
+        options: &NumberOptions,
+        state: NumberState,
+        out: &mut (impl std::fmt::Write + ?Sized),
+    ) -> Result<Printed<()>, Error> {
+        if state.suppress_one && matches!(self, Integer::Single(1 | -1)) {
+            return state.write_unit(matches!(self, Integer::Single(-1)), out);
         }
 
-        Ok(false)
+        match self {
+            Integer::Large(r) if options.integer_format == IntegerFormat::HexLarge => {
+                if r.is_negative() {
+                    write!(out, "-#{:X}", r.as_abs())?;
+                } else if state.signed {
+                    write!(out, "+#{r:X}")?;
+                } else {
+                    write!(out, "#{r:X}")?;
+                }
+            }
+            _ if options.thousands_separator.is_some() => {
+                if self.is_negative() {
+                    out.write_char('-')?;
+                } else if state.signed {
+                    out.write_char('+')?;
+                }
+                options.write_digits(self.to_string().trim_start_matches('-'), out)?;
+            }
+            Integer::Single(n) if state.signed => write!(out, "{n:+}")?,
+            Integer::Single(n) => write!(out, "{n}")?,
+            Integer::Double(n) if state.signed => write!(out, "{n:+}")?,
+            Integer::Double(n) => write!(out, "{n}")?,
+            Integer::Large(r) if state.signed => write!(out, "{r:+}")?,
+            Integer::Large(r) => write!(out, "{r}")?,
+        }
+        Ok(Printed::shown(()))
     }
 }
 
@@ -3385,7 +3516,7 @@ impl AddAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = rhs + &*self;
+            self.set_small(rhs + &*self);
         }
     }
 }
@@ -3402,7 +3533,7 @@ impl<'a> AddAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self + rhs;
+            self.set_small(&*self + rhs);
         }
     }
 }
@@ -3419,7 +3550,7 @@ impl SubAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self - rhs;
+            self.set_small(&*self - rhs);
         }
     }
 }
@@ -3436,7 +3567,7 @@ impl<'a> SubAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self - rhs;
+            self.set_small(&*self - rhs);
         }
     }
 }
@@ -3453,7 +3584,7 @@ impl MulAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self * rhs;
+            self.set_small(&*self * rhs);
         }
     }
 }
@@ -3470,7 +3601,7 @@ impl<'a> MulAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self * rhs;
+            self.set_small(&*self * rhs);
         }
     }
 }
@@ -3487,7 +3618,7 @@ impl DivAssign<Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self / rhs;
+            self.set_small(&*self / rhs);
         }
     }
 }
@@ -3504,7 +3635,7 @@ impl<'a> DivAssign<&'a Integer> for Integer {
 
             self.simplify();
         } else {
-            *self = &*self / rhs;
+            self.set_small(&*self / rhs);
         }
     }
 }
@@ -3652,7 +3783,7 @@ impl BitAndAssign<Integer> for Integer {
             }
             self.simplify();
         } else {
-            *self = &*self & rhs;
+            self.set_small(&*self & rhs);
         }
     }
 }
@@ -3668,7 +3799,7 @@ impl<'a> BitAndAssign<&'a Integer> for Integer {
             }
             self.simplify();
         } else {
-            *self = &*self & rhs;
+            self.set_small(&*self & rhs);
         }
     }
 }
@@ -3965,6 +4096,13 @@ impl RingOps<&<Self as Set>::Element> for MultiPrecisionIntegerRing {
     }
 }
 
+impl RootRing for MultiPrecisionIntegerRing {
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        Z.try_root(&Integer::from(a.clone()), n)
+            .map(Integer::to_multi_prec)
+    }
+}
+
 impl Ring for MultiPrecisionIntegerRing {
     #[inline]
     fn zero(&self) -> Self::Element {
@@ -4026,17 +4164,31 @@ impl Ring for MultiPrecisionIntegerRing {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if state.in_sum {
-            write!(f, "{element:+}")?
-        } else {
-            write!(f, "{element}")?
-        }
-
-        Ok(false)
+        self.write_element(element, state.into(), f)
+            .map(|v| v.suppressed_unit)
     }
 
     fn has_independent_elements(&self) -> bool {
         true
+    }
+}
+
+impl MultiPrecisionIntegerRing {
+    pub(crate) fn write_element(
+        &self,
+        value: &MultiPrecisionInteger,
+        state: NumberState,
+        out: &mut dyn std::fmt::Write,
+    ) -> Result<Printed<()>, std::fmt::Error> {
+        if state.suppress_one && (value == &1 || value == &-1) {
+            return state.write_unit(value == &-1, out);
+        }
+        if state.signed {
+            write!(out, "{value:+}")?;
+        } else {
+            write!(out, "{value}")?;
+        }
+        Ok(Printed::shown(()))
     }
 }
 
@@ -4100,19 +4252,21 @@ pub fn extended_gcd(mut a: i64, mut b: i64) -> (u64, i64, i64) {
         }
     }
 
-    let mut s0 = 1;
-    let mut s1 = 0;
-    let mut t0 = 0;
-    let mut t1 = 1;
+    let (mut s0, mut s1, mut t0, mut t1): (i64, i64, i64, i64) = (1, 0, 0, 1);
 
     while b != 0 {
         let q = a / b;
         (a, b) = (b, a - q * b);
-        (s0, s1) = (s1, s0 - q * s1);
-        (t0, t1) = (t1, t0 - q * t1);
+        // the last update is not used and may overflow
+        (s0, s1) = (s1, s0.wrapping_sub(q.wrapping_mul(s1)));
+        (t0, t1) = (t1, t0.wrapping_sub(q.wrapping_mul(t1)));
     }
 
-    (a.unsigned_abs(), s0, t0)
+    if a < 0 {
+        (a.unsigned_abs(), -s0, -t0)
+    } else {
+        (a.unsigned_abs(), s0, t0)
+    }
 }
 
 /// Compute the extended GCD of two `i128` numbers.
@@ -4130,19 +4284,21 @@ pub fn extended_gcd_i128(mut a: i128, mut b: i128) -> (u128, i128, i128) {
         }
     }
 
-    let mut s0 = 1;
-    let mut s1 = 0;
-    let mut t0 = 0;
-    let mut t1 = 1;
+    let (mut s0, mut s1, mut t0, mut t1): (i128, i128, i128, i128) = (1, 0, 0, 1);
 
     while b != 0 {
         let q = a / b;
         (a, b) = (b, a - q * b);
-        (s0, s1) = (s1, s0 - q * s1);
-        (t0, t1) = (t1, t0 - q * t1);
+        // the last update is not used and may overflow
+        (s0, s1) = (s1, s0.wrapping_sub(q.wrapping_mul(s1)));
+        (t0, t1) = (t1, t0.wrapping_sub(q.wrapping_mul(t1)));
     }
 
-    (a.unsigned_abs(), s0, t0)
+    if a < 0 {
+        (a.unsigned_abs(), -s0, -t0)
+    } else {
+        (a.unsigned_abs(), s0, t0)
+    }
 }
 
 /// Compute the signed GCD of two `i64` numbers.
@@ -4170,7 +4326,7 @@ mod test {
     };
 
     #[cfg(feature = "float-mpfr")]
-    use crate::domains::float::{Float, Real};
+    use crate::domains::float::{ElementaryFunctions, Float};
     use crate::domains::{
         Ring,
         finite_field::FiniteFieldWorkspace,
@@ -4183,6 +4339,56 @@ mod test {
     };
 
     use super::{DoubleInteger, Integer, IntegerModU32Context, MultiPrecisionInteger};
+
+    #[test]
+    fn compound_assignment_matches_binary_operators_across_variants() {
+        let values = [
+            Integer::from(0),
+            Integer::from(-7),
+            Integer::from(i64::MAX),
+            Integer::from(i64::MIN),
+            Integer::from(i64::MAX as i128 + 5),
+            Integer::from(i128::MIN + 1),
+            Integer::from(MultiPrecisionInteger::from(-3) << 100usize),
+            Integer::from(MultiPrecisionInteger::from(1) << 200usize),
+        ];
+        let normalized = |n: MultiPrecisionInteger| Integer::from(n);
+
+        for a in &values {
+            for b in &values {
+                let (ma, mb) = (a.clone().to_multi_prec(), b.clone().to_multi_prec());
+                let expected = [
+                    normalized(ma.clone() + mb.clone()),
+                    normalized(ma.clone() - mb.clone()),
+                    normalized(ma * mb),
+                ];
+                let ops: [fn(&mut Integer, &Integer); 3] =
+                    [|x, y| *x += y, |x, y| *x -= y, |x, y| *x *= y];
+                let owned_ops: [fn(&mut Integer, Integer); 3] =
+                    [|x, y| *x += y, |x, y| *x -= y, |x, y| *x *= y];
+                for ((op, owned_op), expected) in ops.iter().zip(owned_ops).zip(&expected) {
+                    let mut x = a.clone();
+                    op(&mut x, b);
+                    assert_eq!(&x, expected, "{a} op {b}");
+                    let mut x = a.clone();
+                    owned_op(&mut x, b.clone());
+                    assert_eq!(&x, expected, "{a} op {b}");
+                }
+
+                let mut x = a.clone();
+                x &= b;
+                assert_eq!(x, a & b, "{a} & {b}");
+                if !b.is_zero() {
+                    let mut x = a.clone();
+                    x /= b;
+                    assert_eq!(x, a / b, "{a} / {b}");
+                    let mut x = a.clone();
+                    x /= b.clone();
+                    assert_eq!(x, a / b, "{a} / {b}");
+                }
+            }
+        }
+    }
 
     fn chunked_dense_mul(
         output_len: usize,
@@ -5568,6 +5774,10 @@ mod test {
     }
 
     #[test]
+    #[expect(
+        clippy::approx_constant,
+        reason = "PSLQ inputs are rounded to four decimal places"
+    )]
     fn pslq_small() {
         let result = Integer::solve_integer_relation(
             &[F64::from(-32.0177), F64::from(3.1416), F64::from(2.7183)],
@@ -5696,6 +5906,73 @@ mod test {
         assert_eq!(g3, 1);
         assert_eq!(s3, -16);
         assert_eq!(t3, 11);
+
+        let numbers = [(2, 5), (2, 100), (2, 200)].map(|(b, e)| Integer::from(b).pow(e) * 21);
+        for a in &numbers {
+            for b in numbers.iter().map(|b| b + &Integer::from(6)) {
+                let (g, s, t) = a.extended_gcd(&b);
+                assert_eq!(g, a.gcd(&b));
+                assert_eq!(s * a + &(t * &b), g, "extended_gcd({a}, {b})");
+            }
+        }
+    }
+
+    /// The gcd is never negative, also for negative numbers and the smallest machine integers.
+    #[test]
+    fn extended_gcds_with_signs() {
+        let small = [0, 1, 2, 3, 6, 12, 18, 1 << 40, i64::MAX / 3, i64::MAX];
+        let small: Vec<i64> = small
+            .iter()
+            .flat_map(|&n| [n, -n])
+            .chain([i64::MIN, i64::MIN / 3, i64::MAX - 1])
+            .collect();
+        for &a in &small {
+            for &b in &small {
+                let (g, s, t) = extended_gcd(a, b);
+                assert_eq!(g, super::gcd_signed(a, b), "extended_gcd({a}, {b})");
+                let combination = s as i128 * a as i128 + t as i128 * b as i128;
+                assert_eq!(
+                    combination, g as i128,
+                    "extended_gcd({a}, {b}) = ({g}, {s}, {t})"
+                );
+            }
+        }
+
+        let large = [0, 1, 6, 18, 1 << 63, 3 << 100, i128::MAX - 1, i128::MAX];
+        let large: Vec<i128> = large
+            .iter()
+            .flat_map(|&n| [n, -n])
+            .chain([i128::MIN, i128::MIN / 3])
+            .chain(small.iter().map(|&n| n as i128))
+            .collect();
+        let gcd = |a: &Integer, b: &Integer| {
+            Integer::from(a.clone().to_multi_prec().gcd(&b.clone().to_multi_prec()))
+        };
+        for &a in &large {
+            for &b in &large {
+                let (g, s, t) = extended_gcd_i128(a, b);
+                let [a, b, s, t] = [a, b, s, t].map(Integer::from);
+                let g = Integer::from(g);
+                assert_eq!(g, gcd(&a, &b), "extended_gcd_i128({a}, {b})");
+                assert_eq!(s * &a + &(t * &b), g, "extended_gcd_i128({a}, {b})");
+            }
+        }
+
+        let integers: Vec<_> = large
+            .iter()
+            .map(|&n| Integer::from(n))
+            .chain([3, -3].map(|n| Integer::from(MultiPrecisionInteger::from(n) << 130usize)))
+            .chain([Integer::from(MultiPrecisionInteger::from(1) << 127usize)])
+            .collect();
+        for a in &integers {
+            for b in &integers {
+                let expected = gcd(a, b);
+                assert_eq!(a.gcd(b), expected, "gcd({a}, {b})");
+                let (g, s, t) = a.extended_gcd(b);
+                assert_eq!(g, expected, "extended_gcd({a}, {b})");
+                assert_eq!(s * a + &(t * b), g, "extended_gcd({a}, {b})");
+            }
+        }
     }
 
     #[cfg(feature = "bincode")]

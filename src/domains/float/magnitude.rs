@@ -3,6 +3,7 @@
 use std::{
     cmp::Ordering,
     fmt,
+    hash::{Hash, Hasher},
     ops::{Add, AddAssign, Div, DivAssign, Mul, MulAssign},
 };
 
@@ -14,7 +15,7 @@ use std::{
 /// saturates at infinity. Zero, infinity and NaN have canonical representations.
 /// This is an error magnitude, not a signed general-purpose floating-point type.
 #[repr(C)]
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "[u8; 8]", into = "[u8; 8]"))]
 pub struct Magnitude {
@@ -447,6 +448,13 @@ impl TryFrom<[u8; 8]> for Magnitude {
     type Error = &'static str;
     fn try_from(bytes: [u8; 8]) -> Result<Self, Self::Error> {
         Self::from_le_bytes(bytes)
+    }
+}
+
+impl Hash for Magnitude {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.significand.hash(state);
+        self.exponent.hash(state);
     }
 }
 

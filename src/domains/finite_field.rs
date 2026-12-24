@@ -1,6 +1,7 @@
 //! Finite fields and modular rings.
 
 mod geometric_sequence_kernels;
+mod lanes;
 mod montgomery;
 mod polynomial_kernels;
 #[cfg(target_arch = "x86_64")]
@@ -18,12 +19,15 @@ use crate::domains::{
     integer::{DoubleInteger, Integer, MultiPrecisionInteger, extended_gcd_i128},
 };
 use crate::kernels::RingKernels;
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 use super::integer::Z;
 use super::{
-    EuclideanDomain, Field, InternalOrdering, Ring, SampleableRing, UniformlySampleableRing,
+    EuclideanDomain, Field, InternalOrdering, PowerError, Ring, RootRing, SampleableRing,
+    UniformlySampleableRing,
 };
+
+pub use lanes::{Zp64LaneElement, Zp64Lanes, Zp64x4, Zp64x8};
 
 const HENSEL_LIFTING_MASK: [u8; 128] = [
     255, 85, 51, 73, 199, 93, 59, 17, 15, 229, 195, 89, 215, 237, 203, 33, 31, 117, 83, 105, 231,
@@ -118,7 +122,8 @@ impl<UField> FiniteFieldElement<UField> {
     }
 
     /// Create a new finite field element from the inner value.
-    /// The value must be in the correct representation for the field.
+    /// The value must be in the correct representation for the field and fully reduced,
+    /// e.g. below the prime for `Zp` and `Zp64`.
     pub fn from_inner(value: UField) -> Self {
         FiniteFieldElement(value)
     }
@@ -208,6 +213,132 @@ pub struct FiniteField<UField> {
     r_bits: u32,
     one: FiniteFieldElement<UField>,
     is_prime: bool,
+}
+
+impl<U: FiniteFieldWorkspace> FiniteField<U>
+where
+    Self: FiniteFieldCore<U>,
+{
+    // Field sizes and exponents can exceed a machine word.
+    fn pow_integer(&self, a: &<Self as Set>::Element, mut e: Integer) -> <Self as Set>::Element {
+        if let Some(e) = e.to_u64() {
+            return self.pow(a, e);
+        }
+        let mut base = a.clone();
+        let mut result = self.one();
+        while !e.is_zero() {
+            if &e % 2 == 1 {
+                self.mul_assign(&mut result, &base);
+            }
+            e >>= 1u32;
+            base = self.mul(&base, &base);
+        }
+        result
+    }
+
+    // Tonelli-Shanks for a known nonzero quadratic residue, p = 1 mod 4.
+    fn sqrt_residue(
+        &self,
+        a: &<Self as Set>::Element,
+        order: Integer,
+    ) -> Result<<Self as Set>::Element, PowerError> {
+        let mut odd = order.clone();
+        let mut s = 0;
+        while &odd % 2 == 0 {
+            odd >>= 1u32;
+            s += 1;
+        }
+        let half = order >> 1u32;
+        let mut z = self.nth(2.into());
+        while self.is_one(&self.pow_integer(&z, half.clone())) {
+            self.add_assign(&mut z, &self.one());
+        }
+        let mut c = self.pow_integer(&z, odd.clone());
+        let mut x = self.pow_integer(a, (&odd + 1) >> 1u32);
+        let mut t = self.pow_integer(a, odd);
+        while !self.is_one(&t) {
+            let mut i = 0;
+            let mut u = t.clone();
+            while !self.is_one(&u) {
+                i += 1;
+                if i >= s {
+                    return Err(PowerError::Unsupported);
+                }
+                u = self.mul(&u, &u);
+            }
+            for _ in 0..s - i - 1 {
+                c = self.mul(&c, &c);
+            }
+            self.mul_assign(&mut x, &c);
+            c = self.mul(&c, &c);
+            self.mul_assign(&mut t, &c);
+            s = i;
+        }
+        Ok(x)
+    }
+
+    fn write_representative(
+        &self,
+        element: &<Self as Set>::Element,
+        opts: &PrintOptions,
+        state: PrintState,
+        out: &mut impl std::fmt::Write,
+    ) -> Result<bool, Error> {
+        self.representative(element, opts.symmetric_representation_for_finite_field)
+            .write_with_options(opts, state, out)
+    }
+
+    pub(crate) fn representative(
+        &self,
+        element: &<Self as Set>::Element,
+        symmetric: bool,
+    ) -> Integer {
+        if symmetric {
+            self.to_symmetric_integer(element)
+        } else {
+            self.to_integer(element)
+        }
+    }
+}
+
+/// Prime fields support unique roots, square roots and powers invertible
+/// on their image. Non-prime moduli only support the trivial cases.
+impl<U: FiniteFieldWorkspace> RootRing for FiniteField<U>
+where
+    Self: FiniteFieldCore<U>,
+{
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError> {
+        if n == 0 {
+            return Err(PowerError::ZeroDegree);
+        }
+        if n == 1 || self.is_zero(a) || self.is_one(a) {
+            return Ok(a.clone());
+        }
+        if !self.is_prime {
+            return Err(PowerError::Unsupported);
+        }
+        let order = self.characteristic() - 1;
+        let degree = Integer::from(n);
+        // The n-th powers form a subgroup of this order. Membership decides
+        // existence even when we do not know how to construct the root.
+        let gcd = degree.gcd(&order);
+        let image_order = &order / &gcd;
+        if !gcd.is_one() && !self.is_one(&self.pow_integer(a, image_order.clone())) {
+            return Err(PowerError::NoRoot);
+        }
+        // Invert the power map on its image whenever possible. This includes
+        // every unique root, and e.g. square roots for p = 3 mod 4.
+        if degree.gcd(&image_order).is_one() {
+            return Ok(self.pow_integer(a, degree.mod_inverse(&image_order)));
+        }
+        // If the image has even order, both signs of a square root are
+        // (n/2)-th powers. Either sign therefore works for the next step.
+        if n.is_multiple_of(2) && &image_order % 2 == 0 {
+            let root = self.sqrt_residue(a, order)?;
+            return self.try_root(&root, n / 2);
+        }
+        Err(PowerError::Unsupported)
+    }
 }
 
 impl<UField: FiniteFieldWorkspace> UniformlySampleableRing for FiniteField<UField>
@@ -319,6 +450,27 @@ impl Zp {
         ret = ret.wrapping_mul(a.wrapping_mul(ret).wrapping_add(2));
         ret
     }
+
+    /// `x mod p` for a 64-bit two's complement `x` in `[-p, p)`.
+    ///
+    /// The high half of `x` is all ones iff `x < 0`, which masks the correction by `p`,
+    /// as in `Zp64::reduce_signed`.
+    #[inline(always)]
+    fn reduce_signed(&self, x: u64) -> u32 {
+        (x as u32).wrapping_add(self.p & (x >> 32) as u32)
+    }
+
+    /// The Montgomery reduction `t 2^-32 mod p` for `t < p 2^32`.
+    ///
+    /// With `m = lo(t) p^-1 mod 2^32`, `m p` and `t` have the same low half, so
+    /// `(t - m p) / 2^32 = hi(t) - hi(m p)` exactly. Both terms are below `p`.
+    #[inline(always)]
+    fn montgomery_reduce(&self, t: u64) -> u32 {
+        debug_assert!(t >> 32 < self.p as u64);
+        let m = (t as u32).wrapping_mul(self.m.wrapping_neg());
+        let mp_hi = ((m as u64 * self.p as u64) >> 32) as u32;
+        self.reduce_signed((t >> 32).wrapping_sub(mp_hi as u64))
+    }
 }
 
 impl FiniteFieldWorkspace for u32 {
@@ -350,6 +502,7 @@ impl FiniteFieldCore<u32> for Zp {
         Self::new(p)
     }
 
+    #[inline]
     fn get_prime(&self) -> u32 {
         self.p
     }
@@ -406,18 +559,7 @@ impl RingOps<FiniteFieldElement<u32>> for Zp {
     /// Multiply two numbers in Montgomory form.
     #[inline(always)]
     fn mul(&self, a: Self::Element, b: Self::Element) -> Self::Element {
-        let t = a.0 as u64 * b.0 as u64;
-        let m = (t as u32).wrapping_mul(self.m);
-        let (t, overflow) = t.overflowing_add(m as u64 * self.p as u64);
-        let u = (t >> 32) as u32;
-
-        if overflow {
-            FiniteFieldElement(u.wrapping_sub(self.p))
-        } else if u >= self.p {
-            FiniteFieldElement(u - self.p)
-        } else {
-            FiniteFieldElement(u)
-        }
+        FiniteFieldElement(self.montgomery_reduce(a.0 as u64 * b.0 as u64))
     }
 
     #[inline(always)]
@@ -482,18 +624,7 @@ impl RingOps<&FiniteFieldElement<u32>> for Zp {
     /// Multiply two numbers in Montgomory form.
     #[inline(always)]
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        let t = a.0 as u64 * b.0 as u64;
-        let m = (t as u32).wrapping_mul(self.m);
-        let (t, overflow) = t.overflowing_add(m as u64 * self.p as u64);
-        let u = (t >> 32) as u32;
-
-        if overflow {
-            FiniteFieldElement(u.wrapping_sub(self.p))
-        } else if u >= self.p {
-            FiniteFieldElement(u - self.p)
-        } else {
-            FiniteFieldElement(u)
-        }
+        FiniteFieldElement(self.montgomery_reduce(a.0 as u64 * b.0 as u64))
     }
 
     #[inline(always)]
@@ -583,6 +714,13 @@ impl Ring for Zp {
 
     #[inline]
     fn nth(&self, n: Integer) -> Self::Element {
+        // A small integer such as a literal. `to_element` reduces any `u32`, so
+        // that the bound is a constant.
+        if let Integer::Single(s) = n
+            && (0..=i64::from(u32::MAX)).contains(&s)
+        {
+            return self.to_element(s as u32);
+        }
         n.to_finite_field(self)
     }
 
@@ -696,11 +834,7 @@ impl Ring for Zp {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -1072,6 +1206,35 @@ impl Zp64 {
         ret = ret.wrapping_mul(a.wrapping_mul(ret).wrapping_add(2));
         ret
     }
+
+    /// `x mod p` for a 128-bit two's complement `x` in `[-p, p)`.
+    ///
+    /// The high half of `x` is all ones iff `x < 0`, which masks the correction by `p`.
+    /// This avoids a data-dependent branch, which is mispredicted about half of the time on
+    /// random residues. The final add stays in 128 bits so that it is not split into vector lanes.
+    #[inline(always)]
+    fn reduce_signed(&self, x: u128) -> u64 {
+        x.wrapping_add(self.p as u128 & (x >> 64)) as u64
+    }
+
+    /// `a + b mod p` for `a, b < p`.
+    #[inline(always)]
+    fn add_raw(&self, a: u64, b: u64) -> u64 {
+        // `b - p` does not depend on `a`, which shortens accumulation chains
+        self.reduce_signed((a as u128).wrapping_add((b as u128).wrapping_sub(self.p as u128)))
+    }
+
+    /// The Montgomery reduction `t 2^-64 mod p` for `t < p 2^64`.
+    ///
+    /// With `m = lo(t) p^-1 mod 2^64`, `m p` and `t` have the same low half, so
+    /// `(t - m p) / 2^64 = hi(t) - hi(m p)` exactly. Both terms are below `p`.
+    #[inline(always)]
+    fn montgomery_reduce(&self, t: u128) -> u64 {
+        debug_assert!(t >> 64 < self.p as u128);
+        let m = (t as u64).wrapping_mul(self.m.wrapping_neg());
+        let mp_hi = ((m as u128 * self.p as u128) >> 64) as u64;
+        self.reduce_signed((t >> 64).wrapping_sub(mp_hi as u128))
+    }
 }
 
 impl FiniteFieldCore<u64> for Zp64 {
@@ -1080,6 +1243,7 @@ impl FiniteFieldCore<u64> for Zp64 {
         Self::new(p)
     }
 
+    #[inline]
     fn get_prime(&self) -> u64 {
         self.p
     }
@@ -1120,13 +1284,7 @@ impl RingOps<FiniteFieldElement<u64>> for Zp64 {
     /// Add two numbers in Montgomory form.
     #[inline(always)]
     fn add(&self, a: Self::Element, b: Self::Element) -> Self::Element {
-        // avoid f128 arithmetic
-        let (r, overflow) = a.0.overflowing_add(b.0);
-        if overflow || r >= self.p {
-            FiniteFieldElement(r.wrapping_sub(self.p))
-        } else {
-            FiniteFieldElement(r)
-        }
+        FiniteFieldElement(self.add_raw(a.0, b.0))
     }
     /// Subtract `b` from `a`, where `a` and `b` are in Montgomory form.
     #[inline(always)]
@@ -1141,18 +1299,7 @@ impl RingOps<FiniteFieldElement<u64>> for Zp64 {
     /// Multiply two numbers in Montgomory form.
     #[inline(always)]
     fn mul(&self, a: Self::Element, b: Self::Element) -> Self::Element {
-        let t = a.0 as u128 * b.0 as u128;
-        let m = (t as u64).wrapping_mul(self.m);
-        let (t, overflow) = t.overflowing_add(m as u128 * self.p as u128);
-        let u = (t >> 64) as u64;
-
-        if overflow {
-            FiniteFieldElement(u.wrapping_sub(self.p))
-        } else if u >= self.p {
-            FiniteFieldElement(u - self.p)
-        } else {
-            FiniteFieldElement(u)
-        }
+        FiniteFieldElement(self.montgomery_reduce(a.0 as u128 * b.0 as u128))
     }
 
     #[inline]
@@ -1195,13 +1342,7 @@ impl RingOps<&FiniteFieldElement<u64>> for Zp64 {
     /// Add two numbers in Montgomory form.
     #[inline(always)]
     fn add(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        // avoid f128 arithmetic
-        let (r, overflow) = a.0.overflowing_add(b.0);
-        if overflow || r >= self.p {
-            FiniteFieldElement(r.wrapping_sub(self.p))
-        } else {
-            FiniteFieldElement(r)
-        }
+        FiniteFieldElement(self.add_raw(a.0, b.0))
     }
     /// Subtract `b` from `a`, where `a` and `b` are in Montgomory form.
     #[inline(always)]
@@ -1216,18 +1357,7 @@ impl RingOps<&FiniteFieldElement<u64>> for Zp64 {
     /// Multiply two numbers in Montgomory form.
     #[inline(always)]
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element {
-        let t = a.0 as u128 * b.0 as u128;
-        let m = (t as u64).wrapping_mul(self.m);
-        let (t, overflow) = t.overflowing_add(m as u128 * self.p as u128);
-        let u = (t >> 64) as u64;
-
-        if overflow {
-            FiniteFieldElement(u.wrapping_sub(self.p))
-        } else if u >= self.p {
-            FiniteFieldElement(u - self.p)
-        } else {
-            FiniteFieldElement(u)
-        }
+        FiniteFieldElement(self.montgomery_reduce(a.0 as u128 * b.0 as u128))
     }
 
     #[inline]
@@ -1280,6 +1410,14 @@ impl Ring for Zp64 {
 
     #[inline]
     fn nth(&self, n: Integer) -> Self::Element {
+        // A small integer such as a literal. `to_element` reduces any `u64`, as the
+        // Montgomery reduction of `s * R^2` only needs `s < 2^64`, so that the
+        // bound is a constant.
+        if let Integer::Single(s) = n
+            && s >= 0
+        {
+            return self.to_element(s as u64);
+        }
         n.to_finite_field(self)
     }
 
@@ -1393,11 +1531,7 @@ impl Ring for Zp64 {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -1711,11 +1845,7 @@ impl Ring for FiniteField<Two> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -1835,11 +1965,7 @@ impl FiniteFieldCore<Mersenne32> for FiniteField<Mersenne32> {
     }
 
     fn to_element(&self, a: Mersenne32) -> Self::Element {
-        if a.0 >= Mersenne32::PRIME {
-            a.0 - Mersenne32::PRIME
-        } else {
-            a.0
-        }
+        a.0 % Mersenne32::PRIME
     }
 
     fn from_element(&self, a: &Self::Element) -> Mersenne32 {
@@ -2068,11 +2194,7 @@ impl Ring for FiniteField<Mersenne32> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -2216,11 +2338,7 @@ impl FiniteFieldCore<Mersenne64> for FiniteField<Mersenne64> {
     }
 
     fn to_element(&self, a: Mersenne64) -> Self::Element {
-        if a.0 >= Mersenne64::PRIME {
-            a.0 - Mersenne64::PRIME
-        } else {
-            a.0
-        }
+        a.0 % Mersenne64::PRIME
     }
 
     fn from_element(&self, a: &Self::Element) -> Mersenne64 {
@@ -2448,11 +2566,7 @@ impl Ring for FiniteField<Mersenne64> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element).0.into(), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -2833,11 +2947,7 @@ impl Ring for FiniteField<Integer> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.from_element(element), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -3157,11 +3267,7 @@ impl Ring for FiniteField<MultiPrecisionInteger> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        if opts.symmetric_representation_for_finite_field {
-            Z.format(&self.to_symmetric_integer(element), opts, state, f)
-        } else {
-            Z.format(&self.to_integer(element), opts, state, f)
-        }
+        self.write_representative(element, opts, state, f)
     }
 }
 
@@ -3254,7 +3360,7 @@ where
                 Integer::Double(DoubleInteger::new(16641139526367750375)),
             ];
             witnesses_3.as_slice()
-        } else if n < u64::MAX {
+        } else {
             // shortest SPRP basis from Jim Sinclair for testing primality of u64
             witnesses_4 = [
                 Integer::Single(2),
@@ -3266,8 +3372,6 @@ where
                 Integer::Single(1795265022),
             ];
             witnesses_4.as_slice()
-        } else {
-            unreachable!()
         };
 
         self.is_prime_field_with_witnesses(&n, d, s, w)
@@ -4017,6 +4121,45 @@ mod test {
     use crate::kernels::{
         DensePolynomialMulRequest, GeometricSequenceStepRequest, PolynomialKernels,
     };
+
+    #[test]
+    fn word_sized_integers_convert_without_a_prior_reduction() {
+        // `nth` and `to_finite_field` pass any nonnegative word to `to_element`.
+        use super::ToFiniteField;
+        let mut values: Vec<u64> = vec![0, 1, 2, 3, 4, 5, 6, 16, 17, 18, 1 << 31, (1 << 32) - 1];
+        values.extend([1 << 32, (1 << 63) - 1, 1 << 63, u64::MAX - 1, u64::MAX]);
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            values.push(x);
+        }
+        for p in [3u64, 5, 17, 1_000_000_007, 4294967311, 9223372036854775783, 18446744073709551557]
+        {
+            let field = Zp64::new(p);
+            for &v in &values {
+                let expected = Integer::from(v % p);
+                assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
+                if let Ok(s) = i64::try_from(v) {
+                    assert_eq!(field.to_integer(&field.nth(s.into())), expected);
+                    let r = Integer::from(-s).to_finite_field(&field);
+                    assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
+                }
+            }
+        }
+        for p in [3u32, 5, 17, 65521, 2147483647, 4294967291] {
+            let field = Zp::new(p);
+            for &v in &values {
+                let v = v as u32;
+                let expected = Integer::from(v % p);
+                assert_eq!(field.to_integer(&field.to_element(v)), expected, "p={p} v={v}");
+                assert_eq!(field.to_integer(&field.nth(v.into())), expected);
+                let r = Integer::from(-i64::from(v)).to_finite_field(&field);
+                assert_eq!(field.to_integer(&r), Integer::from((p - v % p) % p));
+            }
+        }
+    }
 
     #[test]
     fn sampling_policy_uses_canonical_field_representatives() {
@@ -5011,6 +5154,55 @@ mod test {
     }
 
     #[test]
+    fn finite_field_roots() {
+        use super::{Mersenne32, Mersenne64, PowerError, RootRing, Zp64x4};
+        for p in [3, 5, 7, 11, 13, 17, 19, 29, 41, 97] {
+            let f = Zp::new(p);
+            for n in 1u64..=12 {
+                let powers: Vec<_> = (0..p).map(|i| f.pow(&f.nth(i.into()), n)).collect();
+                for i in 0..p {
+                    let a = f.nth(i.into());
+                    match f.try_root(&a, n) {
+                        Ok(r) => assert_eq!(f.pow(&r, n), a),
+                        Err(PowerError::NoRoot) => assert!(!powers.contains(&a)),
+                        Err(PowerError::Unsupported) => {
+                            assert!(powers.contains(&a));
+                            assert!(!n.is_power_of_two());
+                            assert!(powers.iter().filter(|x| **x == a).count() > 1);
+                        }
+                        Err(e) => panic!("unexpected root error {e}"),
+                    }
+                }
+            }
+        }
+        fn check<F: RootRing>(f: F) {
+            let a = f.nth(7.into());
+            let square = f.pow(&a, 2);
+            assert_eq!(f.pow(&f.try_root(&square, 2).unwrap(), 2), square);
+            assert_eq!(f.try_root(&a, 0), Err(PowerError::ZeroDegree));
+        }
+        check(Z2);
+        check(Zp64::new(18446744073709551557));
+        check(FiniteField::<Mersenne32>::new(Mersenne32::new()));
+        check(FiniteField::<Mersenne64>::new(Mersenne64::new()));
+        let p: Integer = (Integer::one() << 127u32) - 1;
+        check(FiniteField::<Integer>::new(p.clone()));
+        check(FiniteField::<MultiPrecisionInteger>::new(p.to_multi_prec()));
+        let ring = Zp::new_non_prime(15);
+        assert_eq!(
+            ring.try_root(&ring.nth(4.into()), 2),
+            Err(PowerError::Unsupported)
+        );
+        let lanes = Zp64x4::new(17);
+        let squares = lanes.to_element([0, 1, 4, 9]);
+        assert_eq!(lanes.pow(&lanes.try_root(&squares, 2).unwrap(), 2), squares);
+        assert_eq!(
+            lanes.try_root(&lanes.to_element([0, 1, 3, 9]), 2),
+            Err(PowerError::NoRoot)
+        );
+    }
+
+    #[test]
     fn primitive_root() {
         let roots: Vec<_> = PrimitiveRootIterator::new(23).collect();
         assert_eq!(roots, [5, 7, 10, 11, 14, 15, 17, 19, 20, 21]);
@@ -5206,5 +5398,362 @@ mod test {
         for exponent in [0, 1, 2, 55, 1_234_567_890, prime - 2] {
             assert_eq!(context.discrete_log(&field.pow(&base, exponent)), exponent);
         }
+    }
+}
+
+#[cfg(test)]
+mod scalar_reduction_test {
+    use std::fmt::Debug;
+
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    use super::{
+        FiniteField, FiniteFieldCore, FiniteFieldElement, FiniteFieldWorkspace, Mersenne32,
+        Mersenne64, Zp, Zp64,
+    };
+    use crate::domains::{Ring, Set};
+
+    const ZP64_PRIMES: [u64; 11] = [
+        3,
+        5,
+        7,
+        251,
+        65_521,
+        4_294_967_291,
+        (1 << 61) - 1,
+        (1 << 63) - 25,
+        9_223_372_036_854_775_837,
+        18_336_275_865_588_989_953,
+        18_446_744_073_709_551_557,
+    ];
+    const ZP_PRIMES: [u32; 6] = [3, 5, 251, 65_521, 2_147_483_647, 4_294_967_291];
+
+    /// `[a + b, a - b, -a, a b, c + a b, c - a b]`, after checking that the owned, by-reference
+    /// and assigning forms agree.
+    fn scalar_ops<F: Ring>(
+        field: &F,
+        a: F::Element,
+        b: F::Element,
+        c: F::Element,
+    ) -> [F::Element; 6]
+    where
+        F::Element: Copy + PartialEq + Debug,
+    {
+        let fused = |owned: bool, add: bool| {
+            let mut r = c;
+            match (owned, add) {
+                (true, true) => field.add_mul_assign(&mut r, a, b),
+                (true, false) => field.sub_mul_assign(&mut r, a, b),
+                (false, true) => field.add_mul_assign(&mut r, &a, &b),
+                (false, false) => field.sub_mul_assign(&mut r, &a, &b),
+            }
+            r
+        };
+        let owned = [
+            field.add(a, b),
+            field.sub(a, b),
+            field.neg(a),
+            field.mul(a, b),
+            fused(true, true),
+            fused(true, false),
+        ];
+        let by_ref = [
+            field.add(&a, &b),
+            field.sub(&a, &b),
+            field.neg(&a),
+            field.mul(&a, &b),
+            fused(false, true),
+            fused(false, false),
+        ];
+        assert_eq!(owned, by_ref);
+
+        let (mut sum, mut difference, mut product) = (a, a, a);
+        field.add_assign(&mut sum, b);
+        field.sub_assign(&mut difference, b);
+        field.mul_assign(&mut product, b);
+        assert_eq!([sum, difference, product], [owned[0], owned[1], owned[3]]);
+        let (mut sum, mut difference, mut product) = (a, a, a);
+        field.add_assign(&mut sum, &b);
+        field.sub_assign(&mut difference, &b);
+        field.mul_assign(&mut product, &b);
+        assert_eq!([sum, difference, product], [owned[0], owned[1], owned[3]]);
+
+        owned
+    }
+
+    /// The reference results of [scalar_ops] on the standard residues `x`, `y`, `z`.
+    fn reference(p: u128, x: u128, y: u128, z: u128) -> [u128; 6] {
+        let xy = x * y % p;
+        [
+            (x + y) % p,
+            (x + p - y) % p,
+            (p - x) % p,
+            xy,
+            (z + xy) % p,
+            (z + p - xy) % p,
+        ]
+    }
+
+    /// Check a Montgomery field on the standard residues `x, y, z < p`.
+    fn check_standard<U>(field: &FiniteField<U>, x: U, y: U, z: U)
+    where
+        U: FiniteFieldWorkspace + Copy + Debug + Into<u128>,
+        FiniteField<U>: FiniteFieldCore<U> + Set<Element = FiniteFieldElement<U>>,
+    {
+        let p = field.get_prime().into();
+        let elements = [x, y, z].map(|v| field.to_element(v));
+        let results = scalar_ops(field, elements[0], elements[1], elements[2]);
+        let expected = reference(p, x.into(), y.into(), z.into());
+        for e in elements.iter().chain(&results) {
+            assert!(e.0.into() < p, "non-canonical {e:?} mod {p}");
+        }
+        for (r, e) in results.iter().zip(expected) {
+            assert_eq!(
+                field.from_element(r).into(),
+                e,
+                "p={p} x={x:?} y={y:?} z={z:?}"
+            );
+        }
+    }
+
+    /// Check a Montgomery field on the raw representatives `a, b < p`.
+    fn check_raw<U>(field: &FiniteField<U>, a: U, b: U)
+    where
+        U: FiniteFieldWorkspace + Copy + Debug + Into<u128>,
+        FiniteField<U>: FiniteFieldCore<U> + Set<Element = FiniteFieldElement<U>>,
+    {
+        let p = field.get_prime().into();
+        let radix = (1u128 << (8 * size_of::<U>())) % p;
+        let [sum, difference, negation, product, ..] = scalar_ops(
+            field,
+            FiniteFieldElement(a),
+            FiniteFieldElement(b),
+            FiniteFieldElement(a),
+        )
+        .map(|r| r.0.into());
+        let (a, b) = (a.into(), b.into());
+        assert_eq!(sum, (a + b) % p, "p={p} a={a} b={b}");
+        assert_eq!(difference, (a + p - b) % p, "p={p} a={a} b={b}");
+        assert_eq!(negation, (p - a) % p, "p={p} a={a}");
+        assert!(product < p, "p={p} a={a} b={b}");
+        assert_eq!(product * radix % p, a * b % p, "p={p} a={a} b={b}");
+    }
+
+    /// `0, 1, 2, (p - 1) / 2, (p + 1) / 2, p - 2, p - 1` for an odd `p`.
+    fn edge_values(p: u128) -> Vec<u128> {
+        let mut values = vec![0, 1, 2, p / 2, p.div_ceil(2), p - 2, p - 1];
+        values.retain(|v| *v < p);
+        values
+    }
+
+    /// Check `field` exhaustively for small primes and on edge values and random values otherwise.
+    fn check_montgomery_field<U>(field: &FiniteField<U>, rng: &mut StdRng)
+    where
+        U: FiniteFieldWorkspace + Copy + Debug + Into<u128> + TryFrom<u128, Error: Debug>,
+        FiniteField<U>: FiniteFieldCore<U> + Set<Element = FiniteFieldElement<U>>,
+    {
+        let p: u128 = field.get_prime().into();
+        let u = |v: u128| U::try_from(v).unwrap();
+        if p <= 251 {
+            for x in 0..p {
+                for y in 0..p {
+                    check_standard(field, u(x), u(y), u((x + 2 * y + 1) % p));
+                    check_raw(field, u(x), u(y));
+                }
+            }
+            return;
+        }
+
+        let edges = edge_values(p);
+        for &x in &edges {
+            for &y in &edges {
+                for &z in &edges {
+                    check_standard(field, u(x), u(y), u(z));
+                }
+                check_raw(field, u(x), u(y));
+            }
+        }
+        for _ in 0..2000 {
+            let [x, y, z] = [(); 3].map(|_| rng.random_range(0..p));
+            check_standard(field, u(x), u(y), u(z));
+            check_raw(field, u(x), u(y));
+        }
+    }
+
+    #[test]
+    fn zp64_scalar_ops_match_u128_reference() {
+        let mut rng = StdRng::seed_from_u64(11);
+        for p in ZP64_PRIMES {
+            check_montgomery_field(&Zp64::new(p), &mut rng);
+        }
+    }
+
+    #[test]
+    fn zp_scalar_ops_match_u128_reference() {
+        let mut rng = StdRng::seed_from_u64(12);
+        for p in ZP_PRIMES {
+            check_montgomery_field(&Zp::new(p), &mut rng);
+        }
+    }
+
+    /// The inverse of an odd `b` modulo 2^64.
+    fn inverse_mod_2_64(b: u64) -> u64 {
+        let mut inverse = b;
+        for _ in 0..6 {
+            inverse = inverse.wrapping_mul(2u64.wrapping_sub(b.wrapping_mul(inverse)));
+        }
+        inverse
+    }
+
+    #[test]
+    fn montgomery_reduction_handles_extreme_quotients() {
+        // The quotient `lo(a b) p^-1` is 0 iff `lo(a b) = 0` and all ones iff `lo(a b) = -p`.
+        for p in ZP64_PRIMES {
+            let field = Zp64::new(p);
+            let inverse = field.m.wrapping_neg();
+            assert_eq!(p.wrapping_mul(inverse), 1);
+            let mut pairs = vec![(0, p - 1), (p - 1, 0)];
+            if p > 1 << 32 {
+                pairs.push((1 << 32, 1 << 32));
+            }
+            if p > 1 << 63 {
+                pairs.push((1 << 63, 2));
+            }
+            let mut found_all_ones = false;
+            for b in (1..20_000u64).step_by(2).filter(|b| *b < p) {
+                let a = p.wrapping_neg().wrapping_mul(inverse_mod_2_64(b));
+                if a < p {
+                    pairs.push((a, b));
+                    found_all_ones = true;
+                    break;
+                }
+            }
+            assert!(found_all_ones || p < 1 << 48, "p={p}");
+            for (a, b) in pairs {
+                let quotient = a.wrapping_mul(b).wrapping_mul(inverse);
+                assert!(quotient == 0 || quotient == u64::MAX, "p={p} a={a} b={b}");
+                check_raw(&field, a, b);
+                check_raw(&field, b, a);
+            }
+        }
+
+        for p in ZP_PRIMES {
+            let field = Zp::new(p);
+            let inverse = field.m.wrapping_neg();
+            assert_eq!(p.wrapping_mul(inverse), 1);
+            let mut pairs = vec![(0, p - 1), (p - 1, 0)];
+            if p > 1 << 16 {
+                pairs.push((1 << 16, 1 << 16));
+            }
+            let mut found_all_ones = false;
+            for b in (1..20_000u32).step_by(2).filter(|b| *b < p) {
+                let a = p
+                    .wrapping_neg()
+                    .wrapping_mul(inverse_mod_2_64(b as u64) as u32);
+                if a < p {
+                    pairs.push((a, b));
+                    found_all_ones = true;
+                    break;
+                }
+            }
+            assert!(found_all_ones || p < 1 << 24, "p={p}");
+            for (a, b) in pairs {
+                let quotient = a.wrapping_mul(b).wrapping_mul(inverse);
+                assert!(quotient == 0 || quotient == u32::MAX, "p={p} a={a} b={b}");
+                check_raw(&field, a, b);
+                check_raw(&field, b, a);
+            }
+        }
+    }
+
+    #[test]
+    fn montgomery_reduction_handles_the_largest_high_half() {
+        // `mul` keeps `hi(t)` below `p - 1`, but the bulk kernels reduce any `t < p R`.
+        for p in ZP64_PRIMES {
+            let field = Zp64::new(p);
+            let radix = (1u128 << 64) % p as u128;
+            for high in [0, 1, p / 2, p - 2, p - 1] {
+                for low in [0, 1, p - 1, p, p.wrapping_neg(), 1 << 63, u64::MAX] {
+                    let t = (high as u128) << 64 | low as u128;
+                    let r = field.montgomery_reduce(t);
+                    assert!(r < p, "p={p} t={t}");
+                    assert_eq!(r as u128 * radix % p as u128, t % p as u128, "p={p} t={t}");
+                }
+            }
+        }
+
+        for p in ZP_PRIMES {
+            let field = Zp::new(p);
+            let radix = (1u64 << 32) % p as u64;
+            for high in [0, 1, p / 2, p - 2, p - 1] {
+                for low in [0, 1, p - 1, p, p.wrapping_neg(), 1 << 31, u32::MAX] {
+                    let t = (high as u64) << 32 | low as u64;
+                    let r = field.montgomery_reduce(t);
+                    assert!(r < p, "p={p} t={t}");
+                    assert_eq!(
+                        r as u128 * radix as u128 % p as u128,
+                        t as u128 % p as u128,
+                        "p={p} t={t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mersenne_to_element_reduces_fully() {
+        let field = FiniteField::<Mersenne32>::new(Mersenne32::new());
+        let p = Mersenne32::PRIME;
+        for a in [0, 1, p - 1, p, p + 1, 2 * p, 2 * p + 1, u32::MAX] {
+            assert_eq!(field.to_element(Mersenne32::from(a)), a % p, "a={a}");
+        }
+        assert_eq!(field.to_element(Mersenne32::from(u32::MAX)), 1);
+
+        let field = FiniteField::<Mersenne64>::new(Mersenne64::new());
+        let p = Mersenne64::PRIME;
+        for a in [0, 1, p - 1, p, p + 1, 2 * p, 2 * p + 1, 7 * p, u64::MAX] {
+            assert_eq!(field.to_element(Mersenne64::from(a)), a % p, "a={a}");
+        }
+        assert_eq!(field.to_element(Mersenne64::from(u64::MAX)), 7);
+    }
+
+    /// Check a Mersenne field on edge values and random values.
+    fn check_mersenne_field<F>(field: &F, p: u128, rng: &mut StdRng)
+    where
+        F: Ring,
+        F::Element: Copy + PartialEq + Debug + Into<u128> + TryFrom<u128, Error: Debug>,
+    {
+        let check = |x: u128, y: u128, z: u128| {
+            let [a, b, c] = [x, y, z].map(|v| F::Element::try_from(v).unwrap());
+            let results = scalar_ops(field, a, b, c).map(Into::into);
+            assert_eq!(results, reference(p, x, y, z), "x={x} y={y} z={z}");
+        };
+        let edges = edge_values(p);
+        for &x in &edges {
+            for &y in &edges {
+                for &z in &edges {
+                    check(x, y, z);
+                }
+            }
+        }
+        for _ in 0..5000 {
+            let [x, y, z] = [(); 3].map(|_| rng.random_range(0..p));
+            check(x, y, z);
+        }
+    }
+
+    #[test]
+    fn mersenne_scalar_ops_match_u128_reference() {
+        let mut rng = StdRng::seed_from_u64(13);
+        check_mersenne_field(
+            &FiniteField::<Mersenne32>::new(Mersenne32::new()),
+            Mersenne32::PRIME as u128,
+            &mut rng,
+        );
+        check_mersenne_field(
+            &FiniteField::<Mersenne64>::new(Mersenne64::new()),
+            Mersenne64::PRIME as u128,
+            &mut rng,
+        );
     }
 }

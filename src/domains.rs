@@ -14,6 +14,7 @@
 //! An extension of the ring trait is the [`EuclideanDomain`] trait, which adds the ability to compute remainders, quotients, and gcds.
 //! Another extension is the [`Field`] trait, which adds the ability to divide and invert elements.
 //! Rings with a meaningful random distribution can separately implement [`SampleableRing`].
+pub mod arith;
 pub mod backend;
 pub mod dual;
 pub mod finite_field;
@@ -22,17 +23,18 @@ pub mod integer;
 mod polynomial_layouts;
 pub mod rational;
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
 use std::ops::{Add, Deref, Div, Mul, RangeInclusive, Sub};
 
-use rand_core::RngCore;
+use rand::RngCore;
 
 use integer::{Integer, Z};
+use rational::Rational;
 
 use crate::kernels::RingKernels;
-use crate::printer::{PrintOptions, PrintState};
+use crate::printer::legacy::{PrintOptions, PrintState};
 
 /// The internal ordering trait is used to compare elements of a ring.
 /// This ordering is defined even for rings that do not have a total ordering, such
@@ -91,6 +93,13 @@ impl_internal_ordering_range!(Vec<T>);
 pub trait SelfRing: Clone + PartialEq + Eq + Hash + InternalOrdering + Debug + Display {
     fn is_zero(&self) -> bool;
     fn is_one(&self) -> bool;
+    /// Return the magnitude if the value is known to be negative.
+    /// Rings without a distinguished sign may always return `None`.
+    fn negative_magnitude(&self) -> Option<Self> {
+        None
+    }
+
+    #[deprecated(note = "use Printable::print_to or call .render() in Symbolica")]
     fn format<W: std::fmt::Write>(
         &self,
         opts: &PrintOptions,
@@ -98,11 +107,9 @@ pub trait SelfRing: Clone + PartialEq + Eq + Hash + InternalOrdering + Debug + D
         f: &mut W,
     ) -> Result<bool, Error>;
 
+    #[deprecated(note = "use .render().with(&options).to_string() in Symbolica")]
     fn format_string(&self, opts: &PrintOptions, state: PrintState) -> String {
-        let mut s = String::new();
-        self.format(opts, state, &mut s)
-            .expect("Could not write to string");
-        s
+        opts.format_value(self, state)
     }
 }
 
@@ -138,6 +145,70 @@ pub trait RingOps<T>: Set {
     fn sub_mul_assign(&self, a: &mut Self::Element, b: T, c: T);
 }
 
+/// The implementation of [`Ring::add_mul_assign_many`] and
+/// [`Ring::sub_mul_assign_many`] (if `negate`) for rings with [`Ring::BATCHED_SUM`].
+/// A single product is added with a fused multiply-add instead.
+fn add_products_with_sum<'a, R: Ring, I>(
+    ring: &R,
+    accumulator: &mut R::Element,
+    products: I,
+    negate: bool,
+) where
+    R::Element: 'a,
+    I: IntoIterator<Item = (&'a R::Element, &'a R::Element)>,
+{
+    let mut products = products.into_iter();
+    let Some((a, b)) = products.next() else {
+        return;
+    };
+    let Some((c, d)) = products.next() else {
+        if negate {
+            ring.sub_mul_assign(accumulator, a, b);
+        } else {
+            ring.add_mul_assign(accumulator, a, b);
+        }
+        return;
+    };
+
+    let products = [(a, b), (c, d)].into_iter().chain(products).map(|(a, b)| {
+        let p = ring.mul(a, b);
+        if negate { ring.neg(p) } else { p }
+    });
+    // The accumulator is always passed on, even if it is zero, as `sum` may
+    // keep information from it, such as the variables of a polynomial.
+    let first = std::mem::replace(accumulator, ring.zero());
+    *accumulator = ring.sum(std::iter::once(first).chain(products));
+}
+
+/// Failure to compute a root or a rational power in the current ring.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PowerError {
+    /// No root of this degree exists in the ring.
+    NoRoot,
+    /// The implementation cannot decide or construct this root.
+    Unsupported,
+    /// The degree of a root must be positive.
+    ZeroDegree,
+    /// Negative powers require an invertible element.
+    NonInvertible,
+    /// The exponent exceeds the supported range.
+    ExponentOverflow,
+}
+
+impl Display for PowerError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoRoot => "no such root exists in this ring",
+            Self::Unsupported => "this ring does not support the requested root",
+            Self::ZeroDegree => "root degree must be positive",
+            Self::NonInvertible => "negative powers require an invertible element",
+            Self::ExponentOverflow => "exponent exceeds the supported range",
+        })
+    }
+}
+
+impl std::error::Error for PowerError {}
+
 /// A ring is a set with two binary operations, addition and multiplication.
 /// Examples of rings include the integers, rational numbers, and polynomials.
 ///
@@ -151,8 +222,18 @@ pub trait RingOps<T>: Set {
 /// In general, the ring elements do not implement operations such as addition or multiplication,
 /// but rather the ring itself does. Most Symbolica structures are generic over the ring type.
 ///
+/// Use [arith!](crate::arith) to perform infix arithmetic on ring elements, for example:
+/// ```rust
+/// # use numerica::{arith, domains::{Ring, finite_field::{FiniteFieldCore, Zp}}};
+/// let z5 = Zp::new(5);
+/// let a = z5.to_element(3);
+/// let r = arith!(z5, &a ^ 2 + 2 * a - 2);
+/// assert_eq!(r, a);
+/// ```
+///
 /// An extension of the ring trait is the [`EuclideanDomain`] trait, which adds the ability to compute remainders, quotients, and gcds.
 /// Another extension is the [`Field`] trait, which adds the ability to divide and invert elements.
+/// [`RootRing`] provides fallible root extraction and rational powers.
 /// Random sampling is provided separately by [`SampleableRing`].
 pub trait Ring:
     Set + RingOps<<Self as Set>::Element> + for<'a> RingOps<&'a <Self as Set>::Element>
@@ -161,6 +242,13 @@ pub trait Ring:
     fn zero(&self) -> Self::Element;
     /// Return the multiplicative identity `1`.
     fn one(&self) -> Self::Element;
+
+    /// Whether [`sum`](Self::sum) adds a batch of elements faster than
+    /// repeated [`add_assign`](RingOps::add_assign), for example because it
+    /// merges all terms and normalizes the result once. If set, the default
+    /// [`add_mul_assign_many`](Self::add_mul_assign_many) and
+    /// [`sub_mul_assign_many`](Self::sub_mul_assign_many) batch multiple products.
+    const BATCHED_SUM: bool = false;
 
     /// Add owned elements, returning zero for an empty iterator.
     fn sum<I>(&self, elements: I) -> Self::Element
@@ -195,7 +283,14 @@ pub trait Ring:
     /// Embed the integer `n` as `n * 1`.
     ///
     /// In a field extension, the result lies in its prime subfield.
+    ///
+    /// ```
+    /// use numerica::domains::{Ring, integer::Integer, rational::Q};
+    /// assert_eq!(Q.nth((-3).into()), Q.nth(Integer::from(-3)));
+    /// assert_eq!(Q.nth(4u64.into()), Q.pow(&Q.nth(2.into()), 2));
+    /// ```
     fn nth(&self, n: Integer) -> Self::Element;
+
     /// Uniformly sample a small integer from an inclusive range and embed it in this ring.
     ///
     /// # Panics
@@ -225,10 +320,17 @@ pub trait Ring:
     }
     /// Return `b` raised to the power of `e`.
     fn pow(&self, b: &Self::Element, e: u64) -> Self::Element;
+
     /// Return `true` iff `a` is the additive identity `0`.
     fn is_zero(&self, a: &Self::Element) -> bool;
     /// Return `true` iff `a` is the multiplicative identity `1`.
     fn is_one(&self, a: &Self::Element) -> bool;
+    /// Return the magnitude if the value is known to be negative.
+    /// Rings without a distinguished sign may always return `None`.
+    fn negative_magnitude(&self, _value: &Self::Element) -> Option<Self::Element> {
+        None
+    }
+
     /// Should return `true` iff `gcd(1,x)` returns `1` for any `x`.
     /// For fraction fields, this is most often `false`, as `gcd(1,1/2)` is commonly
     /// defined to be `1/2`.
@@ -274,14 +376,20 @@ pub trait Ring:
     ///
     /// Domains can override this to amortize reduction or representation changes
     /// over the complete chain. An empty chain leaves the accumulator unchanged.
+    /// If [`BATCHED_SUM`](Self::BATCHED_SUM) is set, two or more products are
+    /// added together with the accumulator in one call of [`sum`](Self::sum).
     #[inline]
     fn add_mul_assign_many<'a, I>(&self, accumulator: &mut Self::Element, products: I)
     where
         Self::Element: 'a,
         I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>,
     {
-        for (left, right) in products {
-            self.add_mul_assign(accumulator, left, right);
+        if Self::BATCHED_SUM {
+            add_products_with_sum(self, accumulator, products, false);
+        } else {
+            for (left, right) in products {
+                self.add_mul_assign(accumulator, left, right);
+            }
         }
     }
 
@@ -289,18 +397,27 @@ pub trait Ring:
     ///
     /// Domains with tagged or multiprecision elements can override this to select the
     /// accumulator representation once for the entire chain.
+    /// If [`BATCHED_SUM`](Self::BATCHED_SUM) is set, two or more products are
+    /// subtracted from the accumulator in one call of [`sum`](Self::sum).
     #[inline]
     fn sub_mul_assign_many<'a, I>(&self, accumulator: &mut Self::Element, products: I)
     where
         Self::Element: 'a,
         I: IntoIterator<Item = (&'a Self::Element, &'a Self::Element)>,
     {
-        for (left, right) in products {
-            self.sub_mul_assign(accumulator, left, right);
+        if Self::BATCHED_SUM {
+            add_products_with_sum(self, accumulator, products, true);
+        } else {
+            for (left, right) in products {
+                self.sub_mul_assign(accumulator, left, right);
+            }
         }
     }
 
     /// Format a ring element with custom [PrintOptions] and [PrintState].
+    #[deprecated(
+        note = "use PrintableRing::print_element or call .render() on ring.wrap(element) in Symbolica"
+    )]
     fn format<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
@@ -311,6 +428,7 @@ pub trait Ring:
 
     /// Format a coefficient as a MathML fragment. Structural domains can
     /// override this; the default safely preserves the exact domain notation.
+    #[deprecated(note = "use PrintableRing::print_element or Render::mathml in Symbolica")]
     fn format_mathml<W: std::fmt::Write>(
         &self,
         element: &Self::Element,
@@ -318,7 +436,7 @@ pub trait Ring:
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        crate::printer::mathml::coefficient(self, element, opts, state, f)
+        opts.write_scalar_mathml(self, element, state, f)
     }
 
     /// Whether the ring does not contain additional information
@@ -363,6 +481,62 @@ pub trait Ring:
         Self: Sized,
     {
         WrappedRingElement::new(self, element)
+    }
+}
+
+/// A ring with an algorithm for extracting roots without extending the ring.
+/// Implementations may support only certain degrees or elements. They must
+/// distinguish a proven absence of roots from an unsupported case.
+pub trait RootRing: Ring {
+    /// Return one `n`th root of `a` in this ring. Reuse this root if the choice
+    /// among multiple roots must be consistent.
+    /// [`PowerError::NoRoot`] rules out a root in this ring.
+    /// [`PowerError::Unsupported`] makes no claim about existence.
+    ///
+    /// ```
+    /// use numerica::domains::{PowerError, RootRing, integer::Z};
+    /// assert_eq!(Z.try_root(&27.into(), 3), Ok(3.into()));
+    /// assert_eq!(Z.try_root(&28.into(), 3), Err(PowerError::NoRoot));
+    /// ```
+    fn try_root(&self, a: &Self::Element, n: u64) -> Result<Self::Element, PowerError>;
+
+    /// Raise `base` to an integer or rational exponent in this ring.
+    /// Only fractional exponents `p/q` require a [`q`th root](Self::try_root).
+    /// Negative exponents require a unit. The default accepts `|p|` up to `u32::MAX` and
+    /// denominators up to `u64::MAX`.
+    ///
+    /// ```
+    /// use numerica::domains::{PowerError, Ring, RootRing, rational::Q};
+    /// assert_eq!(Q.try_pow(&Q.nth(2.into()), -3), Ok((1, 8).into()));
+    /// assert_eq!(Q.try_pow(&(4, 9).into(), (-3, 2)), Ok((27, 8).into()));
+    /// assert_eq!(Q.try_pow(&Q.nth(2.into()), (1, 2)), Err(PowerError::NoRoot));
+    /// ```
+    fn try_pow(
+        &self,
+        base: &Self::Element,
+        exp: impl Into<Rational>,
+    ) -> Result<Self::Element, PowerError> {
+        let exp = exp.into();
+        let power =
+            u32::try_from(exp.numerator_ref().abs()).map_err(|_| PowerError::ExponentOverflow)?;
+        if power == 0 {
+            return Ok(self.one());
+        }
+        let mut factor = if exp.is_integer() {
+            Cow::Borrowed(base)
+        } else {
+            let degree =
+                u64::try_from(exp.denominator()).map_err(|_| PowerError::ExponentOverflow)?;
+            Cow::Owned(self.try_root(base, degree)?)
+        };
+        if exp.is_negative() {
+            factor = Cow::Owned(self.try_inv(&factor).ok_or(PowerError::NonInvertible)?);
+        }
+        Ok(if power == 1 {
+            factor.into_owned()
+        } else {
+            self.pow(&factor, power.into())
+        })
     }
 }
 
@@ -626,13 +800,10 @@ impl<'a, R: Ring> RingPrinter<'a, R> {
 
 impl<R: Ring> Display for RingPrinter<'_, R> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring
-            .format(
-                self.element,
-                &self.opts.clone().update_with_fmt(f),
-                self.state.update_with_fmt(f),
-                f,
-            )
+        self.opts
+            .clone()
+            .update_with_fmt(f)
+            .write_element(self.ring, self.element, self.state.update_with_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -677,26 +848,16 @@ impl<R: Ring, C: Clone + Borrow<R>> WrappedRingElement<R, C> {
 
 impl<R: Ring, C: Clone + Borrow<R>> Debug for WrappedRingElement<R, C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring()
-            .format(
-                &self.element,
-                &PrintOptions::default(),
-                PrintState::default(),
-                f,
-            )
+        PrintOptions::default()
+            .write_element(self.ring(), &self.element, PrintState::default(), f)
             .map(|_| ())
     }
 }
 
 impl<R: Ring, C: Clone + Borrow<R>> Display for WrappedRingElement<R, C> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        self.ring()
-            .format(
-                &self.element,
-                &PrintOptions::default(),
-                PrintState::default(),
-                f,
-            )
+        PrintOptions::from_fmt(f)
+            .write_element(self.ring(), &self.element, PrintState::from_fmt(f), f)
             .map(|_| ())
     }
 }
@@ -736,7 +897,7 @@ impl<R: Ring, C: Clone + Borrow<R>> SelfRing for WrappedRingElement<R, C> {
         state: PrintState,
         f: &mut W,
     ) -> Result<bool, Error> {
-        self.ring().format(&self.element, opts, state, f)
+        opts.write_element(self.ring(), &self.element, state, f)
     }
 }
 
@@ -798,10 +959,53 @@ mod tests {
     use rand_xoshiro::Xoshiro256PlusPlus;
 
     use crate::domains::{
-        Field, Ring, SampleableRing,
+        Field, PowerError, Ring, RootRing, SampleableRing,
         integer::{Integer, Z},
         rational::{Q, Rational},
     };
+
+    #[test]
+    fn exact_roots_and_rational_powers() {
+        assert_eq!(Z.try_root(&0.into(), 0), Err(PowerError::ZeroDegree));
+        assert_eq!(Z.try_root(&0.into(), 3), Ok(0.into()));
+        assert_eq!(Z.try_root(&(-8).into(), 3), Ok((-2).into()));
+        assert_eq!(Z.try_root(&(-4).into(), 2), Err(PowerError::NoRoot));
+        assert_eq!(Z.try_root(&15.into(), 2), Err(PowerError::NoRoot));
+        assert_eq!(Z.try_root(&2.into(), u64::MAX), Err(PowerError::NoRoot));
+        let large = Integer::from(3).pow(100);
+        assert_eq!(Z.try_root(&large.pow(3), 3), Ok(large));
+        assert_eq!(Z.try_pow(&(-8).into(), (2, 3)), Ok(4.into()));
+        assert_eq!(
+            Z.try_pow(&4.into(), (-1, 2)),
+            Err(PowerError::NonInvertible)
+        );
+        assert_eq!(Z.try_pow(&(-1).into(), -3), Ok((-1).into()));
+        assert_eq!(
+            Z.try_pow(&2.into(), 1u64 << 32),
+            Err(PowerError::ExponentOverflow)
+        );
+        assert_eq!(Q.try_pow(&0.into(), 0), Ok(Q.one()));
+        assert_eq!(
+            Q.try_pow(&0.into(), (-1, 2)),
+            Err(PowerError::NonInvertible)
+        );
+        assert_eq!(Q.try_pow(&(4, 9).into(), (-3, 2)), Ok((27, 8).into()));
+        assert_eq!(Q.try_root(&(-8, 27).into(), 3), Ok((-2, 3).into()));
+        assert_eq!(Q.try_root(&(4, 3).into(), 2), Err(PowerError::NoRoot));
+    }
+
+    #[test]
+    fn power_accepts_integer_and_rational_exponents() {
+        let base = Rational::from(4);
+        let power = Integer::from(3);
+        let exp = Rational::from((3, 2));
+        assert_eq!(Q.try_pow(&base, 3u64), Ok(Q.pow(&base, 3)));
+        assert_eq!(Q.try_pow(&base, &power), Ok(64.into()));
+        assert_eq!(Q.try_pow(&base, power), Ok(64.into()));
+        assert_eq!(Q.try_pow(&base, (-6, 2)), Ok((1, 64).into()));
+        assert_eq!(Q.try_pow(&base, &exp), Ok(8.into()));
+        assert_eq!(Q.try_pow(&base, exp), Ok(8.into()));
+    }
 
     #[test]
     fn ring_sum_and_product_use_their_identities_and_owned_elements() {
