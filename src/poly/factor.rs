@@ -525,7 +525,7 @@ impl<'a, E: PositiveExponent> DenseZpDistinctDegreeContext<'a, E> {
             output.clear();
             return;
         }
-        debug_assert!(output_len <= left.len() + right.len() - 1);
+        debug_assert!(output_len < left.len() + right.len());
         output.resize(output_len, field.zero());
 
         let mode = Self::accumulation_mode(field, left.len(), right.len(), output_len);
@@ -599,7 +599,7 @@ impl<'a, E: PositiveExponent> DenseZpDistinctDegreeContext<'a, E> {
             output.clear();
             return;
         }
-        debug_assert!(output_len <= 2 * value.len() - 1);
+        debug_assert!(output_len < 2 * value.len());
         output.resize(output_len, field.zero());
 
         let mode = Self::accumulation_mode(field, value.len(), value.len(), output_len);
@@ -697,7 +697,7 @@ impl<'a, E: PositiveExponent> DenseZpDistinctDegreeContext<'a, E> {
         if product.len() <= modulus_degree {
             return;
         }
-        debug_assert!(product.len() <= 2 * modulus_degree - 1);
+        debug_assert!(product.len() < 2 * modulus_degree);
         debug_assert_eq!(reverse_modulus_inverse.len(), modulus_degree);
 
         // At short degrees, direct monic division avoids setting up two
@@ -12286,44 +12286,26 @@ impl<E: PositiveExponent> MultivariatePolynomial<IntegerRing, E, LexOrder> {
         let mut retry_context = BivariateFactorRetryContext::new(univariate_fallback_state);
 
         'retry: loop {
-            if let Some(m) = max_bivariate_factors
-                && m == 1
-            {
+            if max_bivariate_factors == Some(1) {
                 return vec![self.clone()];
             }
 
-            let (bivariate_factors, sample_points, uni_f, wang_lcoeffs) = loop {
-                let (bivariate_factors, sample_points, coeff_b, uni_f, wang_lcoeffs) = self
-                    .find_sample(
-                        order,
-                        coefficient_upper_bound.max(10),
-                        max_bivariate_factors,
-                    );
+            let (bivariate_factors, sample_points, coeff_b, uni_f, wang_lcoeffs) = self
+                .find_sample(
+                    order,
+                    coefficient_upper_bound.max(10),
+                    max_bivariate_factors,
+                );
+            coefficient_upper_bound = coeff_b;
 
-                coefficient_upper_bound = coeff_b;
-
-                if bivariate_factors.len() == 1 {
-                    return vec![self.clone()];
-                }
-
-                if let Some(max) = max_bivariate_factors {
-                    if bivariate_factors.len() < max {
-                        debug!(
-                            "Updating bivariate factor bound to {}",
-                            bivariate_factors.len()
-                        );
-                        max_bivariate_factors = Some(bivariate_factors.len());
-                    }
-                } else {
-                    debug!(
-                        "Updating bivariate factor bound to {}",
-                        bivariate_factors.len()
-                    );
-                    max_bivariate_factors = Some(bivariate_factors.len());
-                }
-
-                break (bivariate_factors, sample_points, uni_f, wang_lcoeffs);
-            };
+            let count = bivariate_factors.len();
+            if count == 1 {
+                return vec![self.clone()];
+            }
+            if max_bivariate_factors.is_none_or(|max| count < max) {
+                debug!("Updating bivariate factor bound to {}", count);
+                max_bivariate_factors = Some(count);
+            }
 
             let mut prime_iter = PrimeIteratorU64::new(1 << 31);
             let mut field;
