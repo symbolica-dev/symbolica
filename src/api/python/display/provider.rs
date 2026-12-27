@@ -133,8 +133,54 @@ pub trait MathMLPageSource: Send {
     fn page(&mut self, py: Python<'_>, request: MathMLPageRequest<'_>) -> PyResult<MathMLPage>;
 }
 
-type NativeRenderer = dyn FnMut(Python<'_>, MathMLPageRequest<'_>, &Frame) -> PyResult<(MathMLPage, Vec<Frame>)>
-    + Send;
+/// How the items of a native page relate to the children of its root. Only
+/// pages that the native expression renderer laid out item by item declare
+/// positional paths. Other providers own their path semantics: a matrix's
+/// child path is a flattened cell index, while its page offsets count rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ItemPaths {
+    #[default]
+    Opaque,
+    /// Item `i` is child `i`, as for sums, products and function arguments.
+    Children,
+    /// A derivative with `n` orders: item `i` pairs order `i` with argument
+    /// `n + 1 + i`, and child `n`, its function head, belongs to every page.
+    Derivative(usize),
+}
+
+/// The item of a page that contains one of its root's children.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Item {
+    /// The provider does not declare which item holds the child.
+    Unknown,
+    /// Every page shows the child, such as a derivative's function head.
+    Shown,
+    /// The child belongs to the item at this offset.
+    At(usize),
+}
+
+impl ItemPaths {
+    pub(super) fn item(self, child: usize) -> Item {
+        match self {
+            Self::Opaque => Item::Unknown,
+            Self::Children => Item::At(child),
+            Self::Derivative(n) if child < n => Item::At(child),
+            Self::Derivative(n) if child == n => Item::Shown,
+            Self::Derivative(n) => Item::At(child - n - 1),
+        }
+    }
+}
+
+/// A rendered native page, the printing frames of its omissions, and the
+/// relation of its items to its root's children.
+pub(super) struct NativePage {
+    pub(super) page: MathMLPage,
+    pub(super) frames: Vec<Frame>,
+    pub(super) items: ItemPaths,
+}
+
+type NativeRenderer =
+    dyn FnMut(Python<'_>, MathMLPageRequest<'_>, &Frame) -> PyResult<NativePage> + Send;
 
 #[pyclass(frozen)]
 pub(super) struct NativePageSource {
@@ -147,7 +193,7 @@ impl NativePageSource {
         py: Python<'_>,
         request: MathMLPageRequest<'_>,
         frame: &Frame,
-    ) -> PyResult<(MathMLPage, Vec<Frame>)> {
+    ) -> PyResult<NativePage> {
         // Never block with the GIL held: a compiler may temporarily release it.
         let mut source = self
             .source
@@ -172,7 +218,11 @@ pub struct MathMLViewer {
 impl MathMLViewer {
     pub fn new(mut source: impl MathMLPageSource + 'static) -> Self {
         Self::from_source(Box::new(move |py, request, _| {
-            Ok((source.page(py, request)?, Vec::new()))
+            Ok(NativePage {
+                page: source.page(py, request)?,
+                frames: Vec::new(),
+                items: ItemPaths::Opaque,
+            })
         }))
     }
 
@@ -246,5 +296,28 @@ impl MathMLViewer {
             self.automatic_product_preview,
             self.font_size,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derivative_items_pair_orders_with_their_arguments() {
+        // der(1, 2, f, x, y) pages (1, x) and (2, y) together, with head f.
+        let items = ItemPaths::Derivative(2);
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|child| items.item(child)),
+            [
+                Item::At(0),
+                Item::At(1),
+                Item::Shown,
+                Item::At(0),
+                Item::At(1)
+            ]
+        );
+        assert_eq!(ItemPaths::Children.item(25), Item::At(25));
+        assert_eq!(ItemPaths::Opaque.item(789), Item::Unknown);
     }
 }

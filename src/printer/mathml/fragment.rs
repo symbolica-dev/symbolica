@@ -293,6 +293,20 @@ impl<'r> Dispatch<'r, MathMlAborted> for (&mut Renderer<'_, 'r>, &mut Vec<usize>
 }
 
 impl Renderer<'_, '_> {
+    // The transport size, as (markup, JSON), of the omission of a template's
+    // slot at `path`: that of its operand, or of its list's omitted suffix.
+    fn slot_omission(&self, path: &[usize], slot: &Pending) -> (usize, usize) {
+        let child = match slot.target {
+            Target::Child(i, _) => Some(i),
+            Target::Native | Target::List(_) => None,
+        };
+        let (json, attribute) = slot.scope.iter().map(|&i| i as usize).chain(child).fold(
+            (marker_path_prefix(path), path_attribute_len(path)),
+            |(json, attribute), i| (json + digits(i) + 2, attribute + digits(i) + 1),
+        );
+        self.omission_cost(json, attribute)
+    }
+
     pub(super) fn builtin(
         &mut self,
         atom: AtomView<'_>,
@@ -425,21 +439,58 @@ impl Renderer<'_, '_> {
             self.reject(path, "custom MathML exceeds the fixed markup budget");
             return None;
         }
-        if bytes > self.bytes || nodes > self.nodes {
+        // Every slot may need an omission of its own: a fixed slot has no
+        // enclosing list to discard it, and a list slot ends in its omitted
+        // suffix. The transport size, as (markup, JSON), of each.
+        // Export has no transport limits: its slots need no reservations.
+        let omissions: Vec<_> = slots
+            .iter()
+            .map(|slot| {
+                if self.export.is_none() {
+                    self.slot_omission(path, slot)
+                } else {
+                    (0, 0)
+                }
+            })
+            .collect();
+        let (mut rest_markup, mut rest_json) = omissions
+            .iter()
+            .fold((0, 0), |(m, j), &(markup, json)| (m + markup, j + json));
+        // The template is assembled before its operands: charge its markup
+        // and JSON encoding now, so that they bound the operands' budgets.
+        // Reserve a marker, and the transport size, for the omission of each
+        // slot too. A nested template whose slots could not all have one is
+        // a single omission of its enclosing list or template. On its own
+        // page, its slots keep what they can, and a slot past the page's
+        // markers or JSON shows a static ellipsis instead.
+        let json = if self.export.is_none() {
+            json_escaped_len(&markup)
+        } else {
+            0
+        };
+        let t = &self.transport;
+        let room = self.export.is_some()
+            || (self.markers.len() + self.marker_slots + slots.len() <= MAX_MARKERS
+                && bytes + rest_markup <= t.markup
+                && json + rest_json <= t.json);
+        let transport =
+            self.export.is_none() && (bytes > t.markup || json > t.json || (depth != 0 && !room));
+        if bytes > self.bytes || nodes > self.nodes || transport {
             self.budget_exhausted = true;
             self.budget_holes += 1;
             return Some(Custom::single(self.hole(atom, path)));
         }
         self.bytes -= bytes;
         self.nodes -= nodes;
+        self.spend(&markup);
         if slots.is_empty() {
             return Some(Custom::single(markup));
         }
         let mut body = String::with_capacity(bytes);
         let mut offset = 0;
         let mut page = None;
-        let mut slots_left = slots.into_iter();
-        while let Some(slot) = slots_left.next() {
+        let mut slots_left = slots.into_iter().zip(omissions);
+        while let Some((slot, (own_markup, own_json))) = slots_left.next() {
             if self.failed {
                 break;
             }
@@ -453,69 +504,129 @@ impl Renderer<'_, '_> {
                 path.push(i as usize);
                 local = f.get(i as usize);
             }
-            let chained =
-                matches!(parent, Parent::Operand(..)) && matches!(slot.parent, Parent::Operand(..));
-            self.with_sibling_budget(slots_left.len(), chained, |renderer| match slot.target {
-                Target::Native => {
-                    let mut state = slot.child;
-                    state.position.depth -= 1;
-                    renderer.with_state(state, |r| {
-                        body.push_str(&r.native_operand(local, path, slot.parent))
-                    });
-                }
-                Target::Child(i, edit) => {
+            rest_markup -= own_markup;
+            rest_json -= own_json;
+            let siblings = slots_left.len();
+            // Without room for every omission, the slots share the page as
+            // ordinary siblings do, but keep room for the static ellipsis of
+            // each: one past the page's markers or its JSON.
+            let reserve = if room {
+                (rest_markup, rest_json)
+            } else {
+                (
+                    siblings * STATIC_OMISSION.len(),
+                    siblings * json_escaped_len(STATIC_OMISSION),
+                )
+            };
+            // The atom that a fixed slot omits, with its path.
+            let fixed = match &slot.target {
+                Target::Child(i, _) => {
                     let AtomView::Fun(f) = local else {
                         unreachable!()
                     };
-                    path.push(i);
-                    let child_depth = path.len();
-                    body.push_str(&renderer.render_operand(
-                        f.get(i),
-                        path,
-                        child_depth,
-                        &mut None,
-                        slot.child,
-                        slot.parent,
-                        edit.as_ref(),
-                    ));
-                    if slot.scope.is_empty() && f.get_nargs() == 1 {
-                        page = Some((1, 1));
+                    Some((f.get(*i), Some(*i)))
+                }
+                Target::Native => Some((local, None)),
+                Target::List(_) => None,
+            };
+            let chained =
+                matches!(parent, Parent::Operand(..)) && matches!(slot.parent, Parent::Operand(..));
+            self.with_slot_budget(siblings, chained, reserve, |renderer| {
+                // Within the slot's own share: an omission that replaces it
+                // must leave the later slots their reservations too.
+                let checkpoint = renderer.checkpoint();
+                let start_len = body.len();
+                match slot.target {
+                    Target::Native => {
+                        let mut state = slot.child;
+                        state.position.depth -= 1;
+                        renderer.with_state(state, |r| {
+                            body.push_str(&r.native_operand(local, path, slot.parent))
+                        });
+                    }
+                    Target::Child(i, edit) => {
+                        let AtomView::Fun(f) = local else {
+                            unreachable!()
+                        };
+                        path.push(i);
+                        let child_depth = path.len();
+                        body.push_str(&renderer.render_operand(
+                            f.get(i),
+                            path,
+                            child_depth,
+                            &mut None,
+                            slot.child,
+                            slot.parent,
+                            edit.as_ref(),
+                        ));
+                        path.pop();
+                        if slot.scope.is_empty() && f.get_nargs() == 1 {
+                            page = Some((1, 1));
+                        }
+                    }
+                    Target::List(selection) => {
+                        let first = selection.first;
+                        let len = selection.total - first;
+                        let (relative, limit) = if slot.scope.is_empty() {
+                            (start.min(len.saturating_sub(1)), limit.max(1))
+                        } else {
+                            (0, renderer.nested_limit)
+                        };
+                        // A continuation inside at() reopens the selected
+                        // function. Preserve the enclosing layout even when
+                        // the slot itself supplied the subscript, accent or
+                        // named role.
+                        let owner = if slot.scope.is_empty() {
+                            renderer.state.clone()
+                        } else {
+                            let mut frame = slot.child.clone();
+                            frame.position.depth -= 1;
+                            frame.position.role = PrintRole::Argument;
+                            frame
+                        };
+                        let (args, next) = renderer.with_state(owner, |r| {
+                            r.sequence_inner(
+                                local,
+                                path,
+                                path.len(),
+                                first + relative,
+                                limit,
+                                slot.parent,
+                                Some((&selection, slot.child)),
+                            )
+                        });
+                        body.push_str(&args);
+                        if slot.scope.is_empty() {
+                            page = Some(((next - first).max(1), len.max(1)));
+                        }
                     }
                 }
-                Target::List(selection) => {
-                    let first = selection.first;
-                    let len = selection.total - first;
-                    let (relative, limit) = if slot.scope.is_empty() {
-                        (start.min(len.saturating_sub(1)), limit.max(1))
-                    } else {
-                        (0, renderer.nested_limit)
-                    };
-                    // A continuation inside at() reopens the selected function.
-                    // Preserve the enclosing layout even when the slot itself
-                    // supplied the subscript, accent or named role.
-                    let owner = if slot.scope.is_empty() {
-                        renderer.state.clone()
-                    } else {
-                        let mut frame = slot.child.clone();
-                        frame.position.depth -= 1;
-                        frame.position.role = PrintRole::Argument;
-                        frame
-                    };
-                    let (args, next) = renderer.with_state(owner, |r| {
-                        r.sequence_inner(
-                            local,
-                            path,
-                            path.len(),
-                            first + relative,
-                            limit,
-                            slot.parent,
-                            Some((&selection, slot.child)),
-                        )
-                    });
-                    body.push_str(&args);
-                    if slot.scope.is_empty() {
-                        page = Some(((next - first).max(1), len.max(1)));
-                    }
+                // A fixed slot that took a marker kept for a later slot
+                // becomes one omission, as an item of a list would. So does
+                // one that showed a static ellipsis for want of a marker or
+                // of JSON, if the slot as a whole can have a marker: its
+                // parts then stay navigable. The slot is discarded, not
+                // rendered again: no printer sees its atoms twice.
+                let Some((omitted, index)) = fixed else {
+                    return;
+                };
+                let t = checkpoint.6;
+                let navigable = checkpoint.2 + renderer.marker_slots < MAX_MARKERS
+                    && own_json <= t.json.saturating_add(t.json_credit);
+                if !renderer.failed
+                    && renderer.export.is_none()
+                    && (renderer.marker_overflow(checkpoint.2)
+                        || (navigable && renderer.static_omissions > checkpoint.7))
+                {
+                    renderer.restore(checkpoint);
+                    renderer.budget_exhausted = true;
+                    renderer.budget_holes += 1;
+                    body.truncate(start_len);
+                    path.extend(index);
+                    let entry = renderer.transport;
+                    let omission = renderer.hole(omitted, path);
+                    renderer.settle(entry, &omission, true);
+                    body.push_str(&omission);
                 }
             });
             path.truncate(depth);

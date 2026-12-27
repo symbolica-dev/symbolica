@@ -198,6 +198,7 @@ impl<E> RenderSession<'_, E> {
                             .max(request.limit),
                     )
                     .expansions(&nested);
+                request.marker_prefix += mathml::marker_path_prefix(&self.path);
             }
             let page = atom
                 .render_mathml_page_with_state(
@@ -234,6 +235,7 @@ impl<E> RenderSession<'_, E> {
             self.result.end = page.end;
             self.result.total = page.total;
             self.result.opaque = page.opaque;
+            self.result.native_items = page.native_items;
         }
         let offset = self.result.markers.len();
         if offset != 0 {

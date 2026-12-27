@@ -20,7 +20,8 @@ JAVASCRIPT = (Path(__file__).resolve().parents[1]
 HOOK = '''
   el.testPager = (() => {
     const target = scope => scope === 'preview' ? previewMath : content;
-    const width = scope => scope === 'preview' ? previewMath.clientWidth - 4 : math.clientWidth;
+    // The wrap width of each container, as used by update() and displayPreview().
+    const width = scope => scope === 'preview' ? previewMath.clientWidth : math.clientWidth;
     const rect = node => {
       const r = node.getBoundingClientRect();
       return [r.x, r.y, r.width, r.height];
