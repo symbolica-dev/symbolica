@@ -201,6 +201,7 @@ function render({ model, el }) {
   if (inlinePreview) {
     preview.removeAttribute('popover');
     preview.classList.add('inline');
+    clearPreviewBounds();
   }
   // An explicit size overrides the default and any size inherited from the
   // notebook's CSS. Layout below measures the resulting font.
@@ -278,6 +279,7 @@ function render({ model, el }) {
     activePreview = null;
     if (preview.hidePopover && preview.matches(':popover-open')) preview.hidePopover();
     preview.hidden = true;
+    clearPreviewBounds();
     previewMath.replaceChildren();
     if (restoreFocus && anchor?.isConnected) {
       restoringFocus = true;
@@ -285,14 +287,44 @@ function render({ model, el }) {
       restoringFocus = false;
     }
   }
+  function clearPreviewBounds() {
+    preview.style.maxWidth = preview.style.maxHeight = '';
+    preview.style.left = preview.style.top = '';
+  }
+  // Bound the popup by the current viewport. Content is measured within
+  // these bounds, so set them before measuring: a viewport that shrank since
+  // the last fit must not leave the popup's earlier, wider maximum in place.
+  // Inline previews follow the cell layout and have no such bounds.
+  function constrainPreview() {
+    if (!activePreview || inlinePreview) {
+      clearPreviewBounds();
+      return null;
+    }
+    // Fixed coordinates and offset sizes use the popup's own CSS pixels. An
+    // ancestor's CSS zoom scales them, unlike DOMRects and the viewport size.
+    // It scales the stylesheet's viewport-relative maximum size too: bound
+    // the popup by the actual viewport in its own pixels.
+    const rendered = preview.getBoundingClientRect().width, offset = preview.offsetWidth;
+    const scale = offset > 0 && rendered > 0 ? rendered / offset : 1;
+    const view = doc.defaultView;
+    const viewWidth = view.innerWidth / scale, viewHeight = view.innerHeight / scale;
+    preview.style.maxWidth = `${Math.max(0, viewWidth - 24)}px`;
+    preview.style.maxHeight = `${Math.max(0, viewHeight - 24)}px`;
+    return { scale, viewWidth, viewHeight };
+  }
   function positionPreview() {
-    if (!activePreview || inlinePreview) return;
-    const box = activePreview.button.getBoundingClientRect();
+    const bounds = constrainPreview();
+    if (!bounds) return;
+    const { scale, viewWidth, viewHeight } = bounds;
     const width = preview.offsetWidth, height = preview.offsetHeight;
-    preview.style.left = `${Math.max(12, Math.min(box.left, window.innerWidth - width - 12))}px`;
-    const top = box.bottom + 8 + height <= window.innerHeight - 12
+    const anchor = activePreview.button.getBoundingClientRect();
+    const box = { left:anchor.left / scale, top:anchor.top / scale, bottom:anchor.bottom / scale };
+    preview.style.left = `${Math.max(12, Math.min(box.left, viewWidth - width - 12))}px`;
+    // Prefer the space below the anchor, then above it. An anchor scrolled
+    // out of view must not take the popup, and its Close button, with it.
+    const top = box.bottom + 8 + height <= viewHeight - 12
       ? box.bottom + 8 : box.top - height - 8;
-    preview.style.top = `${Math.max(12, top)}px`;
+    preview.style.top = `${Math.max(12, Math.min(top, viewHeight - height - 12))}px`;
   }
   function refitPreview() {
     if (!activePreview?.lastValue) return positionPreview();
@@ -316,6 +348,18 @@ function render({ model, el }) {
     const state = activePreview;
     if (!state) return;
     state.request = `${view}-${++previewSequence}`;
+    // Disabling the focused control would move focus out of the viewer, and
+    // Escape or zoom keys would no longer reach it. Keep focus in the popup
+    // and return it to the control once the response enables it again. The
+    // response replaces the popup's math, including a focused continuation
+    // marker: keep focus on the popup itself then.
+    const busy = [previewPrevious, previewNext, previewSize, previewExpand, previewShowAll, previewCollapse];
+    if (busy.includes(root.activeElement)) {
+      state.focus = root.activeElement;
+      preview.focus({ preventScroll: true });
+    } else if (previewMath.contains(root.activeElement)) {
+      preview.focus({ preventScroll: true });
+    }
     previewPrevious.disabled = previewNext.disabled = previewSize.disabled = true;
     previewExpand.disabled = previewShowAll.disabled = previewCollapse.disabled = true;
     preview.setAttribute('aria-busy', 'true');
@@ -353,6 +397,7 @@ function render({ model, el }) {
       previewSize.value = size;
       preview.hidden = false;
       if (!inlinePreview) preview.showPopover?.();
+      // Bound the popup before it is measured, then place it.
       positionPreview();
       button.setAttribute(pinned ? 'aria-controls' : 'aria-describedby', preview.id);
       button.setAttribute('aria-expanded', String(pinned));
@@ -426,17 +471,26 @@ function render({ model, el }) {
     return { width, height, scale: scale > 0 ? scale : 1 };
   }
   function setWrapWidth(container, width) {
-    let budget = width;
+    let budget = width, best = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       wrapToWidth(container, budget);
       // MathML can add spacing/italic overhang outside the tables we packed.
       // A few pixels of root overflow should trigger a tighter wrap, not a
       // switch to a drastically shorter preview (or an expansion scrollbar).
       const metrics = layoutMetrics(container);
-      const overflow = Math.max(container.scrollWidth, metrics.width) - width;
-      if (overflow <= 1 || budget === 0) break;
+      const extent = Math.max(container.scrollWidth, metrics.width);
+      if (extent - width <= 1) break;
+      // An indivisible item, such as a long number or name, can be wider than
+      // the container. Packing every other table tighter cannot narrow it and
+      // would only crush them. Keep the widest budget with the least overflow.
+      if (best && extent >= best.extent - .5) {
+        wrapToWidth(container, best.budget);
+        break;
+      }
+      best = { extent, budget };
+      if (budget === 0) break;
       const overhang = Math.max(0, container.scrollWidth - metrics.width);
-      budget = Math.max(0, Math.min(budget - overflow - .5, width - overhang - 1));
+      budget = Math.max(0, Math.min(budget - (extent - width) - .5, width - overhang - 1));
     }
     wrappedWidths.set(container, width);
   }
@@ -444,6 +498,36 @@ function render({ model, el }) {
   // through transparent rows, never through parentheses, scripts or accents.
   // Collect adjacent operators of equal strength into a single measured run.
   // A tighter subexpression remains one operand until it needs its own rows.
+  // Splitting an operation saves at most the width beyond its widest operand.
+  // Only split when that makes its line fit, or removes a substantial part of
+  // the overflow: a short (k₁·k₂) in a long unbreakable row would otherwise
+  // become two lines tall without fitting.
+  function worthSplitting(line, saving, available, em) {
+    const overflow = line - available;
+    return overflow > .5 && (saving + .5 >= overflow || saving >= Math.max(overflow / 2, 4 * em));
+  }
+  // The narrowest split of an operation puts every operand on its own row.
+  // Each operand after the first follows a 0.75em continuation indent and
+  // includes its operator; the first operand has neither, so it alone can be
+  // the widest row, as in a long first term followed by + x.
+  function splitWidth(first, rest, em) {
+    return Math.max(first, ...rest.map(width => width + .75 * em));
+  }
+  // A run alternates operands and operators, including a possible final
+  // omission. Snapshot the children before moving any of them.
+  function run(node, rank) {
+    if (node.dataset.symbolicaInfix !== rank || node.childElementCount < 3
+        || node.childElementCount % 2 === 0) return null;
+    const parts = [...node.children];
+    return parts.every((part, i) => i % 2 === 0 || part.localName === 'mo') ? parts : null;
+  }
+  function transparent(operand) {
+    let node = operand;
+    while (node.localName === 'mrow' && node.childElementCount === 1
+        && (!node.attributes.length || (node.attributes.length === 1
+          && node.hasAttribute('data-symbolica-path')))) node = node.firstElementChild;
+    return node;
+  }
   function prepareInfix(container, available, widthOf) {
     const selector = 'mrow[data-symbolica-infix]';
     const infixes = [...container.querySelectorAll(selector)];
@@ -470,27 +554,34 @@ function render({ model, el }) {
           && !box.hasAttribute('data-symbolica-factor') && !box.hasAttribute('data-symbolica-term')) {
         box = box.parentElement;
       }
-      return widthOf(box) > available;
+      const line = widthOf(box);
+      if (line <= available) return false;
+      // Each operand after the first starts an indented row with its operator.
+      // Collect the flattened run in order: operators[i] precedes operands[i + 1].
+      const rank = node.dataset.symbolicaInfix, em = parseFloat(getComputedStyle(node).fontSize) || 16;
+      const operands = [], operators = [];
+      const visit = (operand, parts) => {
+        if (!parts) {
+          operands.push(widthOf(operand));
+          return;
+        }
+        for (let i = 0; i < parts.length; i++) {
+          if (i % 2) operators.push(widthOf(parts[i]));
+          else visit(parts[i], run(transparent(parts[i]), rank));
+        }
+      };
+      visit(node, run(node, rank));
+      const rows = operands.slice(1).map((width, i) => width + (operators[i] || 0));
+      return worthSplitting(line, widthOf(node) - splitWidth(operands[0], rows, em), available, em);
     });
     for (const root of candidates) {
       if (!root.matches(selector)) continue; // Collected by an enclosing chain.
       const rank = root.dataset.symbolicaInfix;
       const create = tag => doc.createElementNS(root.namespaceURI, tag);
       const body = create('mrow');
-      // A run alternates operands and operators, including a possible
-      // final omission. Snapshot the children before moving any of them.
-      function run(node) {
-        if (node.dataset.symbolicaInfix !== rank || node.childElementCount < 3
-            || node.childElementCount % 2 === 0) return null;
-        const parts = [...node.children];
-        return parts.every((part, i) => i % 2 === 0 || part.localName === 'mo') ? parts : null;
-      }
       function collect(operand, prefix, parts) {
-        let node = operand;
-        while (node.localName === 'mrow' && node.childElementCount === 1
-            && (!node.attributes.length || (node.attributes.length === 1
-              && node.hasAttribute('data-symbolica-path')))) node = node.firstElementChild;
-        parts ??= run(node);
+        const node = transparent(operand);
+        parts ??= run(node, rank);
         if (parts) {
           node.removeAttribute('data-symbolica-infix');
           collect(parts[0], prefix);
@@ -509,15 +600,19 @@ function render({ model, el }) {
         part.append(operand);
         body.append(part);
       }
-      const parts = run(root);
+      const parts = run(root, rank);
       if (!parts) continue;
       collect(root, null, parts);
-      // The height can now change on every resize.
+      const table = create('mtable'), row = create('mtr'), cell = create('mtd');
+      // The height can now change on every resize. Restore fixed fences
+      // whenever the operation packs back into a single row.
       if (root.previousElementSibling?.textContent === '(' && root.nextElementSibling?.textContent === ')') {
+        if (root.previousElementSibling.getAttribute('stretchy') === 'false') {
+          table.dataset.symbolicaFixedFences = '';
+        }
         root.previousElementSibling.removeAttribute('stretchy');
         root.nextElementSibling.removeAttribute('stretchy');
       }
-      const table = create('mtable'), row = create('mtr'), cell = create('mtd');
       table.dataset.symbolicaInfix = rank;
       table.dataset.symbolicaRowGap = '0.35em';
       table.setAttribute('columnalign', 'left');
@@ -675,8 +770,20 @@ function render({ model, el }) {
           : widthOf(child);
         overhead += Math.max(0, widthOf(parent) - childWidth);
       }
-      const tableLimit = Math.max(0, available - (overhead - cellOverhead));
+      let tableLimit = Math.max(0, available - (overhead - cellOverhead));
       let limit = Math.max(0, available - overhead);
+      if (table.hasAttribute('data-symbolica-infix')) {
+        // The surrounding row can be wider than the container by itself, for
+        // instance a long flat product around a power of (k₁·k₂). Keep such
+        // an operation on one line unless splitting it substantially helps.
+        // Each operand after the first carries its own operator.
+        const widths = rows.flatMap(({ factors }) => factors.map(widthOf));
+        const line = widths.reduce((sum, width) => sum + width, 0);
+        const em = parseFloat(getComputedStyle(table).fontSize) || 16;
+        if (!worthSplitting(line + overhead, line - splitWidth(widths[0], widths.slice(1), em), available, em)) {
+          limit = tableLimit = Infinity;
+        }
+      }
       // A single canonical row that already fits needs no continuation
       // measurement, separator toggles, or replacement rows. Check the same
       // additive factor widths the packer uses, as well as the rendered table.
@@ -830,7 +937,22 @@ function render({ model, el }) {
       }
       tableLimits.set(table, limit);
     }
+    function fixFences() {
+      // Short scalar products use the same unstretched parentheses whenever
+      // they occupy a single row again, as in the canonical layout.
+      for (const table of container.querySelectorAll('mtable[data-symbolica-fixed-fences]')) {
+        const cell = table.closest('[data-symbolica-cell]');
+        if (cell && cell !== container) continue;
+        const single = [table, ...table.querySelectorAll('mtable')].every(node => node.children.length === 1);
+        for (const fence of [table.previousElementSibling, table.nextElementSibling]) {
+          if (fence?.localName !== 'mo') continue;
+          if (single) fence.setAttribute('stretchy', 'false');
+          else fence.removeAttribute('stretchy');
+        }
+      }
+    }
     for (const table of [...container.querySelectorAll(tables)].reverse()) fitTable(table);
+    fixFences();
     // A short denominator is more readable as a leading coefficient only
     // when a substantially longer numerator has actual product continuations.
     // Leave single-line quotients, sums and large denominators stacked.
@@ -914,6 +1036,7 @@ function render({ model, el }) {
       // once more without reconsidering the canonical decision in this pass.
       refitted.clear();
       for (const table of [...container.querySelectorAll(tables)].reverse()) fitTable(table);
+      fixFences();
     }
     // Composite outputs retain a static frame while each value is fitted to
     // its own cell width. Root-flow conversion stays outside nested MathML.
@@ -940,9 +1063,22 @@ function render({ model, el }) {
     }
     return excess > 1 ? Math.max(width, available + excess) : width;
   }
+  function horizontalPadding(container) {
+    const style = getComputedStyle(container);
+    return parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  }
+  // Content width of the scrolling preview. Its scrollWidth never drops below
+  // the client width, so compare the root's own width with its content box.
+  function previewExtent(container) {
+    const inner = container.clientWidth - horizontalPadding(container);
+    return widthWithCells(container, Math.max(container.scrollWidth - horizontalPadding(container),
+      (container.firstElementChild?.getBoundingClientRect().width || 0) / layoutMetrics(container).scale), inner);
+  }
   function displayPreview(value) {
     if (!activePreview || value.request !== activePreview.request) return;
     activePreview.lastValue = value;
+    // Select and wrap the layout within the popup's current bounds.
+    constrainPreview();
     previewBack.hidden = !activePreview.parent;
     preview.removeAttribute('aria-busy');
     if (value.error) {
@@ -958,9 +1094,7 @@ function render({ model, el }) {
         shown = candidate;
         decorateMarkers(candidate, previewMath, value.context);
         setWrapWidth(previewMath, previewMath.clientWidth);
-        const width = widthWithCells(previewMath,
-          Math.max(previewMath.scrollWidth - 4, (previewMath.firstElementChild?.getBoundingClientRect().width || 0) / layoutMetrics(previewMath).scale),
-          previewMath.clientWidth - 4);
+        const width = previewExtent(previewMath);
         if (width < smallest) {
           selected = candidate;
           smallest = width;
@@ -968,13 +1102,14 @@ function render({ model, el }) {
         }
         // Rendering a tall candidate may introduce a vertical scrollbar and
         // reduce the available width on platforms with classic scrollbars.
-        if (width <= previewMath.clientWidth - 4 + 1) { selected = candidate; break; }
+        if (width <= previewMath.clientWidth - horizontalPadding(previewMath) + 1) { selected = candidate; break; }
       }
       if (shown !== selected) {
         previewMath.replaceChildren(...selectedNodes);
         setWrapWidth(previewMath, previewMath.clientWidth);
       }
-      revealFittingParts(layouts, previewMath.clientWidth - 4, previewMath, value.context);
+      // Fit refinements with the same wrap width as the selected layout.
+      revealFittingParts(layouts, previewMath.clientWidth, previewMath, value.context);
       numberMarkers(previewMath);
       setWrapWidth(previewMath, previewMath.clientWidth);
       previewMath.style.zoom = zoom || scales[scaleIndex];
@@ -993,6 +1128,11 @@ function render({ model, el }) {
       previewShowAll.disabled = !value.can_show_all;
       previewCollapse.hidden = !(value.can_collapse ?? model.get('page').can_collapse);
       previewCollapse.disabled = false;
+    }
+    const focus = activePreview.focus;
+    activePreview.focus = null;
+    if (focus && root.activeElement === preview && !focus.disabled && !focus.hidden) {
+      focus.focus({ preventScroll: true });
     }
     positionPreview();
   }
@@ -1064,8 +1204,10 @@ function render({ model, el }) {
     pendingExpansions.push({ action, path:target.path, start:target.start, rect, scrollers, button });
   }
   function changeExpansion(action) {
-    const { path, layout, size, context, button } = activePreview;
-    rememberExpansion(action, button, inspection.get(button));
+    const { path, layout, size, context, button, markerStart } = activePreview;
+    // A nested popup keeps the outer marker as its anchor. Restore the scroll
+    // position to the part actually changed, not to the outer marker's part.
+    rememberExpansion(action, button, { path, start:markerStart });
     hidePreview(true);
     model.send({ action, value:path, layout, size, context });
   }
@@ -1477,13 +1619,14 @@ function render({ model, el }) {
           setWrapWidth(container, fittingWidth);
           // Richer detail must fit each matrix/tensor cell too. A wide value
           // can overlap its neighbour without overflowing the outer frame.
+          // A preview scrolls itself: compare its content with its content box.
           const metrics = layoutMetrics(container);
-          const width = widthWithCells(container, context
-            ? Math.max(container.scrollWidth - 4, (container.firstElementChild?.getBoundingClientRect().width || 0) / metrics.scale)
-            : Math.max(container.scrollWidth, metrics.width), fittingWidth);
+          const width = context ? previewExtent(container)
+            : widthWithCells(container, Math.max(container.scrollWidth, metrics.width), fittingWidth);
           // Keep DOM/transport-sized work bounded even when mixing layouts.
-          fittingWidth = Math.min(fittingWidth, context ? container.clientWidth - 4 : math.clientWidth);
-          if (width <= fittingWidth + 1 && metrics.height <= heightLimit + 1
+          fittingWidth = Math.min(fittingWidth, context ? container.clientWidth : math.clientWidth);
+          const inner = context ? fittingWidth - horizontalPadding(container) : fittingWidth;
+          if (width <= inner + 1 && metrics.height <= heightLimit + 1
               && container.querySelectorAll('*').length <= 10000
               && container.innerHTML.length <= 256 * 1024) {
             changed = true;

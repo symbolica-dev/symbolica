@@ -96,7 +96,9 @@ impl<'opts, E> Render<'opts, E> {
     }
 
     /// Resume an omitted expression with its original role, depth and enclosing accents.
-    /// Use the marker path to locate the expression in its cursor cache.
+    /// Use the marker path to locate the expression in its cursor cache. The
+    /// resumed page is standalone: unlike the omitted part in its original
+    /// position, it is not fenced or signed for the enclosing operator.
     ///
     /// # Examples
     /// ```
@@ -112,7 +114,7 @@ impl<'opts, E> Render<'opts, E> {
     /// assert_eq!(next.start, 1);
     /// ```
     pub fn at_marker(mut self, marker: &MathMlMarker) -> Self {
-        self.initial = marker.frame.clone();
+        self.initial = marker.frame.standalone();
         self
     }
 
@@ -502,6 +504,21 @@ impl Frame {
         self.position.accent = Some(accent);
         self.position.accents |= 1 << accent as u8;
         self
+    }
+
+    /// The frame of an omitted subexpression shown as a page of its own.
+    /// Keep the notation context that custom printers can use: named roles,
+    /// the structural role, depth, script depth and accents. Drop the context
+    /// of the enclosing operator, which is not part of the page: a standalone
+    /// page is never fenced, signed or shortened as a unit factor.
+    pub(crate) fn standalone(&self) -> Self {
+        let mut frame = self.clone();
+        let p = &mut frame.position;
+        p.parent = Parent::Free;
+        p.signed = false;
+        p.unit = false;
+        p.exponent = false;
+        frame
     }
 
     pub(crate) fn child(&self, role: PrintRole) -> Self {

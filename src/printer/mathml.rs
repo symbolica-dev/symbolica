@@ -39,7 +39,186 @@ const MAX_DEPTH: usize = 32;
 pub(super) const MAX_LEAF_BYTES: usize = 4_096;
 pub(super) const MAX_TEXT_BYTES: usize = 16_384;
 const MIN_BUDGET_PAGES: usize = 4;
+const MAX_BUDGET_PAGES: usize = 16;
+/// The largest page the notebook viewer transports, including its `<math>` root.
+pub(crate) const MAX_PAGE_BYTES: usize = 256 * 1024;
+/// The largest JSON encoding of a page and its omission metadata that the
+/// notebook viewer transports. Python's encoder escapes every non-ASCII
+/// character, so it can be several times larger than the UTF-8 markup.
+pub(crate) const MAX_PAGE_JSON: usize = 512 * 1024;
+/// The most omissions the notebook viewer transports with a page.
+pub(crate) const MAX_MARKERS: usize = 1000;
+// The node and text budgets bound the work and the visible content of a page.
+// Its transport size is the assembled markup, including tags, paths, fences
+// and table rows, and the JSON encoding of that markup and of the omission
+// metadata. Loops and descents stop within three quarters of either limit.
+// The remaining quarter is hard room for markup assembled after a check, such
+// as a final leaf: a completed subtree that would exceed it is replaced by its
+// own omission, so a page never exceeds either limit and renders in one pass.
+const MAX_MARKUP_BYTES: usize = MAX_PAGE_BYTES / 4 * 3;
+const MAX_JSON_BYTES: usize = MAX_PAGE_JSON / 4 * 3;
+// Room for the `<math>` root, an enclosing fence or sign, and the page's
+// fixed JSON fields, outside the rendered body.
+const PAGE_WRAPPER: usize = 2048;
+// The page's fixed JSON fields alone: its range, kind, unit and layout.
+const PAGE_FIELDS: usize = 512;
+// A gated leaf, such as a namespaced name that repeats its 4 KiB name in a
+// tooltip, and the JSON encoding of such a leaf of escaped characters.
+const LEAF_MARKUP: usize = 2 * MAX_LEAF_BYTES + 512;
+const LEAF_JSON: usize = 3 * LEAF_MARKUP;
+// Markup that a subtree adds around its children once they are rendered, and
+// that it reserves before descending: a path tag, fences, scripts, table
+// headers and an ellipsis, as well as at most two omissions, those of a
+// rejected child and of its own remaining items.
+const LEVEL_MARKUP: usize = 384;
+const HOLE_MARKUP: usize = 160;
+// The longest label of an omission, as `hole_at` writes it.
+const OMISSION_LABEL: &str = "Inspect value exceeds display budget [1000]";
+// An omission past the page's markers or its JSON, which has no marker.
+const STATIC_OMISSION: &str = "<mtext>⋯</mtext>";
+const TAG_MARKUP: usize = "<mrow data-symbolica-path=\"\"></mrow>".len();
+// Markup that a loop adds around an item once it has been rendered: the cell
+// of a function argument in a table, the row of a term or factor in a wrapped
+// sum or product, and the table rows holding those.
+const ARGUMENT_CELL_MARKUP: usize = "<mtr><mtd></mtd></mtr>".len();
+const TERM_MARKUP: usize = "<mrow data-symbolica-term=\"\"></mrow>".len();
+const FACTOR_MARKUP: usize = "<mrow data-symbolica-factor=\"\"></mrow>".len();
+const COEFFICIENT_MARKUP: usize = " data-symbolica-coefficient=\"\"".len();
+const ROW_MARKUP: usize = "<mtr><mtd style=\"padding:0.35em 0 0\"><mrow></mrow></mtd></mtr>".len();
+const FENCE_MARKUP: usize =
+    "<mrow><mo stretchy=\"false\">(</mo><mo stretchy=\"false\">)</mo></mrow>".len();
 const PRODUCT_ROW_COST: usize = 48;
+
+/// The node and text budget pages for a page of `limit` root items, with
+/// expansion requests for `requested` further items. Each additional 25 items,
+/// at the root or in an expanded part, adds a page up to a fixed ceiling, so
+/// "Show more" can make progress on a page whose budget binds before its limit.
+pub(crate) fn budget_pages(limit: usize, requested: usize) -> usize {
+    MIN_BUDGET_PAGES
+        .saturating_add(
+            limit
+                .saturating_sub(DEFAULT_PAGE_SIZE)
+                .div_ceil(DEFAULT_PAGE_SIZE),
+        )
+        .saturating_add(requested.div_ceil(DEFAULT_PAGE_SIZE))
+        .min(MAX_BUDGET_PAGES)
+}
+
+/// Whether a page of `bytes` may have used its markup budget, which, unlike
+/// its node and text budgets, does not grow with the requested items.
+pub(crate) fn near_markup_limit(bytes: usize) -> bool {
+    bytes >= MAX_MARKUP_BYTES / 3 * 2
+}
+
+/// Whether a page with MathML `html` and `markers` omissions may have used
+/// any of its transport budgets: its markup, the JSON encoding of that markup,
+/// or its omissions. Unlike its node and text budgets, these do not grow with
+/// the requested items, so a page that reaches them cannot show more.
+pub(crate) fn near_transport_limit(html: &str, markers: usize) -> bool {
+    near_markup_limit(html.len())
+        || markers >= MAX_MARKERS / 3 * 2
+        || json_escaped_len(html) >= MAX_JSON_BYTES / 3 * 2
+}
+
+/// The length of `text` as a JSON string body, as Python's `json.dumps`
+/// encodes it by default: quotes, backslashes and control characters are
+/// escaped, and every character outside printable ASCII, including DEL,
+/// becomes one `\uXXXX` escape, or two for a character outside the Basic
+/// Multilingual Plane.
+pub(crate) fn json_escaped_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0..0x20 | 0x7f => 6,
+            0x20..0x7f => 1,
+            // UTF-8 continuation bytes; the leading byte accounts for them.
+            0x80..0xc0 => 0,
+            // Leading bytes of two- and three-byte sequences: one escape.
+            0xc0..0xf0 => 6,
+            // Leading bytes of four-byte sequences: a surrogate pair.
+            _ => 12,
+        })
+        .sum()
+}
+
+fn digits(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
+}
+
+/// The JSON bytes that a provider adds to the path of each marker of a page
+/// at `path`: its indices and their separators.
+pub(crate) fn marker_path_prefix(path: &[usize]) -> usize {
+    path.iter().map(|&i| digits(i) + 2).sum()
+}
+
+// The JSON encoding of a marker, as the notebook viewer sends it: its path
+// and label, `[[1, 2], "Inspect sum [3]"]`, its id and its start, each with
+// a list separator. `prefix` covers the page's own path.
+fn marker_json_len(prefix: usize, path: &[usize], label: &str, id: usize, start: usize) -> usize {
+    prefix
+        + marker_path_prefix(path)
+        + "[[], \"\"], ".len()
+        + json_escaped_len(label)
+        + digits(id)
+        + digits(start)
+        + 2 * ", ".len()
+}
+
+// The length of the path attribute of a subtree at `path`, as `1/2/3`.
+fn path_attribute_len(path: &[usize]) -> usize {
+    path.iter().map(|&i| digits(i) + 1).sum::<usize>()
+}
+
+// The transport size of a page: its assembled markup, and the JSON encoding
+// of that markup and of its omission metadata, as the notebook viewer sends
+// them. Rendered subtrees charge exactly what they assembled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Transport {
+    // Remaining budgets. Loops and descents stop before they run out.
+    markup: usize,
+    json: usize,
+    // Additional hard room, spent only by a subtree that assembled more than
+    // the remaining budget when it started. A subtree that would exceed it
+    // is replaced by its own omission.
+    markup_credit: usize,
+    json_credit: usize,
+    // JSON bytes of the omission metadata so far, and those that the
+    // provider adds to each marker for the page's own path.
+    metadata: usize,
+    prefix: usize,
+}
+
+impl Transport {
+    const UNBOUNDED: Self = Self {
+        markup: usize::MAX,
+        json: usize::MAX,
+        markup_credit: 0,
+        json_credit: 0,
+        metadata: 0,
+        prefix: 0,
+    };
+
+    // The budgets of a page of at most `max_bytes` of markup and `max_json`
+    // bytes of JSON, including its root, fixed fields and metadata.
+    fn page(max_bytes: usize, max_json: usize, prefix: usize) -> Self {
+        let (bytes, json) = (
+            max_bytes.saturating_sub(PAGE_WRAPPER),
+            max_json.saturating_sub(PAGE_WRAPPER),
+        );
+        let (markup, json_budget) = (
+            MAX_MARKUP_BYTES.min(max_bytes / 4 * 3),
+            MAX_JSON_BYTES.min(max_json / 4 * 3),
+        );
+        Self {
+            markup,
+            json: json_budget,
+            markup_credit: bytes.saturating_sub(markup),
+            json_credit: json.saturating_sub(json_budget),
+            metadata: 0,
+            prefix,
+        }
+    }
+}
 
 /// How much detail to show inside nested expressions. Choose [`Self::COMPACT`]
 /// to fit a page into less space or [`Self::DETAILED`] to show more terms.
@@ -126,6 +305,8 @@ pub struct MathMlPageOptions<'a> {
     pub layout: MathMlLayout,
     /// Omitted subexpressions to show in more detail.
     pub expansions: &'a [MathMlExpansion],
+    // The JSON bytes that a notebook provider adds to each marker's path.
+    pub(crate) marker_prefix: usize,
 }
 
 impl Default for MathMlPageOptions<'_> {
@@ -142,6 +323,7 @@ impl<'a> MathMlPageOptions<'a> {
             limit: DEFAULT_PAGE_SIZE,
             layout: MathMlLayout::DETAILED,
             expansions: &[],
+            marker_prefix: 0,
         }
     }
 
@@ -166,6 +348,13 @@ impl<'a> MathMlPageOptions<'a> {
     /// Show the listed omitted subexpressions in more detail.
     pub const fn expansions(mut self, expansions: &'a [MathMlExpansion]) -> Self {
         self.expansions = expansions;
+        self
+    }
+
+    /// Budget the omission metadata of a page that a provider shows at `path`,
+    /// which prefixes the path of each marker with its own.
+    pub(crate) fn marker_path(mut self, path: &[usize]) -> Self {
+        self.marker_prefix = marker_path_prefix(path);
         self
     }
 
@@ -201,6 +390,9 @@ pub struct MathMlPage {
     /// First layout that fell back to ordinary notation on this page.
     /// Delegation (`None`) and paging omissions are not rejections.
     pub rejection: Option<PrintRejection>,
+    // Whether the native renderer paged the root's own children, so that the
+    // first index of a marker path below the root identifies its item.
+    pub(crate) native_items: bool,
 }
 
 /// A reference to an omitted expression in a [`MathMlPage`].
@@ -249,6 +441,7 @@ impl MathMlPage {
             markers: vec![],
             opaque: false,
             rejection: None,
+            native_items: false,
         }
     }
 
@@ -337,6 +530,9 @@ pub type SemanticPrinter<'a> = dyn FnMut(AtomView<'_>, &PrintOptions, &PrintStat
 
 type MathMlScope<'r> = PrintScope<'r, MathMlAborted>;
 
+// Output budgets, markers and rejections to restore after a discarded render.
+type Checkpoint = (usize, usize, usize, bool, usize, bool, Transport, usize);
+
 enum Separator {
     Standard(ArgumentSeparator),
     Infix(Box<InfixOperator>),
@@ -355,12 +551,26 @@ pub(super) struct Renderer<'a, 'r> {
     cursors: Option<&'a MathMlCursorCache<'a>>,
     nodes: usize,
     bytes: usize,
+    // The remaining transport size of the page, which also bounds `bytes`.
+    // Rendered subtrees charge their assembled markup, not just leaf text.
+    transport: Transport,
+    // Markers reserved for the omitted suffixes of unfinished item lists. Any
+    // other omission needs a free marker: without one, the enclosing list
+    // discards the item, and its suffix stays navigable within the limit.
+    marker_slots: usize,
+    // Omissions shown as a static ellipsis, without a marker: past the
+    // page's markers or its JSON. A fixed template slot with one becomes
+    // a single navigable omission instead, when it can.
+    static_omissions: usize,
     budget_exhausted: bool,
     // Direct budget refusals still present in the current fragment. Sequence
     // rollback restores this counter when it replaces a rejected atom with a
     // meaningful suffix omission after a complete prefix.
     budget_holes: usize,
     nested_limit: usize,
+    // Inside the terms of a wrapped sum, products and calls stay complete,
+    // but a nested sum keeps the layout's own item limit. `None` elsewhere.
+    nested_sum_limit: Option<usize>,
     depth_limit: usize,
     expansions: &'a [MathMlExpansion],
     multiline_sums: bool,
@@ -443,27 +653,30 @@ impl<'a, 'r> Renderer<'a, 'r> {
         printers: MathMlScope<'r>,
     ) -> Self {
         let (nested_limit, depth_limit) = (layout.nested_limit(), layout.depth_limit());
-        // Explicit paging/expansion requests may reveal more detail than the
-        // compact initial preview. Scale both budgets together, retaining a
-        // fixed ceiling even for many independently expanded subexpressions.
-        let requested = expansions
-            .iter()
-            .fold(limit, |total, e| total.saturating_add(e.count));
         // Scripted tensors and fractions can exceed 16 KiB of markup while
         // occupying only a few lines. Give the initial preview 64 KiB as well
-        // as the corresponding node allowance; keep the 256 KiB ceiling.
-        let budget_pages = requested
-            .div_ceil(DEFAULT_PAGE_SIZE)
-            .clamp(MIN_BUDGET_PAGES, 16);
-        Self {
+        // as the corresponding node allowance. Larger pages and explicit
+        // expansion requests add their budget on top of the page's own
+        // allowance: otherwise a budget-limited "Show more" request, which
+        // asks for one more page of items, would render the very same page.
+        // Retain a fixed ceiling even for many expanded subexpressions.
+        let requested = expansions
+            .iter()
+            .fold(0usize, |total, e| total.saturating_add(e.count));
+        let budget_pages = budget_pages(limit, requested);
+        let mut renderer = Self {
             opts,
             state,
             cursors,
             nodes: MAX_NODES * budget_pages,
             bytes: MAX_TEXT_BYTES * budget_pages,
+            transport: Transport::page(MAX_PAGE_BYTES, MAX_PAGE_JSON, 0),
+            marker_slots: 0,
+            static_omissions: 0,
             budget_exhausted: false,
             budget_holes: 0,
             nested_limit,
+            nested_sum_limit: None,
             depth_limit: depth_limit.min(MAX_DEPTH),
             expansions,
             multiline_sums: false,
@@ -474,7 +687,9 @@ impl<'a, 'r> Renderer<'a, 'r> {
             failed: false,
             rejection: None,
             export: None,
-        }
+        };
+        renderer.clamp();
+        renderer
     }
 }
 
@@ -643,7 +858,7 @@ impl Renderer<'_, '_> {
         fragment
     }
 
-    fn checkpoint(&self) -> (usize, usize, usize, bool, usize, bool) {
+    fn checkpoint(&self) -> Checkpoint {
         (
             self.nodes,
             self.bytes,
@@ -651,10 +866,121 @@ impl Renderer<'_, '_> {
             self.budget_exhausted,
             self.budget_holes,
             self.rejection.is_some(),
+            self.transport,
+            self.static_omissions,
         )
     }
 
-    fn restore(&mut self, state: (usize, usize, usize, bool, usize, bool)) {
+    // The remaining text budget never allows a leaf that the remaining
+    // transport size could not hold: every check of the text budget, before
+    // a leaf or a subtree, also checks the markup and its JSON encoding.
+    fn clamp(&mut self) {
+        let t = &self.transport;
+        self.bytes = self
+            .bytes
+            .min(t.markup.saturating_sub(LEAF_MARKUP - MAX_LEAF_BYTES))
+            .min(t.json.saturating_sub(LEAF_JSON - MAX_LEAF_BYTES));
+    }
+
+    // Charge `markup` bytes assembled around rendered items, such as
+    // separators and table rows, whose JSON encoding has `json` bytes, against
+    // the page's transport size. Loops charge it for each item, so they stop
+    // before the assembled page, not just its leaf text, exceeds the budget.
+    // Each rendered subtree is charged exactly once it is complete.
+    fn charge(&mut self, markup: usize, json: usize) {
+        if self.export.is_none() {
+            let t = &mut self.transport;
+            t.markup = t.markup.saturating_sub(markup);
+            t.json = t.json.saturating_sub(json);
+            self.clamp();
+        }
+    }
+
+    // Charge fixed markup of the renderer's own ASCII templates, such as table
+    // rows. Only their attribute quotes are escaped: their JSON encoding is at
+    // most twice as long. Charge text that can hold other characters, such as
+    // a custom operator, with its exact encoding.
+    fn charge_ascii(&mut self, bytes: usize) {
+        self.charge(bytes, 2 * bytes);
+    }
+
+    // The transport size, as (markup, JSON), of the omission of a subtree
+    // whose path has `path_json` bytes in JSON and `path_attribute` bytes as
+    // an attribute: its markup and the metadata of its marker.
+    fn omission_cost(&self, path_json: usize, path_attribute: usize) -> (usize, usize) {
+        let markup = HOLE_MARKUP + TAG_MARKUP + path_attribute;
+        let metadata = self.transport.prefix
+            + path_json
+            + "[[], \"\"], ".len()
+            + OMISSION_LABEL.len()
+            + digits(MAX_MARKERS)
+            + 2 * digits(usize::MAX)
+            + 2 * ", ".len();
+        (markup, 2 * markup + metadata)
+    }
+
+    // Charge markup that an unfinished subtree has already assembled, such as
+    // a function name or a template, before rendering its children.
+    fn spend(&mut self, html: &str) {
+        if self.export.is_none() {
+            let t = &mut self.transport;
+            t.markup = t.markup.saturating_sub(html.len());
+            t.json = t.json.saturating_sub(json_escaped_len(html));
+            self.clamp();
+        }
+    }
+
+    // Charge `body`, which a subtree assembled since `entry`, exactly: its
+    // markup, its JSON encoding and the metadata of its omissions. Spend hard
+    // room only on what exceeds the budgets at `entry`, and refuse to, unless
+    // forced, if that is not enough.
+    fn settle(&mut self, entry: Transport, body: &str, force: bool) -> bool {
+        let markup = body.len();
+        let json = json_escaped_len(body) + (self.transport.metadata - entry.metadata);
+        let (over_markup, over_json) = (
+            markup.saturating_sub(entry.markup),
+            json.saturating_sub(entry.json),
+        );
+        if !force && (over_markup > entry.markup_credit || over_json > entry.json_credit) {
+            return false;
+        }
+        let t = &mut self.transport;
+        t.markup = entry.markup.saturating_sub(markup);
+        t.json = entry.json.saturating_sub(json);
+        t.markup_credit = entry.markup_credit.saturating_sub(over_markup);
+        t.json_credit = entry.json_credit.saturating_sub(over_json);
+        self.clamp();
+        true
+    }
+
+    // Set aside part of the text budget and of the transport size while
+    // `render` runs, then return it, together with any capacity the render
+    // left unused. The text budget that `render` sees also respects the
+    // transport size it has left, as `clamp` requires.
+    fn with_reserve<T>(
+        &mut self,
+        bytes: usize,
+        markup: usize,
+        json: usize,
+        render: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let markup = markup.min(self.transport.markup);
+        let json = json.min(self.transport.json);
+        self.bytes -= bytes;
+        self.transport.markup -= markup;
+        self.transport.json -= json;
+        let unclamped = self.bytes;
+        self.clamp();
+        let clamped = unclamped - self.bytes;
+        let value = render(self);
+        self.bytes += bytes + clamped;
+        self.transport.markup += markup;
+        self.transport.json += json;
+        self.clamp();
+        value
+    }
+
+    fn restore(&mut self, state: Checkpoint) {
         self.nodes = state.0;
         self.bytes = state.1;
         self.markers.truncate(state.2);
@@ -663,6 +989,32 @@ impl Renderer<'_, '_> {
         if !state.5 {
             self.rejection = None;
         }
+        self.transport = state.6;
+        self.static_omissions = state.7;
+    }
+
+    // Whether an omission other than a list's suffix can still have a marker.
+    fn marker_room(&self) -> bool {
+        self.markers.len() + self.marker_slots < MAX_MARKERS
+    }
+
+    // Whether the current item, which began with `since` markers, took a
+    // marker reserved for an enclosing list. An item that took no marker
+    // took none of theirs, even where the reservations alone exceed the
+    // markers, as those of a page's template with many slots can.
+    fn marker_overflow(&self, since: usize) -> bool {
+        self.export.is_none()
+            && self.markers.len() > since
+            && self.markers.len() + self.marker_slots > MAX_MARKERS
+    }
+
+    // The omitted suffix of an item list, which uses the list's own marker.
+    fn suffix_at(&mut self, atom: AtomView<'_>, path: &[usize], start: usize) -> String {
+        let slots = self.marker_slots;
+        self.marker_slots = slots.saturating_sub(1);
+        let omission = self.hole_at(atom, path, start);
+        self.marker_slots = slots;
+        omission
     }
 
     // Write the path directly into the row. Most paths need only one
@@ -731,6 +1083,55 @@ impl Renderer<'_, '_> {
             cost += self.compact_cost(child, budget.checked_sub(cost)?)?;
         }
         (cost <= budget).then_some(cost)
+    }
+
+    // Whether a native subtree likely needs more than `budget` glyphs. Unlike
+    // compact_cost, every leaf has an estimated width, including rational,
+    // float and complex numbers: this never decides to omit anything, only
+    // whether a nested sum should expose its term boundaries for wrapping.
+    // Every visited leaf costs a glyph, and a subtree deeper than the deepest
+    // layout counts as wide: visit at most about `budget * MAX_DEPTH` atoms,
+    // even along a chain such as a tower of powers, whose bases are free.
+    fn wider_than(atom: AtomView<'_>, budget: usize) -> bool {
+        fn glyphs(atom: AtomView<'_>, budget: usize, depth: usize) -> usize {
+            if depth > MAX_DEPTH {
+                return budget + 1;
+            }
+            let digits = |n: i64| n.unsigned_abs().checked_ilog10().unwrap_or(0) as usize + 1;
+            let name = |symbol: Symbol| symbol.get_stripped_name().chars().take(budget + 1).count();
+            let mut cost = match atom {
+                AtomView::Var(v) => return name(v.get_symbol()).max(1),
+                AtomView::Num(n) => {
+                    return match n.get_coeff_view() {
+                        CoefficientView::Natural(r, d, i, di) => {
+                            digits(r)
+                                + if d != 1 { digits(d) } else { 0 }
+                                + if i != 0 {
+                                    digits(i) + digits(di) + 2
+                                } else {
+                                    0
+                                }
+                        }
+                        // Large values: the byte size bounds the digit count.
+                        _ => atom.get_byte_size(),
+                    };
+                }
+                AtomView::Fun(f) => name(f.get_symbol()) + 2,
+                _ => 0,
+            };
+            if atom.mathml_child_count() > budget {
+                return budget + 1;
+            }
+            for (i, child) in atom.children().enumerate() {
+                cost += usize::from(i > 0 && !matches!(atom, AtomView::Pow(_)));
+                if cost > budget {
+                    return cost;
+                }
+                cost += glyphs(child, budget - cost, depth + 1);
+            }
+            cost
+        }
+        glyphs(atom, budget, 0) > budget
     }
 
     fn compact_tail_limit(&self, atom: AtomView<'_>, start: usize, limit: usize) -> usize {
@@ -865,18 +1266,49 @@ impl Renderer<'_, '_> {
             _ => "value exceeds display budget",
         };
         let index = self.markers.len();
-        self.markers.push(MathMlMarker {
-            frame: self.state.clone(),
-            path: path.to_vec(),
-            label: format!("Inspect {label} [{}]", index + 1),
-            start,
-        });
+        let text = format!("Inspect {label} [{}]", index + 1);
+        let metadata = marker_json_len(self.transport.prefix, path, &text, index, start);
+        // A forced omission, such as that of a fixed template slot, which no
+        // list can discard, must not take a marker past the page's JSON
+        // ceiling either: like one past the marker limit, it stays static.
+        let t = &self.transport;
+        let fits = metadata + 2 * HOLE_MARKUP <= t.json.saturating_add(t.json_credit)
+            && HOLE_MARKUP <= t.markup.saturating_add(t.markup_credit);
+        if !self.marker_room() || !fits {
+            // Without a free marker, the enclosing list must discard this
+            // item and keep its own navigable suffix instead.
+            self.budget_exhausted = true;
+            self.budget_holes += 1;
+        }
+        let token = if index < MAX_MARKERS && fits {
+            // Spend hard room on the part of the metadata that exceeds the
+            // budget, as `settle` would: later omissions see what is left.
+            let t = &mut self.transport;
+            t.metadata += metadata;
+            t.json_credit = t
+                .json_credit
+                .saturating_sub(metadata.saturating_sub(t.json));
+            t.json = t.json.saturating_sub(metadata);
+            self.clamp();
+            self.markers.push(MathMlMarker {
+                frame: self.state.clone(),
+                path: path.to_vec(),
+                label: text,
+                start,
+            });
+            MathMlMarker::token(index)
+        } else {
+            // Not even an enclosing list could discard this omission, as for
+            // the only item of a page: show it, but never exceed the limit.
+            self.static_omissions += 1;
+            STATIC_OMISSION.to_owned()
+        };
         // The surrounding call supplies the function's type and name. An
         // abbreviated argument list reads F(x, [1]), without a generic label.
         if matches!(atom, AtomView::Fun(_))
             || (start == 0 && matches!(atom, AtomView::Add(_) | AtomView::Mul(_)))
         {
-            return MathMlMarker::token(index);
+            return token;
         }
         let marker_type = match atom {
             AtomView::Add(_) => "+",
@@ -896,10 +1328,7 @@ impl Renderer<'_, '_> {
         } else {
             ""
         };
-        format!(
-            "<mrow><mo form=\"infix\">{marker_type}</mo>{gap}{}</mrow>",
-            MathMlMarker::token(index)
-        )
+        format!("<mrow><mo form=\"infix\">{marker_type}</mo>{gap}{token}</mrow>")
     }
 
     fn name(&mut self, symbol: Symbol) -> String {
@@ -1015,7 +1444,7 @@ impl Renderer<'_, '_> {
         edit: Option<&PrintTransform>,
     ) -> String {
         let Some(budget) = &mut self.export else {
-            return self.render_node(atom, path, depth, parts, edit);
+            return self.render_settled(atom, path, depth, parts, edit);
         };
         if self.failed {
             return String::new();
@@ -1035,6 +1464,46 @@ impl Renderer<'_, '_> {
             self.exceed(Limit::Bytes);
             String::new()
         }
+    }
+
+    // Render a subtree within the page's transport size. Reserve the markup
+    // that it adds around its children before descending, so that they stop
+    // in time, then charge exactly what it assembled, including tags, paths,
+    // fences, table rows and omission metadata. Should it still exceed the
+    // remaining hard room, show its own omission instead: the subtree is
+    // discarded, never rendered again, so no printer sees an atom twice.
+    fn render_settled(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        depth: usize,
+        parts: &mut Option<FractionParts>,
+        edit: Option<&PrintTransform>,
+    ) -> String {
+        let checkpoint = self.checkpoint();
+        let entry = self.transport;
+        if atom.mathml_child_count() > 0 {
+            let markup = LEVEL_MARKUP + 2 * HOLE_MARKUP + TAG_MARKUP + path_attribute_len(path);
+            let label = OMISSION_LABEL;
+            let metadata = marker_json_len(entry.prefix, path, label, MAX_MARKERS, usize::MAX)
+                + digits(usize::MAX);
+            let t = &mut self.transport;
+            t.markup = t.markup.saturating_sub(markup);
+            t.json = t.json.saturating_sub(2 * markup + 2 * metadata);
+            self.clamp();
+        }
+        let body = self.render_node(atom, path, depth, parts, edit);
+        if self.failed || self.settle(entry, &body, false) {
+            return body;
+        }
+        self.restore(checkpoint);
+        self.budget_exhausted = true;
+        self.budget_holes += 1;
+        *parts = None;
+        let entry = self.transport;
+        let omission = self.hole(atom, path);
+        self.settle(entry, &omission, true);
+        omission
     }
 
     fn render_node(
@@ -1273,6 +1742,23 @@ impl Renderer<'_, '_> {
                 }
                 format!("<msup>{b}{e}</msup>")
             }
+            AtomView::Add(_) if self.nested_sum_limit.is_some() => {
+                let limit = self.nested_sum_limit.unwrap_or(self.nested_limit);
+                // A sum inside a term of a wrapped sum: the enclosing terms
+                // keep their factors complete, but this sum keeps the layout's
+                // own term limit. Leave room for the enclosing sum's remaining
+                // terms too: a single large inner sum must not exhaust the
+                // page and remove the entire enclosing term. Its omitted
+                // suffix stays navigable. Explicitly expanded detail may still
+                // use the whole remaining page.
+                if self.expansions.iter().any(|e| e.path.starts_with(path)) {
+                    self.sequence(atom, path, depth, 0, limit, parent).0
+                } else {
+                    self.with_sibling_budget(1, false, |renderer| {
+                        renderer.sequence(atom, path, depth, 0, limit, parent).0
+                    })
+                }
+            }
             _ => {
                 self.sequence(atom, path, depth, 0, self.nested_limit, parent)
                     .0
@@ -1288,24 +1774,62 @@ impl Renderer<'_, '_> {
         chained: bool,
         render: impl FnOnce(&mut Self) -> T,
     ) -> T {
+        self.with_shared_budget(siblings, chained, (0, 0), render)
+    }
+
+    // Like `with_sibling_budget`, for a slot of a template followed by
+    // `siblings` more slots. Unlike the items of a list, which end in one
+    // omission, each of those slots may need its own: a slot has no list to
+    // discard it. Keep a marker for each, as well as at least the transport
+    // size `omissions`, as (markup, JSON), that their omissions need.
+    pub(super) fn with_slot_budget<T>(
+        &mut self,
+        siblings: usize,
+        chained: bool,
+        omissions: (usize, usize),
+        render: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if self.export.is_some() {
+            return render(self);
+        }
+        self.marker_slots += siblings;
+        let value = self.with_shared_budget(siblings, chained, omissions, render);
+        self.marker_slots -= siblings;
+        value
+    }
+
+    fn with_shared_budget<T>(
+        &mut self,
+        siblings: usize,
+        chained: bool,
+        (min_markup, min_json): (usize, usize),
+        render: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         if self.export.is_some() || siblings == 0 {
             return render(self);
         }
         // A left-associated chain should not halve the remaining budget
         // at every operator. Reserve a bounded preview per pending sibling.
+        // The child keeps room for a leaf in each budget, as `clamp` requires.
         let mut bytes = self.bytes.saturating_sub(MAX_LEAF_BYTES) / (siblings + 1);
+        let mut markup = self.transport.markup.saturating_sub(LEAF_MARKUP) / (siblings + 1);
+        let mut json = self.transport.json.saturating_sub(LEAF_JSON) / (siblings + 1);
         let mut nodes = self.nodes / (siblings + 1);
         if chained {
             bytes = bytes.min(1024);
+            markup = markup.min(4096);
+            json = json.min(2 * 4096);
             nodes = nodes.min(64);
         }
-        let (bytes, nodes) = (bytes * siblings, nodes * siblings);
         let exhausted = self.budget_exhausted;
-        self.bytes -= bytes;
-        self.nodes -= nodes;
-        let value = render(self);
-        self.bytes += bytes;
-        self.nodes += nodes;
+        self.nodes -= nodes * siblings;
+        let value = self.with_reserve(
+            bytes * siblings,
+            (markup * siblings).max(min_markup),
+            (json * siblings).max(min_json),
+            render,
+        );
+        self.nodes += nodes * siblings;
         if self.bytes >= MAX_LEAF_BYTES && self.nodes > 0 {
             self.budget_exhausted = exhausted;
         }
@@ -1332,7 +1856,26 @@ impl Renderer<'_, '_> {
         )
     }
 
+    // Render a list of items. Reserve a marker for its omitted suffix while
+    // rendering the items: an item that needs that marker is discarded.
     fn sequence_inner(
+        &mut self,
+        atom: AtomView<'_>,
+        path: &mut Vec<usize>,
+        depth: usize,
+        start: usize,
+        limit: usize,
+        parent: Parent,
+        selection: Option<(&SelectedArguments, Frame)>,
+    ) -> (String, usize) {
+        self.marker_slots += 1;
+        let result = self.sequence_items(atom, path, depth, start, limit, parent, selection);
+        self.marker_slots -= 1;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sequence_items(
         &mut self,
         atom: AtomView<'_>,
         path: &mut Vec<usize>,
@@ -1407,7 +1950,9 @@ impl Renderer<'_, '_> {
                 if self.failed {
                     break;
                 }
-                if end > start && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES) {
+                if end > start
+                    && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES || !self.marker_room())
+                {
                     self.budget_exhausted = true;
                     break;
                 }
@@ -1415,21 +1960,30 @@ impl Renderer<'_, '_> {
                 path.push(i);
                 let mut order = self.render(f.get(i), path, depth + 1);
                 path.pop();
+                let ordered = self.checkpoint();
                 path.push(count + 1 + i);
                 let mut argument = self.render(f.get(count + 1 + i), path, depth + 1);
                 path.pop();
-                if depth == 0 && self.budget_exhausted {
+                if self.marker_overflow(checkpoint.2) && (depth > 0 || end > start) {
                     self.restore(checkpoint);
+                    self.budget_exhausted = true;
+                    break;
+                }
+                if depth == 0 && self.budget_exhausted {
                     if end > start {
+                        self.restore(checkpoint);
                         break;
                     }
-                    path.push(i);
-                    order = if self.compact_cost(f.get(i), 4).is_some() {
-                        self.render(f.get(i), path, depth + 1)
+                    // Keep a compact first order, without rendering it again,
+                    // and omit its argument.
+                    if self.compact_cost(f.get(i), 4).is_some() && ordered.2 == checkpoint.2 {
+                        self.restore(ordered);
                     } else {
-                        self.hole(f.get(i), path)
-                    };
-                    path.pop();
+                        self.restore(checkpoint);
+                        path.push(i);
+                        order = self.hole(f.get(i), path);
+                        path.pop();
+                    }
                     path.push(count + 1 + i);
                     argument = self.hole(f.get(count + 1 + i), path);
                     path.pop();
@@ -1438,6 +1992,7 @@ impl Renderer<'_, '_> {
                 if i > start {
                     orders.push_str("<mo>,</mo>");
                     arguments.push_str("<mo>,</mo>");
+                    self.charge_ascii(2 * "<mo>,</mo>".len());
                 }
                 orders.push_str(&order);
                 arguments.push_str(&argument);
@@ -1450,7 +2005,7 @@ impl Renderer<'_, '_> {
             if end < count {
                 orders.push_str("<mo>,</mo><mtext>⋯</mtext>");
                 arguments.push_str("<mo>,</mo>");
-                arguments.push_str(&self.hole_at(atom, path, end));
+                arguments.push_str(&self.suffix_at(atom, path, end));
             }
             return (
                 Self::row(format!(
@@ -1462,21 +2017,39 @@ impl Renderer<'_, '_> {
             );
         }
         let mut body = String::new();
+        let explicit = self.expansions.iter().any(|e| e.path == *path);
         let expanded_sum = depth > 0
             && matches!(atom, AtomView::Add(_))
-            && (operand || self.multiline_sums || self.expansions.iter().any(|e| e.path == *path));
+            && (operand || self.multiline_sums || explicit);
+        // A wide nested sum needs term boundaries for the browser to wrap it,
+        // even when its enclosing product is a short inline term (for example
+        // a term of a root sum): a single flat row can never wrap. Unlike an
+        // expanded sum, it keeps the layout's detail within its terms.
+        let wrapped_sum = expanded_sum
+            || (depth > 0
+                && matches!(atom, AtomView::Add(_))
+                && self.export.is_none()
+                && total - start > 1
+                && Self::wider_than(atom, PRODUCT_ROW_COST / 2));
         let previous_nested_limit = self.nested_limit;
+        let previous_nested_sum_limit = self.nested_sum_limit;
         let previous_depth_limit = self.depth_limit;
         if self.export.is_none() && matches!(atom, AtomView::Add(_)) && (depth == 0 || expanded_sum)
         {
             // Wrapped sums vary the number of complete terms, rather than
             // paying for additional rows by folding each term's factors.
             // Keep the ordinary node/text/depth bounds: if a term exhausts
-            // them, the loop retains one navigable sum suffix.
+            // them, the loop retains one navigable sum suffix. A nested sum
+            // inside these terms is itself a list of terms: it keeps the
+            // layout's limit, rather than spending the page on a single term.
+            self.nested_sum_limit = Some(self.nested_sum_limit.unwrap_or(self.nested_limit));
             self.nested_limit = MathMlLayout::DETAILED.nested_limit();
             self.depth_limit = self.depth_limit.max((depth + 4).min(MAX_DEPTH));
         }
         let mut expanded_terms = Vec::new();
+        // The larger child budget keeps each term complete; it must not
+        // widen the compact layout's fallback rows and prevent mobile wraps.
+        let columns = previous_nested_limit.clamp(2, if self.multiline_sums { 6 } else { 8 });
         let markers_before = self.markers.len();
         let mut arguments = Vec::new();
         let wrap = depth == 0 && matches!(atom, AtomView::Add(_));
@@ -1491,7 +2064,11 @@ impl Renderer<'_, '_> {
         // Reserve the function head before rendering its arguments, so nested
         // long names cannot evade the text budget while unwinding recursion.
         let head = if !bare_arguments && let AtomView::Fun(f) = atom {
-            Some(self.head(f.get_symbol()))
+            let head = self.head(f.get_symbol());
+            // A long name is markup of this unfinished call: its arguments
+            // must leave room for it.
+            self.spend(&head);
+            Some(head)
         } else {
             None
         };
@@ -1540,7 +2117,9 @@ impl Renderer<'_, '_> {
             };
             // Stop a page before the budget runs out. Nested lists become one
             // navigable omission instead of emitting an unbounded set of markers.
-            if preview.is_none() && end > start && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES)
+            if preview.is_none()
+                && end > start
+                && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES || !self.marker_room())
             {
                 self.budget_exhausted = true;
                 break;
@@ -1563,6 +2142,11 @@ impl Renderer<'_, '_> {
                 self.bytes = self.bytes.saturating_sub(join.len());
             }
             path.push(i);
+            // The length of the item, and of its JSON encoding, as charged
+            // when it was rendered.
+            let mut settled = preview
+                .as_ref()
+                .map_or((0, 0), |html| (html.len(), json_escaped_len(html)));
             let mut fragment = preview.unwrap_or_else(|| {
                 let parent = if let Separator::Infix(op) = separator {
                     op.operand(i, total)
@@ -1585,6 +2169,7 @@ impl Renderer<'_, '_> {
                         parent,
                     )
                 });
+                settled = (html.len(), json_escaped_len(&html));
                 if bare_arguments && parent.groups_native(child, PrintMode::MathML) {
                     Self::fence(html)
                 } else {
@@ -1596,22 +2181,35 @@ impl Renderer<'_, '_> {
             // complete first term should instead omit that whole sum, rather
             // than exposing a tiny tensor as g([n]). Native calls can likewise
             // retain complete arguments before a rejected atomic argument.
-            let keep_complete_prefix = if end > start {
+            // Explicitly expanded detail is never discarded: like a root page,
+            // an expanded sum keeps a bounded preview of its first term, and
+            // an item containing an expanded part keeps that part visible.
+            // Otherwise "Show more" could reproduce the very same omission.
+            let keep_complete_prefix = if self.export.is_none()
+                && self.expansions.iter().any(|e| e.path.starts_with(path))
+            {
+                false
+            } else if end > start {
                 depth == 0 || matches!(atom, AtomView::Add(_)) || self.budget_holes > checkpoint.4
             } else {
-                depth > 0 && matches!(atom, AtomView::Add(_))
+                depth > 0 && matches!(atom, AtomView::Add(_)) && !explicit
             };
-            if self.budget_exhausted && keep_complete_prefix {
+            // An item that took the marker of an enclosing list's suffix is
+            // discarded, even the only item of a nested list: that list then
+            // becomes one omission. A page keeps its first item.
+            let overflow = self.marker_overflow(checkpoint.2) && (depth > 0 || end > start);
+            if (self.budget_exhausted && keep_complete_prefix) || overflow {
                 self.restore(checkpoint);
                 self.budget_exhausted = true;
                 path.pop();
                 break;
             }
             path.pop();
-            let term_start = body.len();
+            let mut term_start = body.len();
+            let mut table = 0;
             let numeric = matches!(child, AtomView::Num(_));
             let between = match atom {
-                AtomView::Add(_) if wrap || expanded_sum => "<mo form=\"infix\">+</mo>",
+                AtomView::Add(_) if wrap || wrapped_sum => "<mo form=\"infix\">+</mo>",
                 AtomView::Add(_) => "<mo>+</mo>",
                 _ if ordered && numeric && previous_numeric => {
                     &self.opts.style.mathml_product(true)
@@ -1627,6 +2225,11 @@ impl Renderer<'_, '_> {
                 if !body.is_empty() && row_cost + cost > PRODUCT_ROW_COST {
                     product_rows.push(std::mem::take(&mut body));
                     row_cost = 0;
+                    term_start = 0;
+                }
+                if body.is_empty() {
+                    // Each packed row is a table row of its own.
+                    table = ROW_MARKUP;
                 }
                 row_cost += cost;
                 body.push_str(r#"<mrow data-symbolica-factor="">"#);
@@ -1644,7 +2247,7 @@ impl Renderer<'_, '_> {
                     let negative = fragment[offset..].starts_with(minus);
                     let sign = if !negative {
                         between
-                    } else if wrap || expanded_sum {
+                    } else if wrap || wrapped_sum {
                         "<mo form=\"infix\">−</mo>"
                     } else {
                         minus
@@ -1672,15 +2275,30 @@ impl Renderer<'_, '_> {
             } else {
                 body.push_str(&fragment);
             }
-            if self.export.is_none() && !ordered && !infix && (bare_arguments || head.is_some()) {
+            let cell =
+                self.export.is_none() && !ordered && !infix && (bare_arguments || head.is_some());
+            if cell {
                 arguments.push(fragment);
             }
             if wrap || ordered {
                 body.push_str("</mrow>");
             }
-            if expanded_sum {
+            if wrapped_sum {
                 expanded_terms.push(body[term_start..].to_owned());
             }
+            // The rendered item is already charged. Charge its separators,
+            // which may be custom operators of any characters, its fences and
+            // the table markup that will hold it, before rendering the next.
+            if wrapped_sum {
+                table = TERM_MARKUP + ROW_MARKUP.div_ceil(columns);
+            } else if cell {
+                table = ARGUMENT_CELL_MARKUP;
+            }
+            let assembled = &body[term_start..];
+            self.charge(
+                assembled.len().saturating_sub(settled.0) + table,
+                json_escaped_len(assembled).saturating_sub(settled.1) + 2 * table,
+            );
             end = i + 1;
         }
         if !ordered && !infix && start > first {
@@ -1699,9 +2317,9 @@ impl Renderer<'_, '_> {
             if !matches!(atom, AtomView::Add(_)) {
                 body.push_str(&join);
             }
-            let omission = self.hole_at(atom, path, end - selected.map_or(0, |s| s.marker_base));
+            let omission = self.suffix_at(atom, path, end - selected.map_or(0, |s| s.marker_base));
             body.push_str(&omission);
-            if expanded_sum {
+            if wrapped_sum {
                 expanded_terms.push(omission.clone());
             }
             if ordered {
@@ -1710,10 +2328,8 @@ impl Renderer<'_, '_> {
                 arguments.push(omission);
             }
         }
-        // The larger child budget keeps each term complete; it must not
-        // widen the compact layout's fallback rows and prevent mobile wraps.
-        let columns = previous_nested_limit.clamp(2, if self.multiline_sums { 6 } else { 8 });
         self.nested_limit = previous_nested_limit;
+        self.nested_sum_limit = previous_nested_sum_limit;
         self.depth_limit = previous_depth_limit;
         // The template supplies the infix row. Keep the alternating
         // operands and operators as its direct children for measured wrapping.
@@ -1724,7 +2340,7 @@ impl Renderer<'_, '_> {
         // their boundaries available to the browser even when the static
         // fallback fits them on one row. Zero cell padding preserves inline
         // spacing; the row gap applies only when the sum actually wraps.
-        if expanded_sum && expanded_terms.len() > 1 {
+        if wrapped_sum && expanded_terms.len() > 1 {
             body = "<mtable data-symbolica-sum=\"\" data-symbolica-row-gap=\"0.35em\" columnalign=\"left\" rowspacing=\"0\">"
                 .to_owned();
             for (row, terms) in expanded_terms.chunks(columns).enumerate() {
@@ -1861,13 +2477,17 @@ impl Renderer<'_, '_> {
             } else {
                 None
             };
-            if preview.is_none() && end > start && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES)
+            if preview.is_none()
+                && end > start
+                && (self.nodes == 0 || self.bytes < MAX_LEAF_BYTES || !self.marker_room())
             {
                 self.budget_exhausted = true;
                 break;
             }
             let checkpoint = self.checkpoint();
             path.push(i);
+            let requested_detail =
+                self.export.is_none() && self.expansions.iter().any(|e| e.path.starts_with(path));
             let mut parts = None;
             let previous_multiline_sums = self.multiline_sums;
             self.multiline_sums |= multiline;
@@ -1890,29 +2510,35 @@ impl Renderer<'_, '_> {
                 (0, 0)
             };
             self.nodes -= reserve.0;
-            self.bytes -= reserve.1;
-            let mut html = if let Some((html, preview_parts)) = preview {
-                parts = preview_parts;
-                html
-            } else {
-                self.render_factor(
-                    child,
-                    path,
-                    depth + 1,
-                    &mut parts,
-                    state.clone(),
-                    Parent::Product,
-                )
-            };
+            // The reserved factors also need markup around their text.
+            let mut html = self.with_reserve(reserve.1, 2 * reserve.1, 4 * reserve.1, |renderer| {
+                if let Some((html, preview_parts)) = preview {
+                    parts = preview_parts;
+                    html
+                } else {
+                    renderer.render_factor(
+                        child,
+                        path,
+                        depth + 1,
+                        &mut parts,
+                        state.clone(),
+                        Parent::Product,
+                    )
+                }
+            });
             self.nodes += reserve.0;
-            self.bytes += reserve.1;
             self.multiline_sums = previous_multiline_sums;
             path.pop();
             // Keep useful prefixes of large sums, functions and denominators.
             // Only roll back a later factor when it still contains a direct
             // atom-level budget refusal; its enclosing product tail is the
             // meaningful omission. Do this before changing signs or fractions.
-            if end > start && self.budget_holes > checkpoint.4 {
+            // A factor with explicitly expanded detail keeps that detail. A
+            // factor that took the marker of the product's suffix is always
+            // discarded, unless it is the first factor of a page.
+            if (end > start && self.budget_holes > checkpoint.4 && !requested_detail)
+                || (self.marker_overflow(checkpoint.2) && (depth > 0 || end > start))
+            {
                 self.restore(checkpoint);
                 self.budget_exhausted = true;
                 break;
@@ -1939,6 +2565,28 @@ impl Renderer<'_, '_> {
                 }
             }
             end = i + 1;
+            // The factor itself is charged. Charge the operator, fences and
+            // packable row that join it to the others before the next factor:
+            // at most one row per factor, which may be a coefficient. The
+            // operator may be any character: charge its exact encoding.
+            let (operator, operator_json) = [false, true]
+                .map(|numeric| {
+                    let op = self.opts.style.mathml_product(numeric);
+                    (op.len(), json_escaped_len(&op))
+                })
+                .into_iter()
+                .fold((0, 0), |(m, j), (len, json)| (m.max(len), j.max(json)));
+            let wrapper =
+                if multiline {
+                    FACTOR_MARKUP + COEFFICIENT_MARKUP + ROW_MARKUP
+                } else {
+                    0
+                } + if matches!(child, AtomView::Add(_)) || child.mathml_complex_coefficient() {
+                    FENCE_MARKUP
+                } else {
+                    0
+                };
+            self.charge(operator + wrapper, operator_json + 2 * wrapper);
             // Spend the reserve only on complete, compact factors within the
             // requested page. A larger remainder keeps its navigable omission.
             if self.budget_exhausted {
@@ -1961,7 +2609,8 @@ impl Renderer<'_, '_> {
             }
         }
         self.nested_limit = previous_nested_limit;
-        let mut omission = (end < atom.mathml_child_count()).then(|| self.hole_at(atom, path, end));
+        let mut omission =
+            (end < atom.mathml_child_count()).then(|| self.suffix_at(atom, path, end));
         let fraction = !denominator.is_empty();
         // A root sum normally wraps between complete terms. A single
         // long product can still be wider than the entire preview pane.
@@ -2225,23 +2874,92 @@ impl<'a> AtomView<'a> {
         cursors: Option<&MathMlCursorCache<'_>>,
         printers: MathMlScope<'r>,
     ) -> Result<MathMlPage, MathMlAborted> {
-        let &MathMlPageOptions {
-            start,
-            limit,
-            layout,
-            expansions,
-        } = page;
-        let atom = self;
-        let opts = options;
+        self.render_mathml_page_within(options, page, state, cursors, printers, MAX_PAGE_BYTES)
+    }
+
+    // Render a page whose `<math>` element, including a possible enclosing
+    // fence or sign, has at most `max_bytes` bytes, and whose JSON encoding,
+    // with its omission metadata, has at most twice as many. The renderer
+    // charges assembled markup as it goes and replaces a subtree that would
+    // exceed either limit by its omission, so it renders each atom, and calls
+    // each custom printer, at most once.
+    fn render_mathml_page_within<'r>(
+        self,
+        options: &RenderOptions,
+        page: &MathMlPageOptions<'_>,
+        state: Frame,
+        cursors: Option<&MathMlCursorCache<'_>>,
+        printers: MathMlScope<'r>,
+        max_bytes: usize,
+    ) -> Result<MathMlPage, MathMlAborted> {
         let mut renderer = Renderer::new(
-            opts,
+            options,
             state.clone(),
-            layout,
-            limit,
-            expansions,
+            page.layout,
+            page.limit,
+            page.expansions,
             cursors,
             printers,
         );
+        renderer.transport = Transport::page(
+            max_bytes,
+            MAX_PAGE_JSON.min(max_bytes.saturating_mul(2)),
+            page.marker_prefix,
+        );
+        renderer.clamp();
+        let max_json = MAX_PAGE_JSON.min(max_bytes.saturating_mul(2));
+        let (mut body, start, end, total, opaque, native_items) =
+            renderer.page(self, page, &state)?;
+        // The single pass above keeps the assembled page within its transport
+        // size. Verify the result: a page past any limit is never sent, and
+        // is not rendered again either, which would call custom printers a
+        // second time. Show a static ellipsis, like an omission past them.
+        let wrapper = MATH_OPEN.len() + MATH_CLOSE.len();
+        if renderer.export.is_none()
+            && (wrapper + body.len() > max_bytes
+                || renderer.markers.len() > MAX_MARKERS
+                || json_escaped_len(MATH_OPEN)
+                    + json_escaped_len(&body)
+                    + json_escaped_len(MATH_CLOSE)
+                    + renderer.transport.metadata
+                    + PAGE_FIELDS
+                    > max_json)
+        {
+            body = STATIC_OMISSION.to_owned();
+            renderer.markers.clear();
+        }
+        Ok(MathMlPage {
+            body,
+            start,
+            end,
+            total,
+            markers: renderer.markers,
+            opaque,
+            native_items,
+            rejection: renderer.rejection,
+        })
+    }
+}
+
+impl Renderer<'_, '_> {
+    // Render the requested items of a page's root: its body, start, end and
+    // total, whether a custom printer rendered the root as a single item, and
+    // whether the items are the root's own children, which the native renderer
+    // laid out.
+    #[allow(clippy::type_complexity)]
+    fn page(
+        &mut self,
+        atom: AtomView<'_>,
+        page: &MathMlPageOptions<'_>,
+        state: &Frame,
+    ) -> Result<(String, usize, usize, usize, bool, bool), MathMlAborted> {
+        let &MathMlPageOptions {
+            start,
+            limit,
+            expansions,
+            ..
+        } = page;
+        let renderer = self;
         let sequence = matches!(atom, AtomView::Add(_) | AtomView::Mul(_) | AtomView::Fun(_));
         let custom = if matches!(atom, AtomView::Fun(_)) {
             if renderer.hard_limit(atom, 0) {
@@ -2272,6 +2990,7 @@ impl<'a> AtomView<'a> {
         };
         let has_custom = custom.as_ref().is_some_and(|c| c.page.is_none());
         let start = start.min(total - 1);
+        let mut native_items = false;
         let (body, end) = if let Some(fragment) = custom {
             (fragment.body, fragment.page.map_or(1, |(end, _)| end))
         } else if sequence
@@ -2291,6 +3010,7 @@ impl<'a> AtomView<'a> {
             } else {
                 limit
             };
+            native_items = true;
             renderer.sequence(atom, &mut vec![], 0, start, limit.max(1), Parent::Free)
         } else if matches!(atom, AtomView::Fun(_)) && !renderer.hard_limit(atom, 0) {
             // A zero-argument function has already tried custom dispatch above.
@@ -2307,15 +3027,7 @@ impl<'a> AtomView<'a> {
         if renderer.failed {
             return Err(MathMlAborted);
         }
-        Ok(MathMlPage {
-            body,
-            start,
-            end,
-            total,
-            markers: renderer.markers,
-            opaque: has_custom,
-            rejection: renderer.rejection,
-        })
+        Ok((body, start, end, total, has_custom, native_items))
     }
 }
 
@@ -2581,9 +3293,13 @@ mod tests {
             cursors: None,
             nodes: 2,
             bytes: MAX_TEXT_BYTES,
+            transport: Transport::UNBOUNDED,
+            marker_slots: 0,
+            static_omissions: 0,
             budget_exhausted: false,
             budget_holes: 0,
             nested_limit: 2,
+            nested_sum_limit: None,
             depth_limit: MAX_DEPTH,
             expansions: &[],
             multiline_sums: false,
@@ -2634,9 +3350,13 @@ mod tests {
             cursors: None,
             nodes: MAX_NODES,
             bytes: MAX_TEXT_BYTES,
+            transport: Transport::UNBOUNDED,
+            marker_slots: 0,
+            static_omissions: 0,
             budget_exhausted: false,
             budget_holes: 0,
             nested_limit: 2,
+            nested_sum_limit: None,
             depth_limit: MAX_DEPTH,
             expansions: &[],
             multiline_sums: false,
@@ -2705,9 +3425,13 @@ mod tests {
                 cursors: None,
                 nodes: 100,
                 bytes: 512,
+                transport: Transport::UNBOUNDED,
+                marker_slots: 0,
+                static_omissions: 0,
                 budget_exhausted: false,
                 budget_holes: 0,
                 nested_limit: 1,
+                nested_sum_limit: None,
                 depth_limit: 2,
                 expansions: &[],
                 multiline_sums: false,
@@ -2768,9 +3492,13 @@ mod tests {
                 cursors: None,
                 nodes: 2 * leaf_cost - 1,
                 bytes: MAX_TEXT_BYTES,
+                transport: Transport::UNBOUNDED,
+                marker_slots: 0,
+                static_omissions: 0,
                 budget_exhausted: false,
                 budget_holes: 0,
                 nested_limit: 500,
+                nested_sum_limit: None,
                 depth_limit: 2,
                 expansions: &[],
                 multiline_sums: false,
@@ -2820,9 +3548,13 @@ mod tests {
                 cursors: None,
                 nodes,
                 bytes,
+                transport: Transport::UNBOUNDED,
+                marker_slots: 0,
+                static_omissions: 0,
                 budget_exhausted: false,
                 budget_holes: 0,
                 nested_limit: 500,
+                nested_sum_limit: None,
                 depth_limit: 32,
                 expansions: &[],
                 multiline_sums: true,
@@ -2876,9 +3608,13 @@ mod tests {
                     cursors: None,
                     nodes,
                     bytes,
+                    transport: Transport::UNBOUNDED,
+                    marker_slots: 0,
+                    static_omissions: 0,
                     budget_exhausted: false,
                     budget_holes: 0,
                     nested_limit: 500,
+                    nested_sum_limit: None,
                     depth_limit: 32,
                     expansions: &[],
                     multiline_sums: false,
@@ -3117,9 +3853,13 @@ mod tests {
             cursors: None,
             nodes: MAX_NODES,
             bytes: MAX_TEXT_BYTES,
+            transport: Transport::UNBOUNDED,
+            marker_slots: 0,
+            static_omissions: 0,
             budget_exhausted: false,
             budget_holes: 0,
             nested_limit: 500,
+            nested_sum_limit: None,
             depth_limit: MAX_DEPTH,
             expansions: &[],
             multiline_sums: false,
@@ -3408,6 +4148,762 @@ mod tests {
         }
     }
 
+    const NESTED_TERMS: usize = 400;
+
+    /// A coefficient times a sum whose first term multiplies a long nested sum
+    /// of products of scalar products, as in a multi-loop numerator.
+    fn nested_sum_in_product_term() -> Atom {
+        let inner = (0..NESTED_TERMS)
+            .map(|j| {
+                format!(
+                    "{}*dot(k{},p{j})*dot(k{},q{})*dot(p{},q{})",
+                    j + 2,
+                    j % 4,
+                    j % 3,
+                    j % 7,
+                    j % 5,
+                    j % 6
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        let rest = (0..8)
+            .map(|j| format!("{}*u{j}*v{j}*w{j}", j + 1))
+            .collect::<Vec<_>>()
+            .join("+");
+        parse!(&format!("G^8*(({inner})*a0+{rest})"))
+    }
+
+    fn sum_markers(
+        page: &MathMlPage,
+        cursors: &MathMlCursorCache<'_>,
+        terms: usize,
+    ) -> Vec<MathMlMarker> {
+        page.markers
+            .iter()
+            .filter(|marker| {
+                matches!(cursors.locate(&marker.path),
+                    Some(AtomView::Add(add)) if add.get_nargs() == terms)
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn resumed_parts_are_standalone_pages() {
+        let sum = (0..200)
+            .map(|i| format!("t{i}^2"))
+            .collect::<Vec<_>>()
+            .join("+");
+        for input in [format!("x*({sum})"), format!("c+x*({sum})")] {
+            let expression = parse!(&input);
+            let cursors = MathMlCursorCache::new(expression.as_view());
+            let mut opened = 0;
+            for layout in MathMlLayout::all() {
+                let page = Render::default()
+                    .mathml_page_cached(
+                        expression.as_view(),
+                        &MathMlPageOptions::new().layout(layout),
+                        &cursors,
+                    )
+                    .unwrap();
+                for marker in sum_markers(&page, &cursors, 200) {
+                    let target = cursors.locate(&marker.path).unwrap();
+                    let html = Render::default()
+                        .at_marker(&marker)
+                        .mathml_page_cached(
+                            target,
+                            &MathMlPageOptions::new().start(marker.start),
+                            &cursors,
+                        )
+                        .unwrap()
+                        .html();
+                    // The enclosing product's fences must not wrap the root
+                    // flow of complete terms, and no term starts with a sign.
+                    let body = &html[html.find('>').unwrap() + 1..];
+                    assert!(
+                        body.starts_with(r#"<mrow style="display:inline-flex"#),
+                        "{input} layout {}: {html}",
+                        layout.index()
+                    );
+                    opened += 1;
+                }
+            }
+            assert!(opened > 0, "{input}");
+        }
+    }
+
+    #[test]
+    fn nested_sums_in_sum_terms_keep_their_layout_limit() {
+        let expression = nested_sum_in_product_term();
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for layout in MathMlLayout::all().take(3) {
+            let page = Render::default()
+                .mathml_page_cached(
+                    expression.as_view(),
+                    &MathMlPageOptions::new().layout(layout),
+                    &cursors,
+                )
+                .unwrap();
+            let html = page.html();
+            // The long nested sum is bounded by this layout's item limit, so
+            // it leaves room for every remaining term of the enclosing sum.
+            assert!(sum_markers(&page, &cursors, 9).is_empty(), "{html}");
+            let inner = sum_markers(&page, &cursors, NESTED_TERMS);
+            assert_eq!(inner.len(), 1, "layout {}: {html}", layout.index());
+            assert!(
+                (1..NESTED_TERMS).contains(&inner[0].start),
+                "layout {}: {}",
+                layout.index(),
+                inner[0].start
+            );
+            assert!(html.contains("<mi>u7</mi>"), "{html}");
+            // The nested sum is wide: its terms must be able to wrap.
+            assert!(
+                html.matches("data-symbolica-sum=\"\"").count() >= 2,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_nested_sum_expansion_makes_progress() {
+        let expression = nested_sum_in_product_term();
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for layout in MathMlLayout::all() {
+            // Show more on the first omission, as the viewer does: reveal 25
+            // more items of that part, past those already shown.
+            let mut counts = std::collections::BTreeMap::<Vec<usize>, usize>::new();
+            let mut previous: Option<MathMlMarker> = None;
+            let mut steps = 0;
+            loop {
+                let expansions = counts
+                    .iter()
+                    .map(|(path, count)| MathMlExpansion::new(path.clone(), *count))
+                    .collect::<Vec<_>>();
+                let page = Render::default()
+                    .mathml_page_cached(
+                        expression.as_view(),
+                        &MathMlPageOptions::new()
+                            .layout(layout)
+                            .expansions(&expansions),
+                        &cursors,
+                    )
+                    .unwrap();
+                let bytes = page.html().len();
+                assert!(
+                    bytes <= MAX_PAGE_BYTES,
+                    "layout {}: {bytes}",
+                    layout.index()
+                );
+                if let Some(previous) = &previous
+                    && let Some(marker) = page.markers.iter().find(|m| m.path == previous.path)
+                {
+                    // Only the fixed markup budget of the page can end the
+                    // progress: the viewer certifies Show more near it.
+                    if marker.start <= previous.start && near_markup_limit(bytes) {
+                        break;
+                    }
+                    assert!(
+                        marker.start > previous.start,
+                        "layout {}: {:?} stays at {}",
+                        layout.index(),
+                        marker.path,
+                        marker.start
+                    );
+                }
+                let Some(marker) = page.markers.first() else {
+                    break;
+                };
+                let count = counts.entry(marker.path.clone()).or_default();
+                *count = (*count).max(marker.start).saturating_add(25).min(500);
+                previous = Some(marker.clone());
+                steps += 1;
+                assert!(steps < 64, "layout {}", layout.index());
+            }
+        }
+    }
+
+    /// `sum(x_i * sum(a_j for j in 0..inner) for i in 0..outer)`
+    fn sum_of_nested_sums(outer: usize, inner: usize) -> Atom {
+        let inner = (0..inner)
+            .map(|j| format!("a_{j}"))
+            .collect::<Vec<_>>()
+            .join("+");
+        parse!(
+            &(0..outer)
+                .map(|i| format!("x_{i}*({inner})"))
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    }
+
+    #[test]
+    fn nested_sum_markup_stays_within_the_transport_limit() {
+        // Table cells, term rows, paths and operators around each of the many
+        // short nested terms used to exceed 256 KiB of markup on one page.
+        for (outer, inner) in [(25, 150), (60, 400)] {
+            let expression = sum_of_nested_sums(outer, inner);
+            let cursors = MathMlCursorCache::new(expression.as_view());
+            for layout in [0, 3, 7].map(|i| MathMlLayout::new(i).unwrap()) {
+                // Show more on the root page and on its first omitted part, as
+                // the viewer does, up to and including the budget ceilings.
+                let mut counts = std::collections::BTreeMap::<Vec<usize>, usize>::new();
+                let mut limit = DEFAULT_PAGE_SIZE;
+                for step in 0..24 {
+                    let expansions = counts
+                        .iter()
+                        .map(|(path, count)| MathMlExpansion::new(path.clone(), *count))
+                        .collect::<Vec<_>>();
+                    let page = Render::default()
+                        .mathml_page_cached(
+                            expression.as_view(),
+                            &MathMlPageOptions::new()
+                                .layout(layout)
+                                .limit(limit)
+                                .expansions(&expansions),
+                            &cursors,
+                        )
+                        .unwrap();
+                    let html = page.html();
+                    // The renderer stops well before the transport limit: its
+                    // final safeguard does not have to remove any detail.
+                    assert!(
+                        html.len() <= MAX_MARKUP_BYTES + MAX_TEXT_BYTES,
+                        "{outer}x{inner} layout {} step {step}: {} bytes",
+                        layout.index(),
+                        html.len()
+                    );
+                    assert!(page.end > page.start);
+                    // The omitted remainder stays navigable.
+                    assert_eq!(
+                        page.end < page.total,
+                        page.markers
+                            .iter()
+                            .any(|m| m.path.is_empty() && m.start == page.end)
+                    );
+                    let Some(marker) = page.markers.iter().find(|m| !m.path.is_empty()) else {
+                        break;
+                    };
+                    if step % 2 == 0 {
+                        limit = (limit + DEFAULT_PAGE_SIZE).min(500);
+                    } else {
+                        let count = counts.entry(marker.path.clone()).or_default();
+                        *count = (*count).max(marker.start).saturating_add(25).min(500);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_page_limits_hold_in_one_pass() {
+        // A deliberately small limit exercises the hard room, which otherwise
+        // only applies to markup assembled after a budget check. Subtrees that
+        // would exceed it become omissions instead of rendering the page again.
+        let expression = parse!(&format!("w({})", sum_of_nested_sums(25, 150)));
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for max_bytes in [256 * 1024, 24 * 1024, 4 * 1024] {
+            let mut cache = PrintCache::default();
+            let mut roots = 0;
+            let mut count = |atom: AtomView<'_>, _: PrintContext<'_>| {
+                roots += usize::from(atom.get_symbol() == expression.get_symbol());
+                Ok::<Option<PrintOutput>, MathMlAborted>(None)
+            };
+            let page = expression
+                .as_view()
+                .render_mathml_page_within(
+                    &RenderOptions::default().into_mathml(),
+                    &MathMlPageOptions::new(),
+                    Frame::ROOT,
+                    Some(&cursors),
+                    cache.scope(Some(&mut count)),
+                    max_bytes,
+                )
+                .unwrap();
+            // An empty budget omits the root without consulting the printer.
+            assert_eq!(roots, usize::from(max_bytes > 4 * 1024), "{max_bytes}");
+            let html = page.html();
+            assert!(html.len() <= max_bytes, "{max_bytes}: {}", html.len());
+            assert!(transport_json(&page) <= 2 * max_bytes - PAGE_WRAPPER);
+            assert!(page.is_partial() && !page.markers.is_empty(), "{html}");
+            for marker in &page.markers {
+                // Each omission opens a page that makes progress within the
+                // ordinary limit.
+                let target = cursors.locate(&marker.path).unwrap();
+                let opened = Render::default()
+                    .at_marker(marker)
+                    .mathml_page_cached(
+                        target,
+                        &MathMlPageOptions::new().start(marker.start),
+                        &cursors,
+                    )
+                    .unwrap();
+                assert!(opened.end > opened.start);
+                assert!(opened.html().len() <= MAX_PAGE_BYTES);
+                assert!(
+                    !opened
+                        .markers
+                        .iter()
+                        .any(|m| m.path.is_empty() && m.start == marker.start)
+                );
+            }
+        }
+    }
+
+    // The JSON encoding of a page's markup and omission metadata, as the
+    // notebook viewer sends them, apart from its fixed fields.
+    fn transport_json(page: &MathMlPage) -> usize {
+        transport_json_at(page, 0)
+    }
+
+    // The JSON size of a page that a provider shows at a path whose indices
+    // take `prefix` bytes, which it adds to the path of each marker.
+    fn transport_json_at(page: &MathMlPage, prefix: usize) -> usize {
+        json_escaped_len(&page.html())
+            + page
+                .markers
+                .iter()
+                .enumerate()
+                .map(|(i, m)| marker_json_len(prefix, &m.path, &m.label, i, m.start))
+                .sum::<usize>()
+    }
+
+    fn assert_transport(page: &MathMlPage, context: &str) {
+        assert_transport_at(page, 0, context);
+    }
+
+    fn assert_transport_at(page: &MathMlPage, prefix: usize, context: &str) {
+        let html = page.html();
+        assert!(
+            html.len() <= MAX_PAGE_BYTES,
+            "{context}: {} bytes",
+            html.len()
+        );
+        let json = transport_json_at(page, prefix);
+        assert!(
+            json <= MAX_PAGE_JSON - PAGE_WRAPPER,
+            "{context}: {json} JSON bytes"
+        );
+        assert!(
+            page.markers.len() <= MAX_MARKERS,
+            "{context}: {} markers",
+            page.markers.len()
+        );
+        assert_eq!(
+            html.matches("data-symbolica-marker=").count(),
+            page.markers.len(),
+            "{context}"
+        );
+        assert!(page.end > page.start, "{context}");
+        // The omitted remainder stays navigable.
+        assert_eq!(
+            page.end < page.total,
+            page.markers
+                .iter()
+                .any(|m| m.path.is_empty() && m.start == page.end),
+            "{context}"
+        );
+    }
+
+    fn escaped_identifiers(count: usize, length: usize) -> Atom {
+        let alpha = "α".repeat(length);
+        parse!(
+            &(0..count)
+                .map(|i| format!(
+                    "{alpha}{}{}",
+                    (b'a' + (i / 26) as u8) as char,
+                    (b'a' + (i % 26) as u8) as char
+                ))
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    }
+
+    fn repeated_powers(count: usize) -> Atom {
+        parse!(&format!("f({})", vec!["(x+y+z)^(x+y+z)"; count].join(",")))
+    }
+
+    #[test]
+    fn escaped_markup_stays_within_the_json_limit() {
+        // Python's JSON encoder writes each α as a six-byte escape: 50 such
+        // names of 1850 letters fit 256 KiB of markup, but not 512 KiB of JSON.
+        let expression = escaped_identifiers(50, 1850);
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for layout in [0, 7] {
+            let page = Render::default()
+                .mathml_page_cached(
+                    expression.as_view(),
+                    &MathMlPageOptions::new()
+                        .layout(MathMlLayout::new(layout).unwrap())
+                        .limit(200),
+                    &cursors,
+                )
+                .unwrap();
+            assert_transport(&page, &format!("layout {layout}"));
+            assert!(page.end > 1 && page.end < page.total, "{}", page.end);
+        }
+        // Astral characters, quotes and backslashes are escaped as Python does.
+        assert_eq!(json_escaped_len("α"), 6);
+        assert_eq!(json_escaped_len("𝔸"), 12);
+        assert_eq!(json_escaped_len("\"\\\n\u{1}a"), 2 + 2 + 2 + 6 + 1);
+    }
+
+    fn transport_page(
+        expression: &Atom,
+        layout: usize,
+        limit: usize,
+        path: &[usize],
+    ) -> MathMlPage {
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        Render::default()
+            .mathml_page_cached(
+                expression.as_view(),
+                &MathMlPageOptions::new()
+                    .layout(MathMlLayout::new(layout).unwrap())
+                    .limit(limit)
+                    .marker_path(path),
+                &cursors,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn unicode_separators_are_charged_by_their_json_encoding() {
+        // Each α of a custom operator is two bytes of markup but a six-byte
+        // escape in JSON: 500 such separators exceed 512 KiB of JSON.
+        let op = InfixOperator::new("α".repeat(256), Precedence::Sum, Associativity::Left);
+        let f = crate::symbol!(
+            "mathml_transport::alpha_infix",
+            print = PrintFragment::infix(op)
+        );
+        let mut call = crate::atom::FunctionBuilder::new(f);
+        for i in 0..500 {
+            call = call.add_arg(Atom::num(i));
+        }
+        let expression = call.finish();
+        for layout in [0, 7] {
+            let page = transport_page(&expression, layout, 500, &[]);
+            assert_transport(&page, &format!("layout {layout}"));
+            assert!(page.end > 100 && page.end < page.total, "{}", page.end);
+        }
+    }
+
+    #[test]
+    fn delete_characters_are_charged_as_json_escapes() {
+        // Python escapes DEL, like control characters, as \u007f.
+        assert_eq!(json_escaped_len("\x7f"), 6);
+        assert_eq!(json_escaped_len("~\x7f"), 1 + 6);
+        let d = crate::symbol!(
+            "mathml_transport::delete",
+            print = PrintFragment::text("\x7f".repeat(3000))
+        );
+        let mut call =
+            crate::atom::FunctionBuilder::new(crate::symbol!("mathml_transport::deletes"));
+        for _ in 0..60 {
+            call = call.add_arg(Atom::var(d));
+        }
+        let expression = call.finish();
+        for layout in [0, 7] {
+            let page = transport_page(&expression, layout, 250, &[]);
+            assert_transport(&page, &format!("layout {layout}"));
+            assert!(page.end > 1 && page.end < page.total, "{}", page.end);
+        }
+    }
+
+    #[test]
+    fn fixed_template_slots_keep_omissions_within_the_json_limit() {
+        // Every fixed slot of a template may need an omission of its own, and
+        // the page's path adds to the metadata of each: 1000 slots of a page
+        // 160 levels deep would exceed 512 KiB of JSON.
+        let f = crate::symbol!(
+            "mathml_transport::slots",
+            print = PrintFragment::sequence((0..1000).map(PrintFragment::arg))
+        );
+        let h = crate::symbol!("mathml_transport::slots_wrapper");
+        let mut call = crate::atom::FunctionBuilder::new(f);
+        for _ in 0..1000 {
+            call = call.add_arg(crate::parse!("x+y+z"));
+        }
+        let template = call.finish();
+        let wrapped = crate::function!(h, crate::function!(h, template.clone()));
+        let deep = [0; 160];
+        for layout in [0, 7] {
+            // On its own page, the slots keep what they can; the others show
+            // a static ellipsis rather than exceed the page's JSON.
+            let page = transport_page(&template, layout, DEFAULT_PAGE_SIZE, &deep);
+            let context = format!("template layout {layout}");
+            assert_transport_at(&page, marker_path_prefix(&deep), &context);
+            assert!(page.markers.len() > 100, "{context}");
+            // Nested, the template is a single omission: its page opens it.
+            let page = transport_page(&wrapped, layout, DEFAULT_PAGE_SIZE, &deep);
+            let context = format!("wrapped layout {layout}");
+            assert_transport_at(&page, marker_path_prefix(&deep), &context);
+            assert_eq!(page.markers.len(), 1, "{context}");
+            assert_eq!(page.markers[0].path, [0, 0], "{context}");
+            assert!(!page.body.contains("<mtext>⋯</mtext>"), "{context}");
+        }
+    }
+
+    #[test]
+    fn slots_without_omissions_ignore_excess_marker_reservations() {
+        // A page's template may have more slots than a page has markers: their
+        // reservations alone then exceed the markers. A slot, or an item of a
+        // list slot, that takes no marker took none of theirs: it stays.
+        let fixed = crate::symbol!(
+            "mathml_transport::many_fixed_slots",
+            print = PrintFragment::sequence((0..1023).map(PrintFragment::arg))
+        );
+        let listed = crate::symbol!(
+            "mathml_transport::many_slots_then_list",
+            print = PrintFragment::sequence(
+                (0..1010)
+                    .map(PrintFragment::arg)
+                    .chain([PrintFragment::args(1010..)])
+            )
+        );
+        for (f, total, context) in [(fixed, 1023, "fixed"), (listed, 1030, "list")] {
+            let mut call = crate::atom::FunctionBuilder::new(f);
+            for i in 0..total {
+                call = call.add_arg(Atom::num(i as i64));
+            }
+            let expression = call.finish();
+            for layout in [0, MathMlLayout::COUNT - 1] {
+                let page = transport_page(&expression, layout, DEFAULT_PAGE_SIZE, &[]);
+                let context = format!("{context} layout {layout}");
+                assert_transport(&page, &context);
+                assert_eq!(page.markers.len(), 0, "{context}");
+                assert!(!page.body.contains("<mtext>⋯</mtext>"), "{context}");
+                assert_eq!(page.body.matches("<mn>").count(), total, "{context}");
+                assert!(page.body.contains("<mn>1022</mn>"), "{context}");
+            }
+        }
+    }
+
+    #[test]
+    fn template_list_slots_leave_markers_for_later_fixed_slots() {
+        // The argument list of the template precedes a fixed slot. In compact
+        // layouts, each power omits its base and its exponent: the list must
+        // stop in time for the fixed slot to keep a navigable omission.
+        let g = crate::symbol!(
+            "mathml_transport::list_then_fixed",
+            print = PrintFragment::sequence([PrintFragment::args(1..), PrintFragment::arg(0)])
+        );
+        let mut call = crate::atom::FunctionBuilder::new(g);
+        for _ in 0..502 {
+            call = call.add_arg(crate::parse!("(x+y+z)^(x+y+z)"));
+        }
+        let expression = call.finish();
+        for layout in 0..MathMlLayout::COUNT {
+            let page = transport_page(&expression, layout, 500, &[]);
+            let context = format!("layout {layout}");
+            assert_transport(&page, &context);
+            assert!(!page.body.contains("<mtext>⋯</mtext>"), "{context}");
+            // The most compact layout omits both parts of the fixed slot's
+            // power, which stays navigable.
+            if layout == MathMlLayout::COUNT - 1 {
+                assert!(
+                    page.markers.iter().any(|m| m.path.first() == Some(&0)),
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn omission_count_stays_within_the_marker_limit() {
+        // Compact layouts omit both the base and the exponent of each power,
+        // which used to need 1001 markers in the most compact layout.
+        let expression = repeated_powers(501);
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for layout in 0..MathMlLayout::COUNT {
+            let page = Render::default()
+                .mathml_page_cached(
+                    expression.as_view(),
+                    &MathMlPageOptions::new()
+                        .layout(MathMlLayout::new(layout).unwrap())
+                        .limit(500),
+                    &cursors,
+                )
+                .unwrap();
+            assert_transport(&page, &format!("layout {layout}"));
+            assert!(page.end > 1, "layout {layout}");
+        }
+    }
+
+    #[test]
+    fn large_pages_stay_within_every_transport_limit_in_one_pass() {
+        let cases = [
+            ("25x150", sum_of_nested_sums(25, 150)),
+            ("60x400", sum_of_nested_sums(60, 400)),
+            ("100x1000", sum_of_nested_sums(100, 1000)),
+            ("50x1850α", escaped_identifiers(50, 1850)),
+            ("f(s^s, ...)", repeated_powers(501)),
+        ];
+        let root = crate::symbol!("mathml_transport::root");
+        for (name, expression) in cases {
+            // A custom printer sees the page's root once per render.
+            let wrapped = crate::function!(root, expression);
+            for (atom, wrapped) in [(&expression, false), (&wrapped, true)] {
+                let cursors = MathMlCursorCache::new(atom.as_view());
+                for layout in [0, 3, 7] {
+                    for limit in [DEFAULT_PAGE_SIZE, 500] {
+                        let mut roots = 0;
+                        let page = Render::default()
+                            .with_try_print(|a, _| {
+                                roots += usize::from(a.get_symbol() == Some(root));
+                                Ok::<Option<PrintFragment>, ()>(None)
+                            })
+                            .mathml_page_cached(
+                                atom.as_view(),
+                                &MathMlPageOptions::new()
+                                    .layout(MathMlLayout::new(layout).unwrap())
+                                    .limit(limit),
+                                &cursors,
+                            )
+                            .unwrap();
+                        let context =
+                            format!("{name} wrapped {wrapped} layout {layout} limit {limit}");
+                        assert_transport(&page, &context);
+                        assert_eq!(roots, usize::from(wrapped), "{context}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn custom_printers_see_each_atom_at_most_once_per_page() {
+        // Long nested names exhaust the markup budget only while their
+        // arguments render; the page used to be rendered again with less.
+        let inner = (0..15)
+            .map(|k| {
+                let args = (0..500).map(|j| format!("v{k}x{j}")).collect::<Vec<_>>();
+                format!("g{k}({})", args.join(","))
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut text = inner;
+        for i in (0..28).rev() {
+            text = format!("{}{i:02}({text})", "h".repeat(3799));
+        }
+        let expression = parse!(&text);
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        for layout in 0..MathMlLayout::COUNT {
+            let mut visits = std::collections::HashMap::<String, usize>::new();
+            let page = Render::default()
+                .with_try_print(|a, _| {
+                    if let Some(symbol) = a.get_symbol() {
+                        let count = visits.entry(symbol.get_name().to_owned()).or_default();
+                        *count += 1;
+                        assert_eq!(*count, 1, "{}", symbol.get_name());
+                    }
+                    Ok::<Option<PrintFragment>, ()>(None)
+                })
+                .mathml_page_cached(
+                    expression.as_view(),
+                    &MathMlPageOptions::new()
+                        .layout(MathMlLayout::new(layout).unwrap())
+                        .limit(500),
+                    &cursors,
+                )
+                .unwrap();
+            assert_transport(&page, &format!("layout {layout}"));
+            // The most detailed layout reaches the innermost arguments.
+            assert!(
+                visits.len() > if layout == 0 { 28 } else { 0 },
+                "layout {layout}"
+            );
+        }
+    }
+
+    #[test]
+    fn root_page_budgets_grow_with_requested_items() {
+        assert_eq!(budget_pages(1, 0), MIN_BUDGET_PAGES);
+        assert_eq!(budget_pages(DEFAULT_PAGE_SIZE, 0), MIN_BUDGET_PAGES);
+        let mut previous = MIN_BUDGET_PAGES;
+        for limit in (50..=300).step_by(DEFAULT_PAGE_SIZE) {
+            let pages = budget_pages(limit, 0);
+            assert!(pages > previous || pages == MAX_BUDGET_PAGES, "{limit}");
+            assert_eq!(
+                pages,
+                budget_pages(DEFAULT_PAGE_SIZE, limit - DEFAULT_PAGE_SIZE)
+            );
+            previous = pages;
+        }
+        assert_eq!(budget_pages(500, 500), MAX_BUDGET_PAGES);
+
+        // Forty distinct long names exhaust the text budget before the first
+        // 25 items. Each larger root page, as requested by Show more on the
+        // root's omitted remainder, must reveal more of them.
+        let names = (0..40)
+            .map(|i| format!("v{i:02}{}", "q".repeat(3100)))
+            .collect::<Vec<_>>()
+            .join("+");
+        let expression = parse!(&names);
+        let cursors = MathMlCursorCache::new(expression.as_view());
+        let mut shown = 0;
+        let mut limit = DEFAULT_PAGE_SIZE;
+        while shown < 40 {
+            let page = Render::default()
+                .mathml_page_cached(
+                    expression.as_view(),
+                    &MathMlPageOptions::new().limit(limit),
+                    &cursors,
+                )
+                .unwrap();
+            assert_eq!(page.total, 40);
+            if limit == DEFAULT_PAGE_SIZE {
+                assert!(page.end < DEFAULT_PAGE_SIZE, "{}", page.end);
+            }
+            assert!(page.end > shown, "limit {limit} stays at {}", page.end);
+            assert!(page.html().len() <= MAX_PAGE_BYTES);
+            shown = page.end;
+            limit += DEFAULT_PAGE_SIZE;
+        }
+    }
+
+    #[test]
+    fn wide_sum_detection_is_bounded_for_deep_power_towers() {
+        // Each power visits its base for free: (((x^y)^y)^y)... used to
+        // recurse once per level, regardless of the glyph budget.
+        let (x, y) = (crate::symbol!("x"), crate::symbol!("y"));
+        let mut tower = Atom::var(x);
+        for _ in 0..2_000 {
+            tower = tower.pow(Atom::var(y));
+        }
+        let sum = &tower + &Atom::var(crate::symbol!("z"));
+        let wide = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 * 1024)
+                .spawn_scoped(scope, || {
+                    (
+                        Renderer::wider_than(tower.as_view(), PRODUCT_ROW_COST / 2),
+                        Renderer::wider_than(sum.as_view(), PRODUCT_ROW_COST / 2),
+                    )
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        assert_eq!(wide, (true, true));
+
+        // A page with the tower inside a call's sum argument stays bounded.
+        let mut tower = Atom::var(x);
+        for _ in 0..300 {
+            tower = tower.pow(Atom::var(y));
+        }
+        let argument = &tower + &Atom::var(crate::symbol!("z"));
+        let call = crate::function!(crate::symbol!("f"), argument);
+        for layout in MathMlLayout::all() {
+            let page = Render::default()
+                .mathml_page(&call, &MathMlPageOptions::new().layout(layout))
+                .unwrap();
+            assert!(page.is_partial(), "{}", page.html());
+            assert!(page.html().len() <= MAX_PAGE_BYTES);
+        }
+    }
+
     #[test]
     fn oversized_first_root_item_keeps_bounded_preview() {
         // Short names exhaust the node budget; long names exhaust the text budget.
@@ -3446,7 +4942,9 @@ mod tests {
                     assert!(page.html().contains("<mi>"), "{}", page.html());
                     assert!(page.is_partial());
                     assert_eq!((page.start, page.total), (start, 2));
-                    assert_eq!(page.end, if prefix == "x" { 2 } else { start + 1 });
+                    // The nested sums of the first item leave room for the
+                    // second: each root item keeps a bounded preview.
+                    assert_eq!(page.end, 2);
                     assert!(page.markers.iter().any(|marker| marker.path.len() > 1));
                     for marker in &page.markers {
                         let target = cursors.locate(&marker.path).unwrap();

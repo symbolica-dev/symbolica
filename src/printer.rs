@@ -1932,7 +1932,7 @@ impl FormattedPrintMul for MulView<'_> {
 impl<'a> FunView<'a> {
     // Only abbreviate der(d1,...,dn,f,x1,...,xn) for integer orders and
     // a bare name. In particular, taking the symbol of H(x) would lose x.
-    fn derivative_head(&self) -> Option<(usize, AtomView<'a>)> {
+    pub(crate) fn derivative_head(&self) -> Option<(usize, AtomView<'a>)> {
         let n = self.get_nargs();
         if self.get_symbol() != Symbol::DERIVATIVE || n < 3 || n % 2 == 0 {
             return None;

@@ -13,6 +13,7 @@ pub(super) mod algebraic;
 mod html;
 pub(super) mod matrix;
 mod provider;
+use provider::{ItemPaths, NativePage};
 pub use provider::{MathMLMarker, MathMLPage};
 #[cfg(feature = "python_export")]
 pub use provider::{MathMLPageRequest, MathMLPageSource, MathMLViewer};
@@ -192,7 +193,7 @@ impl PageSource {
         py: Python<'_>,
         request: MathMLPageRequest<'_>,
         frame: &Frame,
-    ) -> PyResult<(MathMLPage, Vec<Frame>)> {
+    ) -> PyResult<NativePage> {
         let MathMLPageRequest {
             path,
             start,
@@ -224,9 +225,13 @@ impl PageSource {
             .start(start)
             .limit(size)
             .layout(layout)
-            .expansions(&expansions);
+            .expansions(&expansions)
+            .marker_path(path);
         let mut render = Render::borrowed(&self.options).strict(self.strict);
-        render.initial = frame.clone();
+        // A focused or previewed part is the root of its own page. Keep its
+        // notation context, but not the enclosing product's fences, the
+        // enclosing sum's leading sign or unit-coefficient suppression.
+        render.initial = frame.standalone();
         let page = if let Some(printer) = &mut self.renderer {
             render
                 .with_try_print(|a, ctx| printer(py, a, ctx))
@@ -256,8 +261,22 @@ impl PageSource {
         let mut result = MathMLPage::new(html, page.start, page.end, page.total);
         result.kind = kind.into();
         result.unit = unit.into();
+        // Only the native renderer's own item layout identifies an item by
+        // the path of a part inside it.
+        let items = match atom {
+            _ if !page.native_items => ItemPaths::Opaque,
+            AtomView::Add(_) | AtomView::Mul(_) => ItemPaths::Children,
+            AtomView::Fun(f) => f
+                .derivative_head()
+                .map_or(ItemPaths::Children, |(n, _)| ItemPaths::Derivative(n)),
+            _ => ItemPaths::Opaque,
+        };
         if root_hole {
-            return Ok((result, Vec::new()));
+            return Ok(NativePage {
+                page: result,
+                frames: Vec::new(),
+                items,
+            });
         }
         let (markers, frames) = page
             .markers
@@ -272,7 +291,11 @@ impl PageSource {
             })
             .unzip();
         result.markers = markers;
-        Ok((result, frames))
+        Ok(NativePage {
+            page: result,
+            frames,
+            items,
+        })
     }
 }
 

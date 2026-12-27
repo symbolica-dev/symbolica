@@ -1,5 +1,8 @@
 //! Kernel-side paging, bounded caches and validation for the shared MathML UI.
-use super::{Frame, MathMLMarker, MathMLPage, MathMLPageRequest, provider::NativePageSource};
+use super::{
+    Frame, MathMLMarker, MathMLPage, MathMLPageRequest,
+    provider::{Item, ItemPaths, NativePage, NativePageSource},
+};
 use pyo3::{
     PyTraverseError, PyVisit,
     exceptions::{PyImportError, PyRuntimeError, PyTypeError, PyValueError},
@@ -80,6 +83,7 @@ struct Page {
     value: MathMLPage,
     ids: Vec<usize>,
     layout: usize,
+    items: ItemPaths,
 }
 
 impl Page {
@@ -154,7 +158,15 @@ impl Page {
             }
             (page, ids)
         };
-        Self::validated(value.py(), page, ids, layout, size, Vec::new())
+        Self::validated(
+            value.py(),
+            page,
+            ids,
+            layout,
+            size,
+            Vec::new(),
+            ItemPaths::Opaque,
+        )
     }
 
     fn validated(
@@ -164,6 +176,7 @@ impl Page {
         layout: usize,
         size: usize,
         frames: Vec<Frame>,
+        items: ItemPaths,
     ) -> PyResult<Self> {
         if page.html.len() > 256 * 1024 {
             return Err(invalid("page MathML must be a string of at most 256 KiB"));
@@ -190,6 +203,7 @@ impl Page {
             value: page,
             ids,
             layout,
+            items,
         };
         // Serialize only whitelisted fields; private provider trees never enter widget state.
         let encoded: String = py
@@ -372,9 +386,13 @@ impl PythonMathMLViewer {
                     layout,
                     expansions,
                 };
-                let (value, frames) = native.get().render(py, request, frame)?;
+                let NativePage {
+                    page: value,
+                    frames,
+                    items,
+                } = native.get().render(py, request, frame)?;
                 let ids = (0..value.markers.len()).collect();
-                Page::validated(py, value, ids, layout, size, frames)?
+                Page::validated(py, value, ids, layout, size, frames, items)?
             } else {
                 let value = source.call_method1(
                     py,
@@ -446,7 +464,19 @@ impl PythonMathMLViewer {
 
     fn current_page(&mut self, py: Python<'_>, layout: usize) -> PyResult<Arc<Page>> {
         self.prepare_automatic_preview(py)?;
-        let p = self.navigation.position.clone();
+        let navigation = self.navigation.clone();
+        self.main_page(py, &navigation, layout)
+    }
+
+    /// The main page of `navigation`, which may be a snapshot that previews
+    /// and capability probes use without changing the viewer's navigation.
+    fn main_page(
+        &mut self,
+        py: Python<'_>,
+        navigation: &Navigation,
+        layout: usize,
+    ) -> PyResult<Arc<Page>> {
+        let p = &navigation.position;
         self.source_page(
             py,
             &p.path,
@@ -454,7 +484,7 @@ impl PythonMathMLViewer {
             p.start,
             p.size,
             layout,
-            &self.expansions(),
+            &Self::navigation_expansions(navigation),
         )
     }
 
@@ -463,8 +493,21 @@ impl PythonMathMLViewer {
             return Err(invalid("Unknown layout"));
         }
         self.prepare_automatic_preview(py)?;
-        let p = self.navigation.position.clone();
-        let expansions = self.expansions();
+        let navigation = self.navigation.clone();
+        self.selected_page_at(py, &navigation, layout)
+    }
+
+    fn selected_page_at(
+        &mut self,
+        py: Python<'_>,
+        navigation: &Navigation,
+        layout: usize,
+    ) -> PyResult<Arc<Page>> {
+        if layout >= self.layout_count {
+            return Err(invalid("Unknown layout"));
+        }
+        let p = &navigation.position;
+        let expansions = Self::navigation_expansions(navigation);
         // Preserve provider visitation order for a cold request: scoped
         // printers may allocate aliases while producing the earlier layouts.
         // Later alternatives need not be rendered just to obtain the selected
@@ -579,18 +622,75 @@ impl PythonMathMLViewer {
     }
 
     fn can_collapse(&self) -> bool {
-        self.can_collapse_target(&self.navigation.position.path)
+        self.can_collapse_target(&self.navigation, &self.navigation.position.path)
     }
 
-    fn can_collapse_target(&self, target: &[usize]) -> bool {
-        let p = &self.navigation.position;
+    fn can_collapse_target(&self, navigation: &Navigation, target: &[usize]) -> bool {
+        let p = &navigation.position;
         self.supports_expansion
             && ((target == p.path && p.size > p.compact_size)
-                || self
-                    .navigation
+                || navigation
                     .expanded
                     .keys()
                     .any(|path| path.len() > p.path.len() && path.starts_with(target)))
+    }
+
+    /// The navigation after collapsing `target`: the page's own extra items
+    /// when `target` is the page, and every expansion inside `target`.
+    fn collapsed(navigation: &Navigation, target: &[usize]) -> Navigation {
+        let mut navigation = navigation.clone();
+        let p = &mut navigation.position;
+        if target == p.path {
+            p.size = p.compact_size;
+        }
+        navigation
+            .expanded
+            .retain(|path, _| path.len() <= p.path.len() || !path.starts_with(target));
+        navigation
+    }
+
+    /// Whether collapsing a part changes the main view of `navigation`. A
+    /// part that the main page does not show, such as a part inside the
+    /// popup of the page's omitted suffix, may retain an expansion from an
+    /// earlier page: collapsing it would not change the view.
+    fn collapse_changes(
+        &mut self,
+        py: Python<'_>,
+        navigation: &Navigation,
+        target: &Target,
+    ) -> PyResult<bool> {
+        let current = self.main_page(py, navigation, 0)?;
+        let p = &navigation.position;
+        if target.path.len() > p.path.len() {
+            match current.items.item(target.path[p.path.len()]) {
+                Item::At(item) if (current.value.start..current.value.end).contains(&item) => {
+                    return Ok(true);
+                }
+                Item::Shown => return Ok(true),
+                Item::At(_) | Item::Unknown => {}
+            }
+        }
+        self.view_changes(py, navigation, &Self::collapsed(navigation, &target.path))
+    }
+
+    /// Whether any layout of the main view of `after` differs from that of
+    /// `before`. The browser may show a compact layout, whose omissions an
+    /// expansion can change while the most detailed one already shows the
+    /// whole part. Compare that most detailed layout first.
+    fn view_changes(
+        &mut self,
+        py: Python<'_>,
+        before: &Navigation,
+        after: &Navigation,
+    ) -> PyResult<bool> {
+        for layout in 0..self.layout_count {
+            if self.main_page(py, after, layout)?.value.html
+                != self.main_page(py, before, layout)?.value.html
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn context(message: &Bound<'_, PyDict>) -> PyResult<Option<String>> {
@@ -609,7 +709,12 @@ impl PythonMathMLViewer {
             .unwrap_or(0))
     }
 
-    fn selected(&mut self, py: Python<'_>, message: &Bound<'_, PyDict>) -> PyResult<Capability> {
+    fn selected(
+        &mut self,
+        py: Python<'_>,
+        message: &Bound<'_, PyDict>,
+        navigation: &Navigation,
+    ) -> PyResult<Capability> {
         let layout = Self::requested_layout(message)?;
         if let Some(context) = Self::context(message)? {
             let index = self
@@ -618,8 +723,8 @@ impl PythonMathMLViewer {
                 .position(|(name, _)| name == &context)
                 .ok_or_else(|| invalid("Unknown or expired popup"))?;
             let popup = &self.popups[index].1;
-            if popup.root_path != self.navigation.position.path
-                || popup.root_start != self.navigation.position.start
+            if popup.root_path != navigation.position.path
+                || popup.root_start != navigation.position.start
             {
                 return Err(invalid("Unknown or expired popup"));
             }
@@ -646,7 +751,7 @@ impl PythonMathMLViewer {
             }
             Ok(selected)
         } else {
-            Ok(self.selected_current_page(py, layout)?.capability())
+            Ok(self.selected_page_at(py, navigation, layout)?.capability())
         }
     }
 
@@ -659,8 +764,8 @@ impl PythonMathMLViewer {
             .ok_or_else(|| invalid("Unknown subexpression"))
     }
 
-    fn expansion_target(&self, target: &Target) -> PyResult<()> {
-        let prefix = &self.navigation.position.path;
+    fn expansion_target(&self, navigation: &Navigation, target: &Target) -> PyResult<()> {
+        let prefix = &navigation.position.path;
         if !self.supports_expansion {
             return Err(invalid("this source does not support in-place expansion"));
         }
@@ -672,13 +777,126 @@ impl PythonMathMLViewer {
         Ok(())
     }
 
+    /// Extend the main page of `navigation` up to the item containing a nested
+    /// `target`, and return that item. A popup can show parts of items beyond
+    /// the main page, for example inside the popup of the page's omitted
+    /// suffix: expanding such a part in place must also show its item. Only
+    /// pages that declare positional item paths, as the native renderer does
+    /// for the children of sums, products and functions, identify the item by
+    /// the target's path. Other providers own their path semantics.
+    fn reach(current: &Page, navigation: &mut Navigation, target: &Target) -> PyResult<Item> {
+        let p = &mut navigation.position;
+        if target.path.len() <= p.path.len() {
+            return Ok(Item::Shown);
+        }
+        let item = current.items.item(target.path[p.path.len()]);
+        if let Item::At(item) = item {
+            // Neither expansion changes the page's start, nor exceeds 500 items.
+            if item < p.start || item - p.start >= 500 {
+                return Err(invalid(
+                    "subexpression is outside the current expansion range",
+                ));
+            }
+            p.size = p.size.max(item - p.start + 1);
+        }
+        Ok(item)
+    }
+
+    /// The navigation after "Show more" on `target`, which shows `size` more of
+    /// its items in place, or `None` when that would not change the main view
+    /// of `base`.
+    fn expanded(
+        &mut self,
+        py: Python<'_>,
+        base: &Navigation,
+        target: &Target,
+        size: usize,
+    ) -> PyResult<Option<Navigation>> {
+        self.expansion_target(base, target)?;
+        // Neither the page nor a nested part shows more than 500 items: a
+        // part whose shown items reach that limit cannot show more.
+        let p = &base.position;
+        let shown = if target.path == p.path {
+            p.size
+        } else {
+            target
+                .start
+                .max(base.expanded.get(&target.path).copied().unwrap_or(0))
+        };
+        if shown >= 500 {
+            return Ok(None);
+        }
+        let current = self.main_page(py, base, 0)?;
+        let mut navigation = base.clone();
+        let item = Self::reach(&current, &mut navigation, target)?;
+        let p = &mut navigation.position;
+        if target.path == p.path {
+            p.size = 500.min(p.size + size);
+        } else {
+            let count = navigation.expanded.entry(target.path.clone()).or_default();
+            *count = 500.min((*count).max(target.start).saturating_add(size));
+        }
+        if navigation == *base {
+            return Ok(None);
+        }
+        // Each request for more items normally adds to the page's node and
+        // text budgets. Without that, as at their fixed ceiling, or near any
+        // fixed transport budget of a page, its markup, the JSON encoding of
+        // that markup or its omissions, a page whose budget binds would
+        // render the very same omissions again. Certify such a request with
+        // the actual render, as well as one which must add the target's item
+        // to the page, and one for a part whose item the page does not
+        // identify: the main page may not show it at all. So is every
+        // request for a nested part: a larger budget does not help a part
+        // omitted for want of markers, such as a fixed template whose slots
+        // need more than a page has. The page cache keeps that render for
+        // the request.
+        use crate::printer::mathml::{budget_pages, near_transport_limit};
+        let requested = |expansions: &[(Vec<usize>, usize)]| {
+            expansions
+                .iter()
+                .fold(0usize, |total, (_, count)| total.saturating_add(*count))
+        };
+        let expansions = Self::navigation_expansions(&navigation);
+        let p = &navigation.position;
+        let grows = budget_pages(p.size, requested(&expansions))
+            > budget_pages(
+                base.position.size,
+                requested(&Self::navigation_expansions(base)),
+            );
+        let beyond = |end: usize| matches!(item, Item::At(item) if item >= end);
+        if grows
+            && target.path == p.path
+            && !near_transport_limit(&current.value.html, current.value.markers.len())
+            && !beyond(current.value.end)
+            && item != Item::Unknown
+        {
+            return Ok(Some(navigation));
+        }
+        // The request makes progress in a layout that, after it, reaches the
+        // target's item and differs from before. The most detailed layout
+        // may already show all that the request adds, or may end before the
+        // item, while a compact layout, which the browser may show instead,
+        // still omits part of it: then compare every layout.
+        for layout in 0..self.layout_count {
+            let after = self.main_page(py, &navigation, layout)?;
+            if !beyond(after.value.end)
+                && after.value.html != self.main_page(py, base, layout)?.value.html
+            {
+                return Ok(Some(navigation));
+            }
+        }
+        Ok(None)
+    }
+
     fn show_all(
         &mut self,
         py: Python<'_>,
+        base: &Navigation,
         target: &Target,
         total: Option<usize>,
     ) -> PyResult<Option<Navigation>> {
-        self.expansion_target(target)?;
+        self.expansion_target(base, target)?;
         let total = match total.or_else(|| {
             self.cache.iter().rev().find_map(|(key, page, _)| {
                 (key.path == target.path
@@ -698,7 +916,9 @@ impl PythonMathMLViewer {
         if !(1..=500).contains(&total) {
             return Ok(None);
         }
-        let mut navigation = self.navigation.clone();
+        let current = self.main_page(py, base, 0)?;
+        let mut navigation = base.clone();
+        let item = Self::reach(&current, &mut navigation, target)?;
         let p = &mut navigation.position;
         if target.path == p.path {
             p.start = 0;
@@ -717,22 +937,14 @@ impl PythonMathMLViewer {
                 return Ok(None);
             }
         }
-        if navigation == self.navigation {
+        if navigation == *base {
             return Ok(None);
         }
         // A subtree that fits by itself can still exhaust the enclosing page's
         // budget. Certify the actual in-place expansion using the existing
         // renderer limits, and keep that render in the ordinary page cache.
+        let candidate = self.main_page(py, &navigation, 0)?;
         let p = &navigation.position;
-        let candidate = self.source_page(
-            py,
-            &p.path,
-            &p.frame,
-            p.start,
-            p.size,
-            0,
-            &Self::navigation_expansions(&navigation),
-        )?;
         if target.path == p.path {
             if candidate.value.start != 0 || candidate.value.end != total {
                 return Ok(None);
@@ -761,25 +973,23 @@ impl PythonMathMLViewer {
             })
             .collect::<Vec<_>>();
         if !ancestors.is_empty() {
-            let original = self.navigation.position.clone();
-            let before = self.source_page(
-                py,
-                &original.path,
-                &original.frame,
-                original.start,
-                original.size,
-                0,
-                &self.expansions(),
-            )?;
+            let before = &current;
             // Providers own path semantics: a matrix's child ID is a flattened
             // cell index, while its page offsets count rows. An existing tail
             // is harmless only when the target was directly visible before
             // expansion and that tail has not grown to hide earlier items.
-            if !before
+            // The page's own omitted suffix also follows a target whose item
+            // the expansion added to the page.
+            let page = &navigation.position.path;
+            let follows = |marker: &&MathMLMarker| {
+                marker.path == *page && matches!(item, Item::At(item) if marker.start > item)
+            };
+            if !(before
                 .value
                 .markers
                 .iter()
                 .any(|marker| marker.path == target.path)
+                || ancestors.iter().all(follows))
                 || ancestors.iter().any(|after| {
                     !before
                         .value
@@ -795,11 +1005,12 @@ impl PythonMathMLViewer {
     }
 
     fn action(&mut self, py: Python<'_>, message: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
-        let page = self.selected(py, message)?;
         let action: Option<String> = message
             .get_item("action")?
             .map(|v| v.extract())
             .transpose()?;
+        // Navigation acts on the page that the frontend shows. Do not adopt
+        // a larger automatic preview while resolving its target.
         if matches!(
             action.as_deref(),
             Some(
@@ -815,6 +1026,11 @@ impl PythonMathMLViewer {
         ) {
             self.navigation.automatic_product_preview = false;
         }
+        if Self::context(message)?.is_none() {
+            self.prepare_automatic_preview(py)?;
+        }
+        let navigation = self.navigation.clone();
+        let page = self.selected(py, message, &navigation)?;
         match action.as_deref() {
             Some("next") => {
                 if let Some(next) = page.next {
@@ -838,20 +1054,20 @@ impl PythonMathMLViewer {
             }
             Some("expand") => {
                 let target = Self::target(&page, message)?;
-                self.expansion_target(&target)?;
-                let size = size(message, "size", self.navigation.position.size)?;
-                if target.path == self.navigation.position.path {
-                    self.navigation.position.size = 500.min(self.navigation.position.size + size);
-                } else {
-                    let count = self.navigation.expanded.entry(target.path).or_default();
-                    *count = 500.min((*count).max(target.start).saturating_add(size));
+                let size = size(message, "size", navigation.position.size)?;
+                if let Some(navigation) = self.expanded(py, &navigation, &target, size)? {
+                    self.navigation = navigation;
                 }
             }
             Some("expand_all") => {
                 let target = Self::target(&page, message)?;
-                self.navigation = self.show_all(py, &target, None)?.ok_or_else(|| {
-                    invalid("this subexpression does not fit completely within the display limits")
-                })?;
+                self.navigation = self.show_all(py, &navigation, &target, None)?.ok_or_else(
+                    || {
+                        invalid(
+                            "this subexpression does not fit completely within the display limits",
+                        )
+                    },
+                )?;
             }
             Some("collapse") => {
                 if !self.supports_expansion {
@@ -859,14 +1075,8 @@ impl PythonMathMLViewer {
                 }
                 if message.contains("value")? {
                     let target = Self::target(&page, message)?;
-                    self.expansion_target(&target)?;
-                    let p = &mut self.navigation.position;
-                    if target.path == p.path {
-                        p.size = p.compact_size;
-                    }
-                    self.navigation.expanded.retain(|path, _| {
-                        path.len() <= p.path.len() || !path.starts_with(&target.path)
-                    });
+                    self.expansion_target(&navigation, &target)?;
+                    self.navigation = Self::collapsed(&navigation, &target.path);
                 } else {
                     let p = &mut self.navigation.position;
                     p.size = p.compact_size;
@@ -903,47 +1113,63 @@ impl PythonMathMLViewer {
         self._page(py)
     }
 
+    /// A hover preview or pinned popup of an omission. It describes the main
+    /// view that the frontend shows: it neither adopts a larger automatic
+    /// preview nor otherwise changes navigation, and its capability probes
+    /// all use the same navigation snapshot.
     fn preview(&mut self, py: Python<'_>, message: &Bound<'_, PyDict>) -> PyResult<Py<PyDict>> {
-        let page = self.selected(py, message)?;
+        let navigation = self.navigation.clone();
+        let page = self.selected(py, message, &navigation)?;
         let target = Self::target(&page, message)?;
         let popup = message
             .get_item("popup")?
             .map(|v| v.is_truthy())
             .transpose()?
             .unwrap_or(false);
+        let shown = navigation.position.size;
         let (start, size) = if popup {
             let start = offset(message, target.start)?;
-            (start, size(message, "size", self.navigation.position.size)?)
+            (start, size(message, "size", shown)?)
         } else {
-            (target.start, self.navigation.position.size.min(5))
+            (target.start, shown.min(5))
         };
         let pages = self.pages(py, &target.path, &target.frame, start, size, &[])?;
         let dict = pages.to_dict(py)?;
-        dict.set_item("can_collapse", self.can_collapse_target(&target.path))?;
+        // Collapse must change the main view, as Show more must: in a popup,
+        // never offer it for a part that the main page does not show.
+        let can_collapse = self.can_collapse_target(&navigation, &target.path)
+            && (!popup || matches!(self.collapse_changes(py, &navigation, &target), Ok(true)));
+        dict.set_item("can_collapse", can_collapse)?;
         dict.set_item(
             "can_show_all",
             popup
                 && self.supports_expansion
                 && self
-                    .show_all(py, &target, Some(pages.main.value.total))
+                    .show_all(py, &navigation, &target, Some(pages.main.value.total))
                     .ok()
                     .flatten()
                     .is_some(),
         )?;
-        let p = &self.navigation.position;
-        let shown = if target.path == p.path {
-            p.size
+        // Show more must change the main view: never offer it for a part that
+        // the page cannot reach, nor once neither its item limit nor its
+        // budget can reveal more. Show more requests the popup's page size.
+        // Hover previews have no controls: keep them to the cheap item limit
+        // rather than certifying with another render.
+        let can_expand = if popup {
+            let expand = self::size(message, "size", shown).unwrap_or(shown);
+            matches!(self.expanded(py, &navigation, &target, expand), Ok(Some(_)))
         } else {
-            target
-                .start
-                .max(*self.navigation.expanded.get(&target.path).unwrap_or(&0))
+            let p = &navigation.position;
+            let shown = if target.path == p.path {
+                p.size
+            } else {
+                target
+                    .start
+                    .max(*navigation.expanded.get(&target.path).unwrap_or(&0))
+            };
+            shown < 500 && self.expansion_target(&navigation, &target).is_ok()
         };
-        dict.set_item(
-            "can_expand",
-            self.supports_expansion
-                && shown < 500
-                && target.path.len().saturating_sub(p.path.len()) < 64,
-        )?;
+        dict.set_item("can_expand", self.supports_expansion && can_expand)?;
         self.serial += 1;
         let context = format!("preview-{}", self.serial);
         dict.set_item("context", &context)?;
@@ -954,8 +1180,8 @@ impl PythonMathMLViewer {
                 main: pages.main.capability(),
                 layouts: pages.layouts.iter().map(|p| p.capability()).collect(),
                 origin: Self::context(message)?,
-                root_path: self.navigation.position.path.clone(),
-                root_start: self.navigation.position.start,
+                root_path: navigation.position.path.clone(),
+                root_start: navigation.position.start,
             },
         ));
         while self.popups.len() > 32 {
@@ -1244,7 +1470,8 @@ impl PythonMathMLViewer {
         message: &Bound<'_, PyDict>,
     ) -> PyResult<Py<PyDict>> {
         let layout = if Self::context(message)?.is_some() {
-            self.selected(py, message)?.layout
+            let navigation = self.navigation.clone();
+            self.selected(py, message, &navigation)?.layout
         } else {
             Self::requested_layout(message)?
         };

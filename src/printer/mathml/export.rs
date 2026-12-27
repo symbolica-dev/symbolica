@@ -116,6 +116,7 @@ impl AtomView<'_> {
         // Interactive reservations and estimates do not apply to export.
         renderer.nodes = usize::MAX;
         renderer.bytes = usize::MAX;
+        renderer.transport = super::Transport::UNBOUNDED;
         renderer.nested_limit = usize::MAX;
         renderer.depth_limit = usize::MAX;
         renderer.export = Some(ExportBudget {

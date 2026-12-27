@@ -20,6 +20,25 @@ class LayoutSource:
                     markers=[(list(path), "Inspect sum")], marker_starts=[end])
 
 
+class TransientProduct(LayoutSource):
+    """A 34-factor product whose first optional larger preview fails."""
+
+    attempts = 0
+
+    def page(self, path, start, size, layout, expansions):
+        if start == 0 and size == 34 and layout == 0:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise ValueError("temporary optional probe failure")
+        result = super().page(path, start, size, layout, expansions)
+        result.update(kind="Product", total=34, end=min(start + size, 34))
+        if result["end"] == 34:
+            result["markers"] = []
+            result["marker_starts"] = []
+            result["html"] = f"<math><mi>complete_{layout}</mi></math>"
+        return result
+
+
 class MathMLPageReuseTests(unittest.TestCase):
     def viewer(self, source, **kwargs):
         viewer = MathMLViewer(source, layout_count=8, supports_expansion=True, **kwargs)
@@ -87,22 +106,6 @@ class MathMLPageReuseTests(unittest.TestCase):
         self.assertNotIn("error", preview)
 
     def test_selected_layout_uses_one_automatic_preview_snapshot(self):
-        class TransientProduct(LayoutSource):
-            attempts = 0
-
-            def page(self, path, start, size, layout, expansions):
-                if start == 0 and size == 34 and layout == 0:
-                    self.attempts += 1
-                    if self.attempts == 1:
-                        raise ValueError("temporary optional probe failure")
-                result = super().page(path, start, size, layout, expansions)
-                result.update(kind="Product", total=34, end=min(start + size, 34))
-                if result["end"] == 34:
-                    result["markers"] = []
-                    result["marker_starts"] = []
-                    result["html"] = f"<math><mi>complete_{layout}</mi></math>"
-                return result
-
         for action, layout in (("preview", 3), ("selected", 3), ("selected", 0)):
             with self.subTest(action=action, layout=layout):
                 source = TransientProduct()
@@ -114,13 +117,36 @@ class MathMLPageReuseTests(unittest.TestCase):
                 else:
                     page = viewer._selected_page(dict(layout=layout))
                     self.assertEqual((page["layout"], page["end"]), (layout, 25))
-                self.assertEqual(source.attempts, 1)
+                # A preview describes the displayed page: it never probes.
+                self.assertEqual(source.attempts, 0 if action == "preview" else 1)
                 expected_layouts = 8 if layout == 0 else 4
                 self.assertEqual([call[2] for call in source.calls if call[1] == 0], [25] * expected_layouts)
+                if action == "preview":
+                    self.assertEqual(viewer.page()["end"], 25)
+                    self.assertEqual(source.attempts, 1)
                 # A later request can retry the failed optional probe and adopt
                 # the complete product without changing sizes during selection.
                 self.assertEqual(viewer.page()["end"], 34)
                 self.assertEqual(source.attempts, 2)
+
+    def test_popup_capabilities_keep_the_displayed_navigation(self):
+        source = TransientProduct()
+        viewer = self.viewer(source, _automatic_product_preview=True)
+        page = viewer.page()
+        self.assertEqual((page["end"], page["page_size"], source.attempts), (25, 25, 1))
+        _, popup = viewer.handle_message(dict(action="preview", value=[], popup=True,
+                                              size=25, start=25))
+        self.assertNotIn("error", popup)
+        self.assertTrue(popup["can_expand"])
+        # Neither the popup nor its capability probes adopted the larger
+        # automatic preview behind the frontend's back.
+        self.assertEqual(source.attempts, 1)
+        # The popup belongs to a marker of the main page.
+        _, expanded = viewer.handle_message(dict(action="expand", value=[], size=25))
+        self.assertNotIn("error", expanded)
+        self.assertEqual(source.attempts, 1)
+        # Show more adds to the 25 factors that the frontend showed.
+        self.assertEqual((expanded["page_size"], expanded["end"]), (50, 34))
 
 
 if __name__ == "__main__":
