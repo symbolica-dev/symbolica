@@ -2206,3 +2206,92 @@ mod parse {
         }
     }
 }
+
+#[test]
+fn complex_rational_arithmetic_with_zero_parts() {
+    use crate::domains::{RingOps, rational::Q};
+
+    let mut state = 4;
+    let mut part = || {
+        let bits = if splitmix(&mut state).is_multiple_of(2) {
+            1..=20
+        } else {
+            1..=200
+        };
+        match splitmix(&mut state) % 3 {
+            0 => Rational::zero(),
+            1 => random_integer(&mut state, bits).into(),
+            _ => Rational::new(
+                random_integer(&mut state, bits.clone()),
+                random_integer(&mut state, bits),
+            ),
+        }
+    };
+    for _ in 0..2000 {
+        let [a, b, c, d] = std::array::from_fn(|_| part());
+        let product = Complex::new(&(&a * &c) - &(&b * &d), &(&a * &d) + &(&b * &c));
+        let sum = Complex::new(Q.add(a.clone(), c.clone()), Q.add(b.clone(), d.clone()));
+        let difference = Complex::new(&a - &c, &b - &d);
+
+        let (x, y) = (Complex::new(a, b), Complex::new(c, d));
+        assert_eq!(&x * &y, product, "{x} * {y}");
+        assert_eq!(x.clone() * &y, product, "{x} * {y}");
+        let mut z = x.clone();
+        z *= &y;
+        assert_eq!(z, product, "{x} * {y}");
+        z.clone_from(&x);
+        z += &y;
+        assert_eq!(z, sum, "{x} + {y}");
+        z.clone_from(&x);
+        z -= &y;
+        assert_eq!(z, difference, "{x} - {y}");
+        assert_eq!(x.clone() + y.clone(), sum, "{x} + {y}");
+        z.clone_from(&x);
+        z -= y.clone();
+        assert_eq!(z, difference, "{x} - {y}");
+    }
+}
+
+#[test]
+fn complex_float_products_keep_signed_zeros_and_non_finite_values() {
+    let values = [
+        0.,
+        -0.,
+        1.5,
+        -2.,
+        f64::from_bits(1),
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    // The sign and payload of a NaN are not specified.
+    let bits = |x: f64| if x.is_nan() { f64::NAN } else { x }.to_bits();
+    let float = |x: f64| Float::with_val(128, x);
+    for a in values {
+        for b in values {
+            for c in values {
+                for d in values {
+                    let z = Complex::new(a, b) * Complex::new(c, d);
+                    let expected = [a * c - b * d, a * d + b * c];
+                    assert_eq!(
+                        [z.re, z.im].map(bits),
+                        expected.map(bits),
+                        "({a}+{b}i) * ({c}+{d}i)"
+                    );
+
+                    let z = Complex::new(float(a), float(b)) * Complex::new(float(c), float(d));
+                    let expected = [
+                        float(a) * float(c) - float(b) * float(d),
+                        float(a) * float(d) + float(b) * float(c),
+                    ];
+                    assert_eq!(
+                        [z.re, z.im].map(|x| bits(x.to_f64())),
+                        expected.map(|x| bits(x.to_f64())),
+                        "({a}+{b}i) * ({c}+{d}i)"
+                    );
+                }
+            }
+        }
+    }
+}

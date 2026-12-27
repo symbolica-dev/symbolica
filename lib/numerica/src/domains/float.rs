@@ -125,6 +125,13 @@ pub trait Numeric:
         self.is_fully_zero() && !self.has_error()
     }
 
+    /// Whether arithmetic is known to be exact, so that products with a zero factor can be skipped.
+    /// This is never true for floats, where zeros are signed and `0 * inf` is NaN.
+    #[inline]
+    fn has_exact_arithmetic() -> bool {
+        false
+    }
+
     /// Set this value from another value. May reuse memory.
     fn set_from(&mut self, other: &Self);
 
