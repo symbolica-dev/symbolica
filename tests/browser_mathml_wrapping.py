@@ -531,6 +531,26 @@ class MathMLWrappingTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(tails[0]['operators'], ['·'], measured)
                             self.assertEqual(tails[0]['buttons'], 1, measured)
 
+        # A continuation's indent and cross take more space than the first
+        # indexed factor and the implicit multiplication gap in this trace.
+        fixture = dict(product_page(), end=2, total=2, html=(
+            '<math><mrow><mi>Tr</mi><mo>(</mo>'
+            '<mtable data-symbolica-product="" data-symbolica-row-gap="0.5em">'
+            '<mtr><mtd style="padding:0"><mrow>'
+            '<mrow data-symbolica-factor=""><msup><mi>f</mi><msub><mi>c</mi><mn>5</mn></msub></msup></mrow>'
+            '<mrow data-symbolica-factor=""><mo>&#x2062;</mo><mspace width="0.167em"/>'
+            '<msup><mi>f</mi><msub><mi>a</mi><mn>10</mn></msub></msup></mrow>'
+            '</mrow></mtd></mtr></mtable><mo>)</mo></mrow></math>'))
+        await page.evaluate('fixture => viewer.update(["page",fixture])', fixture)
+        await self.settle(page)
+        content = page.locator('.math-content')
+        inline_width = await content.evaluate('el => el.getBoundingClientRect().width')
+        await page.locator('#host').evaluate('(host,w) => host.style.width = `${w}px`', inline_width - 5)
+        await self.settle(page)
+        self.assertEqual(await content.locator('mtr').count(), 1)
+        self.assertAlmostEqual(await content.evaluate('el => el.getBoundingClientRect().width'),
+                               inline_width, delta=0.5)
+
         # Sum rows keep their ordinary additive signs during the same resizing.
         terms = ''.join('<mrow data-symbolica-term="">' + ('<mo>+</mo>' if i else '')
                         + f'<mi>s{i}</mi></mrow>' for i in range(16))
@@ -598,11 +618,14 @@ class MathMLWrappingTests(unittest.IsolatedAsyncioTestCase):
                         page = await browser.new_page()
                         await page.route("https://cdn.jsdelivr.net/**", lambda route: route.abort())
                         await page.set_content('<div id="host" style="width:300px"></div>')
-                        html = ('<div data-symbolica-cell="" style="width:70.125px">'
-                                '<math><mrow style="display:flex;flex-wrap:wrap">'
-                                '<mrow><mspace width="35.25px" height="10px"/></mrow>'
-                                '<mrow><mspace width="34.875px" height="10px"/></mrow>'
-                                '</mrow></math></div>')
+                        # The terms fit exactly in the first cell. The second
+                        # cell is one pixel narrower and must still wrap.
+                        html = ''.join(
+                            f'<div data-symbolica-cell="" style="width:{width}px">'
+                            '<math><mrow style="display:flex;flex-wrap:wrap">'
+                            '<mrow><mspace width="35.25px" height="10px"/></mrow>'
+                            '<mrow><mspace width="34.875px" height="10px"/></mrow>'
+                            '</mrow></math></div>' for width in (70.125, 69.125))
                         fixture = dict(html=html, start=0, end=1, total=1,
                                        kind="Matrix", unit="rows", markers=[], layout=0,
                                        previous=False, next=None, back=False, page_size=25)
@@ -613,13 +636,15 @@ class MathMLWrappingTests(unittest.IsolatedAsyncioTestCase):
                           mount({el:document.querySelector('#host'),page:fixture,send:()=>{}});
                         }""", {"source": JAVASCRIPT, "fixture": fixture})
                         await page.wait_for_function("""() => document.querySelector('#host')
-                          .shadowRoot.querySelectorAll('.math-flow > math').length === 2""")
-                        for _ in range(2):
-                            bottoms = await page.locator('#host').evaluate("""host =>
-                              [...host.shadowRoot.querySelectorAll('.math-flow > math')]
-                                .map(term => term.getBoundingClientRect().bottom)""")
-                            self.assertLess(max(bottoms) - min(bottoms), 1, bottoms)
-                            await page.locator('#host').locator('.math').press('=')
+                          .shadowRoot.querySelectorAll('.math-flow > math').length === 4""")
+                        for zoom in (100, 125, 150):
+                            if zoom != 100:
+                                await page.locator('#host').locator('.math').press('=')
+                            fitting, narrow = await page.locator('#host').evaluate("""host =>
+                              [...host.shadowRoot.querySelectorAll('.math-flow')].map(flow =>
+                                [...flow.children].map(term => term.getBoundingClientRect().bottom))""")
+                            self.assertLess(max(fitting) - min(fitting), 1, (zoom, fitting))
+                            self.assertGreater(max(narrow) - min(narrow), 1, (zoom, narrow))
                     finally:
                         await browser.close()
 

@@ -30,6 +30,7 @@ function render({ model, el }) {
       doc.head.append(style);
     }
   }
+  const cellWidthGuard = 0.05;
   root.innerHTML = `<style>
     :host {
       display:block; position:relative;
@@ -89,6 +90,9 @@ function render({ model, el }) {
     :host([data-symbolica-vscode-viewer]) .math-content { padding-block:.25em .45em; }
     .math-content > math { overflow:visible!important; }
     .math-flow { max-width:var(--symbolica-wrap-width,min(650px,80vw)); }
+    /* At fractional zoom Firefox can round the cell down and its terms up.
+       Let the flex row use the same subpixel allowance as its max-width. */
+    [data-symbolica-cell] > .math-flow { width:calc(100% + ${cellWidthGuard}px); }
     /* A wrap budget smaller than one term must not shrink the scroll area too. */
     .math-content > .math-flow { min-width:min-content; }
     .math-flow > math {
@@ -684,6 +688,11 @@ function render({ model, el }) {
     }
     const refitted = new Map();
     const tableLimits = new Map();
+    function cellOverheadOf(table) {
+      const bodies = table.querySelectorAll(':scope > mtr > mtd > mrow');
+      const rowWidth = Math.max(0, ...Array.from(bodies, widthOf));
+      return Math.max(0, widthOf(table) - rowWidth);
+    }
     function fitTable(table) {
       // This denominator already passed the compact, single-line check in
       // canonical layout. Keep the resulting coefficient indivisible.
@@ -720,9 +729,7 @@ function render({ model, el }) {
       // have zero outer cell padding, including after measured row packing.
       // Other table rows and wrapping sums/products do not restrict this table
       // to their current arrangement.
-      const rowWidth = Math.max(0, ...rows.map(({ row }) =>
-        widthOf(row.querySelector(':scope > mtd > mrow'))));
-      const cellOverhead = Math.max(0, widthOf(table) - rowWidth);
+      const cellOverhead = cellOverheadOf(table);
       let overhead = cellOverhead;
       for (let child = table, parent = child.parentElement;
           parent && parent !== container; child = parent, parent = parent.parentElement) {
@@ -747,6 +754,9 @@ function render({ model, el }) {
             && prefixWidth <= 4 * parseFloat(getComputedStyle(prefix).fontSize);
           let separatorWidth = 0;
           if (keepPrefix) {
+            // The prefix may be narrower than a continuation. Allow for
+            // the outer table's spacing so both factors can stay inline.
+            overhead += cellOverheadOf(owner);
             // Recursive fitting can reach an old continuation whose original
             // multiplication separator is still hidden. Account for that
             // separator too: it returns when these factors share a row.
@@ -863,7 +873,12 @@ function render({ model, el }) {
           }
           for (const factor of factors) {
             let factorWidth = factor.width;
-            if (!line || lineWidth + factor.width > limit + 0.5) {
+            const inlineWidth = lineWidth + factor.width;
+            // A short prefix plus implicit spacing can be narrower than
+            // the indent and × that would replace it on the next row.
+            const savesWidth = !product
+              || continuationWidth + factor.continuationWidth < inlineWidth - 0.5;
+            if (!line || (inlineWidth > limit + 0.5 && savesWidth)) {
               const row = doc.createElementNS(table.namespaceURI, 'mtr');
               const cell = doc.createElementNS(table.namespaceURI, 'mtd');
               line = doc.createElementNS(table.namespaceURI, 'mrow');
@@ -1048,7 +1063,7 @@ function render({ model, el }) {
         // its used width (independent of the ancestor's expression zoom).
         // A subpixel guard covers computed-style serialization precision.
         const used = parseFloat(getComputedStyle(cell).width);
-        setWrapWidth(cell, Number.isFinite(used) ? used + .05 : cell.clientWidth);
+        setWrapWidth(cell, Number.isFinite(used) ? used + cellWidthGuard : cell.clientWidth);
       }
     }
     wrappedWidths.set(container, width);
