@@ -635,6 +635,13 @@ impl SpecialSymbols {
                                 [arg] if arg.is_finite() => dilog_f64(*arg),
                                 _ => polylog_eval_f64(order.as_ref(), args),
                             })
+                        } else if let Some(series) =
+                            order.as_ref().and_then(BinaryPolylog::with_order)
+                        {
+                            Box::new(move |args: &[f64]| match args {
+                                [arg] if arg.is_finite() => series.evaluate(*arg),
+                                _ => polylog_eval_f64(order.as_ref(), args),
+                            })
                         } else {
                             Box::new(move |args: &[f64]| polylog_eval_f64(order.as_ref(), args))
                         }
@@ -647,6 +654,16 @@ impl SpecialSymbols {
                             Box::new(move |args: &[Complex<f64>]| match args {
                                 [arg] if arg.re.is_finite() && arg.im.is_finite() => {
                                     dilog_complex_f64(*arg)
+                                }
+                                _ => polylog_eval_complex_f64(order.as_ref(), args),
+                            })
+                        } else if let Some(series) =
+                            order.as_ref().and_then(BinaryPolylog::with_order)
+                        {
+                            Box::new(move |args: &[Complex<f64>]| match args {
+                                // The modulus must not overflow.
+                                [arg] if (arg.re.abs() + arg.im.abs()).is_finite() => {
+                                    series.evaluate_complex(*arg)
                                 }
                                 _ => polylog_eval_complex_f64(order.as_ref(), args),
                             })
@@ -3288,6 +3305,267 @@ pub fn dilog_complex_f64(z: Complex<f64>) -> Complex<f64> {
         -series.re - PI_SQUARED_OVER_SIX - 0.5 * square.re,
         -series.im - 0.5 * square.im,
     )
+}
+
+/// `f64` and `Complex<f64>`, the numbers of the binary64 polylogarithm series.
+trait BinaryNumber:
+    Copy
+    + From<f64>
+    + std::ops::Neg<Output = Self>
+    + std::ops::Add<Output = Self>
+    + std::ops::Mul<Output = Self>
+    + std::ops::Add<f64, Output = Self>
+    + std::ops::Mul<f64, Output = Self>
+{
+}
+
+impl BinaryNumber for f64 {}
+impl BinaryNumber for Complex<f64> {}
+
+#[inline]
+fn horner_f64<T: BinaryNumber>(coefficients: &[f64], x: T) -> T {
+    let sum = T::from(0.0);
+    coefficients.iter().rev().fold(sum, |sum, c| sum * x + *c)
+}
+
+/// The series of `Li_n` in binary64 for one order `n >= 3`. The arguments are
+/// mapped to `|log(1-z)| <= pi/3` or `|log(z)| <= pi/3`, where the omitted terms
+/// are below `1e-19` relative to the result.
+struct BinaryPolylog {
+    order: i32,
+    /// The coefficients `c_n(k)` of `u^k`, `k = 1..=24`, for `u = -log(1-z)`:
+    /// `Li_n'(u) = Li_(n-1)(u)/(e^u-1)` gives
+    /// `k c_n(k) = sum_j B_j/j! c_(n-1)(k-j)`, `Li_1(u) = u`.
+    power: [f64; 24],
+    /// The logarithmic expansion (DLMF 25.12.12) in `mu = log(z)`: the
+    /// coefficients of `mu^k`, `k = 0..=n`, apart from
+    /// `-mu^(n-1)/(n-1)! log(-mu)`, which has the coefficient `logarithm`.
+    regular: &'static [f64],
+    logarithm: f64,
+    /// `zeta(1-2j)/(n-1+2j)!` for `j = 1..=9`, the coefficients of `mu^(n-1+2j)`.
+    tail: [f64; 9],
+    /// The inversion formula `Li_n(z) + (-1)^n Li_n(1/z)` (DLMF 25.12.13) as a
+    /// polynomial in `log(-z)`, without the powers that do not occur.
+    inversion: &'static [f64],
+    /// Its real part on the cut `z > 1`, as a polynomial in `log(z)`.
+    inversion_on_cut: &'static [f64],
+}
+
+static TRILOG_F64: BinaryPolylog = BinaryPolylog {
+    order: 3,
+    power: [
+        1.0,
+        -0.375,
+        0.078_703_703_703_703_7,
+        -0.008_680_555_555_555_556,
+        0.000_129_629_629_629_629_63,
+        8.101_851_851_851_852e-5,
+        -3.419_357_160_853_759_5e-6,
+        -1.328_656_462_585_034e-6,
+        8.660_871_756_109_851e-8,
+        2.526_087_595_532_04e-8,
+        -2.144_694_468_364_065e-9,
+        -5.140_110_622_012_979e-10,
+        5.249_582_114_600_83e-11,
+        1.088_775_440_663_631_8e-11,
+        -1.277_939_609_449_369_5e-12,
+        -2.369_824_177_308_745e-13,
+        3.104_357_887_965_462e-14,
+        5.261_758_629_912_506e-15,
+        -7.538_479_549_949_265e-16,
+        -1.186_232_257_775_228_6e-16,
+        1.831_697_996_549_138_4e-17,
+        2.706_817_103_183_735e-18,
+        -4.455_433_897_829_639e-19,
+        -6.237_548_492_255_695e-20,
+    ],
+    regular: &[
+        1.202_056_903_159_594_2,
+        PI_SQUARED_OVER_SIX,
+        0.75,
+        -1.0 / 12.0,
+    ],
+    logarithm: -0.5,
+    tail: [
+        -1.0 / 288.0,
+        1.157_407_407_407_407_3e-5,
+        -9.841_899_722_852_104e-8,
+        1.148_221_634_332_745_4e-9,
+        -1.581_572_499_080_916_5e-11,
+        2.419_500_979_252_515_4e-13,
+        -3.982_897_776_989_488e-15,
+        6.923_366_618_305_93e-17,
+        -1.255_272_230_449_977_2e-18,
+    ],
+    inversion: &[-PI_SQUARED_OVER_SIX, -1.0 / 6.0],
+    inversion_on_cut: &[PI_SQUARED_OVER_THREE, -1.0 / 6.0],
+};
+
+/// `zeta(4) = pi^4/90`, correctly rounded to binary64.
+const ZETA_FOUR: f64 = 1.082_323_233_711_138_2;
+
+static TETRALOG_F64: BinaryPolylog = BinaryPolylog {
+    order: 4,
+    power: [
+        1.0,
+        -0.4375,
+        0.116_512_345_679_012_35,
+        -0.019_820_601_851_851_853,
+        0.001_927_932_098_765_432,
+        -3.105_709_876_543_209_6e-5,
+        -1.562_400_911_485_783_6e-5,
+        8.485_123_546_773_206e-7,
+        2.290_961_660_318_971e-7,
+        -2.183_261_421_852_691_7e-8,
+        -3.882_824_879_172_015e-9,
+        5.446_292_103_220_332e-10,
+        6.960_805_210_682_725e-11,
+        -1.337_573_768_644_521_6e-11,
+        -1.278_485_268_526_657_2e-12,
+        3.260_562_858_024_892e-13,
+        2.364_757_116_861_826e-14,
+        -7.923_135_122_031_162e-15,
+        -4.345_291_570_998_418_6e-16,
+        1.923_627_006_253_592e-16,
+        7.812_414_333_195_955e-18,
+        -4.671_803_844_803_655e-18,
+        -1.343_534_432_981_284_9e-19,
+        1.135_682_685_134_734_3e-19,
+    ],
+    regular: &[
+        ZETA_FOUR,
+        1.202_056_903_159_594_2,
+        PI_SQUARED_OVER_SIX / 2.0,
+        11.0 / 36.0,
+        -1.0 / 48.0,
+    ],
+    logarithm: -1.0 / 6.0,
+    tail: [
+        -1.0 / 1440.0,
+        1.653_439_153_439_153_5e-6,
+        -1.093_544_413_650_233_8e-8,
+        1.043_837_849_393_404_9e-10,
+        -1.216_594_230_062_243_6e-12,
+        1.613_000_652_835_01e-14,
+        -2.342_881_045_287_934e-16,
+        3.643_877_167_529_437e-18,
+        -5.977_486_811_666_558e-20,
+    ],
+    inversion: &[-1.75 * ZETA_FOUR, -PI_SQUARED_OVER_SIX / 2.0, -1.0 / 24.0],
+    inversion_on_cut: &[2.0 * ZETA_FOUR, PI_SQUARED_OVER_SIX, -1.0 / 24.0],
+};
+
+impl BinaryPolylog {
+    /// The series for a numeric order tag, if there is one.
+    fn with_order(order: &Complex<Float>) -> Option<&'static Self> {
+        if !order.im.is_zero() {
+            return None;
+        }
+        [&TRILOG_F64, &TETRALOG_F64]
+            .into_iter()
+            .find(|series| order.re == Float::with_val(order.re.prec(), series.order))
+    }
+
+    /// `Li_n(z)` from `u = -log(1-z)`.
+    #[inline]
+    fn power_series<T: BinaryNumber>(&self, u: T) -> T {
+        let square = u * u;
+        let (mut odd, mut even) = (T::from(0.0), T::from(0.0));
+        for pair in self.power.chunks_exact(2).rev() {
+            odd = odd * square + pair[0];
+            even = even * square + pair[1];
+        }
+        odd * u + even * square
+    }
+
+    /// `Li_n(z)` from `mu = log(z)` and `log(-mu)`.
+    #[inline]
+    fn logarithmic_expansion<T: BinaryNumber>(&self, mu: T, log_minus_mu: T) -> T {
+        let mut sum = horner_f64(&self.tail, mu * mu);
+        for (k, c) in self.regular.iter().enumerate().rev() {
+            sum = sum * mu + *c;
+            if k + 2 == self.regular.len() {
+                sum = sum + log_minus_mu * self.logarithm;
+            }
+        }
+        sum
+    }
+
+    /// `Li_n(z)` for `|z| > 1` from `Li_n(1/z)` and the logarithm of `-z` or `z`.
+    #[inline]
+    fn invert<T: BinaryNumber>(&self, inverse: T, coefficients: &[f64], logarithm: T) -> T {
+        let polynomial = horner_f64(coefficients, logarithm * logarithm);
+        if self.order % 2 == 0 {
+            polynomial + -inverse
+        } else {
+            polynomial * logarithm + inverse
+        }
+    }
+
+    /// `Re Li_n(x)` for real `x`, with an absolute error of a few ulps of
+    /// `|Li_n(x)|`. For `x > 1` the modulus includes the imaginary part, so that
+    /// relative accuracy is lost at the zero of the real part. Non-finite input
+    /// gives `NaN`.
+    fn evaluate(&self, x: f64) -> f64 {
+        if !x.is_finite() {
+            f64::NAN
+        } else if x == 0.0 {
+            // Like polylog(n, 0), including for a negative zero.
+            0.0
+        } else if x == 1.0 {
+            self.regular[0]
+        } else if x > 0.5 && x <= 2.0 {
+            let mu = x.ln();
+            self.logarithmic_expansion(mu, mu.abs().ln())
+        } else if x.abs() <= 1.0 {
+            self.power_series(-(-x).ln_1p())
+        } else {
+            let inverse = self.power_series(-(-1.0 / x).ln_1p());
+            let coefficients = if x > 0.0 {
+                self.inversion_on_cut
+            } else {
+                self.inversion
+            };
+            self.invert(inverse, coefficients, x.abs().ln())
+        }
+    }
+
+    /// The principal branch of `Li_n(z)`, for `|z|` in the range of binary64. The
+    /// normwise relative error is up to about 7 units of `2^-53` for order 3 and 13
+    /// for order 4, next to `|1-z| = 1`, where the inversion formula cancels. A
+    /// component loses relative accuracy next to its zeros. Exactly real arguments
+    /// follow [`dilog_complex_f64`]: for `x > 1` the result is `Li_n(x - i0)`, for
+    /// either sign of the zero imaginary part.
+    fn evaluate_complex(&self, z: Complex<f64>) -> Complex<f64> {
+        if !z.re.is_finite() || !z.im.is_finite() {
+            return Complex::new(f64::NAN, f64::NAN);
+        }
+        if z.im == 0.0 {
+            let imaginary = if z.re > 1.0 {
+                // -pi log(x)^(n-1)/(n-1)!
+                std::f64::consts::PI * self.logarithm * z.re.ln().powi(self.order - 1)
+            } else if z.re == -1.0 {
+                // polylog(n, -1) = -(1-2^(1-n)) zeta(n) carries a negative zero.
+                -0.0
+            } else {
+                0.0
+            };
+            return Complex::new(self.evaluate(z.re), imaginary);
+        }
+
+        let one_minus_re = 1.0 - z.re;
+        if z.re > 0.5 && one_minus_re * one_minus_re + z.im * z.im <= 1.0 {
+            // Here 1/2 < Re z < 2, so z-1 is exact.
+            let mu = log_one_plus_complex_f64(Complex::new(-one_minus_re, z.im));
+            return self.logarithmic_expansion(mu, log_complex_f64(-mu));
+        }
+        if z.re * z.re + z.im * z.im <= 1.0 {
+            return self.power_series(-log_one_plus_complex_f64(-z));
+        }
+        // |z| > 1 and |1-z| > 1, so Re(1/z) < 1/2 and |1/z| < 1.
+        let inverse = self.power_series(-log_one_plus_complex_f64(-inverse_complex_f64(z)));
+        self.invert(inverse, self.inversion, log_complex_f64(-z))
+    }
 }
 
 fn zeta_eval_f64(args: &[f64]) -> f64 {
@@ -6397,6 +6675,113 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The normwise error of the binary64 kernels in all their regions, and that
+    /// of the real part alone on the real axis.
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn binary_polylog_matches_multiprecision() {
+        const BITS: u32 = 128;
+        let mut arguments: Vec<_> = dilog_f64_sample_arguments()
+            .into_iter()
+            .step_by(3)
+            .collect();
+        arguments.extend((-400..=400).map(|i| Complex::new(f64::from(i) * 0.0371, 0.0)));
+        arguments.extend(
+            [
+                -1e300, -1e10, -1.0, -1e-300, 1e-300, 1e-8, 0.5, 1.0, 2.0, 85.0, 595.0, 1e10, 1e300,
+            ]
+            .map(|x| Complex::new(x, 0.0)),
+        );
+        // The inversion formula of order 4 cancels next to |1-z| = 1.
+        arguments.push(Complex::new(
+            0.500_000_000_000_012_5,
+            0.876_823_960_805_145_4,
+        ));
+        arguments.extend((0..100).map(|i| {
+            let (i, j) = (i % 10, i / 10);
+            Complex::new(0.4 + 0.04 * f64::from(i), 0.85 + 0.02 * f64::from(j))
+        }));
+        // Li_n(0) = 0 has no relative error.
+        arguments.retain(|z| *z != Complex::new(0.0, 0.0));
+        for series in [&super::TRILOG_F64, &super::TETRALOG_F64] {
+            for &z in &arguments {
+                let argument =
+                    Complex::new(Float::with_val(BITS, z.re), Float::with_val(BITS, z.im));
+                let expected =
+                    polylog_integer_numeric_eval(i64::from(series.order), &argument, BITS, 0)
+                        .unwrap();
+                let scale = expected.norm().re;
+                let error = |value: Complex<f64>| {
+                    let difference = Complex::new(
+                        Float::with_val(BITS, value.re) - &expected.re,
+                        Float::with_val(BITS, value.im) - &expected.im,
+                    );
+                    (difference.norm().re / &scale).to_f64()
+                };
+                let value = series.evaluate_complex(z);
+                assert!(
+                    error(value) < 2e-15,
+                    "Li{}({z:?}) = {value:?}",
+                    series.order
+                );
+                if z.im == 0.0 {
+                    assert_eq!(value.re, series.evaluate(z.re));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn binary_polylog_preserves_cut_conventions() {
+        for series in [&super::TRILOG_F64, &super::TETRALOG_F64] {
+            let on_cut = series.evaluate_complex(Complex::new(3.0, 0.0));
+            assert!(on_cut.im < 0.0);
+            assert_eq!(on_cut, series.evaluate_complex(Complex::new(3.0, -0.0)));
+            for (x, tolerance) in [(3.0, 1e-14), (1.5, 1e-15)] {
+                let on_cut = series.evaluate_complex(Complex::new(x, 0.0));
+                for sign in [-1.0, 1.0] {
+                    let beside = series.evaluate_complex(Complex::new(x, sign * 1e-300));
+                    assert!((beside.re - on_cut.re).abs() < tolerance);
+                    assert!((beside.im + sign * on_cut.im).abs() < tolerance);
+                }
+            }
+            for x in [-3.0, -0.5, 0.0, -0.0, 0.5, 1.0] {
+                for imaginary in [0.0, -0.0] {
+                    let value = series.evaluate_complex(Complex::new(x, imaginary));
+                    assert_eq!(value.im.to_bits(), 0.0f64.to_bits(), "{x}");
+                }
+            }
+            assert_eq!(series.evaluate(-0.0).to_bits(), 0.0f64.to_bits());
+            assert!(series.evaluate(f64::INFINITY).is_nan());
+        }
+    }
+
+    #[test]
+    fn binary64_polylog_evaluators_use_series_of_orders_three_and_four() {
+        for series in [&super::TRILOG_F64, &super::TETRALOG_F64] {
+            let evaluator = parse!(format!("polylog({},x)", series.order))
+                .evaluator(&[parse!("x")])
+                .build()
+                .unwrap();
+            let mut complex = evaluator
+                .clone()
+                .map_coeff(&|x| Complex::new(x.re.to_f64(), x.im.to_f64()));
+            let mut real = evaluator.map_coeff(&|x| x.re.to_f64());
+            for z in [
+                Complex::new(0.3, 0.1),
+                Complex::new(-2.5, 0.7),
+                Complex::new(1.2, -0.3),
+                Complex::new(5.0, 0.0),
+            ] {
+                assert_eq!(complex.evaluate_single(&[z]), series.evaluate_complex(z));
+                assert_eq!(real.evaluate_single(&[z.re]), series.evaluate(z.re));
+            }
+            // |z| overflows, but Li_n(z) does not.
+            let value = complex.evaluate_single(&[Complex::new(1.3e308, 1.3e308)]);
+            assert!(value.re.is_finite() && value.im.is_finite());
         }
     }
 
