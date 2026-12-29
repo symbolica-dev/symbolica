@@ -4128,15 +4128,9 @@ fn polylog_integer_numeric_work(
     }
 
     let abs_z = z.norm().re;
-    if abs_z >= Float::with_val(binary_prec, 19) / Float::with_val(binary_prec, 20) {
-        let log_z = z.log();
-        // The logarithmic expansion converges for |log(z)| < 2*pi (DLMF 25.12.12).
-        // Cover the unit circle, where the direct power series converges too slowly
-        // to reach the requested precision before its iteration cap.
-        if log_z.norm().re < Float::with_val(binary_prec, 4) {
-            let value = polylog_jonquiere_integer(positive_order, &log_z, binary_prec)?;
-            return Some(polylog_real_axis_fix(positive_order, z, value));
-        }
+    if polylog_prefers_logarithmic_expansion(positive_order, z, &abs_z, binary_prec) {
+        let value = polylog_jonquiere_integer(positive_order, &z.log(), binary_prec)?;
+        return Some(polylog_real_axis_fix(positive_order, z, value));
     }
 
     if abs_z <= Float::with_val(binary_prec, 1) {
@@ -4161,6 +4155,81 @@ fn polylog_integer_numeric_work(
         polynomial + continued
     };
     Some(polylog_real_axis_fix(positive_order, z, value))
+}
+
+/// Whether the expansion in `log(z)` needs less work than the power series in
+/// `z` or `1/z`, for `order >= 2` and `abs_z = |z|`.
+///
+/// Both are compared by the number of their terms. The expansion needs fewer
+/// terms next to the unit circle, but a zeta value for each of them.
+fn polylog_prefers_logarithmic_expansion(
+    order: u32,
+    z: &Complex<Float>,
+    abs_z: &Float,
+    binary_prec: u32,
+) -> bool {
+    let tau = std::f64::consts::TAU;
+    let radius = abs_z.to_f64();
+    let decay = radius.ln().abs();
+    let argument = z.im.to_f64().atan2(z.re.to_f64());
+    // The expansion converges like (|log(z)|/(2 pi))^k (DLMF 25.12.12).
+    let rate = (tau / decay.hypot(argument)).ln();
+    if rate.is_nan() || rate <= 0.0 {
+        return false;
+    }
+    if decay == 0.0 {
+        return true;
+    }
+
+    // Solve `rate * k + order * log(k) = target` with Newton's method,
+    // starting above the solution.
+    let (order, bits) = (f64::from(order), f64::from(binary_prec));
+    let solve = |rate: f64, target: f64| {
+        let mut k = (target / rate).min((target / order).exp());
+        for _ in 0..3 {
+            k *= (target + order * (1.0 - k.ln())) / (rate * k + order);
+        }
+        k
+    };
+    let target = bits * std::f64::consts::LN_2;
+
+    // Terms exp(-decay * k)/k^order, with the remainder bounded by the factor
+    // 1/(1 - exp(-decay)). The inversion formula adds the work of a few terms.
+    let inversion = if radius > 1.0 { order + 10.0 } else { 0.0 };
+    let power_series = solve(decay, target - (-(-decay).exp_m1()).ln()) + inversion;
+
+    // The terms after the first `order + 1` are those of
+    // `polylog_jonquiere_integer`: log(z)^(order - 1 + 2j)/(2 pi)^(2j) times
+    // (2j - 1)!/(order - 1 + 2j)!, which is close to (2j + order/2)^-order.
+    let k = solve(rate, target + order * tau.ln() - (order / 2.0 - 1.0) * rate);
+    // It sums at least five of them. `max` also replaces a NaN, which appears
+    // when the first terms are already sufficient.
+    let expansion = ((k - order / 2.0) / 2.0).max(5.0);
+
+    // The measured cost of the zeta values in units of a term of the power
+    // series on the real axis.
+    let zeta_values = order - 1.0 + expansion;
+    let cost = if cfg!(feature = "float-mpfr") {
+        // Fits to the times at up to 5000 bits. MPFR needs less time for
+        // zeta(2j) when 2j approaches the precision. The time for k^order in
+        // the power series matters at low precision only.
+        let zeta_cost = zeta_values * (8.0 + bits / 11.0);
+        if bits < 1200.0 {
+            zeta_cost * (1.0 - (expansion / bits).min(0.5)) / (1.0 + order / 100.0)
+        } else {
+            zeta_cost / (1.0 + 5.0 * expansion / bits)
+        }
+    } else if order == 2.0 {
+        // Only even zeta values, from exact Bernoulli numbers.
+        zeta_values.powi(3) / 10.0
+    } else {
+        // An odd zeta value costs more than any power series below the cap.
+        f64::INFINITY
+    };
+    // The terms of the power series cost more off the real axis.
+    let unit = if z.im.is_fully_zero() { 1.0 } else { 0.44 };
+    // Stay far away from the iteration cap of the power series.
+    power_series > (unit * cost).min(32.0 * bits)
 }
 
 fn polylog_negative_integer_numeric_eval(
@@ -6130,6 +6199,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn polylog_series_choice_follows_convergence_rates() {
+        let prefers_expansion = |order, re: f64, im: f64, bits| {
+            let z = Complex::new(Float::with_val(bits, re), Float::with_val(bits, im));
+            super::polylog_prefers_logarithmic_expansion(order, &z, &z.norm().re, bits)
+        };
+        for bits in [122, 1073] {
+            for order in [3, 4] {
+                for (re, im) in [
+                    (0.25, 0.0),
+                    (0.25, 0.25),
+                    (-2.0, 0.0),
+                    (-3.0, 0.0),
+                    (0.0, 5.0),
+                    (-50.0, 0.0),
+                ] {
+                    assert!(!prefers_expansion(order, re, im, bits), "{re} {im}");
+                }
+                for (re, im) in [
+                    (1.0, 1e-9),
+                    (0.0, 1.0),
+                    (0.6, 0.8),
+                    (1.01, 0.0),
+                    (-0.99, 0.0),
+                ] {
+                    assert!(prefers_expansion(order, re, im, bits), "{re} {im}");
+                }
+            }
+            // The first terms of the expansion suffice next to one.
+            assert!(prefers_expansion(12, 1.05, 0.0, bits));
+            assert!(!prefers_expansion(12, 2.0, 0.0, bits));
+            // The coefficients 1/k^n alone make the power series converge.
+            assert!(!prefers_expansion(100, 0.99, 0.0, bits));
+        }
+        // At high precision most of the zeta values are cheap, at every order.
+        assert!(prefers_expansion(6, -1.01, 0.152, 3300));
+        assert!(!prefers_expansion(128, 0.9465, 0.032, 2200));
+        // The power series must not reach its iteration cap.
+        assert!(prefers_expansion(3, -1.01, 0.0, 8192));
     }
 
     /// Re Li_n(i y) = 2^-n Li_n(-y^2) is far below the imaginary part.
