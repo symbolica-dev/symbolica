@@ -1013,7 +1013,7 @@ impl<T: ElementaryFunctions + Constructible + Copy + RealScalar + PartialOrd> Di
         for bin in &mut d.bins {
             bin.accumulator.clear_samples();
 
-            bin.sub_grid.as_ref().map(|g| g.clone_without_samples());
+            bin.sub_grid = bin.sub_grid.as_ref().map(|g| g.clone_without_samples());
         }
 
         d.accumulator.clear_samples();
