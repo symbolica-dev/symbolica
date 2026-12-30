@@ -1936,8 +1936,13 @@ impl<F: Field> Matrix<F> {
                     continue;
                 }
             }
-            let x = self[(i, j)].clone();
-            let inv_x = self.field.inv(&x);
+            if i + 1 == self.nrows {
+                // no rows below the last pivot
+                i += 1;
+                break;
+            }
+
+            let inv_x = self.field.inv(&self[(i, j)]);
             let ncols = self.ncols as usize;
             for k in i + 1..self.nrows {
                 if !self.field.is_zero(&self[(k, j)]) {
@@ -1955,9 +1960,6 @@ impl<F: Field> Matrix<F> {
             }
 
             i += 1;
-            if i >= self.nrows {
-                break;
-            }
         }
 
         (i, odd_swaps)
