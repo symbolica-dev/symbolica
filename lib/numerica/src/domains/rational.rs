@@ -595,6 +595,9 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
                 .add_mul_assign(&mut a.numerator, &b.numerator, &c.numerator);
             return;
         }
+        if self.ring.is_zero(&b.numerator) || self.ring.is_zero(&c.numerator) {
+            return;
+        }
         self.add_assign(a, &self.mul(b, c));
     }
 
@@ -605,6 +608,9 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
         {
             self.ring
                 .sub_mul_assign(&mut a.numerator, &b.numerator, &c.numerator);
+            return;
+        }
+        if self.ring.is_zero(&b.numerator) || self.ring.is_zero(&c.numerator) {
             return;
         }
         self.sub_assign(a, &self.mul(b, c));
@@ -1736,7 +1742,7 @@ impl std::iter::Sum<Self> for Rational {
 #[cfg(test)]
 mod test {
     use crate::domains::{
-        OrderedRing, RealEmbedding, Ring,
+        OrderedRing, RealEmbedding, Ring, RingOps,
         float::{ElementaryFunctions, Float},
         integer::{Integer, Z},
         rational::{FractionField, Q, Rational},
@@ -1785,6 +1791,21 @@ mod test {
         let b = f.nth((-3).into());
         let d = crate::arith!(f, &(&100 + &b) / &b);
         assert_eq!(d, f.to_element((-97).into(), 3.into(), false));
+    }
+
+    #[test]
+    fn fused_products_with_zero() {
+        let third = Rational::from((1, 3));
+        for (b, c) in [(0.into(), (2, 5).into()), ((2, 5).into(), 0.into())] {
+            let (b, c): (Rational, Rational) = (b, c);
+            for start in [Rational::zero(), third.clone()] {
+                let mut a = start.clone();
+                Q.add_mul_assign(&mut a, &b, &c);
+                assert_eq!(a, start);
+                Q.sub_mul_assign(&mut a, &b, &c);
+                assert_eq!(a, start);
+            }
+        }
     }
 
     #[test]
