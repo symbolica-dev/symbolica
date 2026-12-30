@@ -186,6 +186,11 @@ harness = false
 required-features = ["symbolica_benchmarks"]
 
 [[bench]]
+name = "atom_integer"
+harness = false
+required-features = ["symbolica_benchmarks"]
+
+[[bench]]
 name = "slow_fac_operations"
 harness = false
 required-features = ["symbolica_benchmarks"]
