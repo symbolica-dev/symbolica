@@ -1776,8 +1776,21 @@ impl<F: Field> Matrix<F> {
             Err(MatrixError::NotSquare)?;
         }
 
-        // hardcode options for 2x2 and 3x3 matrices
+        // hardcode options for 1x1, 2x2 and 3x3 matrices
         let f = &self.field;
+        if self.nrows == 1 {
+            if f.is_zero(&self.data[0]) {
+                return Err(MatrixError::Singular);
+            }
+
+            return Ok(Matrix {
+                nrows: 1,
+                ncols: 1,
+                data: vec![f.inv(&self.data[0])],
+                field: f.clone(),
+            });
+        }
+
         if self.nrows == 2 {
             let d = self.field.sub(
                 &f.mul(&self.data[0], &self.data[3]),
@@ -2286,6 +2299,13 @@ mod test {
 
     #[test]
     fn inverse() {
+        let a = Matrix::from_linear(vec![(-3, 2).into()], 1, 1, Q).unwrap();
+        assert_eq!(a.inv().unwrap().into_vec(), [(-2, 3)]);
+        assert!(matches!(
+            Matrix::new(1, 1, Q).inv(),
+            Err(MatrixError::Singular)
+        ));
+
         let a =
             Matrix::from_linear(vec![3.into(), 2.into(), 15.into(), 4.into()], 2, 2, Q).unwrap();
 
