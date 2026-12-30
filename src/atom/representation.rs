@@ -3328,7 +3328,12 @@ impl<'a> ListSlice<'a> {
     #[inline]
     /// Iterate over the expressions in this slice.
     pub fn iter(&self) -> ListSliceIterator<'a> {
-        ListSliceIterator { data: *self }
+        ListSliceIterator {
+            data: ListIterator {
+                data: self.data,
+                length: self.length,
+            },
+        }
     }
 
     #[inline]
@@ -3339,33 +3344,63 @@ impl<'a> ListSlice<'a> {
 
 /// An iterator of a slice of atoms.
 pub struct ListSliceIterator<'a> {
-    data: ListSlice<'a>,
+    data: ListIterator<'a>,
 }
 
 impl<'a> Iterator for ListSliceIterator<'a> {
     type Item = AtomView<'a>;
 
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.data.size_hint()
+    }
+
+    #[inline(always)]
+    fn nth(&mut self, n: usize) -> Option<Self::Item> {
+        self.data.nth(n)
+    }
+
     #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.data.length > 0 {
-            let (res, end) = ListSlice::get_entry(self.data.data);
-            self.data = ListSlice {
-                data: end,
-                length: self.data.length - 1,
-                slice_type: self.data.slice_type,
-            };
-
-            Some(res)
-        } else {
-            None
-        }
+        self.data.next()
     }
 }
+
+impl ExactSizeIterator for ListSliceIterator<'_> {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse, symbol};
+    use crate::{atom::AtomCore, parse, symbol};
+
+    #[test]
+    fn list_slice_iterator_matches_indexing() {
+        let sum = parse!(
+            "7 + slice_x + slice_y^2 + slice_y^slice_z + 3*slice_x*slice_y + slice_f(1,1/2)"
+        );
+        let AtomView::Add(sum) = sum.as_view() else {
+            unreachable!()
+        };
+        let slice = sum.to_slice();
+        for (start, end) in [(0, 6), (0, 3), (2, 5), (4, 6), (3, 3)] {
+            let part = slice.get_subslice(start..end);
+            let mut terms = part.iter();
+            for index in start..end {
+                assert_eq!(terms.len(), end - index);
+                assert_eq!(terms.next(), Some(slice.get(index)));
+            }
+            assert_eq!(terms.next(), None);
+            assert_eq!(
+                part.iter().nth(1),
+                (end > start + 1).then(|| slice.get(start + 1))
+            );
+        }
+
+        let variable = parse!("slice_x");
+        assert_eq!(variable.terms().size_hint(), (1, Some(1)));
+        assert_eq!(variable.terms().collect::<Vec<_>>(), [variable.as_view()]);
+        assert_eq!(variable.children().next(), None);
+    }
 
     #[test]
     fn normalized_pair_constructor_reuses_buffer() {
