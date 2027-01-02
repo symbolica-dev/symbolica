@@ -342,6 +342,12 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<<FractionField<R> as Se
         if r.is_one(&a.denominator) && r.is_one(&b.denominator) {
             return self.to_element_numerator(r.add(a.numerator, b.numerator));
         }
+        if r.is_zero(&a.numerator) {
+            return b;
+        }
+        if r.is_zero(&b.numerator) {
+            return a;
+        }
 
         if a.denominator == b.denominator {
             let num = r.add(&a.numerator, &b.numerator);
@@ -472,6 +478,12 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
         if r.is_one(&a.denominator) && r.is_one(&b.denominator) {
             return self.to_element_numerator(r.add(&a.numerator, &b.numerator));
         }
+        if r.is_zero(&a.numerator) {
+            return b.clone();
+        }
+        if r.is_zero(&b.numerator) {
+            return a.clone();
+        }
 
         if a.denominator == b.denominator {
             let num = r.add(&a.numerator, &b.numerator);
@@ -570,6 +582,9 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
             self.ring.add_assign(&mut a.numerator, &b.numerator);
             return;
         }
+        if self.ring.is_zero(&b.numerator) {
+            return;
+        }
         // TODO: optimize
         *a = self.add(&*a, b);
     }
@@ -577,6 +592,9 @@ impl<R: EuclideanDomain + FractionNormalization> RingOps<&<FractionField<R> as S
     fn sub_assign(&self, a: &mut Self::Element, b: &Self::Element) {
         if self.ring.is_one(&a.denominator) && self.ring.is_one(&b.denominator) {
             self.ring.sub_assign(&mut a.numerator, &b.numerator);
+            return;
+        }
+        if self.ring.is_zero(&b.numerator) {
             return;
         }
         *a = self.sub(&*a, b);
@@ -1687,7 +1705,7 @@ impl<'a> AddAssign<&'a Rational> for Rational {
 
 impl<'a> SubAssign<&'a Rational> for Rational {
     fn sub_assign(&mut self, other: &'a Rational) {
-        self.add_assign(&other.neg())
+        Q.sub_assign(self, other)
     }
 }
 
@@ -1711,7 +1729,7 @@ impl AddAssign<Rational> for Rational {
 
 impl SubAssign<Rational> for Rational {
     fn sub_assign(&mut self, other: Rational) {
-        self.add_assign(&other.neg())
+        Q.sub_assign(self, &other)
     }
 }
 

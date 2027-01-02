@@ -1,4 +1,5 @@
-//! Reproducible scalar and coefficient-convolution benchmarks for fraction arithmetic.
+//! Reproducible scalar and coefficient-convolution benchmarks for fraction arithmetic,
+//! and products of complex fractions with and without zero parts.
 //!
 //! Run the same source with baseline and candidate Numerica revisions. Timings
 //! exclude deterministic input construction and verify round-trip cancellation.
@@ -6,6 +7,7 @@ use std::{hint::black_box, time::Instant};
 
 use numerica::domains::{
     RingOps,
+    float::Complex,
     integer::Integer,
     rational::{Q, Rational},
 };
@@ -75,6 +77,31 @@ fn main() {
                 }
                 println!(
                     "{bits},{rational},{operation},{operation_rounds},{}",
+                    start.elapsed().as_nanos()
+                );
+            }
+
+            let complex = |re: &[Rational], im: &[Rational]| -> Vec<Complex<Rational>> {
+                let parts = re.iter().cloned().zip(im.iter().cloned());
+                parts.map(Complex::from).collect()
+            };
+            let zeros = vec![Rational::zero(); left.len()];
+            let real = complex(&left, &zeros);
+            let imaginary = complex(&zeros, &right);
+            let general = complex(&left, &right);
+            for (operation, left, right) in [
+                ("real_times_real", &real, &real),
+                ("real_times_imaginary", &real, &imaginary),
+                ("general_times_general", &general, &general),
+            ] {
+                let start = Instant::now();
+                for _ in 0..rounds {
+                    for (a, b) in left.iter().zip(right) {
+                        black_box(black_box(a) * black_box(b));
+                    }
+                }
+                println!(
+                    "{bits},{rational},{operation},{rounds},{}",
                     start.elapsed().as_nanos()
                 );
             }

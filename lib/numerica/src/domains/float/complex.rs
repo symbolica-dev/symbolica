@@ -165,6 +165,25 @@ impl<T: Numeric> Complex<T> {
         }
     }
 
+    /// Multiply without computing the products that have a zero factor.
+    /// This requires [`Numeric::has_exact_arithmetic`].
+    fn mul_exact(&self, rhs: &Self) -> Self {
+        let product =
+            |a: &T, b: &T| (!a.is_fully_zero() && !b.is_fully_zero()).then(|| a.clone() * b);
+        let re = match (product(&self.re, &rhs.re), product(&self.im, &rhs.im)) {
+            (Some(a), Some(b)) => a - b,
+            (Some(a), None) => a,
+            (None, Some(b)) => -b,
+            (None, None) => self.re.zero(),
+        };
+        let im = match (product(&self.re, &rhs.im), product(&self.im, &rhs.re)) {
+            (Some(a), Some(b)) => a + b,
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => self.im.zero(),
+        };
+        Complex::new(re, im)
+    }
+
     /// Compute the squared magnitude in the component type.
     /// Use [`Conjugate::norm_squared`] for a complex result.
     #[inline]
@@ -500,6 +519,13 @@ impl<T: Numeric> Mul<&Complex<T>> for Complex<T> {
 
     #[inline]
     fn mul(self, rhs: &Self) -> Self::Output {
+        if T::has_exact_arithmetic()
+            && [&self.re, &self.im, &rhs.re, &rhs.im]
+                .iter()
+                .any(|x| x.is_fully_zero())
+        {
+            return self.mul_exact(rhs);
+        }
         if self.has_finite_real_axis() && rhs.has_finite_real_axis() {
             // Retain the signed-zero arithmetic of the imaginary component.
             let im = rhs.im.clone() * &self.re + self.im.clone() * &rhs.re;
@@ -531,6 +557,9 @@ impl<'a, T: Numeric> Mul<&'a Complex<T>> for &Complex<T> {
 
     #[inline]
     fn mul(self, rhs: &'a Complex<T>) -> Self::Output {
+        if T::has_exact_arithmetic() {
+            return self.mul_exact(rhs);
+        }
         self.clone() * rhs
     }
 }
@@ -587,7 +616,7 @@ impl<T: Numeric> MulAssign<&Complex<T>> for Complex<T> {
             }
             self.im = im;
         } else {
-            *self = self.clone().mul(rhs);
+            *self = &*self * rhs;
         }
     }
 }

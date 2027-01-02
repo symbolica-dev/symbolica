@@ -47,6 +47,11 @@ impl Numeric for Rational {
         })
     }
 
+    #[inline(always)]
+    fn has_exact_arithmetic() -> bool {
+        true
+    }
+
     fn set_from(&mut self, other: &Self) {
         *self = other.clone();
     }
