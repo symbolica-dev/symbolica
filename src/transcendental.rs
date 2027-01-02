@@ -4117,10 +4117,18 @@ fn polylog_integer_numeric_work(
     }
 
     #[cfg(feature = "float-mpfr")]
-    if order == 2 && z.im.is_fully_zero() && z.re <= Float::with_val(binary_prec, 1) {
+    if order == 2 && z.im.is_fully_zero() && z.re < Float::with_val(binary_prec, f64::INFINITY) {
+        // For z > 1, MPFR returns the real part, which is the same on both
+        // sides of the cut. An exactly real z takes the imaginary part of
+        // Li2(z - i0), for either sign of its zero imaginary part.
+        let imaginary = if z.re > Float::with_val(binary_prec, 1) {
+            -(z.re.log() * Float::with_val(binary_prec, Constant::Pi))
+        } else {
+            zero.clone()
+        };
         return Some(Complex::new(
             z.re.clone().into_raw().li2().into(),
-            zero.clone(),
+            imaginary,
         ));
     }
 
@@ -5989,6 +5997,52 @@ mod tests {
                 BITS,
                 "near endpoint, not exact endpoint",
             );
+        }
+    }
+
+    /// On the cut, Li2(x - i0) = pi^2/3 - log(x)^2/2 - Li2(1/x) - i pi log(x)
+    /// (DLMF 25.12.4). Both components must be accurate on their own, also next
+    /// to the branch point, next to the zero of the real part and for huge x.
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn polylog_dilogarithm_component_precision_on_cut() {
+        for bits in [53, 106, 1000] {
+            // Room for the cancellation in the reference near the zero of the
+            // real part, and for the logarithm next to one.
+            let work = 2 * bits + 64;
+            let two = Float::with_val(bits, 2);
+            let above_one = |exponent: u32| {
+                Float::with_val(bits, 1) + two.clone().inv().pow(u64::from(exponent))
+            };
+            let arguments = [
+                above_one(bits - 1),
+                above_one(bits / 2),
+                Float::with_val(bits, 1.5),
+                Float::with_val(bits, 12.595),
+                Float::with_val(bits, 100),
+                two.pow(1_000_000),
+            ];
+            for x in arguments {
+                let mut refined = x.clone();
+                refined.set_prec(work);
+                let pi = Float::with_val(work, Constant::Pi);
+                let log = refined.log();
+                let inverse: Float = refined.inv().into_raw().li2().into();
+                let real = pi.pow(2) / 3 - log.pow(2) / 2 - inverse;
+                let imaginary = -pi * log;
+                for zero in [0.0, -0.0] {
+                    let argument = Complex::new(x.clone(), Float::with_val(bits, zero));
+                    let actual = li2(&argument, bits).unwrap();
+                    for (actual, expected) in [(&actual.re, &real), (&actual.im, &imaginary)] {
+                        assert_precision_complex(
+                            &Complex::new(actual.clone(), Float::new(bits)),
+                            &Complex::new(expected.clone(), Float::new(bits)),
+                            bits,
+                            "dilogarithm on the cut",
+                        );
+                    }
+                }
+            }
         }
     }
 
