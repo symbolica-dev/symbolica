@@ -24,6 +24,7 @@ use std::{
 
 #[cfg(feature = "native_code_generation")]
 mod backend;
+mod bytecode;
 mod compose;
 mod domain;
 mod dual;
@@ -41,6 +42,10 @@ mod tree;
 
 #[cfg(feature = "native_code_generation")]
 pub use backend::*;
+pub use bytecode::{
+    BytecodeDomain, BytecodeEvaluator, BytecodeKernel, BytecodeOptions, BytecodeScratch,
+    BytecodeStatistics, DEFAULT_MAX_BYTECODE_INSTRUCTIONS,
+};
 pub use compose::*;
 pub use domain::*;
 pub use dual::*;

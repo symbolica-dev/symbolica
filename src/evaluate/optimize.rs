@@ -114,24 +114,55 @@ impl ComplexEvaluatorSettings {
     }
 
     /// Set that all square roots with real arguments yield real results.
+    ///
+    /// This is an assumption about the domain of the arguments, not a
+    /// conversion: exported code and a
+    /// [`BytecodeEvaluator`](crate::evaluate::BytecodeEvaluator) evaluate these
+    /// square roots in the real domain, where a negative argument gives NaN
+    /// rather than an imaginary result.
     pub fn sqrt_real(mut self) -> Self {
         self.sqrt_real = true;
         self
     }
 
     /// Set that all logarithms with real arguments yield real results.
+    ///
+    /// This is an assumption about the domain of the arguments, not a
+    /// conversion: exported code and a
+    /// [`BytecodeEvaluator`](crate::evaluate::BytecodeEvaluator) evaluate these
+    /// logarithms in the real domain, where a negative argument gives NaN
+    /// rather than a complex result.
     pub fn log_real(mut self) -> Self {
         self.log_real = true;
         self
     }
 
     /// Set that all powf with real arguments yield real results.
+    ///
+    /// This is an assumption about the domain of the arguments, not a
+    /// conversion: exported code evaluates these powers in the real domain,
+    /// where a negative base with a non-integer exponent gives NaN rather than
+    /// a complex result.
+    ///
+    /// A [`BytecodeEvaluator`](crate::evaluate::BytecodeEvaluator) does the
+    /// same if the imaginary part of the base is known to be `+0`, such as for
+    /// a parameter declared real or the result of real arithmetic, and the
+    /// exponent may be taken to be real. Otherwise, such as for
+    /// `conj(x)^0.5`, whose base may carry an imaginary `-0` that is only
+    /// known at run time, it evaluates the power in the complex domain, as
+    /// the scalar evaluator does, so that the sign of that zero selects the
+    /// side of the branch cut.
     pub fn powf_real(mut self) -> Self {
         self.powf_real = true;
         self
     }
 
     /// Set that all custom evaluator functions with real arguments yield real results.
+    ///
+    /// This is an assumption about the functions: a
+    /// [`BytecodeEvaluator`](crate::evaluate::BytecodeEvaluator) passes the
+    /// full arguments to such a call, with the signs of their imaginary zeros,
+    /// and drops the imaginary part of its result.
     pub fn real_if_args_real(mut self) -> Self {
         self.real_if_args_real = true;
         self
