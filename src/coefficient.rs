@@ -2976,11 +2976,24 @@ impl<'a> TryFrom<AtomView<'a>> for Integer {
     type Error = &'static str;
 
     fn try_from(value: AtomView<'a>) -> Result<Self, Self::Error> {
-        let r = Rational::try_from(value)?;
-        if r.is_integer() {
-            Ok(r.numerator())
-        } else {
-            Err("Cannot convert rational number to integer")
+        let AtomView::Num(n) = value else {
+            return Err("Not a number");
+        };
+
+        match n.get_coeff_view() {
+            CoefficientView::Natural(n, 1, 0, _) => Ok(n.into()),
+            CoefficientView::Large(r, i) if i.is_zero() => {
+                let r = r.to_rat();
+                if r.is_integer() {
+                    Ok(r.numerator())
+                } else {
+                    Err("Cannot convert rational number to integer")
+                }
+            }
+            CoefficientView::Natural(_, _, 0, _) => {
+                Err("Cannot convert rational number to integer")
+            }
+            _ => Err("Not a rational"),
         }
     }
 }
@@ -3759,6 +3772,35 @@ mod test {
             panic!("expected a coefficient");
         };
         number.get_coeff_view()
+    }
+
+    #[test]
+    fn integer_from_atom() {
+        use crate::domains::integer::Integer;
+
+        for n in [0, 1, -1, 63, -64, 1000, i64::MAX, i64::MIN] {
+            let atom = Atom::num(n);
+            assert_eq!(Integer::try_from(&atom), Ok(n.into()));
+            assert_eq!(i64::try_from(&atom), Ok(n));
+        }
+        assert!(u8::try_from(Atom::num(256)).is_err());
+
+        let large = Integer::from(i64::MIN) - Integer::one();
+        assert_eq!(Integer::try_from(Atom::num(large.clone())), Ok(large));
+
+        for (input, error) in [
+            ("1/2", "Cannot convert rational number to integer"),
+            (
+                "1/123456789012345678901",
+                "Cannot convert rational number to integer",
+            ),
+            ("2i", "Not a rational"),
+            ("123456789012345678901i", "Not a rational"),
+            ("1.5", "Not a rational"),
+            ("x", "Not a number"),
+        ] {
+            assert_eq!(Integer::try_from(parse!(input)), Err(error), "{input}");
+        }
     }
 
     #[test]
