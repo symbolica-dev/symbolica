@@ -4064,6 +4064,9 @@ fn polylog_integer_numeric_eval(
     // its exponent gap as well. This uses backend exponents, never binary64.
     let component_gap = match (z.re.as_raw().get_exp(), z.im.as_raw().get_exp()) {
         (Some(re), Some(im)) => re.abs_diff(im),
+        // For imaginary z, the real part is 2^-n Li_n(z^2). The guard bits
+        // below cover the first 32 of these n bits.
+        (None, Some(_)) => (order.clamp(32, 1056) - 32) as u32,
         _ => 0,
     };
     let guard = 64u32.checked_add(binary_prec.max(1).ilog2())?;
@@ -4125,73 +4128,108 @@ fn polylog_integer_numeric_work(
     }
 
     let abs_z = z.norm().re;
-    if abs_z < Float::with_val(binary_prec, 19) / Float::with_val(binary_prec, 20) {
-        return polylog_series_integer(positive_order, z, binary_prec, 64);
-    }
-
-    let log_z = z.log();
-    // The logarithmic expansion converges for |log(z)| < 2*pi (DLMF 25.12.12).
-    // Cover the unit circle, where the direct power series converges too slowly
-    // to reach the requested precision before its iteration cap.
-    if log_z.norm().re < Float::with_val(binary_prec, 4) {
-        return Some(polylog_real_branch_fix(
-            z,
-            polylog_jonquiere_integer(positive_order, &log_z, binary_prec)?,
-        ));
+    if polylog_prefers_logarithmic_expansion(positive_order, z, &abs_z, binary_prec) {
+        let value = polylog_jonquiere_integer(positive_order, &z.log(), binary_prec)?;
+        return Some(polylog_real_axis_fix(positive_order, z, value));
     }
 
     if abs_z <= Float::with_val(binary_prec, 1) {
+        if z.im.is_fully_zero() {
+            let value = polylog_series_integer(positive_order, &z.re, binary_prec, 64)?;
+            return Some(Complex::new(value, zero));
+        }
         return polylog_series_integer(positive_order, z, binary_prec, 64);
     }
 
-    let inv = z.inv();
-    if order == 2 {
-        let continued = polylog_integer_numeric_work(order, &inv, binary_prec, depth + 1)?;
-        let log_minus_z = polylog_log_minus(z, binary_prec);
-        let pi_sq_over_six = Complex::new(
-            Float::with_val(binary_prec, Constant::Pi).pow(2) / Float::with_val(binary_prec, 6),
-            zero.clone(),
-        );
-        return Some(polylog_real_branch_fix(
-            z,
-            -continued
-                - pi_sq_over_six
-                - log_minus_z.clone() * log_minus_z
-                    / Complex::new(Float::with_val(binary_prec, 2), zero.clone()),
-        ));
-    }
-
-    let continued = polylog_integer_numeric_work(order, &inv, binary_prec, depth + 1)?;
-    let log_minus_z = polylog_log_minus(z, binary_prec);
-    let i = log_minus_z.i();
-    let bernoulli = bernoulli_polynomial(
-        order as u32,
-        &(Complex::new(Float::with_val(binary_prec, 1), zero.clone())
-            / Complex::new(Float::with_val(binary_prec, 2), zero.clone())
-            + log_minus_z.clone()
-                / (Complex::new(Float::with_val(binary_prec, 2), zero.clone())
-                    * Complex::new(Float::with_val(binary_prec, Constant::Pi), zero.clone())
-                    * i.clone())),
-        binary_prec,
-    );
-    let two_pi_i = Complex::new(
-        Float::with_val(binary_prec, 2) * Float::with_val(binary_prec, Constant::Pi),
-        zero.clone(),
-    ) * i;
-    let prefactor = -pow_complex_u32(&two_pi_i, order as u32)
-        / Complex::new(factorial_float(order as u32, binary_prec), zero.clone());
-
-    if order % 2 == 0 {
-        Some(polylog_real_branch_fix(
-            z,
-            prefactor * bernoulli - continued,
-        ))
+    let continued = polylog_integer_numeric_work(order, &z.inv(), binary_prec, depth + 1)?;
+    let polynomial = if z.im.is_fully_zero() {
+        let positive = z.re > Float::new(binary_prec);
+        let logarithm = z.re.norm().log();
+        polylog_inversion_polynomial(positive_order, &logarithm, positive, binary_prec).into()
     } else {
-        Some(polylog_real_branch_fix(
-            z,
-            prefactor * bernoulli + continued,
-        ))
+        polylog_inversion_polynomial(positive_order, &(-z.clone()).log(), false, binary_prec)
+    };
+    let value = if order % 2 == 0 {
+        polynomial - continued
+    } else {
+        polynomial + continued
+    };
+    Some(polylog_real_axis_fix(positive_order, z, value))
+}
+
+/// Whether the expansion in `log(z)` needs less work than the power series in
+/// `z` or `1/z`, for `order >= 2` and `abs_z = |z|`.
+///
+/// Both are compared by the number of their terms. The expansion needs fewer
+/// terms next to the unit circle, but a zeta value for each of them.
+fn polylog_prefers_logarithmic_expansion(
+    order: u32,
+    z: &Complex<Float>,
+    abs_z: &Float,
+    binary_prec: u32,
+) -> bool {
+    let tau = std::f64::consts::TAU;
+    let radius = abs_z.to_f64();
+    let decay = radius.ln().abs();
+    let argument = z.im.to_f64().atan2(z.re.to_f64());
+    // The expansion converges like (|log(z)|/(2 pi))^k (DLMF 25.12.12).
+    let rate = (tau / decay.hypot(argument)).ln();
+    if rate.is_nan() || rate <= 0.0 {
+        return false;
     }
+    if decay == 0.0 {
+        return true;
+    }
+
+    // Solve `rate * k + order * log(k) = target` with Newton's method,
+    // starting above the solution.
+    let (order, bits) = (f64::from(order), f64::from(binary_prec));
+    let solve = |rate: f64, target: f64| {
+        let mut k = (target / rate).min((target / order).exp());
+        for _ in 0..3 {
+            k *= (target + order * (1.0 - k.ln())) / (rate * k + order);
+        }
+        k
+    };
+    let target = bits * std::f64::consts::LN_2;
+
+    // Terms exp(-decay * k)/k^order, with the remainder bounded by the factor
+    // 1/(1 - exp(-decay)). The inversion formula adds the work of a few terms.
+    let inversion = if radius > 1.0 { order + 10.0 } else { 0.0 };
+    let power_series = solve(decay, target - (-(-decay).exp_m1()).ln()) + inversion;
+
+    // The terms after the first `order + 1` are those of
+    // `polylog_jonquiere_integer`: log(z)^(order - 1 + 2j)/(2 pi)^(2j) times
+    // (2j - 1)!/(order - 1 + 2j)!, which is close to (2j + order/2)^-order.
+    let k = solve(rate, target + order * tau.ln() - (order / 2.0 - 1.0) * rate);
+    // It sums at least five of them. `max` also replaces a NaN, which appears
+    // when the first terms are already sufficient.
+    let expansion = ((k - order / 2.0) / 2.0).max(5.0);
+
+    // The measured cost of the zeta values in units of a term of the power
+    // series on the real axis.
+    let zeta_values = order - 1.0 + expansion;
+    let cost = if cfg!(feature = "float-mpfr") {
+        // Fits to the times at up to 5000 bits. MPFR needs less time for
+        // zeta(2j) when 2j approaches the precision. The time for k^order in
+        // the power series matters at low precision only.
+        let zeta_cost = zeta_values * (8.0 + bits / 11.0);
+        if bits < 1200.0 {
+            zeta_cost * (1.0 - (expansion / bits).min(0.5)) / (1.0 + order / 100.0)
+        } else {
+            zeta_cost / (1.0 + 5.0 * expansion / bits)
+        }
+    } else if order == 2.0 {
+        // Only even zeta values, from exact Bernoulli numbers.
+        zeta_values.powi(3) / 10.0
+    } else {
+        // An odd zeta value costs more than any power series below the cap.
+        f64::INFINITY
+    };
+    // The terms of the power series cost more off the real axis.
+    let unit = if z.im.is_fully_zero() { 1.0 } else { 0.44 };
+    // Stay far away from the iteration cap of the power series.
+    power_series > (unit * cost).min(32.0 * bits)
 }
 
 fn polylog_negative_integer_numeric_eval(
@@ -4215,14 +4253,36 @@ fn polylog_negative_integer_numeric_eval(
     poly / pow_complex_u32(&(complex_one(binary_prec) - z.clone()), n + 1)
 }
 
-fn polylog_series_integer(
+/// The numbers in which a polylogarithm is summed: `Float` on the real axis,
+/// `Complex<Float>` elsewhere.
+trait PolylogNumber:
+    ElementaryFunctions
+    + for<'a> std::ops::Mul<&'a Float, Output = Self>
+    + for<'a> std::ops::Div<&'a Float, Output = Self>
+{
+    /// A norm that is cheap to compute.
+    fn size(&self) -> Float;
+}
+
+impl PolylogNumber for Float {
+    fn size(&self) -> Float {
+        self.norm()
+    }
+}
+
+impl PolylogNumber for Complex<Float> {
+    fn size(&self) -> Float {
+        complex_l1_norm(self)
+    }
+}
+
+fn polylog_series_integer<T: PolylogNumber>(
     order: u32,
-    z: &Complex<Float>,
+    z: &T,
     binary_prec: u32,
     max_terms_factor: u32,
-) -> Option<Complex<Float>> {
-    let zero = Float::new(binary_prec);
-    let radius = z.norm().re;
+) -> Option<T> {
+    let radius = z.norm().size();
     if radius >= Float::with_val(binary_prec, 1) {
         return None;
     }
@@ -4233,17 +4293,16 @@ fn polylog_series_integer(
         * (Float::with_val(binary_prec, 1) - radius)
         / Float::with_val(binary_prec, 2);
     let mut z_pow = z.clone();
-    let mut sum = Complex::new(zero.clone(), zero.clone());
+    let mut sum = z.zero();
 
     for k in 1..max_terms_factor.checked_mul(binary_prec.max(16))? {
-        let denom = Float::with_val(binary_prec, k).pow(order as u64);
-        let term = z_pow.clone() / Complex::new(denom, zero.clone());
-        let term_size = complex_l1_norm(&term);
+        let term = z_pow.clone() / &Float::with_val(binary_prec, k).pow(u64::from(order));
+        let term_size = term.size();
         sum += term;
-        if k > 16 && term_size <= complex_l1_norm(&sum) * &threshold {
+        if k > 16 && term_size <= sum.size() * &threshold {
             return Some(sum);
         }
-        z_pow *= z.clone();
+        z_pow *= z;
     }
 
     None
@@ -4429,50 +4488,76 @@ fn zeta_integer_numeric_eval(order: i64, binary_prec: u32) -> Complex<Float> {
     )
 }
 
-/// The Bernoulli polynomial `B_n(x) = Σ_k binom(n, k) B_{n-k} x^k`, with `B_1 = -1/2`.
-fn bernoulli_polynomial(n: u32, x: &Complex<Float>, binary_prec: u32) -> Complex<Float> {
-    let zero = Float::new(binary_prec);
-    let mut sum = Complex::new(zero.clone(), zero.clone());
-
-    for k in 0..=n {
-        // `bernoulli_number` follows the convention `B_1 = +1/2` (used by `zeta` at non-positive integers);
-        // with it the sum would be `B_n(x + 1) = B_n(x) + n x^(n-1)`.
-        let bernoulli = if n - k == 1 {
-            -bernoulli_number(1)
+/// The Bernoulli polynomial `-(2 pi i)^n/n! B_n(1/2 + log(-z)/(2 pi i))` of the
+/// inversion formula for `Li_n(z) + (-1)^n Li_n(1/z)` (DLMF 25.12.13).
+///
+/// In powers of `log(-z)` its coefficients are real multiples of even zeta
+/// values. With `on_cut`, return its real part for `z > 1` from `log(z)`.
+fn polylog_inversion_polynomial<T: PolylogNumber>(
+    order: u32,
+    logarithm: &T,
+    on_cut: bool,
+    binary_prec: u32,
+) -> T {
+    // zeta(2), zeta(4), ..., from zeta(2k) (2k+1)/2 = sum_j zeta(2j) zeta(2k-2j).
+    let mut zetas: Vec<Float> = Vec::new();
+    for k in 1..=order / 2 {
+        let zeta = if k == 1 {
+            Float::with_val(binary_prec, Constant::Pi).pow(2) / Float::with_val(binary_prec, 6)
+        } else if k <= 64 {
+            let mut sum = Float::new(binary_prec);
+            for (a, b) in zetas.iter().zip(zetas.iter().rev()) {
+                sum += a.clone() * b;
+            }
+            sum * 2 / Float::with_val(binary_prec, 2 * k + 1)
         } else {
-            bernoulli_number(n - k)
+            zeta_integer_numeric_eval(i64::from(2 * k), binary_prec).re
         };
-        let coeff = Float::with_integer(
-            binary_prec,
-            Integer::binom(n.into(), k.into()).to_multi_prec(),
-        ) * bernoulli.to_multi_prec_float(binary_prec);
-        sum += Complex::new(coeff, zero.clone()) * pow_complex_u32(x, k);
+        zetas.push(zeta);
     }
 
+    let square = logarithm.square();
+    let mut sum = logarithm.zero();
+    // log^m/m! for m = n - 2k.
+    let mut power = if order.is_multiple_of(2) {
+        logarithm.one()
+    } else {
+        logarithm.clone()
+    };
+    for k in (0..=order / 2).rev() {
+        let coefficient = if k == 0 {
+            Float::with_val(binary_prec, -1)
+        } else {
+            // 2 zeta(2k) on the cut, -2 (1 - 2^(1-2k)) zeta(2k) elsewhere.
+            let zeta = zetas[k as usize - 1].clone() * 2;
+            if on_cut {
+                zeta
+            } else {
+                zeta.clone() * Float::with_val(binary_prec, 0.5).pow(u64::from(2 * k - 1)) - zeta
+            }
+        };
+        sum += power.clone() * &coefficient;
+        let next = Float::with_val(binary_prec, order - 2 * k + 1);
+        power = power * &square / &(next.clone() * (next + 1));
+    }
     sum
 }
 
-fn polylog_log_minus(z: &Complex<Float>, binary_prec: u32) -> Complex<Float> {
-    if z.im.is_fully_zero() && z.re > Float::new(binary_prec) {
-        return z.log()
-            + Complex::new(
-                Float::new(binary_prec),
-                Float::with_val(binary_prec, Constant::Pi),
-            );
+/// Set the imaginary part for real `z`, where it is known in closed form: zero
+/// for `z <= 1` and that of `Li_n(z - i0)`, `-pi log(z)^(n-1)/(n-1)!`, on the cut.
+fn polylog_real_axis_fix(order: u32, z: &Complex<Float>, value: Complex<Float>) -> Complex<Float> {
+    if !z.im.is_fully_zero() {
+        return value;
     }
 
-    (-z.clone()).log()
-}
-
-fn polylog_real_branch_fix(z: &Complex<Float>, value: Complex<Float>) -> Complex<Float> {
-    if z.im.is_fully_zero()
-        && z.re > Float::with_val(z.re.prec(), 1)
-        && value.im > Float::new(value.im.prec())
-    {
-        return Complex::new(value.re, -value.im);
-    }
-
-    value
+    let prec = z.re.prec();
+    let imaginary = if z.re > Float::with_val(prec, 1) {
+        -(z.re.log().pow(u64::from(order - 1)) * Float::with_val(prec, Constant::Pi)
+            / factorial_float(order - 1, prec))
+    } else {
+        Float::new(prec)
+    };
+    Complex::new(value.re, imaginary)
 }
 
 fn pow_complex_u32(z: &Complex<Float>, n: u32) -> Complex<Float> {
@@ -6066,6 +6151,119 @@ mod tests {
         );
         let error = complex_l1_norm(&(actual - expected));
         assert!(error < Float::parse("1e-45", Some(256)).unwrap());
+    }
+
+    /// Each component must agree with the expansion in log(z) at higher
+    /// precision, which converges for |log(z)| < 2 pi (DLMF 25.12.12). On the
+    /// real axis below one, the imaginary part is exactly zero.
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn polylog_components_agree_with_logarithmic_expansion() {
+        for bits in [53, 256] {
+            let work = 2 * bits + 320;
+            for (re, im) in [
+                (0.375, 0.125),
+                (0.75, 0.0),
+                (0.875, -0.5),
+                (1.125, 0.0),
+                (1.5, 1e-9),
+                (7.0, 0.0),
+                (-0.5, 0.0),
+                (-1.25, 0.0),
+                (-3.0, 0.0),
+                (-11.75, 0.0),
+                (-2.0, 3.0),
+                (0.0, 4.0),
+            ] {
+                let argument = Complex::new(Float::with_val(bits, re), Float::with_val(bits, im));
+                let refined = Complex::new(Float::with_val(work, re), Float::with_val(work, im));
+                for order in [2, 3, 4, 9, 200] {
+                    let actual =
+                        polylog_integer_numeric_eval(i64::from(order), &argument, bits, 0).unwrap();
+                    let mut expected =
+                        super::polylog_jonquiere_integer(order, &refined.log(), work).unwrap();
+                    if im == 0.0 && re < 1.0 {
+                        assert!(actual.im.is_fully_zero(), "Li{order}({re}) is real");
+                        expected.im = Float::new(work);
+                    } else if im == 0.0 {
+                        expected.im = -expected.im.norm();
+                    }
+                    for (actual, expected) in [(actual.re, expected.re), (actual.im, expected.im)] {
+                        assert_precision_complex(
+                            &Complex::new(actual, Float::new(bits)),
+                            &Complex::new(expected, Float::new(work)),
+                            bits,
+                            "component of the polylogarithm",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn polylog_series_choice_follows_convergence_rates() {
+        let prefers_expansion = |order, re: f64, im: f64, bits| {
+            let z = Complex::new(Float::with_val(bits, re), Float::with_val(bits, im));
+            super::polylog_prefers_logarithmic_expansion(order, &z, &z.norm().re, bits)
+        };
+        for bits in [122, 1073] {
+            for order in [3, 4] {
+                for (re, im) in [
+                    (0.25, 0.0),
+                    (0.25, 0.25),
+                    (-2.0, 0.0),
+                    (-3.0, 0.0),
+                    (0.0, 5.0),
+                    (-50.0, 0.0),
+                ] {
+                    assert!(!prefers_expansion(order, re, im, bits), "{re} {im}");
+                }
+                for (re, im) in [
+                    (1.0, 1e-9),
+                    (0.0, 1.0),
+                    (0.6, 0.8),
+                    (1.01, 0.0),
+                    (-0.99, 0.0),
+                ] {
+                    assert!(prefers_expansion(order, re, im, bits), "{re} {im}");
+                }
+            }
+            // The first terms of the expansion suffice next to one.
+            assert!(prefers_expansion(12, 1.05, 0.0, bits));
+            assert!(!prefers_expansion(12, 2.0, 0.0, bits));
+            // The coefficients 1/k^n alone make the power series converge.
+            assert!(!prefers_expansion(100, 0.99, 0.0, bits));
+        }
+        // At high precision most of the zeta values are cheap, at every order.
+        assert!(prefers_expansion(6, -1.01, 0.152, 3300));
+        assert!(!prefers_expansion(128, 0.9465, 0.032, 2200));
+        // The power series must not reach its iteration cap.
+        assert!(prefers_expansion(3, -1.01, 0.0, 8192));
+    }
+
+    /// Re Li_n(i y) = 2^-n Li_n(-y^2) is far below the imaginary part.
+    #[cfg(feature = "float-mpfr")]
+    #[test]
+    fn polylog_high_order_small_real_part() {
+        const BITS: u32 = 128;
+        const ORDER: u32 = 100;
+        for y in [0.5, 1.0, 1.125, 3.0] {
+            let argument = Complex::new(Float::new(BITS), Float::with_val(BITS, y));
+            let actual =
+                polylog_integer_numeric_eval(i64::from(ORDER), &argument, BITS, 0).unwrap();
+            let square = Complex::new(Float::with_val(BITS, -y * y), Float::new(BITS));
+            let expected = polylog_integer_numeric_eval(i64::from(ORDER), &square, BITS, 0)
+                .unwrap()
+                * Float::with_val(BITS, 0.5).pow(u64::from(ORDER));
+            assert_precision_complex(
+                &Complex::new(actual.re, Float::new(BITS)),
+                &expected,
+                BITS,
+                "real part for imaginary argument",
+            );
+        }
     }
 
     #[cfg(feature = "float-mpfr")]
